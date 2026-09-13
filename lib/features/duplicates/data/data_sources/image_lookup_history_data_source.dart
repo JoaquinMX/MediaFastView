@@ -14,8 +14,16 @@ abstract interface class ImageLookupHistoryDataSource {
   Future<void> clearProfile(String profileId);
 }
 
+/// Optional all-profile read capability used by cleanup paths.
+abstract interface class ImageLookupHistoryAllRowsDataSource {
+  Future<List<ImageLookupHistoryCollection>> getAll();
+}
+
 /// Isar-backed lookup-history persistence.
-class IsarImageLookupHistoryDataSource implements ImageLookupHistoryDataSource {
+class IsarImageLookupHistoryDataSource
+    implements
+        ImageLookupHistoryDataSource,
+        ImageLookupHistoryAllRowsDataSource {
   IsarImageLookupHistoryDataSource(this._database);
 
   final IsarDatabase _database;
@@ -27,6 +35,12 @@ class IsarImageLookupHistoryDataSource implements ImageLookupHistoryDataSource {
     if (!_database.isOpen) {
       await _database.open();
     }
+  }
+
+  @override
+  Future<List<ImageLookupHistoryCollection>> getAll() async {
+    await _ensureReady();
+    return _collection.where().findAll();
   }
 
   @override

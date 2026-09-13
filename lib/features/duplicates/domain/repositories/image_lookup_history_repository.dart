@@ -10,3 +10,9 @@ abstract interface class ImageLookupHistoryRepository {
 
   Future<void> clear(String profileId);
 }
+
+/// Optional profile-lifecycle capability implemented by managed history
+/// repositories.
+abstract interface class ImageLookupProfileHistoryCleanup {
+  Future<void> deleteProfile(String profileId);
+}

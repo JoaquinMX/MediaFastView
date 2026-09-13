@@ -293,7 +293,8 @@ class SettingsScreen extends ConsumerWidget {
       title: const Text('Save Media Lookup History'),
       subtitle: const Text(
         'Keep up to 10 completed lookup sessions for each profile. Original '
-        'query files are referenced in place and are not copied.',
+        'local query files are referenced in place and are not copied. Linked '
+        'images are retained with their saved history for offline reopening.',
       ),
       trailing: Switch(
         value: isEnabled,

@@ -8,11 +8,13 @@ import '../../../../core/models/video_frame_lookup_precision.dart';
 import '../../../../core/services/bookmark_service.dart';
 import '../../../../shared/providers/active_profile_provider.dart';
 import '../../../../shared/providers/duplicate_providers.dart';
+import '../../../../shared/providers/image_lookup_link_providers.dart';
 import '../../../../shared/providers/repository_providers.dart';
 import '../../../../shared/providers/settings_providers.dart';
 import '../../../media_library/domain/entities/media_entity.dart';
 import '../../../settings/presentation/view_models/settings_view_model.dart';
 import '../../data/services/image_lookup_file_picker.dart';
+import '../../data/services/image_lookup_asset_store.dart';
 import '../../domain/entities/duplicate_scan_progress.dart';
 import '../../domain/entities/duplicate_sensitivity.dart';
 import '../../domain/entities/image_lookup_query.dart';
@@ -28,6 +30,7 @@ import '../../domain/use_cases/get_duplicate_library_coverage_use_case.dart';
 import '../../domain/use_cases/get_video_frame_index_coverage_use_case.dart';
 import '../../domain/use_cases/prepare_video_frame_index_use_case.dart';
 import '../../domain/use_cases/scan_for_duplicates_use_case.dart';
+import '../controllers/image_link_import_controller.dart';
 
 sealed class ImageLookupPhase {
   const ImageLookupPhase();
@@ -148,6 +151,8 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
     Future<VideoFrameLookupPrecision> Function()? loadLookupPrecision,
     VideoFrameLookupPrecision initialLookupPrecision =
         VideoFrameLookupPrecision.standard,
+    ImageLinkImporter? imageLinkImporter,
+    Future<ImageLookupAssetStore>? imageLinkAssetStore,
     Uuid uuid = const Uuid(),
   }) : _profileId = profileId,
        _scanUseCase = scanUseCase,
@@ -163,6 +168,8 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
        _loadLookupMode = loadLookupMode,
        _saveLookupPrecision = saveLookupPrecision,
        _loadLookupPrecision = loadLookupPrecision,
+       _imageLinkImporter = imageLinkImporter,
+       _imageLinkAssetStore = imageLinkAssetStore,
        _uuid = uuid,
        super(
          ImageLookupViewState(
@@ -194,10 +201,46 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
   final Future<void> Function(VideoFrameLookupPrecision precision)?
   _saveLookupPrecision;
   final Future<VideoFrameLookupPrecision> Function()? _loadLookupPrecision;
+  final ImageLinkImporter? _imageLinkImporter;
+  final Future<ImageLookupAssetStore>? _imageLinkAssetStore;
   final Uuid _uuid;
+
+  /// Whether the active profile can import direct image links.
+  String get profileId => _profileId;
+
+  bool get canAddImageLinks =>
+      _imageLinkImporter != null && _imageLinkAssetStore != null;
+
+  /// Creates a links draft bound to this view model's captured profile.
+  ImageLinkImportController createImageLinkImportController() {
+    final importer = _imageLinkImporter;
+    final assetStore = _imageLinkAssetStore;
+    if (importer == null || assetStore == null) {
+      throw StateError('Image-link importing is not configured.');
+    }
+    return ImageLinkImportController(
+      profileId: _profileId,
+      importer: importer,
+      assetStore: assetStore,
+    );
+  }
+
+  /// Releases linked-image leases that were accepted by a draft but could
+  /// not be handed to this view model (for example after a profile switch).
+  Future<void> releaseManagedAssetLeases(
+    Iterable<ImageLookupAssetLease> leases,
+  ) {
+    final requested = List<ImageLookupAssetLease>.unmodifiable(leases);
+    if (_sameLeaseList(_activeManagedLeases, requested)) {
+      _activeManagedLeases = const <ImageLookupAssetLease>[];
+    }
+    return _releaseManagedLeases(requested);
+  }
 
   DuplicateScanCancellation? _cancellation;
   final List<String> _activeBookmarks = <String>[];
+  List<ImageLookupAssetLease> _activeManagedLeases =
+      const <ImageLookupAssetLease>[];
   int _operation = 0;
   VideoFrameLookupPrecision? _pendingSettingsPrecision;
 
@@ -246,10 +289,27 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
     }
   }
 
-  Future<void> startLookup(List<ImageLookupSource> sources) async {
+  Future<void> startLookup(
+    List<ImageLookupSource> sources, {
+    List<ImageLookupAssetLease> managedAssetLeases =
+        const <ImageLookupAssetLease>[],
+  }) async {
     final operation = ++_operation;
     _cancellation?.cancel();
+    final previousLeases = _activeManagedLeases;
+    _activeManagedLeases = List<ImageLookupAssetLease>.unmodifiable(
+      managedAssetLeases,
+    );
+    if (!_sameLeaseList(previousLeases, managedAssetLeases)) {
+      await _releaseManagedLeases(previousLeases);
+    }
+    if (!mounted || operation != _operation) {
+      return;
+    }
     await _releaseBookmarks();
+    if (!mounted || operation != _operation) {
+      return;
+    }
     final activeSources = await _activateSources(sources);
     if (!mounted || operation != _operation) {
       return;
@@ -356,17 +416,24 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
     if (phase is! ImageLookupFailure || phase.sources.isEmpty || state.isBusy) {
       return;
     }
-    await startLookup(List<ImageLookupSource>.from(phase.sources));
+    await startLookup(
+      List<ImageLookupSource>.from(phase.sources),
+      managedAssetLeases: _activeManagedLeases,
+    );
   }
 
   Future<void> setLookupMode(MediaLookupMode mode) async {
     if (mode == state.lookupMode || state.isBusy) {
       return;
     }
-    _operation++;
+    final operation = ++_operation;
     _cancellation?.cancel();
+    await _releaseManagedLeases();
+    if (!mounted || operation != _operation) {
+      return;
+    }
     await _releaseBookmarks();
-    if (!mounted) {
+    if (!mounted || operation != _operation) {
       return;
     }
     state = state.copyWith(
@@ -426,6 +493,7 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
       phase.session.results
           .map((result) => result.source)
           .toList(growable: false),
+      managedAssetLeases: _activeManagedLeases,
     );
   }
 
@@ -524,8 +592,12 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
   }
 
   Future<void> cancel() async {
-    _operation++;
+    final operation = ++_operation;
     _cancellation?.cancel();
+    await _releaseManagedLeases();
+    if (!mounted || operation != _operation) {
+      return;
+    }
     state = state.copyWith(
       phase: const ImageLookupIdle(),
       isRunningInBackground: false,
@@ -616,6 +688,14 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
         startedAt: startedAt,
       ),
     );
+    final operationLeases = await _acquireManagedLeases(
+      sources,
+      ownerId: 'lookup-operation:$_profileId:$operation',
+    );
+    if (!mounted || operation != _operation) {
+      await _releaseManagedLeases(operationLeases);
+      return;
+    }
     final batch = await _findMatchesUseCase(
       sources: sources,
       sensitivity: state.sensitivity,
@@ -654,7 +734,7 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
           ),
         );
       },
-    );
+    ).whenComplete(() => _releaseManagedLeases(operationLeases));
     if (!mounted || operation != _operation || cancellation.isCancelled) {
       return;
     }
@@ -746,47 +826,59 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
       ),
     );
     try {
-      final batch = await _findMatchesUseCase.rematch(
-        queries: queries,
-        sensitivity: sensitivity,
-        lookupMode: phase.session.lookupMode,
-        lookupPrecision: phase.session.lookupPrecision,
-        cancellation: cancellation,
-        onUpdate: (update) {
-          if (!mounted || operation != _operation || cancellation.isCancelled) {
-            return;
-          }
-          _applySearchUpdate(
-            operation: operation,
-            sources: sources,
-            hasPartialCoverage: phase.session.hasPartialCoverage,
-            startedAt: phaseStartedAt,
-            update: update,
-          );
-        },
-        onProgress: (progress) {
-          if (!mounted || operation != _operation) {
-            return;
-          }
-          final currentPhase = state.phase;
-          final currentResults = currentPhase is ImageLookupSearching
-              ? currentPhase.results
-              : phase.session.results;
-          final currentSummary = currentPhase is ImageLookupSearching
-              ? currentPhase.verificationSummary
-              : phase.session.verificationSummary;
-          state = state.copyWith(
-            phase: ImageLookupSearching(
-              sources: sources,
-              progress: progress,
-              hasPartialCoverage: phase.session.hasPartialCoverage,
-              results: currentResults,
-              verificationSummary: currentSummary,
-              startedAt: phaseStartedAt,
-            ),
-          );
-        },
+      final operationLeases = await _acquireManagedLeases(
+        sources,
+        ownerId: 'lookup-rematch:$_profileId:$operation',
       );
+      if (!mounted || operation != _operation) {
+        await _releaseManagedLeases(operationLeases);
+        return;
+      }
+      final batch = await _findMatchesUseCase
+          .rematch(
+            queries: queries,
+            sensitivity: sensitivity,
+            lookupMode: phase.session.lookupMode,
+            lookupPrecision: phase.session.lookupPrecision,
+            cancellation: cancellation,
+            onUpdate: (update) {
+              if (!mounted ||
+                  operation != _operation ||
+                  cancellation.isCancelled) {
+                return;
+              }
+              _applySearchUpdate(
+                operation: operation,
+                sources: sources,
+                hasPartialCoverage: phase.session.hasPartialCoverage,
+                startedAt: phaseStartedAt,
+                update: update,
+              );
+            },
+            onProgress: (progress) {
+              if (!mounted || operation != _operation) {
+                return;
+              }
+              final currentPhase = state.phase;
+              final currentResults = currentPhase is ImageLookupSearching
+                  ? currentPhase.results
+                  : phase.session.results;
+              final currentSummary = currentPhase is ImageLookupSearching
+                  ? currentPhase.verificationSummary
+                  : phase.session.verificationSummary;
+              state = state.copyWith(
+                phase: ImageLookupSearching(
+                  sources: sources,
+                  progress: progress,
+                  hasPartialCoverage: phase.session.hasPartialCoverage,
+                  results: currentResults,
+                  verificationSummary: currentSummary,
+                  startedAt: phaseStartedAt,
+                ),
+              );
+            },
+          )
+          .whenComplete(() => _releaseManagedLeases(operationLeases));
       if (!mounted || operation != _operation || cancellation.isCancelled) {
         return;
       }
@@ -819,9 +911,26 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
     final operation = ++_operation;
     _cancellation?.cancel();
     await _releaseBookmarks();
+    if (!mounted || operation != _operation) {
+      return;
+    }
     final sources = await _activateSources(
       session.results.map((result) => result.source).toList(growable: false),
     );
+    if (!mounted || operation != _operation) {
+      return;
+    }
+    final historyLeases = await _acquireManagedLeases(
+      sources,
+      ownerId: 'history:${session.id}',
+    );
+    if (!mounted || operation != _operation) {
+      await _releaseManagedLeases(historyLeases);
+      return;
+    }
+    final previousLeases = _activeManagedLeases;
+    _activeManagedLeases = historyLeases;
+    await _releaseManagedLeases(previousLeases);
     if (!mounted || operation != _operation) {
       return;
     }
@@ -869,6 +978,107 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
     if (mounted) {
       state = state.copyWith(history: const <ImageLookupSession>[]);
     }
+  }
+
+  Future<List<ImageLookupAssetLease>> _acquireManagedLeases(
+    Iterable<ImageLookupSource> sources, {
+    required String ownerId,
+  }) async {
+    final managedSources = sources
+        .where((source) => source.cachedAssetId != null)
+        .toList(growable: false);
+    if (managedSources.isEmpty) {
+      return const <ImageLookupAssetLease>[];
+    }
+    final assetStore = _imageLinkAssetStore;
+    if (assetStore == null) {
+      return const <ImageLookupAssetLease>[];
+    }
+    final store = await assetStore;
+    final leases = <ImageLookupAssetLease>[];
+    try {
+      for (final source in managedSources) {
+        final assetId = source.cachedAssetId;
+        if (assetId == null) {
+          continue;
+        }
+        try {
+          leases.add(
+            await store.acquire(
+              profileId: _profileId,
+              assetId: assetId,
+              ownerId: ownerId,
+            ),
+          );
+        } on ImageLookupAssetException {
+          // Missing managed history files remain visible as unavailable
+          // queries.
+        }
+      }
+    } catch (_) {
+      await _releaseLeasesFromStore(store, leases);
+      rethrow;
+    }
+    return List<ImageLookupAssetLease>.unmodifiable(leases);
+  }
+
+  Future<void> _releaseManagedLeases([
+    Iterable<ImageLookupAssetLease>? leases,
+  ]) async {
+    final assetStore = _imageLinkAssetStore;
+    final toRelease = List<ImageLookupAssetLease>.unmodifiable(
+      leases ?? _activeManagedLeases,
+    );
+    if (leases == null) {
+      _activeManagedLeases = const <ImageLookupAssetLease>[];
+    }
+    if (toRelease.isEmpty) {
+      return;
+    }
+    if (assetStore == null) {
+      return;
+    }
+    try {
+      final store = await assetStore;
+      for (final lease in toRelease) {
+        try {
+          await store.release(lease);
+        } catch (_) {
+          // A missing file is already safe to forget.
+        }
+      }
+    } catch (_) {
+      // Cleanup must not become an unhandled error after cancellation or
+      // disposal. The store reconciles any remaining unreferenced assets.
+    }
+  }
+
+  Future<void> _releaseLeasesFromStore(
+    ImageLookupAssetStore store,
+    Iterable<ImageLookupAssetLease> leases,
+  ) async {
+    for (final lease in leases) {
+      try {
+        await store.release(lease);
+      } catch (_) {
+        // Cleanup is best effort; the store reconciles unreferenced assets.
+      }
+    }
+  }
+
+  bool _sameLeaseList(
+    List<ImageLookupAssetLease> first,
+    List<ImageLookupAssetLease> second,
+  ) {
+    if (first.length != second.length) {
+      return false;
+    }
+    for (var index = 0; index < first.length; index++) {
+      if (!identical(first[index], second[index])) {
+        return false;
+      }
+    }
+    return true;
   }
 
   Future<void> _persistIfEnabled(ImageLookupSession session) async {
@@ -923,7 +1133,12 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
     final bookmarks = List<String>.from(_activeBookmarks);
     _activeBookmarks.clear();
     for (final bookmark in bookmarks) {
-      await _bookmarkService.stopAccessingBookmark(bookmark);
+      try {
+        await _bookmarkService.stopAccessingBookmark(bookmark);
+      } catch (_) {
+        // Bookmark cleanup is best effort, especially when disposal races a
+        // profile switch or a native lookup cancellation.
+      }
     }
   }
 
@@ -931,6 +1146,7 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
   void dispose() {
     _operation++;
     _cancellation?.cancel();
+    unawaited(_releaseManagedLeases());
     unawaited(_releaseBookmarks());
     super.dispose();
   }
@@ -974,6 +1190,8 @@ final imageLookupViewModelProvider =
           return settings.videoFrameLookupPrecision;
         },
         initialLookupPrecision: initialLookupPrecision,
+        imageLinkImporter: ref.watch(imageLookupLinkImporterProvider),
+        imageLinkAssetStore: ref.watch(imageLookupAssetStoreProvider.future),
       );
       ref.listen<VideoFrameLookupPrecision>(
         videoFrameLookupPrecisionProvider,

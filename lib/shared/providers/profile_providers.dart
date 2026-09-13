@@ -1,5 +1,6 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../features/duplicates/domain/repositories/image_lookup_history_repository.dart';
 import '../../features/profiles/data/isar/isar_profile_data_source.dart';
 import '../../features/profiles/data/repositories/profile_repository_impl.dart';
 import '../../features/profiles/domain/entities/profile_entity.dart';
@@ -11,6 +12,8 @@ import '../../features/profiles/domain/use_cases/get_profiles_use_case.dart';
 import '../../features/profiles/domain/use_cases/rename_profile_use_case.dart';
 import '../../features/profiles/domain/use_cases/set_directory_profiles_use_case.dart';
 import 'repository_providers.dart';
+import 'duplicate_providers.dart';
+import 'image_lookup_link_providers.dart';
 
 /// Kept out of `repository_providers.dart`, which is already the biggest file in
 /// the app. Nothing here is profile-scoped: this is the layer that hands profiles
@@ -42,23 +45,36 @@ final renameProfileUseCaseProvider = Provider<RenameProfileUseCase>(
 /// sources.
 final profileScopedSourcesBuilderProvider =
     Provider<ProfileScopedSourcesBuilder>((ref) {
-  final database = ref.watch(isarDatabaseProvider);
-  return (profileId) => ProfileScopedSources.forProfile(database, profileId);
-});
+      final database = ref.watch(isarDatabaseProvider);
+      return (profileId) =>
+          ProfileScopedSources.forProfile(database, profileId);
+    });
 
-final deleteProfileUseCaseProvider = Provider<DeleteProfileUseCase>(
-  (ref) => DeleteProfileUseCase(
+final deleteProfileUseCaseProvider = Provider<DeleteProfileUseCase>((ref) {
+  final history = ref.watch(imageLookupHistoryRepositoryProvider);
+  final assets = ref.watch(imageLookupAssetStoreProvider.future);
+  return DeleteProfileUseCase(
     ref.watch(profileRepositoryProvider),
     ref.watch(profileScopedSourcesBuilderProvider),
-  ),
-);
+    cleanupLookup: (profileId) async {
+      if (history is ImageLookupProfileHistoryCleanup) {
+        await (history as ImageLookupProfileHistoryCleanup).deleteProfile(
+          profileId,
+        );
+      } else {
+        await history.clear(profileId);
+        await (await assets).deleteProfile(profileId);
+      }
+    },
+  );
+});
 
 final setDirectoryProfilesUseCaseProvider =
     Provider<SetDirectoryProfilesUseCase>(
-  (ref) => SetDirectoryProfilesUseCase(
-    ref.watch(profileScopedSourcesBuilderProvider),
-  ),
-);
+      (ref) => SetDirectoryProfilesUseCase(
+        ref.watch(profileScopedSourcesBuilderProvider),
+      ),
+    );
 
 /// Every profile, in switcher order.
 final profilesProvider = FutureProvider<List<ProfileEntity>>(

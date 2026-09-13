@@ -133,6 +133,8 @@ class ImageLookupSessionSerializer {
         'lastModified': source.lastModified.toIso8601String(),
         'mediaType': source.mediaType.name,
         if (source.bookmarkData != null) 'bookmarkData': source.bookmarkData,
+        if (source.originalUrl != null) 'originalUrl': source.originalUrl,
+        if (source.cachedAssetId != null) 'cachedAssetId': source.cachedAssetId,
       };
 
   ImageLookupSource _source(Map<String, dynamic> json) => ImageLookupSource(
@@ -145,6 +147,8 @@ class ImageLookupSessionSerializer {
       orElse: () => MediaType.image,
     ),
     bookmarkData: json['bookmarkData'] as String?,
+    originalUrl: json['originalUrl'] as String?,
+    cachedAssetId: json['cachedAssetId'] as String?,
   );
 
   Map<String, dynamic> _queryJson(ImageLookupQuery query) => <String, dynamic>{

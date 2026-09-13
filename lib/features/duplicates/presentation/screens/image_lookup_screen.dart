@@ -13,6 +13,8 @@ import '../../../../core/models/media_lookup_mode.dart';
 import '../../../../core/models/video_frame_lookup_precision.dart';
 import '../../../../core/services/bookmark_service.dart';
 import '../../../../core/utils/file_size_formatter.dart';
+import '../../../../shared/providers/active_profile_provider.dart';
+import '../../../../shared/providers/image_lookup_link_providers.dart';
 import '../../../../shared/widgets/app_bar.dart';
 import '../../../../shared/widgets/finder_media_actions.dart';
 import '../../../../shared/widgets/reveal_media_action.dart';
@@ -24,8 +26,11 @@ import '../../domain/entities/image_lookup_result.dart';
 import '../../domain/entities/image_lookup_session.dart';
 import '../../domain/entities/image_lookup_source.dart';
 import '../../domain/entities/image_lookup_verification_summary.dart';
+import '../../data/services/image_lookup_asset_store.dart';
 import '../view_models/image_lookup_view_model.dart';
+import '../controllers/image_link_import_controller.dart';
 import '../widgets/duplicate_thumbnail.dart';
+import '../widgets/image_link_lookup_dialog.dart';
 import '../widgets/sensitivity_selector.dart';
 
 /// Read-only lookup of selected visual media against the active profile.
@@ -73,6 +78,13 @@ class _ImageLookupScreenState extends ConsumerState<ImageLookupScreen> {
             tooltip: 'Lookup options',
             onPressed: () => _showLookupOptions(context, state, viewModel),
             icon: const Icon(Icons.tune),
+          ),
+          IconButton(
+            tooltip: 'Add image links',
+            onPressed: state.isBusy || !viewModel.canAddImageLinks
+                ? null
+                : () => unawaited(_showImageLinks(context, viewModel)),
+            icon: const Icon(Icons.link),
           ),
           IconButton(
             tooltip: state.lookupMode == MediaLookupMode.videoFromFrame
@@ -125,6 +137,9 @@ class _ImageLookupScreenState extends ConsumerState<ImageLookupScreen> {
                     ImageLookupIdle() => _IdleView(
                       mode: state.lookupMode,
                       onChoose: () => unawaited(viewModel.pickMedia()),
+                      onAddLinks: viewModel.canAddImageLinks
+                          ? () => unawaited(_showImageLinks(context, viewModel))
+                          : null,
                     ),
                     ImageLookupPreparing() => _PreparingView(
                       phase: phase,
@@ -193,6 +208,89 @@ class _ImageLookupScreenState extends ConsumerState<ImageLookupScreen> {
   void _runInBackground(BuildContext context, ImageLookupViewModel viewModel) {
     viewModel.runInBackground();
     Navigator.of(context).maybePop();
+  }
+
+  Future<void> _showImageLinks(
+    BuildContext context,
+    ImageLookupViewModel viewModel,
+  ) async {
+    ImageLinkImportController controller;
+    try {
+      controller = viewModel.createImageLinkImportController();
+    } catch (error) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Image links are unavailable: $error')),
+        );
+      }
+      return;
+    }
+    final capturedProfileId = viewModel.profileId;
+    final profileSubscription = ref.listenManual<String>(
+      activeProfileIdProvider,
+      (_, nextProfileId) {
+        if (nextProfileId == capturedProfileId) {
+          return;
+        }
+        unawaited(controller.discard());
+        if (context.mounted) {
+          Navigator.of(context).maybePop();
+        }
+      },
+    );
+    try {
+      await showImageLinkLookupDialog(
+        context: context,
+        controller: controller,
+        onSearch: (sources) async {
+          final leases = controller.takeTransferredLeases();
+          final profileStillActive =
+              context.mounted &&
+              ref.read(activeProfileIdProvider) == capturedProfileId;
+          if (!profileStillActive || !viewModel.mounted) {
+            await viewModel.releaseManagedAssetLeases(leases);
+            return;
+          }
+          unawaited(
+            _startImageLinkLookup(
+              context,
+              viewModel,
+              sources,
+              leases,
+              capturedProfileId,
+            ),
+          );
+        },
+      );
+    } finally {
+      profileSubscription.close();
+      controller.dispose();
+    }
+  }
+
+  Future<void> _startImageLinkLookup(
+    BuildContext context,
+    ImageLookupViewModel viewModel,
+    List<ImageLookupSource> sources,
+    List<ImageLookupAssetLease> leases,
+    String capturedProfileId,
+  ) async {
+    try {
+      await viewModel.startLookup(sources, managedAssetLeases: leases);
+    } catch (error) {
+      // startLookup owns these leases once called, but setup failures can
+      // happen before the model reaches its normal failure phase. Make the
+      // handoff idempotently recoverable before showing the error.
+      await viewModel.releaseManagedAssetLeases(leases);
+      // The dialog has already closed by the time lookup work starts. Keep
+      // initialization failures visible without creating an unhandled future.
+      if (context.mounted &&
+          ref.read(activeProfileIdProvider) == capturedProfileId) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not start image lookup: $error')),
+        );
+      }
+    }
   }
 
   Future<void> _showHistory(
@@ -337,19 +435,24 @@ class _LookupModeBar extends StatelessWidget {
 }
 
 class _IdleView extends StatelessWidget {
-  const _IdleView({required this.mode, required this.onChoose});
+  const _IdleView({
+    required this.mode,
+    required this.onChoose,
+    this.onAddLinks,
+  });
 
   final MediaLookupMode mode;
   final VoidCallback onChoose;
+  final VoidCallback? onAddLinks;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 540),
-        child: Padding(
-          padding: const EdgeInsets.all(32),
+    return SingleChildScrollView(
+      padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 16),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 540),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
@@ -383,14 +486,27 @@ class _IdleView extends StatelessWidget {
                 textAlign: TextAlign.center,
               ),
               const SizedBox(height: 24),
-              FilledButton.icon(
-                onPressed: onChoose,
-                icon: const Icon(Icons.perm_media_outlined),
-                label: Text(
-                  mode == MediaLookupMode.videoFromFrame
-                      ? 'Choose Image Frames'
-                      : 'Choose Media',
-                ),
+              Wrap(
+                alignment: WrapAlignment.center,
+                spacing: 10,
+                runSpacing: 10,
+                children: <Widget>[
+                  FilledButton.icon(
+                    onPressed: onChoose,
+                    icon: const Icon(Icons.perm_media_outlined),
+                    label: Text(
+                      mode == MediaLookupMode.videoFromFrame
+                          ? 'Choose Image Frames'
+                          : 'Choose Media',
+                    ),
+                  ),
+                  if (onAddLinks != null)
+                    OutlinedButton.icon(
+                      onPressed: onAddLinks,
+                      icon: const Icon(Icons.link),
+                      label: const Text('Add Image Links'),
+                    ),
+                ],
               ),
             ],
           ),
@@ -1117,15 +1233,21 @@ class _LookupResultRow extends StatelessWidget {
   }
 }
 
-class _QueryCard extends StatelessWidget {
+class _QueryCard extends ConsumerWidget {
   const _QueryCard({required this.result});
 
   final ImageLookupResult result;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final source = result.source;
     final media = _mediaFromSource(source);
+    final linkedAssetStore = source.cachedAssetId == null
+        ? null
+        : ref.read(imageLookupAssetStoreProvider.future);
+    final profileId = source.cachedAssetId == null
+        ? null
+        : ref.read(activeProfileIdProvider);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
@@ -1133,12 +1255,22 @@ class _QueryCard extends StatelessWidget {
           children: <Widget>[
             Text('Query', style: Theme.of(context).textTheme.titleMedium),
             const Spacer(),
-            _SourceActions(source: source),
+            _SourceActions(
+              source: source,
+              assetStore: linkedAssetStore,
+              profileId: profileId,
+            ),
           ],
         ),
         const SizedBox(height: 8),
         GestureDetector(
-          onTap: () => _showPreview(context, media),
+          onTap: () => _showPreview(
+            context,
+            media,
+            source: source,
+            assetStore: linkedAssetStore,
+            profileId: profileId,
+          ),
           child: AspectRatio(
             aspectRatio: 4 / 3,
             child: ClipRRect(
@@ -1146,7 +1278,7 @@ class _QueryCard extends StatelessWidget {
               child: Stack(
                 fit: StackFit.expand,
                 children: <Widget>[
-                  DuplicateThumbnail(media: media),
+                  _LookupSourceThumbnail(source: source, media: media),
                   if (media.type == MediaType.video)
                     const _VideoThumbnailBadge(),
                 ],
@@ -1175,16 +1307,46 @@ class _QueryCard extends StatelessWidget {
                     '${formatFileSize(source.size)} · ${_extension(source.path)}',
           style: Theme.of(context).textTheme.bodySmall,
         ),
-        Text(
-          p.dirname(source.path),
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: Theme.of(context).textTheme.bodySmall?.copyWith(
-            color: Theme.of(context).colorScheme.onSurfaceVariant,
+        if (source.originalUrl case final originalUrl?)
+          Text(
+            _maskedSourceWebsite(originalUrl),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            ),
+          )
+        else
+          Text(
+            p.dirname(source.path),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            ),
           ),
-        ),
       ],
     );
+  }
+}
+
+class _LookupSourceThumbnail extends StatelessWidget {
+  const _LookupSourceThumbnail({required this.source, required this.media});
+
+  final ImageLookupSource source;
+  final MediaEntity media;
+
+  @override
+  Widget build(BuildContext context) {
+    if (source.cachedAssetId != null || source.originalUrl != null) {
+      return Image.file(
+        File(source.path),
+        fit: BoxFit.cover,
+        cacheWidth: 640,
+        errorBuilder: (_, __, ___) => const _UnavailableImage(),
+      );
+    }
+    return DuplicateThumbnail(media: media);
   }
 }
 
@@ -1398,18 +1560,38 @@ class _MediaActions extends StatelessWidget {
 }
 
 class _SourceActions extends StatelessWidget {
-  const _SourceActions({required this.source});
+  const _SourceActions({required this.source, this.assetStore, this.profileId});
 
   final ImageLookupSource source;
+  final Future<ImageLookupAssetStore>? assetStore;
+  final String? profileId;
 
   @override
   Widget build(BuildContext context) {
+    final isLinked = source.originalUrl != null;
     return PopupMenuButton<String>(
       tooltip: 'Read-only actions',
       onSelected: (value) async {
         switch (value) {
           case 'preview':
-            _showPreview(context, _mediaFromSource(source));
+            _showPreview(
+              context,
+              _mediaFromSource(source),
+              source: source,
+              assetStore: assetStore,
+              profileId: profileId,
+            );
+          case 'copy':
+            await Clipboard.setData(
+              ClipboardData(text: source.originalUrl ?? source.path),
+            );
+            if (context.mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text(isLinked ? 'Image link copied' : 'Path copied'),
+                ),
+              );
+            }
           case 'directory':
             await revealMediaInLibrary(context, _mediaFromSource(source));
           case 'reveal':
@@ -1425,24 +1607,28 @@ class _SourceActions extends StatelessWidget {
                 );
               }
             }
-          case 'copy':
-            await Clipboard.setData(ClipboardData(text: source.path));
-            if (context.mounted) {
-              ScaffoldMessenger.of(
-                context,
-              ).showSnackBar(const SnackBar(content: Text('Path copied')));
-            }
         }
       },
-      itemBuilder: (context) => const <PopupMenuEntry<String>>[
-        PopupMenuItem<String>(value: 'preview', child: Text('Preview')),
-        PopupMenuItem<String>(
-          value: 'directory',
-          child: Text('Go to directory'),
-        ),
-        PopupMenuItem<String>(value: 'reveal', child: Text('Reveal in Finder')),
-        PopupMenuItem<String>(value: 'copy', child: Text('Copy Path')),
-      ],
+      itemBuilder: (context) => isLinked
+          ? const <PopupMenuEntry<String>>[
+              PopupMenuItem<String>(value: 'preview', child: Text('Preview')),
+              PopupMenuItem<String>(
+                value: 'copy',
+                child: Text('Copy image link'),
+              ),
+            ]
+          : const <PopupMenuEntry<String>>[
+              PopupMenuItem<String>(value: 'preview', child: Text('Preview')),
+              PopupMenuItem<String>(
+                value: 'directory',
+                child: Text('Go to directory'),
+              ),
+              PopupMenuItem<String>(
+                value: 'reveal',
+                child: Text('Reveal in Finder'),
+              ),
+              PopupMenuItem<String>(value: 'copy', child: Text('Copy Path')),
+            ],
     );
   }
 }
@@ -1779,12 +1965,30 @@ void _showPreview(
   BuildContext context,
   MediaEntity media, {
   Duration? startAt,
+  ImageLookupSource? source,
+  Future<ImageLookupAssetStore>? assetStore,
+  String? profileId,
 }) {
   if (media.type == MediaType.video) {
     showDialog<void>(
       context: context,
       barrierColor: Colors.black.withValues(alpha: 0.88),
       builder: (context) => _VideoPreviewDialog(media: media, startAt: startAt),
+    );
+    return;
+  }
+  if (source?.cachedAssetId != null &&
+      assetStore != null &&
+      profileId != null) {
+    showDialog<void>(
+      context: context,
+      barrierColor: Colors.black.withValues(alpha: 0.88),
+      builder: (context) => _LinkedImagePreviewDialog(
+        media: media,
+        source: source!,
+        assetStore: assetStore,
+        profileId: profileId,
+      ),
     );
     return;
   }
@@ -1821,9 +2025,145 @@ void _showPreview(
   );
 }
 
+/// Keeps a linked image pinned while its preview route is outliving its query.
+class _LinkedImagePreviewDialog extends StatefulWidget {
+  const _LinkedImagePreviewDialog({
+    required this.media,
+    required this.source,
+    required this.assetStore,
+    required this.profileId,
+  });
+
+  final MediaEntity media;
+  final ImageLookupSource source;
+  final Future<ImageLookupAssetStore> assetStore;
+  final String profileId;
+
+  @override
+  State<_LinkedImagePreviewDialog> createState() =>
+      _LinkedImagePreviewDialogState();
+}
+
+class _LinkedImagePreviewDialogState extends State<_LinkedImagePreviewDialog> {
+  late final Future<ImageLookupAssetLease?> _leaseFuture;
+  ImageLookupAssetStore? _resolvedStore;
+  ImageLookupAssetLease? _lease;
+  bool _isDisposed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _leaseFuture = _acquireLease();
+  }
+
+  Future<ImageLookupAssetLease?> _acquireLease() async {
+    try {
+      final assetId = widget.source.cachedAssetId;
+      if (assetId == null) {
+        return null;
+      }
+      final store = await widget.assetStore;
+      if (!mounted || _isDisposed) {
+        return null;
+      }
+      final lease = await store.acquire(
+        profileId: widget.profileId,
+        assetId: assetId,
+        ownerId: 'image-preview:${identityHashCode(this)}',
+      );
+      if (!mounted || _isDisposed) {
+        try {
+          await store.release(lease);
+        } catch (_) {
+          // The asset store treats release as best effort during route close.
+        }
+        return null;
+      }
+      _resolvedStore = store;
+      _lease = lease;
+      return lease;
+    } catch (_) {
+      // The query may have been deleted or its managed copy may be missing.
+      // The preview still renders the bounded local file error state.
+      return null;
+    }
+  }
+
+  @override
+  void dispose() {
+    _isDisposed = true;
+    final store = _resolvedStore;
+    final lease = _lease;
+    if (store != null && lease != null) {
+      unawaited(_releaseLease(store, lease));
+    }
+    super.dispose();
+  }
+
+  Future<void> _releaseLease(
+    ImageLookupAssetStore store,
+    ImageLookupAssetLease lease,
+  ) async {
+    try {
+      await store.release(lease);
+    } catch (_) {
+      // Preview cleanup must not surface an unhandled route-close error.
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<ImageLookupAssetLease?>(
+      future: _leaseFuture,
+      builder: (context, snapshot) {
+        if (snapshot.connectionState != ConnectionState.done) {
+          return const Center(child: CircularProgressIndicator());
+        }
+        return Dialog(
+          insetPadding: const EdgeInsets.all(24),
+          backgroundColor: Colors.transparent,
+          child: Stack(
+            children: <Widget>[
+              InteractiveViewer(
+                minScale: 0.5,
+                maxScale: 8,
+                child: Center(
+                  child: Image.file(
+                    File(widget.media.path),
+                    errorBuilder: (_, __, ___) => const _UnavailableImage(),
+                  ),
+                ),
+              ),
+              Positioned(
+                top: 8,
+                right: 8,
+                child: IconButton.filled(
+                  tooltip: 'Close preview',
+                  onPressed: () => Navigator.of(context).pop(),
+                  icon: const Icon(Icons.close),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
 String _extension(String path) {
   final extension = p.extension(path);
   return extension.isEmpty ? 'FILE' : extension.substring(1).toUpperCase();
+}
+
+String _maskedSourceWebsite(String originalUrl) {
+  final uri = Uri.tryParse(originalUrl);
+  if (uri == null || uri.host.isEmpty) {
+    return 'Linked image';
+  }
+  final query = uri.queryParameters.keys.map((key) => '$key=•••').join('&');
+  final path = uri.path.isEmpty ? '/' : uri.path;
+  return '${uri.scheme}://${uri.host}$path${query.isEmpty ? '' : '?$query'}';
 }
 
 String _mediaTypeName(MediaType mediaType) {

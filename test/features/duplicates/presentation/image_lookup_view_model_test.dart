@@ -1,10 +1,12 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_fast_view/core/models/media_lookup_mode.dart';
 import 'package:media_fast_view/core/models/video_frame_lookup_precision.dart';
 import 'package:media_fast_view/core/services/bookmark_service.dart';
 import 'package:media_fast_view/features/duplicates/data/services/image_lookup_file_picker.dart';
+import 'package:media_fast_view/features/duplicates/data/services/image_lookup_asset_store.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/duplicate_library_coverage.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/duplicate_candidate.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/duplicate_scan_progress.dart';
@@ -44,6 +46,7 @@ class _FakeDuplicateRepository implements DuplicateRepository {
   final Completer<void> findStarted = Completer<void>();
   Completer<void>? videoPreparationGate;
   Completer<void>? findGate;
+  Completer<void>? rematchGate;
   void Function(ImageLookupUpdate update)? findUpdate;
   var rematchCalls = 0;
   Set<MediaType>? coverageMediaTypes;
@@ -181,6 +184,10 @@ class _FakeDuplicateRepository implements DuplicateRepository {
             const ImageLookupVerificationSummary(),
       ),
     );
+    final gate = rematchGate;
+    if (gate != null) {
+      await gate.future;
+    }
     return rematchedBatch ?? batch;
   }
 
@@ -244,6 +251,110 @@ class _FakeHistoryRepository implements ImageLookupHistoryRepository {
   }
 }
 
+class _TrackingAssetStore implements ImageLookupAssetStore {
+  int acquireCalls = 0;
+  int releaseCalls = 0;
+  int delayedReleases = 0;
+  Completer<void>? releaseGate;
+  final List<ImageLookupAssetLease> activeLeases = <ImageLookupAssetLease>[];
+
+  @override
+  Future<void> initialize({
+    Map<String, Iterable<String>> historyReferences =
+        const <String, Iterable<String>>{},
+  }) async {}
+
+  @override
+  Future<ImageLookupManagedAsset> saveAsset({
+    required String profileId,
+    required String originalUrl,
+    required Uint8List bytes,
+    String? assetId,
+  }) => throw UnimplementedError();
+
+  @override
+  Future<ImageLookupAssetStaging> beginAsset({
+    required String profileId,
+    required String originalUrl,
+    String? assetId,
+  }) => throw UnimplementedError();
+
+  @override
+  Future<ImageLookupManagedAsset> commitAsset(
+    ImageLookupAssetStaging staging,
+  ) => throw UnimplementedError();
+
+  @override
+  Future<void> discardAsset(ImageLookupAssetStaging staging) async {}
+
+  @override
+  Future<void> discardCommittedAsset({
+    required String profileId,
+    required String assetId,
+  }) async {}
+
+  @override
+  Future<ImageLookupAssetLease> acquire({
+    required String profileId,
+    required String assetId,
+    required String ownerId,
+  }) async {
+    final token = 'lease-${acquireCalls++}';
+    final lease = ImageLookupAssetLease(
+      profileId: profileId,
+      assetId: assetId,
+      ownerId: ownerId,
+      token: token,
+    );
+    activeLeases.add(lease);
+    return lease;
+  }
+
+  @override
+  Future<ImageLookupAssetLease> transfer(
+    ImageLookupAssetLease lease, {
+    required String ownerId,
+  }) => throw UnimplementedError();
+
+  @override
+  Future<void> release(ImageLookupAssetLease lease) async {
+    releaseCalls++;
+    activeLeases.removeWhere((candidate) => identical(candidate, lease));
+    if (delayedReleases <= 0) {
+      return;
+    }
+    delayedReleases--;
+    final gate = releaseGate;
+    if (gate != null) {
+      await gate.future;
+    }
+  }
+
+  @override
+  Future<void> retainHistoryReferences(
+    String profileId,
+    Iterable<String> assetIds,
+  ) async {}
+
+  @override
+  Future<void> releaseHistoryReferences(
+    String profileId,
+    Iterable<String> assetIds,
+  ) async {}
+
+  @override
+  Future<String?> resolvePath({
+    required String profileId,
+    required String assetId,
+  }) async => null;
+
+  @override
+  Future<void> clearProfile(String profileId) async {}
+
+  @override
+  Future<void> deleteProfile(String profileId) async {}
+}
+
 ImageLookupSource _source({MediaType mediaType = MediaType.image}) =>
     ImageLookupSource(
       path: mediaType == MediaType.video ? '/query.mov' : '/query.jpg',
@@ -252,6 +363,11 @@ ImageLookupSource _source({MediaType mediaType = MediaType.image}) =>
       lastModified: DateTime(2024),
       mediaType: mediaType,
     );
+
+ImageLookupSource _managedSource() => _source().copyWith(
+  originalUrl: 'https://cdn.example/query.jpg',
+  cachedAssetId: 'asset-query',
+);
 
 ImageLookupBatch _batch(
   ImageLookupSource source, {
@@ -296,6 +412,8 @@ ImageLookupViewModel _viewModel({
   MediaLookupMode initialLookupMode = MediaLookupMode.mediaMatches,
   Future<void> Function(MediaLookupMode mode)? saveLookupMode,
   _FakeFilePicker? filePicker,
+  ImageLookupAssetStore? imageLinkAssetStore,
+  Future<ImageLookupAssetStore>? imageLinkAssetStoreFuture,
   VideoFrameLookupPrecision initialLookupPrecision =
       VideoFrameLookupPrecision.standard,
   Future<void> Function(VideoFrameLookupPrecision precision)?
@@ -321,6 +439,11 @@ ImageLookupViewModel _viewModel({
     initialLookupMode: initialLookupMode,
     initialLookupPrecision: initialLookupPrecision,
     saveLookupPrecision: saveLookupPrecision,
+    imageLinkAssetStore:
+        imageLinkAssetStoreFuture ??
+        (imageLinkAssetStore == null
+            ? null
+            : Future<ImageLookupAssetStore>.value(imageLinkAssetStore)),
   );
 }
 
@@ -716,6 +839,266 @@ void main() {
       viewModel.dispose();
     },
   );
+
+  test(
+    'managed search lease survives cancel until the native future settles',
+    () async {
+      final source = _managedSource();
+      final duplicateRepository = _FakeDuplicateRepository()
+        ..batch = _batch(source)
+        ..findGate = Completer<void>();
+      final store = _TrackingAssetStore();
+      final viewModel = _viewModel(
+        duplicateRepository: duplicateRepository,
+        historyRepository: _FakeHistoryRepository(),
+        historyEnabled: false,
+        imageLinkAssetStore: store,
+      );
+
+      // This lease represents the dialog's completed transfer to the active
+      // lookup owner. The VM must keep it separate from its native operation
+      // lease below.
+      final handedOffLease = await store.acquire(
+        profileId: 'profile-a',
+        assetId: 'asset-query',
+        ownerId: 'image-lookup:profile-a',
+      );
+      final lookup = viewModel.startLookup(
+        <ImageLookupSource>[source],
+        managedAssetLeases: <ImageLookupAssetLease>[handedOffLease],
+      );
+      await duplicateRepository.findStarted.future;
+      await Future<void>.delayed(Duration.zero);
+      expect(store.acquireCalls, 2);
+      expect(store.activeLeases, hasLength(2));
+
+      await viewModel.cancel();
+      expect(store.releaseCalls, 1);
+      expect(store.activeLeases, hasLength(1));
+
+      duplicateRepository.findGate!.complete();
+      await lookup;
+      expect(store.releaseCalls, 2);
+      expect(store.activeLeases, isEmpty);
+      viewModel.dispose();
+    },
+  );
+
+  test(
+    'managed rematch lease is independent from current lease cleanup',
+    () async {
+      final source = _managedSource();
+      final duplicateRepository = _FakeDuplicateRepository()
+        ..batch = _batch(source)
+        ..rematchGate = Completer<void>();
+      final store = _TrackingAssetStore();
+      final viewModel = _viewModel(
+        duplicateRepository: duplicateRepository,
+        historyRepository: _FakeHistoryRepository(),
+        historyEnabled: false,
+        imageLinkAssetStore: store,
+      );
+
+      await viewModel.startLookup(<ImageLookupSource>[source]);
+      expect(store.releaseCalls, 1);
+      final rematch = viewModel.setSensitivity(DuplicateSensitivity.loose);
+      await Future<void>.delayed(Duration.zero);
+      expect(store.acquireCalls, 2);
+      expect(store.activeLeases, hasLength(1));
+
+      await viewModel.cancel();
+      expect(store.releaseCalls, 1);
+      expect(store.activeLeases, hasLength(1));
+
+      duplicateRepository.rematchGate!.complete();
+      await rematch;
+      expect(store.releaseCalls, 2);
+      expect(store.activeLeases, isEmpty);
+      viewModel.dispose();
+    },
+  );
+
+  test('opening history pins managed query through history clearing', () async {
+    final source = _managedSource();
+    final history = _FakeHistoryRepository();
+    final store = _TrackingAssetStore();
+    final viewModel = _viewModel(
+      duplicateRepository: _FakeDuplicateRepository(),
+      historyRepository: history,
+      historyEnabled: false,
+      imageLinkAssetStore: store,
+    );
+    final session = ImageLookupSession(
+      id: 'managed-history',
+      profileId: 'profile-a',
+      createdAt: DateTime(2026),
+      sensitivity: DuplicateSensitivity.balanced,
+      hasPartialCoverage: false,
+      searchedLibraryImages: 1,
+      results: _batch(source).results,
+    );
+
+    await viewModel.openHistory(session);
+    expect(store.acquireCalls, 1);
+    expect(store.activeLeases, hasLength(1));
+
+    await viewModel.clearHistory();
+    expect(store.releaseCalls, 0);
+    expect(store.activeLeases, hasLength(1));
+
+    viewModel.dispose();
+    await Future<void>.delayed(Duration.zero);
+    expect(store.releaseCalls, 1);
+    expect(store.activeLeases, isEmpty);
+  });
+
+  test(
+    'local lookup does not await an unavailable managed asset store',
+    () async {
+      final source = _source();
+      final duplicateRepository = _FakeDuplicateRepository()
+        ..batch = _batch(source);
+      final storeFuture = Completer<ImageLookupAssetStore>();
+      final viewModel = _viewModel(
+        duplicateRepository: duplicateRepository,
+        historyRepository: _FakeHistoryRepository(),
+        historyEnabled: false,
+        imageLinkAssetStoreFuture: storeFuture.future,
+      );
+
+      await viewModel.startLookup(<ImageLookupSource>[source]);
+
+      expect(viewModel.state.phase, isA<ImageLookupResults>());
+      viewModel.dispose();
+    },
+  );
+
+  test('cancel cleanup cannot publish after disposal', () async {
+    final source = _managedSource();
+    final duplicateRepository = _FakeDuplicateRepository()
+      ..batch = _batch(source);
+    final store = _TrackingAssetStore();
+    final viewModel = _viewModel(
+      duplicateRepository: duplicateRepository,
+      historyRepository: _FakeHistoryRepository(),
+      historyEnabled: false,
+      imageLinkAssetStore: store,
+    );
+    final handedOffLease = await store.acquire(
+      profileId: 'profile-a',
+      assetId: 'asset-query',
+      ownerId: 'image-lookup:profile-a',
+    );
+    await viewModel.startLookup(
+      <ImageLookupSource>[source],
+      managedAssetLeases: <ImageLookupAssetLease>[handedOffLease],
+    );
+    store
+      ..delayedReleases = 1
+      ..releaseGate = Completer<void>();
+
+    final cancel = viewModel.cancel();
+    for (var attempt = 0; attempt < 10 && store.releaseCalls < 2; attempt++) {
+      await Future<void>.delayed(Duration.zero);
+    }
+    expect(store.releaseCalls, 2);
+
+    viewModel.dispose();
+    store.releaseGate!.complete();
+    await cancel;
+  });
+
+  test('cancel cleanup cannot reset a newer lookup phase', () async {
+    final source = _managedSource();
+    final duplicateRepository = _FakeDuplicateRepository()
+      ..batch = _batch(source);
+    final store = _TrackingAssetStore();
+    final viewModel = _viewModel(
+      duplicateRepository: duplicateRepository,
+      historyRepository: _FakeHistoryRepository(),
+      historyEnabled: false,
+      imageLinkAssetStore: store,
+    );
+    final handedOffLease = await store.acquire(
+      profileId: 'profile-a',
+      assetId: 'asset-query',
+      ownerId: 'image-lookup:profile-a',
+    );
+    await viewModel.startLookup(
+      <ImageLookupSource>[source],
+      managedAssetLeases: <ImageLookupAssetLease>[handedOffLease],
+    );
+    store
+      ..delayedReleases = 1
+      ..releaseGate = Completer<void>();
+
+    final cancel = viewModel.cancel();
+    for (var attempt = 0; attempt < 10 && store.releaseCalls < 2; attempt++) {
+      await Future<void>.delayed(Duration.zero);
+    }
+    expect(store.releaseCalls, 2);
+
+    await viewModel.startLookup(<ImageLookupSource>[source]);
+    expect(viewModel.state.phase, isA<ImageLookupResults>());
+
+    store.releaseGate!.complete();
+    await cancel;
+    expect(viewModel.state.phase, isA<ImageLookupResults>());
+    viewModel.dispose();
+  });
+
+  test('history cleanup cannot overwrite a newer lookup phase', () async {
+    final managedSource = _managedSource();
+    final duplicateRepository = _FakeDuplicateRepository()
+      ..batch = _batch(managedSource);
+    final history = _FakeHistoryRepository();
+    final store = _TrackingAssetStore();
+    final viewModel = _viewModel(
+      duplicateRepository: duplicateRepository,
+      historyRepository: history,
+      historyEnabled: false,
+      imageLinkAssetStore: store,
+    );
+    final handedOffLease = await store.acquire(
+      profileId: 'profile-a',
+      assetId: 'asset-query',
+      ownerId: 'image-lookup:profile-a',
+    );
+    await viewModel.startLookup(
+      <ImageLookupSource>[managedSource],
+      managedAssetLeases: <ImageLookupAssetLease>[handedOffLease],
+    );
+    final session = ImageLookupSession(
+      id: 'history-race',
+      profileId: 'profile-a',
+      createdAt: DateTime(2026),
+      sensitivity: DuplicateSensitivity.balanced,
+      hasPartialCoverage: false,
+      searchedLibraryImages: 1,
+      results: _batch(managedSource).results,
+    );
+    store
+      ..delayedReleases = 1
+      ..releaseGate = Completer<void>();
+
+    final openHistory = viewModel.openHistory(session);
+    for (var attempt = 0; attempt < 10 && store.releaseCalls < 2; attempt++) {
+      await Future<void>.delayed(Duration.zero);
+    }
+    expect(store.releaseCalls, 2);
+
+    await viewModel.startLookup(<ImageLookupSource>[_source()]);
+    final phase = viewModel.state.phase;
+    expect(phase, isA<ImageLookupResults>());
+    expect((phase as ImageLookupResults).isHistorySnapshot, isFalse);
+
+    store.releaseGate!.complete();
+    await openHistory;
+    final finalPhase = viewModel.state.phase;
+    expect(finalPhase, isA<ImageLookupResults>());
+    expect((finalPhase as ImageLookupResults).isHistorySnapshot, isFalse);
+    viewModel.dispose();
+  });
 
   test('early stop does not present query progress as video counts', () async {
     final source = _source();

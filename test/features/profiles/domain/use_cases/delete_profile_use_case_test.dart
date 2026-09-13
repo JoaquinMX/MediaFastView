@@ -311,4 +311,21 @@ void main() {
     expect(await doomedCovers.getCover('/library/photos'), isNull);
     expect(await survivorCovers.getCover('/library/photos'), isNotNull);
   });
+
+  test(
+    'invokes managed lookup cleanup without touching user originals',
+    () async {
+      final cleaned = <String>[];
+      final useCase = DeleteProfileUseCase(
+        profiles,
+        sourcesFor,
+        cleanupLookup: (profileId) async => cleaned.add(profileId),
+      );
+
+      await useCase(_doomed);
+
+      expect(cleaned, equals(<String>[_doomed]));
+      expect(profiles.removed, contains(_doomed));
+    },
+  );
 }

@@ -30,17 +30,27 @@ class DeleteProfileReport {
 /// loses this profile's membership and tag assignments. One that nobody else had
 /// is dropped from the library, along with its cached media rows.
 ///
-/// **Nothing is deleted from disk.** There is no file-operations dependency here
-/// on purpose: removing a profile is a bookkeeping change, and the user's media
-/// is not the app's to throw away.
+/// User-selected originals are never deleted. The optional lookup cleanup
+/// callback may remove app-owned managed URL assets after releasing history and
+/// active leases.
 class DeleteProfileUseCase {
-  const DeleteProfileUseCase(this._profiles, this._sourcesFor);
+  const DeleteProfileUseCase(
+    this._profiles,
+    this._sourcesFor, {
+    Future<void> Function(String profileId)? cleanupLookup,
+  }) : _cleanupLookup = cleanupLookup;
 
   final ProfileRepository _profiles;
 
   /// Binds data sources to the profile being deleted, which is usually not the
   /// active one the providers are wired to.
   final ProfileScopedSourcesBuilder _sourcesFor;
+
+  /// Releases the deleted profile's lookup history and managed URL assets.
+  ///
+  /// The callback is intentionally scoped to app-owned cache data. It must not
+  /// delete any user-selected original file.
+  final Future<void> Function(String profileId)? _cleanupLookup;
 
   Future<DeleteProfileReport> call(String profileId) async {
     final profiles = await _profiles.getProfiles();
@@ -83,6 +93,8 @@ class DeleteProfileUseCase {
     await sources.favorites.clearFavorites();
     await sources.tags.clearTags();
     await sources.covers?.clearCovers();
+
+    await _cleanupLookup?.call(profileId);
 
     await _profiles.removeProfile(profileId);
 

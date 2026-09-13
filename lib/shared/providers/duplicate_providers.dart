@@ -24,6 +24,7 @@ import '../../features/duplicates/domain/use_cases/load_duplicate_groups_use_cas
 import '../../features/duplicates/domain/use_cases/scan_for_duplicates_use_case.dart';
 import '../../features/duplicates/domain/use_cases/prepare_video_frame_index_use_case.dart';
 import 'repository_providers.dart';
+import 'image_lookup_link_providers.dart';
 import '../../features/thumbnails/presentation/thumbnail_providers.dart';
 import 'settings_providers.dart';
 
@@ -85,6 +86,7 @@ final imageLookupHistoryRepositoryProvider =
     Provider<ImageLookupHistoryRepository>((ref) {
       return ImageLookupHistoryRepositoryImpl(
         ref.watch(imageLookupHistoryDataSourceProvider),
+        assetStoreFuture: ref.watch(imageLookupAssetStoreProvider.future),
       );
     });
 

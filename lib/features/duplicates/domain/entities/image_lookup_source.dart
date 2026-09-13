@@ -9,6 +9,8 @@ class ImageLookupSource {
     required this.lastModified,
     this.mediaType = MediaType.image,
     this.bookmarkData,
+    this.originalUrl,
+    this.cachedAssetId,
   });
 
   final String path;
@@ -20,6 +22,13 @@ class ImageLookupSource {
   /// A macOS security-scoped bookmark used to reopen saved-history queries.
   final String? bookmarkData;
 
+  /// The URL this source was imported from, when it was created by the link
+  /// importer. This is metadata only; matching always reads [path].
+  final String? originalUrl;
+
+  /// The profile-scoped managed asset containing the original URL bytes.
+  final String? cachedAssetId;
+
   ImageLookupSource copyWith({
     String? path,
     String? name,
@@ -27,6 +36,8 @@ class ImageLookupSource {
     DateTime? lastModified,
     MediaType? mediaType,
     String? bookmarkData,
+    String? originalUrl,
+    String? cachedAssetId,
   }) {
     return ImageLookupSource(
       path: path ?? this.path,
@@ -35,6 +46,8 @@ class ImageLookupSource {
       lastModified: lastModified ?? this.lastModified,
       mediaType: mediaType ?? this.mediaType,
       bookmarkData: bookmarkData ?? this.bookmarkData,
+      originalUrl: originalUrl ?? this.originalUrl,
+      cachedAssetId: cachedAssetId ?? this.cachedAssetId,
     );
   }
 }

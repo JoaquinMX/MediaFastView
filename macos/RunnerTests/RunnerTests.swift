@@ -266,6 +266,73 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(CMTimeCompare(result.presentationTime, .zero), 0)
   }
 
+  func testVisionQueryBytesMatchIdenticallyFromTwoPaths() throws {
+    let fixture = try makeVideoFixture(colors: [
+      (255, 0, 0),
+      (0, 255, 0),
+      (0, 0, 255),
+    ])
+    defer { try? FileManager.default.removeItem(at: fixture.url) }
+
+    let localQueryURL = try makePNGFixture(color: (255, 0, 0))
+    defer { try? FileManager.default.removeItem(at: localQueryURL) }
+    let downloadedQueryURL = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString)
+      .appendingPathExtension("png")
+    try FileManager.default.copyItem(at: localQueryURL, to: downloadedQueryURL)
+    defer { try? FileManager.default.removeItem(at: downloadedQueryURL) }
+
+    XCTAssertEqual(
+      try Data(contentsOf: localQueryURL),
+      try Data(contentsOf: downloadedQueryURL)
+    )
+
+    let localImage = try XCTUnwrap(
+      ThumbnailHandler.imageAtPath(localQueryURL.path)
+    )
+    let downloadedImage = try XCTUnwrap(
+      ThumbnailHandler.imageAtPath(downloadedQueryURL.path)
+    )
+    let localPrints = try XCTUnwrap(
+      try ThumbnailHandler.featurePrints(for: localImage)
+    )
+    let downloadedPrints = try XCTUnwrap(
+      try ThumbnailHandler.featurePrints(for: downloadedImage)
+    )
+    let localMatch = try XCTUnwrap(ThumbnailHandler.bestVisionFrame(
+      path: fixture.url.path,
+      requestedTime: CMTime(value: 0, timescale: 30),
+      verificationTimes: [
+        CMTime(value: 0, timescale: 30),
+        CMTime(value: 1, timescale: 30),
+        CMTime(value: 2, timescale: 30),
+      ],
+      queryPrints: localPrints,
+      cancellation: VisionCancellationToken()
+    ))
+    let downloadedMatch = try XCTUnwrap(ThumbnailHandler.bestVisionFrame(
+      path: fixture.url.path,
+      requestedTime: CMTime(value: 0, timescale: 30),
+      verificationTimes: [
+        CMTime(value: 0, timescale: 30),
+        CMTime(value: 1, timescale: 30),
+        CMTime(value: 2, timescale: 30),
+      ],
+      queryPrints: downloadedPrints,
+      cancellation: VisionCancellationToken()
+    ))
+
+    XCTAssertEqual(localMatch.distance, downloadedMatch.distance, accuracy: 0)
+    XCTAssertEqual(
+      CMTimeCompare(localMatch.presentationTime, downloadedMatch.presentationTime),
+      0
+    )
+    XCTAssertEqual(
+      localMatch.timestampMilliseconds,
+      downloadedMatch.timestampMilliseconds
+    )
+  }
+
   func testVisionCandidatesAreGroupedOncePerVideo() {
     let groups = ThumbnailHandler.visionCandidateGroups(from: [
       [

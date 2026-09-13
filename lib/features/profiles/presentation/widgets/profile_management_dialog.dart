@@ -127,7 +127,8 @@ class ProfileManagementDialog extends ConsumerWidget {
           'Its tags, favorites and saved filters will be deleted. Folders it '
           'shares with another profile stay in the library; folders only it '
           'tracks are removed from the library.\n\n'
-          'No files are deleted from disk.',
+          'Your original files are not deleted. Saved lookup history and '
+          'its downloaded image copies are removed.',
         ),
         actions: <Widget>[
           TextButton(
@@ -181,8 +182,9 @@ class ProfileManagementDialog extends ConsumerWidget {
       await action();
     } on ProfileValidationException catch (error) {
       if (context.mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text(error.message)));
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(error.message)));
       }
     }
   }
