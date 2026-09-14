@@ -6,6 +6,7 @@ import '../../../media_library/domain/entities/media_entity.dart';
 import '../../domain/entities/duplicate_candidate.dart';
 import '../../domain/entities/duplicate_sensitivity.dart';
 import '../../domain/entities/image_lookup_match.dart';
+import '../../domain/entities/image_lookup_preparation_summary.dart';
 import '../../domain/entities/image_lookup_query.dart';
 import '../../domain/entities/image_lookup_result.dart';
 import '../../domain/entities/image_lookup_session.dart';
@@ -49,6 +50,7 @@ class ImageLookupSessionSerializer {
           .toList(growable: false),
       hasPartialCoverage: json['hasPartialCoverage'] as bool? ?? false,
       searchedLibraryImages: json['searchedLibraryImages'] as int? ?? 0,
+      preparationSummary: _preparationSummary(json['preparationSummary']),
       verificationSummary: _verificationSummary(json['verificationSummary']),
     );
   }
@@ -63,6 +65,8 @@ class ImageLookupSessionSerializer {
         'lookupPrecision': session.lookupPrecision.name,
         'hasPartialCoverage': session.hasPartialCoverage,
         'searchedLibraryImages': session.searchedLibraryImages,
+        if (session.preparationSummary case final summary?)
+          'preparationSummary': _preparationSummaryJson(summary),
         if (session.verificationSummary case final summary?)
           'verificationSummary': _verificationSummaryJson(summary),
         'results': session.results.map(_resultJson).toList(growable: false),
@@ -90,6 +94,25 @@ class ImageLookupSessionSerializer {
       invalidIndexVideoCount: json['invalidIndexVideoCount'] as int? ?? 0,
       stopped: json['stopped'] as bool? ?? false,
       candidatePolicyVersion: json['candidatePolicyVersion'] as int? ?? 1,
+    );
+  }
+
+  Map<String, dynamic> _preparationSummaryJson(
+    ImageLookupPreparationSummary summary,
+  ) => <String, dynamic>{
+    'totalItemCount': summary.totalItemCount,
+    'failedItemCount': summary.failedItemCount,
+    'wasSkipped': summary.wasSkipped,
+  };
+
+  ImageLookupPreparationSummary? _preparationSummary(Object? json) {
+    if (json is! Map) {
+      return null;
+    }
+    return ImageLookupPreparationSummary(
+      totalItemCount: json['totalItemCount'] as int? ?? 0,
+      failedItemCount: json['failedItemCount'] as int? ?? 0,
+      wasSkipped: json['wasSkipped'] as bool? ?? false,
     );
   }
 

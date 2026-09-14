@@ -19,6 +19,7 @@ import '../../domain/entities/duplicate_scan_progress.dart';
 import '../../domain/entities/duplicate_sensitivity.dart';
 import '../../domain/entities/image_lookup_query.dart';
 import '../../domain/entities/image_lookup_progress.dart';
+import '../../domain/entities/image_lookup_preparation_summary.dart';
 import '../../domain/entities/image_lookup_result.dart';
 import '../../domain/entities/image_lookup_session.dart';
 import '../../domain/entities/image_lookup_source.dart';
@@ -53,6 +54,7 @@ class ImageLookupSearching extends ImageLookupPhase {
     required this.progress,
     required this.hasPartialCoverage,
     List<ImageLookupResult> results = const <ImageLookupResult>[],
+    this.preparationSummary,
     this.verificationSummary,
     this.startedAt,
   }) : results = List<ImageLookupResult>.unmodifiable(results);
@@ -61,8 +63,13 @@ class ImageLookupSearching extends ImageLookupPhase {
   final ImageLookupProgress progress;
   final bool hasPartialCoverage;
   final List<ImageLookupResult> results;
+  final ImageLookupPreparationSummary? preparationSummary;
   final ImageLookupVerificationSummary? verificationSummary;
   final DateTime? startedAt;
+
+  int get preparationFailureCount => preparationSummary?.failedItemCount ?? 0;
+
+  bool get preparationWasSkipped => preparationSummary?.wasSkipped ?? false;
 }
 
 class ImageLookupResults extends ImageLookupPhase {
@@ -375,11 +382,13 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
     final cancellation = DuplicateScanCancellation();
     _cancellation = cancellation;
     DuplicateScanProgress? lastProgress;
+    var preparationWasCancelled = false;
     await for (final progress in _prepareVideoFramesUseCase(
       cancellation: cancellation,
       lookupPrecision: state.lookupPrecision,
     )) {
       lastProgress = progress;
+      preparationWasCancelled = preparationWasCancelled || progress.isCancelled;
       if (!mounted || operation != _operation) {
         return;
       }
@@ -390,21 +399,16 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
     if (!mounted || operation != _operation) {
       return;
     }
-    if ((lastProgress?.failed ?? 0) > 0) {
-      state = state.copyWith(
-        phase: ImageLookupFailure(
-          '${lastProgress!.failed} video${lastProgress.failed == 1 ? '' : 's'} '
-          'could not be indexed. Retry preparation or choose new media.',
-          sources: sources,
-        ),
-        isRunningInBackground: false,
-      );
+    if (cancellation.isCancelled || preparationWasCancelled) {
+      await _finishCancelledPreparation(operation);
       return;
     }
+    final preparationSummary = _preparationSummary(lastProgress);
     await _search(
       operation: operation,
       sources: sources,
-      hasPartialCoverage: false,
+      hasPartialCoverage: preparationSummary != null,
+      preparationSummary: preparationSummary,
     );
   }
 
@@ -413,13 +417,32 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
   /// picker.
   Future<void> retryPreparation() async {
     final phase = state.phase;
-    if (phase is! ImageLookupFailure || phase.sources.isEmpty || state.isBusy) {
+    if (state.isBusy) {
+      return;
+    }
+    final sources = switch (phase) {
+      ImageLookupFailure(:final sources) when sources.isNotEmpty => sources,
+      ImageLookupResults(:final session, isHistorySnapshot: false)
+          when session.hasPartialCoverage =>
+        session.results.map((result) => result.source).toList(growable: false),
+      _ => const <ImageLookupSource>[],
+    };
+    if (sources.isEmpty) {
       return;
     }
     await startLookup(
-      List<ImageLookupSource>.from(phase.sources),
+      List<ImageLookupSource>.from(sources),
       managedAssetLeases: _activeManagedLeases,
     );
+  }
+
+  /// Whether the current result can be retried with a fresh preparation pass.
+  bool get canRetryPreparation {
+    final phase = state.phase;
+    return phase is ImageLookupResults &&
+        !phase.isHistorySnapshot &&
+        phase.session.hasPartialCoverage &&
+        phase.session.results.isNotEmpty;
   }
 
   Future<void> setLookupMode(MediaLookupMode mode) async {
@@ -525,6 +548,31 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
     }
   }
 
+  ImageLookupPreparationSummary? _preparationSummary(
+    DuplicateScanProgress? progress, {
+    bool wasSkipped = false,
+  }) {
+    final failedItemCount = progress?.failed ?? 0;
+    if (!wasSkipped && failedItemCount <= 0) {
+      return null;
+    }
+    final totalItemCount = progress?.total ?? 0;
+    return ImageLookupPreparationSummary(
+      totalItemCount: totalItemCount,
+      failedItemCount: failedItemCount,
+      wasSkipped: wasSkipped,
+    );
+  }
+
+  Future<void> _finishCancelledPreparation(int operation) async {
+    if (!mounted || operation != _operation) {
+      return;
+    }
+    // Reuse the guarded cancellation path so cleanup cannot release a newer
+    // lookup's bookmarks or leases if a replacement starts while awaiting.
+    await cancel();
+  }
+
   Future<void> _prepare(
     int operation,
     List<ImageLookupSource> sources,
@@ -532,10 +580,14 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
   ) async {
     final cancellation = DuplicateScanCancellation();
     _cancellation = cancellation;
+    DuplicateScanProgress? lastProgress;
+    var preparationWasCancelled = false;
     await for (final progress in _scanUseCase(
       cancellation: cancellation,
       mediaTypes: mediaTypes,
     )) {
+      lastProgress = progress;
+      preparationWasCancelled = preparationWasCancelled || progress.isCancelled;
       if (!mounted || operation != _operation) {
         return;
       }
@@ -546,10 +598,16 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
     if (!mounted || operation != _operation) {
       return;
     }
+    if (cancellation.isCancelled || preparationWasCancelled) {
+      await _finishCancelledPreparation(operation);
+      return;
+    }
+    final preparationSummary = _preparationSummary(lastProgress);
     await _search(
       operation: operation,
       sources: sources,
-      hasPartialCoverage: false,
+      hasPartialCoverage: preparationSummary != null,
+      preparationSummary: preparationSummary,
     );
   }
 
@@ -567,6 +625,10 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
       _searchAfterSkippedPreparation(
         operation: searchOperation,
         sources: phase.sources,
+        preparationSummary: _preparationSummary(
+          phase.progress,
+          wasSkipped: true,
+        )!,
       ),
     );
   }
@@ -574,12 +636,14 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
   Future<void> _searchAfterSkippedPreparation({
     required int operation,
     required List<ImageLookupSource> sources,
+    required ImageLookupPreparationSummary preparationSummary,
   }) async {
     try {
       await _search(
         operation: operation,
         sources: sources,
         hasPartialCoverage: true,
+        preparationSummary: preparationSummary,
       );
     } catch (error) {
       if (mounted && operation == _operation) {
@@ -638,6 +702,7 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
       lookupPrecision: state.lookupPrecision,
       results: List<ImageLookupResult>.unmodifiable(phase.results),
       hasPartialCoverage: phase.hasPartialCoverage,
+      preparationSummary: phase.preparationSummary,
       searchedLibraryImages: summary.eligibleVideoCount,
       verificationSummary: summary,
     );
@@ -673,6 +738,7 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
     required int operation,
     required List<ImageLookupSource> sources,
     required bool hasPartialCoverage,
+    ImageLookupPreparationSummary? preparationSummary,
   }) async {
     final cancellation = DuplicateScanCancellation();
     _cancellation = cancellation;
@@ -685,6 +751,7 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
           total: sources.length,
         ),
         hasPartialCoverage: hasPartialCoverage,
+        preparationSummary: preparationSummary,
         startedAt: startedAt,
       ),
     );
@@ -710,6 +777,7 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
           operation: operation,
           sources: sources,
           hasPartialCoverage: hasPartialCoverage,
+          preparationSummary: preparationSummary,
           startedAt: startedAt,
           update: update,
         );
@@ -724,6 +792,7 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
             sources: sources,
             progress: progress,
             hasPartialCoverage: hasPartialCoverage,
+            preparationSummary: preparationSummary,
             results: currentPhase is ImageLookupSearching
                 ? currentPhase.results
                 : const <ImageLookupResult>[],
@@ -748,6 +817,7 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
       lookupPrecision: state.lookupPrecision,
       results: batch.results,
       hasPartialCoverage: hasPartialCoverage,
+      preparationSummary: preparationSummary,
       searchedLibraryImages: batch.searchedLibraryImages,
       verificationSummary: batch.verificationSummary,
     );
@@ -767,6 +837,7 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
     required int operation,
     required List<ImageLookupSource> sources,
     required bool hasPartialCoverage,
+    ImageLookupPreparationSummary? preparationSummary,
     required DateTime startedAt,
     required ImageLookupUpdate update,
   }) {
@@ -778,6 +849,7 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
         sources: sources,
         progress: update.progress,
         hasPartialCoverage: hasPartialCoverage,
+        preparationSummary: preparationSummary,
         results: update.results,
         verificationSummary: update.verificationSummary,
         startedAt: startedAt,
@@ -820,6 +892,7 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
           total: queries.length,
         ),
         hasPartialCoverage: phase.session.hasPartialCoverage,
+        preparationSummary: phase.session.preparationSummary,
         results: phase.session.results,
         verificationSummary: phase.session.verificationSummary,
         startedAt: phaseStartedAt,
@@ -851,6 +924,7 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
                 operation: operation,
                 sources: sources,
                 hasPartialCoverage: phase.session.hasPartialCoverage,
+                preparationSummary: phase.session.preparationSummary,
                 startedAt: phaseStartedAt,
                 update: update,
               );
@@ -871,6 +945,7 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
                   sources: sources,
                   progress: progress,
                   hasPartialCoverage: phase.session.hasPartialCoverage,
+                  preparationSummary: phase.session.preparationSummary,
                   results: currentResults,
                   verificationSummary: currentSummary,
                   startedAt: phaseStartedAt,

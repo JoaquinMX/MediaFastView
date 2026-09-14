@@ -54,6 +54,13 @@ class _FakeDuplicateRepository implements DuplicateRepository {
   MediaLookupMode? lookupMode;
   VideoFrameLookupPrecision? lookupPrecision;
   bool failVideoPreparation = false;
+  var scanCalls = 0;
+  int videoPreparationFailedCount = 0;
+  DuplicateScanProgress? videoPreparationInitialProgress;
+  DuplicateScanProgress? videoPreparationProgress;
+  Object? videoPreparationError;
+  DuplicateScanProgress? scanProgress;
+  Object? scanError;
 
   @override
   Future<ImageLookupBatch> findImageMatches({
@@ -122,15 +129,25 @@ class _FakeDuplicateRepository implements DuplicateRepository {
         VideoFrameLookupPrecision.standard,
   }) async* {
     this.lookupPrecision = lookupPrecision;
-    yield const DuplicateScanProgress(processed: 0, total: 1);
+    yield videoPreparationInitialProgress ??
+        const DuplicateScanProgress(processed: 0, total: 1);
     final gate = videoPreparationGate;
     if (gate != null) {
       await gate.future;
     }
+    final preparationError = videoPreparationError;
+    if (preparationError != null) {
+      throw preparationError;
+    }
+    final prepared = videoPreparationProgress;
+    if (prepared != null) {
+      yield prepared;
+      return;
+    }
     yield DuplicateScanProgress(
       processed: 1,
       total: 1,
-      failed: failVideoPreparation ? 1 : 0,
+      failed: failVideoPreparation ? 1 : videoPreparationFailedCount,
       isComplete: !(cancellation?.isCancelled ?? false),
       isCancelled: cancellation?.isCancelled ?? false,
     );
@@ -141,9 +158,19 @@ class _FakeDuplicateRepository implements DuplicateRepository {
     DuplicateScanCancellation? cancellation,
     Set<MediaType> mediaTypes = const <MediaType>{MediaType.image},
   }) async* {
+    scanCalls++;
     scanMediaTypes = mediaTypes;
     yield const DuplicateScanProgress(processed: 0, total: 1);
     await scanGate.future;
+    final preparationError = scanError;
+    if (preparationError != null) {
+      throw preparationError;
+    }
+    final prepared = scanProgress;
+    if (prepared != null) {
+      yield prepared;
+      return;
+    }
     yield DuplicateScanProgress(
       processed: 0,
       total: 1,
@@ -568,7 +595,7 @@ void main() {
   );
 
   test(
-    'maximum precision preparation failures remain visible for retry',
+    'maximum precision preparation failures still search ready indexes',
     () async {
       final source = _source();
       final duplicateRepository = _FakeDuplicateRepository()
@@ -588,11 +615,325 @@ void main() {
 
       await viewModel.startLookup(<ImageLookupSource>[source]);
 
-      expect(viewModel.state.phase, isA<ImageLookupFailure>());
-      expect(
-        (viewModel.state.phase as ImageLookupFailure).message,
-        contains('could not be indexed'),
+      final phase = viewModel.state.phase as ImageLookupResults;
+      expect(phase.session.preparationSummary?.failedItemCount, 1);
+      expect(phase.session.hasPartialCoverage, isTrue);
+      expect(phase.session.results, hasLength(1));
+      viewModel.dispose();
+    },
+  );
+
+  test(
+    'media matches continue after a library item preparation failure',
+    () async {
+      final source = _source();
+      final duplicateRepository = _FakeDuplicateRepository()
+        ..coverage = const DuplicateLibraryCoverage(
+          totalImages: 2,
+          readyImages: 1,
+        )
+        ..scanProgress = const DuplicateScanProgress(
+          processed: 2,
+          total: 2,
+          failed: 1,
+          isComplete: true,
+        )
+        ..batch = _batch(source, searchedLibraryImages: 1);
+      final viewModel = _viewModel(
+        duplicateRepository: duplicateRepository,
+        historyRepository: _FakeHistoryRepository(),
       );
+      duplicateRepository.scanGate.complete();
+
+      await viewModel.startLookup(<ImageLookupSource>[source]);
+
+      final phase = viewModel.state.phase as ImageLookupResults;
+      expect(phase.session.preparationSummary?.failedItemCount, 1);
+      expect(phase.session.preparationSummary?.wasSkipped, isFalse);
+      expect(phase.session.hasPartialCoverage, isTrue);
+      expect(phase.session.searchedLibraryImages, 1);
+      viewModel.dispose();
+    },
+  );
+
+  test(
+    'standard video-from-frame continues after preparation failure',
+    () async {
+      final source = _source();
+      final duplicateRepository = _FakeDuplicateRepository()
+        ..videoFrameCoverage = const VideoFrameIndexCoverage(
+          totalVideos: 2,
+          readyVideos: 1,
+        )
+        ..videoPreparationProgress = const DuplicateScanProgress(
+          processed: 2,
+          total: 2,
+          failed: 1,
+          isComplete: true,
+        )
+        ..batch = _batch(source, searchedLibraryImages: 1);
+      final viewModel = _viewModel(
+        duplicateRepository: duplicateRepository,
+        historyRepository: _FakeHistoryRepository(),
+        historyEnabled: false,
+        initialLookupMode: MediaLookupMode.videoFromFrame,
+      );
+
+      await viewModel.startLookup(<ImageLookupSource>[source]);
+
+      final phase = viewModel.state.phase as ImageLookupResults;
+      expect(phase.session.preparationSummary?.failedItemCount, 1);
+      expect(phase.session.lookupMode, MediaLookupMode.videoFromFrame);
+      expect(phase.session.searchedLibraryImages, 1);
+      viewModel.dispose();
+    },
+  );
+
+  test(
+    'partial results can retry preparation and rematch keeps its summary',
+    () async {
+      final source = _source();
+      final duplicateRepository = _FakeDuplicateRepository()
+        ..coverage = const DuplicateLibraryCoverage(
+          totalImages: 2,
+          readyImages: 1,
+        )
+        ..scanProgress = const DuplicateScanProgress(
+          processed: 2,
+          total: 2,
+          failed: 1,
+          isComplete: true,
+        )
+        ..batch = _batch(source, searchedLibraryImages: 1)
+        ..rematchedBatch = _batch(source, searchedLibraryImages: 1);
+      final historyRepository = _FakeHistoryRepository();
+      final viewModel = _viewModel(
+        duplicateRepository: duplicateRepository,
+        historyRepository: historyRepository,
+      );
+      duplicateRepository.scanGate.complete();
+      await viewModel.startLookup(<ImageLookupSource>[source]);
+
+      expect(viewModel.canRetryPreparation, isTrue);
+      await viewModel.setSensitivity(DuplicateSensitivity.loose);
+      final rematched = viewModel.state.phase as ImageLookupResults;
+      expect(rematched.session.preparationFailureCount, 1);
+      expect(rematched.session.hasPartialCoverage, isTrue);
+      expect(historyRepository.sessions.single.preparationFailureCount, 1);
+
+      duplicateRepository.scanProgress = const DuplicateScanProgress(
+        processed: 2,
+        total: 2,
+        isComplete: true,
+      );
+      await viewModel.retryPreparation();
+      expect(duplicateRepository.scanCalls, 2);
+      final retried = viewModel.state.phase as ImageLookupResults;
+      expect(retried.session.preparationSummary, isNull);
+      expect(viewModel.canRetryPreparation, isFalse);
+      viewModel.dispose();
+    },
+  );
+
+  test('retry preparation preserves the linked query lease', () async {
+    final source = _managedSource();
+    final duplicateRepository = _FakeDuplicateRepository()
+      ..coverage = const DuplicateLibraryCoverage(
+        totalImages: 2,
+        readyImages: 1,
+      )
+      ..scanProgress = const DuplicateScanProgress(
+        processed: 2,
+        total: 2,
+        failed: 1,
+        isComplete: true,
+      )
+      ..batch = _batch(source, searchedLibraryImages: 1);
+    duplicateRepository.scanGate.complete();
+    final store = _TrackingAssetStore();
+    final viewModel = _viewModel(
+      duplicateRepository: duplicateRepository,
+      historyRepository: _FakeHistoryRepository(),
+      historyEnabled: false,
+      imageLinkAssetStore: store,
+    );
+    final handedOffLease = await store.acquire(
+      profileId: 'profile-a',
+      assetId: 'asset-query',
+      ownerId: 'image-lookup:profile-a',
+    );
+
+    await viewModel.startLookup(
+      <ImageLookupSource>[source],
+      managedAssetLeases: <ImageLookupAssetLease>[handedOffLease],
+    );
+    expect(viewModel.canRetryPreparation, isTrue);
+    expect(store.activeLeases, contains(same(handedOffLease)));
+
+    duplicateRepository.scanProgress = const DuplicateScanProgress(
+      processed: 2,
+      total: 2,
+      isComplete: true,
+    );
+    await viewModel.retryPreparation();
+
+    expect(duplicateRepository.scanCalls, 2);
+    expect(store.activeLeases, contains(same(handedOffLease)));
+    expect(store.releaseCalls, 2);
+    viewModel.dispose();
+  });
+
+  test(
+    'all preparation failures still complete with no searchable candidates',
+    () async {
+      final source = _source();
+      final duplicateRepository = _FakeDuplicateRepository()
+        ..coverage = const DuplicateLibraryCoverage(
+          totalImages: 2,
+          readyImages: 0,
+        )
+        ..scanProgress = const DuplicateScanProgress(
+          processed: 2,
+          total: 2,
+          failed: 2,
+          isComplete: true,
+        )
+        ..batch = _batch(source, searchedLibraryImages: 0);
+      final viewModel = _viewModel(
+        duplicateRepository: duplicateRepository,
+        historyRepository: _FakeHistoryRepository(),
+        historyEnabled: false,
+      );
+      duplicateRepository.scanGate.complete();
+
+      await viewModel.startLookup(<ImageLookupSource>[source]);
+
+      final phase = viewModel.state.phase as ImageLookupResults;
+      expect(phase.session.preparationSummary?.failedItemCount, 2);
+      expect(phase.session.searchedLibraryImages, 0);
+      expect(phase.session.results, hasLength(1));
+      viewModel.dispose();
+    },
+  );
+
+  test(
+    'skip after preparation failures records both facts and searches',
+    () async {
+      final source = _source();
+      final duplicateRepository = _FakeDuplicateRepository()
+        ..videoFrameCoverage = const VideoFrameIndexCoverage(
+          totalVideos: 2,
+          readyVideos: 1,
+        )
+        ..videoPreparationInitialProgress = const DuplicateScanProgress(
+          processed: 1,
+          total: 2,
+          failed: 1,
+        )
+        ..videoPreparationGate = Completer<void>()
+        ..batch = _batch(source, searchedLibraryImages: 1);
+      final viewModel = _viewModel(
+        duplicateRepository: duplicateRepository,
+        historyRepository: _FakeHistoryRepository(),
+        historyEnabled: false,
+        initialLookupMode: MediaLookupMode.videoFromFrame,
+      );
+      final lookup = viewModel.startLookup(<ImageLookupSource>[source]);
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+
+      viewModel.skipPreparation();
+      await duplicateRepository.findStarted.future;
+      await Future<void>.delayed(Duration.zero);
+
+      final phase = viewModel.state.phase as ImageLookupResults;
+      expect(phase.session.preparationSummary?.failedItemCount, 1);
+      expect(phase.session.preparationSummary?.wasSkipped, isTrue);
+      expect(phase.session.hasPartialCoverage, isTrue);
+      duplicateRepository.videoPreparationGate!.complete();
+      await lookup;
+      viewModel.dispose();
+    },
+  );
+
+  test('cancelled preparation never starts its automatic search', () async {
+    final source = _source();
+    final duplicateRepository = _FakeDuplicateRepository()
+      ..videoFrameCoverage = const VideoFrameIndexCoverage(
+        totalVideos: 2,
+        readyVideos: 0,
+      )
+      ..videoPreparationGate = Completer<void>()
+      ..batch = _batch(source);
+    final viewModel = _viewModel(
+      duplicateRepository: duplicateRepository,
+      historyRepository: _FakeHistoryRepository(),
+      historyEnabled: false,
+      initialLookupMode: MediaLookupMode.videoFromFrame,
+    );
+    final lookup = viewModel.startLookup(<ImageLookupSource>[source]);
+    await Future<void>.delayed(Duration.zero);
+    await viewModel.cancel();
+    duplicateRepository.videoPreparationGate!.complete();
+    await lookup;
+
+    expect(duplicateRepository.findStarted.isCompleted, isFalse);
+    expect(viewModel.state.phase, isA<ImageLookupIdle>());
+    viewModel.dispose();
+  });
+
+  test(
+    'reported preparation cancellation never starts an automatic search',
+    () async {
+      final source = _source();
+      final duplicateRepository = _FakeDuplicateRepository()
+        ..coverage = const DuplicateLibraryCoverage(
+          totalImages: 2,
+          readyImages: 0,
+        )
+        ..scanProgress = const DuplicateScanProgress(
+          processed: 1,
+          total: 2,
+          isCancelled: true,
+        )
+        ..batch = _batch(source);
+      final viewModel = _viewModel(
+        duplicateRepository: duplicateRepository,
+        historyRepository: _FakeHistoryRepository(),
+        historyEnabled: false,
+      );
+      duplicateRepository.scanGate.complete();
+
+      await viewModel.startLookup(<ImageLookupSource>[source]);
+
+      expect(duplicateRepository.findStarted.isCompleted, isFalse);
+      expect(viewModel.state.phase, isA<ImageLookupIdle>());
+      viewModel.dispose();
+    },
+  );
+
+  test(
+    'fatal preparation errors remain visible instead of being swallowed',
+    () async {
+      final source = _source();
+      final duplicateRepository = _FakeDuplicateRepository()
+        ..coverage = const DuplicateLibraryCoverage(
+          totalImages: 2,
+          readyImages: 0,
+        )
+        ..scanError = StateError('index unavailable')
+        ..batch = _batch(source);
+      final viewModel = _viewModel(
+        duplicateRepository: duplicateRepository,
+        historyRepository: _FakeHistoryRepository(),
+        historyEnabled: false,
+      );
+      duplicateRepository.scanGate.complete();
+
+      await viewModel.startLookup(<ImageLookupSource>[source]);
+
+      final phase = viewModel.state.phase as ImageLookupFailure;
+      expect(phase.message, contains('index unavailable'));
       viewModel.dispose();
     },
   );
@@ -691,6 +1032,16 @@ void main() {
     () async {
       final source = _source();
       final duplicateRepository = _FakeDuplicateRepository()
+        ..coverage = const DuplicateLibraryCoverage(
+          totalImages: 2,
+          readyImages: 1,
+        )
+        ..scanProgress = const DuplicateScanProgress(
+          processed: 2,
+          total: 2,
+          failed: 1,
+          isComplete: true,
+        )
         ..batch = _batch(source, searchedLibraryImages: 3)
         ..findGate = Completer<void>();
       final historyRepository = _FakeHistoryRepository();
@@ -698,6 +1049,7 @@ void main() {
         duplicateRepository: duplicateRepository,
         historyRepository: historyRepository,
       );
+      duplicateRepository.scanGate.complete();
       final lookup = viewModel.startLookup(<ImageLookupSource>[source]);
       await duplicateRepository.findStarted.future;
       await Future<void>.delayed(Duration.zero);
@@ -750,7 +1102,9 @@ void main() {
 
       final results = viewModel.state.phase as ImageLookupResults;
       expect(results.session.hasStoppedVerification, isTrue);
-      expect(results.session.hasPartialCoverage, isFalse);
+      expect(results.session.hasPartialCoverage, isTrue);
+      expect(results.session.preparationFailureCount, 1);
+      expect(results.session.preparationWasSkipped, isFalse);
       expect(results.session.results, hasLength(2));
       expect(results.session.results.first.matches, hasLength(1));
       expect(
@@ -762,6 +1116,7 @@ void main() {
         VideoFrameLookupPrecision.maximum,
       );
       expect(historyRepository.sessions.single.hasStoppedVerification, isTrue);
+      expect(historyRepository.sessions.single.preparationFailureCount, 1);
 
       final rematchedSummary = const ImageLookupVerificationSummary(
         eligibleVideoCount: 8,
@@ -777,6 +1132,7 @@ void main() {
       final rematched = viewModel.state.phase as ImageLookupResults;
       expect(rematched.session.sensitivity, DuplicateSensitivity.loose);
       expect(rematched.session.hasStoppedVerification, isFalse);
+      expect(rematched.session.preparationFailureCount, 1);
       expect(rematched.session.verificationSummary, rematchedSummary);
       expect(rematched.session.searchedLibraryImages, 8);
       expect(historyRepository.sessions.single.hasStoppedVerification, isFalse);

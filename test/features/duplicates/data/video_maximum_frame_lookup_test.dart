@@ -166,10 +166,15 @@ class _FixedCompactDescriptorGenerator
 }
 
 class _FakeMaximumIndexer implements MaximumVideoFrameIndexer {
-  _FakeMaximumIndexer(this.chunks, {this.waitForCancellation = false});
+  _FakeMaximumIndexer(
+    this.chunks, {
+    this.waitForCancellation = false,
+    this.failedPaths = const <String>{},
+  });
 
   final List<NativeMaximumVideoFrameChunk> chunks;
   final bool waitForCancellation;
+  final Set<String> failedPaths;
   final Completer<void> cancellationGate = Completer<void>();
   var cancelCalls = 0;
 
@@ -180,6 +185,9 @@ class _FakeMaximumIndexer implements MaximumVideoFrameIndexer {
     String? bookmarkData,
     DuplicateScanCancellation? cancellation,
   }) async* {
+    if (failedPaths.contains(path)) {
+      throw StateError('decode failed');
+    }
     final removeCancellationListener = cancellation?.addListener(
       () => unawaited(cancel(requestId)),
     );
@@ -602,6 +610,77 @@ void main() {
       expect(dataSource.statuses[video.id]!.isComplete, isTrue);
       expect(dataSource.statuses[video.id]!.frameCount, 1);
       expect(dataSource.chunksByMediaId[video.id], hasLength(1));
+    },
+  );
+
+  test(
+    'continues after one maximum index fails and searches a current index',
+    () async {
+      final failed = _video(id: 'failed-video');
+      final ready = _video(id: 'ready-video');
+      final dataSource = _FakeMaximumIndexDataSource(
+        <String, VideoMaximumFrameIndexStatus>{},
+        <String, List<VideoMaximumFrameIndexChunk>>{},
+      );
+      final indexer = _FakeMaximumIndexer(
+        <NativeMaximumVideoFrameChunk>[
+          NativeMaximumVideoFrameChunk(
+            frames: <NativeMaximumVideoFrame>[
+              NativeMaximumVideoFrame(
+                frameIndex: 0,
+                timestamp: Duration.zero,
+                presentationTime: const VideoFramePresentationTime(
+                  value: 0,
+                  timescale: 600,
+                ),
+                fullFrameHash: 0,
+                centerCropHash: 0,
+                width: 1920,
+                height: 1080,
+              ),
+            ],
+            isComplete: true,
+          ),
+        ],
+        failedPaths: <String>{failed.path},
+      );
+      final repository = DuplicateRepositoryImpl(
+        mediaRepository: _FakeMediaRepository(<MediaEntity>[failed, ready]),
+        hashDataSource: _FakeHashDataSource(),
+        dismissedDataSource: _FakeDismissedDataSource(),
+        videoMaximumFrameIndexDataSource: dataSource,
+        maximumVideoFrameIndexer: indexer,
+        compactDescriptorGenerator: _FakeCompactDescriptorGenerator(),
+        visionFrameMatcher: _RecordingVisionMatcher(),
+      );
+
+      final preparation = await repository
+          .hashVideoFrames(lookupPrecision: VideoFrameLookupPrecision.maximum)
+          .toList();
+      final lastPreparation = preparation.last;
+
+      expect(lastPreparation.isComplete, isTrue);
+      expect(lastPreparation.processed, 2);
+      expect(lastPreparation.failed, 1);
+      expect(dataSource.statuses.containsKey(failed.id), isFalse);
+      expect(dataSource.statuses[ready.id]?.isComplete, isTrue);
+
+      final batch = await repository.rematchImageQueries(
+        queries: <ImageLookupQuery>[_query('query')],
+        sensitivity: DuplicateSensitivity.strict,
+        lookupMode: MediaLookupMode.videoFromFrame,
+        lookupPrecision: VideoFrameLookupPrecision.maximum,
+      );
+
+      expect(batch.searchedLibraryImages, 1);
+      expect(
+        batch.results.single.matches.map((match) => match.candidate.id),
+        <String>[ready.id],
+      );
+      expect(batch.verificationSummary?.eligibleVideoCount, 1);
+      expect(batch.verificationSummary?.verifiedVideoCount, 1);
+      expect(batch.verificationSummary?.failedVideoCount, 0);
+      expect(batch.verificationSummary?.invalidIndexVideoCount, 0);
     },
   );
 

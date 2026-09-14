@@ -13,6 +13,7 @@ import 'package:media_fast_view/features/duplicates/domain/entities/image_lookup
 import 'package:media_fast_view/features/duplicates/domain/entities/image_lookup_session.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/image_lookup_match.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/image_lookup_progress.dart';
+import 'package:media_fast_view/features/duplicates/domain/entities/image_lookup_preparation_summary.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/image_lookup_query.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/image_lookup_result.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/image_lookup_source.dart';
@@ -85,6 +86,10 @@ class _UnusedPicker implements MediaLookupFilePicker {
 }
 
 class _EmptyHistory implements ImageLookupHistoryRepository {
+  _EmptyHistory([this.sessions = const <ImageLookupSession>[]]);
+
+  final List<ImageLookupSession> sessions;
+
   @override
   Future<void> clear(String profileId) async {}
 
@@ -92,36 +97,36 @@ class _EmptyHistory implements ImageLookupHistoryRepository {
   Future<void> delete(String sessionId) async {}
 
   @override
-  Future<List<ImageLookupSession>> load(String profileId) async =>
-      const <ImageLookupSession>[];
+  Future<List<ImageLookupSession>> load(String profileId) async => sessions;
 
   @override
   Future<void> save(ImageLookupSession session) async {}
 }
 
 class _TestImageLookupViewModel extends ImageLookupViewModel {
-  _TestImageLookupViewModel()
-    : super(
-        profileId: 'profile',
-        scanUseCase: ScanForDuplicatesUseCase(_UnusedDuplicateRepository()),
-        coverageUseCase: GetDuplicateLibraryCoverageUseCase(
-          _UnusedDuplicateRepository(),
-        ),
-        videoFrameCoverageUseCase: GetVideoFrameIndexCoverageUseCase(
-          _UnusedDuplicateRepository(),
-        ),
-        prepareVideoFramesUseCase: PrepareVideoFrameIndexUseCase(
-          _UnusedDuplicateRepository(),
-        ),
-        findMatchesUseCase: FindImageMatchesUseCase(
-          _UnusedDuplicateRepository(),
-        ),
-        filePicker: _UnusedPicker(),
-        historyRepository: _EmptyHistory(),
-        bookmarkService: BookmarkService.instance,
-        isHistoryEnabled: () => false,
-        saveLookupMode: (_) async {},
-      );
+  _TestImageLookupViewModel({
+    List<ImageLookupSession> history = const <ImageLookupSession>[],
+  }) : super(
+         profileId: 'profile',
+         scanUseCase: ScanForDuplicatesUseCase(_UnusedDuplicateRepository()),
+         coverageUseCase: GetDuplicateLibraryCoverageUseCase(
+           _UnusedDuplicateRepository(),
+         ),
+         videoFrameCoverageUseCase: GetVideoFrameIndexCoverageUseCase(
+           _UnusedDuplicateRepository(),
+         ),
+         prepareVideoFramesUseCase: PrepareVideoFrameIndexUseCase(
+           _UnusedDuplicateRepository(),
+         ),
+         findMatchesUseCase: FindImageMatchesUseCase(
+           _UnusedDuplicateRepository(),
+         ),
+         filePicker: _UnusedPicker(),
+         historyRepository: _EmptyHistory(history),
+         bookmarkService: BookmarkService.instance,
+         isHistoryEnabled: () => false,
+         saveLookupMode: (_) async {},
+       );
 
   void emit(ImageLookupViewState value) {
     state = value;
@@ -139,6 +144,52 @@ Future<void> _pumpScreen(
       ],
       child: const MaterialApp(home: ImageLookupScreen()),
     ),
+  );
+}
+
+ImageLookupSource _source({String path = '/query.jpg'}) {
+  return ImageLookupSource(
+    path: path,
+    name: path.split('/').last,
+    size: 100,
+    lastModified: DateTime(2024),
+  );
+}
+
+ImageLookupResult _result(ImageLookupSource source, {String? errorMessage}) {
+  return ImageLookupResult(
+    source: source,
+    query: errorMessage == null
+        ? ImageLookupQuery(source: source, hash: 0, width: 800, height: 600)
+        : null,
+    matches: const <ImageLookupMatch>[],
+    errorMessage: errorMessage,
+  );
+}
+
+ImageLookupSession _session(
+  ImageLookupSource source, {
+  MediaLookupMode lookupMode = MediaLookupMode.mediaMatches,
+  VideoFrameLookupPrecision lookupPrecision =
+      VideoFrameLookupPrecision.standard,
+  bool hasPartialCoverage = false,
+  int searchedLibraryImages = 0,
+  ImageLookupPreparationSummary? preparationSummary,
+  ImageLookupVerificationSummary? verificationSummary,
+  ImageLookupResult? result,
+}) {
+  return ImageLookupSession(
+    id: 'session-${source.path}',
+    profileId: 'profile',
+    createdAt: DateTime(2024),
+    sensitivity: DuplicateSensitivity.balanced,
+    lookupMode: lookupMode,
+    lookupPrecision: lookupPrecision,
+    hasPartialCoverage: hasPartialCoverage,
+    searchedLibraryImages: searchedLibraryImages,
+    preparationSummary: preparationSummary,
+    verificationSummary: verificationSummary,
+    results: <ImageLookupResult>[result ?? _result(source)],
   );
 }
 
@@ -328,6 +379,283 @@ void main() {
       isNull,
     );
   });
+
+  testWidgets('live search reports preparation failure count', (tester) async {
+    final viewModel = _TestImageLookupViewModel();
+    final source = _source();
+    viewModel.emit(
+      ImageLookupViewState(
+        isHistoryLoading: false,
+        phase: ImageLookupSearching(
+          sources: <ImageLookupSource>[source],
+          progress: const ImageLookupProgress(
+            stage: ImageLookupProgressStage.searchingIndexedMedia,
+            processed: 0,
+            total: 1,
+          ),
+          hasPartialCoverage: true,
+          preparationSummary: const ImageLookupPreparationSummary(
+            totalItemCount: 5,
+            failedItemCount: 2,
+          ),
+          results: <ImageLookupResult>[_result(source)],
+        ),
+      ),
+    );
+
+    await _pumpScreen(tester, viewModel);
+    await tester.pump();
+
+    expect(
+      find.textContaining('2 library items could not be prepared'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('preparation skipped'), findsNothing);
+  });
+
+  testWidgets(
+    'partial results show searched count and retry without saying skipped',
+    (tester) async {
+      final viewModel = _TestImageLookupViewModel();
+      final source = _source();
+      viewModel.emit(
+        ImageLookupViewState(
+          isHistoryLoading: false,
+          phase: ImageLookupResults(
+            session: _session(
+              source,
+              hasPartialCoverage: true,
+              searchedLibraryImages: 3,
+              preparationSummary: const ImageLookupPreparationSummary(
+                totalItemCount: 5,
+                failedItemCount: 1,
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await _pumpScreen(tester, viewModel);
+      await tester.pump();
+
+      expect(find.text('Searched 3 indexed media items'), findsOneWidget);
+      expect(
+        find.textContaining(
+          'These results cover 3 currently indexed media items',
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining('1 library item could not be prepared'),
+        findsOneWidget,
+      );
+      expect(find.text('Retry preparation'), findsOneWidget);
+      expect(
+        find.textContaining('Library preparation was skipped'),
+        findsNothing,
+      );
+    },
+  );
+
+  testWidgets('skipped preparation uses a distinct partial warning', (
+    tester,
+  ) async {
+    final viewModel = _TestImageLookupViewModel();
+    final source = _source();
+    viewModel.emit(
+      ImageLookupViewState(
+        isHistoryLoading: false,
+        phase: ImageLookupResults(
+          session: _session(
+            source,
+            hasPartialCoverage: true,
+            searchedLibraryImages: 2,
+            preparationSummary: const ImageLookupPreparationSummary(
+              totalItemCount: 5,
+              wasSkipped: true,
+            ),
+          ),
+        ),
+      ),
+    );
+
+    await _pumpScreen(tester, viewModel);
+    await tester.pump();
+
+    expect(
+      find.textContaining('Library preparation was skipped'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('could not be prepared'), findsNothing);
+  });
+
+  testWidgets('history reopening retains preparation warning without retry', (
+    tester,
+  ) async {
+    final source = _source();
+    final session = _session(
+      source,
+      hasPartialCoverage: true,
+      searchedLibraryImages: 3,
+      preparationSummary: const ImageLookupPreparationSummary(
+        totalItemCount: 5,
+        failedItemCount: 1,
+      ),
+    );
+    final viewModel = _TestImageLookupViewModel(
+      history: <ImageLookupSession>[session],
+    );
+
+    await _pumpScreen(tester, viewModel);
+    await tester.pump();
+    await tester.tap(find.byTooltip('Lookup history'));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('1 preparation failure'), findsOneWidget);
+    await tester.tap(find.byType(ListTile).first);
+    await tester.pump();
+
+    expect(
+      find.textContaining('1 library item could not be prepared'),
+      findsOneWidget,
+    );
+    expect(find.text('Retry preparation'), findsNothing);
+  });
+
+  testWidgets('zero searchable candidates show an explicit notice', (
+    tester,
+  ) async {
+    final viewModel = _TestImageLookupViewModel();
+    final source = _source();
+    viewModel.emit(
+      ImageLookupViewState(
+        isHistoryLoading: false,
+        phase: ImageLookupResults(
+          session: _session(
+            source,
+            hasPartialCoverage: true,
+            preparationSummary: const ImageLookupPreparationSummary(
+              totalItemCount: 2,
+              failedItemCount: 2,
+            ),
+          ),
+        ),
+      ),
+    );
+
+    await _pumpScreen(tester, viewModel);
+    await tester.pump();
+
+    expect(
+      find.textContaining('No indexed media items were searched'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets(
+    'early stopped lookup with unknown count does not claim no candidates',
+    (tester) async {
+      final viewModel = _TestImageLookupViewModel();
+      final source = _source();
+      viewModel.emit(
+        ImageLookupViewState(
+          isHistoryLoading: false,
+          phase: ImageLookupResults(
+            session: _session(
+              source,
+              lookupMode: MediaLookupMode.videoFromFrame,
+              searchedLibraryImages: 0,
+              verificationSummary: const ImageLookupVerificationSummary(
+                stopped: true,
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await _pumpScreen(tester, viewModel);
+      await tester.pump();
+
+      expect(find.textContaining('Verification was stopped'), findsOneWidget);
+      expect(find.textContaining('Nothing was searchable'), findsNothing);
+      expect(
+        find.text('No indexed videos were searched for this lookup.'),
+        findsNothing,
+      );
+    },
+  );
+
+  testWidgets('query errors do not claim that the library has no candidates', (
+    tester,
+  ) async {
+    final viewModel = _TestImageLookupViewModel();
+    final source = _source();
+    viewModel.emit(
+      ImageLookupViewState(
+        isHistoryLoading: false,
+        phase: ImageLookupResults(
+          session: _session(
+            source,
+            result: _result(
+              source,
+              errorMessage: 'The image could not be read or decoded.',
+            ),
+          ),
+        ),
+      ),
+    );
+
+    await _pumpScreen(tester, viewModel);
+    await tester.pump();
+
+    expect(
+      find.text('The image could not be read or decoded.'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('Nothing was searchable'), findsNothing);
+    expect(
+      find.text('No indexed media items were searched for this lookup.'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets(
+    'partial results keep Retry preparation and Search again side by side',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(800, 600));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final source = _source();
+      final viewModel = _TestImageLookupViewModel();
+      viewModel.emit(
+        ImageLookupViewState(
+          isHistoryLoading: false,
+          lookupMode: MediaLookupMode.videoFromFrame,
+          lookupPrecision: VideoFrameLookupPrecision.maximum,
+          phase: ImageLookupResults(
+            session: _session(
+              source,
+              lookupMode: MediaLookupMode.videoFromFrame,
+              lookupPrecision: VideoFrameLookupPrecision.standard,
+              hasPartialCoverage: true,
+              searchedLibraryImages: 2,
+              preparationSummary: const ImageLookupPreparationSummary(
+                totalItemCount: 4,
+                failedItemCount: 1,
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await _pumpScreen(tester, viewModel);
+      await tester.pump();
+
+      expect(find.text('Retry preparation'), findsOneWidget);
+      expect(find.text('Search again'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets('ready query shows an active index-loading stage', (
     tester,

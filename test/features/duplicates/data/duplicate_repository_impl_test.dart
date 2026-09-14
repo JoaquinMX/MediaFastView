@@ -11,6 +11,7 @@ import 'package:media_fast_view/features/duplicates/domain/entities/duplicate_sc
 import 'package:media_fast_view/features/duplicates/domain/entities/duplicate_sensitivity.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/keeper_strategy.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/image_lookup_source.dart';
+import 'package:media_fast_view/features/duplicates/domain/entities/image_lookup_verification_summary.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/image_lookup_query.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/perceptual_hash.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/video_frame_hash.dart';
@@ -521,6 +522,67 @@ void main() {
         startsWith('video_thumbnail_v1_'),
       );
     });
+
+    test(
+      'continues after one video preparation fails and searches current indexes',
+      () async {
+        final failed = buildMedia('failed-video', type: MediaType.video);
+        final ready = buildMedia('ready-video', type: MediaType.video);
+        final staleHash = hashFor(failed, 0).copyWith(fingerprint: 'stale');
+        final hashes = _FakeHashDataSource(<String, PerceptualHash>{
+          failed.id: staleHash,
+        });
+        final videoHasher = _FakeVideoThumbnailHasher(<
+          String,
+          ImageHashResult?
+        >{
+          failed.path: null,
+          ready.path: const ImageHashResult(hash: 0, width: 512, height: 288),
+          '/query.mov': const ImageHashResult(hash: 0, width: 512, height: 288),
+        });
+        final repository = DuplicateRepositoryImpl(
+          mediaRepository: _FakeMediaRepository(<MediaEntity>[failed, ready]),
+          hashDataSource: hashes,
+          dismissedDataSource: _FakeDismissedDataSource(),
+          videoThumbnailHasher: videoHasher,
+        );
+
+        final preparation = await repository
+            .hashLibrary(mediaTypes: const <MediaType>{MediaType.video})
+            .toList();
+        final lastPreparation = preparation.last;
+
+        expect(lastPreparation.isComplete, isTrue);
+        expect(lastPreparation.processed, 2);
+        expect(lastPreparation.failed, 1);
+        expect(videoHasher.hashedPaths, <String>[failed.path, ready.path]);
+        expect(hashes.store[ready.id]?.fingerprint, startsWith('video_'));
+
+        final batch = await repository.findImageMatches(
+          sources: <ImageLookupSource>[
+            ImageLookupSource(
+              path: '/query.mov',
+              name: 'query.mov',
+              size: 5000,
+              lastModified: DateTime(2024),
+              mediaType: MediaType.video,
+            ),
+          ],
+          sensitivity: DuplicateSensitivity.strict,
+        );
+
+        expect(batch.searchedLibraryImages, 1);
+        expect(
+          batch.results.single.matches.map((match) => match.candidate.id),
+          <String>[ready.id],
+        );
+        expect(videoHasher.hashedPaths, <String>[
+          failed.path,
+          ready.path,
+          '/query.mov',
+        ]);
+      },
+    );
   });
 
   group('DuplicateRepositoryImpl video from frame lookup', () {
@@ -589,6 +651,75 @@ void main() {
         expect(events.last.reused, 1);
         expect(hasher.hashedPaths, <String>[pending.path]);
         expect(dataSource.store[pending.id], generated);
+      },
+    );
+
+    test(
+      'continues after one frame preparation fails and searches current frames',
+      () async {
+        final failed = buildMedia('failed-video', type: MediaType.video);
+        final ready = buildMedia('ready-video', type: MediaType.video);
+        final generated = frameHashesFor(ready, <int>[0, 1, 2, 3, 4]);
+        final stale = frameHashesFor(failed, <int>[
+          0,
+          1,
+          2,
+          3,
+          4,
+        ], fingerprint: 'stale');
+        final dataSource = _FakeVideoFrameHashDataSource(
+          <String, List<VideoFrameHash>>{failed.id: stale},
+        );
+        final hasher = _FakeVideoFrameHasher(<String, List<VideoFrameHash>?>{
+          failed.path: null,
+          ready.path: generated,
+        });
+        final queryHasher = _FakeHasher(<String, ImageHashResult?>{
+          '/frame.jpg': const ImageHashResult(hash: 0, width: 800, height: 600),
+        });
+        final repository = DuplicateRepositoryImpl(
+          mediaRepository: _FakeMediaRepository(<MediaEntity>[failed, ready]),
+          hashDataSource: _FakeHashDataSource(<String, PerceptualHash>{}),
+          dismissedDataSource: _FakeDismissedDataSource(),
+          videoFrameHashDataSource: dataSource,
+          videoFrameHasher: hasher,
+          hasher: queryHasher,
+        );
+
+        final preparation = await repository.hashVideoFrames().toList();
+        final lastPreparation = preparation.last;
+
+        expect(lastPreparation.isComplete, isTrue);
+        expect(lastPreparation.processed, 2);
+        expect(lastPreparation.failed, 1);
+        expect(hasher.hashedPaths, <String>[failed.path, ready.path]);
+        expect(dataSource.store[failed.id], stale);
+        expect(dataSource.store[ready.id], generated);
+
+        ImageLookupVerificationSummary? lastUpdateSummary;
+        final batch = await repository.findImageMatches(
+          sources: <ImageLookupSource>[
+            ImageLookupSource(
+              path: '/frame.jpg',
+              name: 'frame.jpg',
+              size: 100,
+              lastModified: DateTime(2024),
+            ),
+          ],
+          sensitivity: DuplicateSensitivity.strict,
+          lookupMode: MediaLookupMode.videoFromFrame,
+          onUpdate: (update) {
+            lastUpdateSummary = update.verificationSummary;
+          },
+        );
+
+        expect(batch.searchedLibraryImages, 1);
+        expect(
+          batch.results.single.matches.map((match) => match.candidate.id),
+          <String>[ready.id],
+        );
+        expect(lastUpdateSummary?.eligibleVideoCount, 1);
+        expect(lastUpdateSummary?.verifiedVideoCount, 1);
       },
     );
 

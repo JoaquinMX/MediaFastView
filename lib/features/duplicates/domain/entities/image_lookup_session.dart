@@ -1,6 +1,7 @@
 import '../../../../core/models/media_lookup_mode.dart';
 import '../../../../core/models/video_frame_lookup_precision.dart';
 import 'duplicate_sensitivity.dart';
+import 'image_lookup_preparation_summary.dart';
 import 'image_lookup_result.dart';
 import 'image_lookup_verification_summary.dart';
 
@@ -16,6 +17,7 @@ class ImageLookupSession {
     required this.results,
     required this.hasPartialCoverage,
     required this.searchedLibraryImages,
+    this.preparationSummary,
     this.verificationSummary,
   });
 
@@ -32,6 +34,7 @@ class ImageLookupSession {
   final List<ImageLookupResult> results;
   final bool hasPartialCoverage;
   final int searchedLibraryImages;
+  final ImageLookupPreparationSummary? preparationSummary;
   final ImageLookupVerificationSummary? verificationSummary;
 
   /// Whether verification was intentionally stopped before all eligible videos
@@ -47,6 +50,14 @@ class ImageLookupSession {
   int get indexedVideoCount =>
       lookupMode == MediaLookupMode.videoFromFrame ? searchedLibraryImages : 0;
 
+  /// Number of library items that failed during preparation.
+  int get preparationFailureCount => preparationSummary?.failedItemCount ?? 0;
+
+  /// Whether preparation was explicitly skipped, including legacy snapshots
+  /// that only recorded [hasPartialCoverage].
+  bool get preparationWasSkipped =>
+      preparationSummary?.wasSkipped ?? hasPartialCoverage;
+
   ImageLookupSession copyWith({
     DuplicateSensitivity? sensitivity,
     MediaLookupMode? lookupMode,
@@ -54,6 +65,7 @@ class ImageLookupSession {
     List<ImageLookupResult>? results,
     bool? hasPartialCoverage,
     int? searchedLibraryImages,
+    ImageLookupPreparationSummary? preparationSummary,
     ImageLookupVerificationSummary? verificationSummary,
   }) {
     return ImageLookupSession(
@@ -67,6 +79,7 @@ class ImageLookupSession {
       hasPartialCoverage: hasPartialCoverage ?? this.hasPartialCoverage,
       searchedLibraryImages:
           searchedLibraryImages ?? this.searchedLibraryImages,
+      preparationSummary: preparationSummary ?? this.preparationSummary,
       verificationSummary: verificationSummary ?? this.verificationSummary,
     );
   }

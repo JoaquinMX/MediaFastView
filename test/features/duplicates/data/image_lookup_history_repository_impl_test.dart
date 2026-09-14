@@ -10,6 +10,7 @@ import 'package:media_fast_view/features/duplicates/data/services/image_lookup_s
 import 'package:media_fast_view/features/duplicates/domain/entities/duplicate_candidate.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/duplicate_sensitivity.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/image_lookup_match.dart';
+import 'package:media_fast_view/features/duplicates/domain/entities/image_lookup_preparation_summary.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/image_lookup_query.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/image_lookup_result.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/image_lookup_session.dart';
@@ -59,6 +60,7 @@ ImageLookupSession _session(
   VideoFrameLookupPrecision lookupPrecision =
       VideoFrameLookupPrecision.standard,
   double? visionDistance,
+  ImageLookupPreparationSummary? preparationSummary,
   ImageLookupVerificationSummary? verificationSummary,
 }) {
   final extension = mediaType == MediaType.video ? 'mov' : 'jpg';
@@ -89,6 +91,7 @@ ImageLookupSession _session(
     lookupPrecision: lookupPrecision,
     hasPartialCoverage: true,
     searchedLibraryImages: 42,
+    preparationSummary: preparationSummary,
     verificationSummary: verificationSummary,
     results: <ImageLookupResult>[
       ImageLookupResult(
@@ -135,6 +138,11 @@ void main() {
       lookupMode: MediaLookupMode.videoFromFrame,
       lookupPrecision: VideoFrameLookupPrecision.maximum,
       visionDistance: 0.25,
+      preparationSummary: const ImageLookupPreparationSummary(
+        totalItemCount: 12,
+        failedItemCount: 2,
+        wasSkipped: true,
+      ),
       verificationSummary: const ImageLookupVerificationSummary(
         eligibleVideoCount: 20,
         verifiedVideoCount: 7,
@@ -151,6 +159,9 @@ void main() {
     expect(decoded.profileId, original.profileId);
     expect(decoded.hasPartialCoverage, isTrue);
     expect(decoded.searchedLibraryImages, 42);
+    expect(decoded.preparationSummary?.totalItemCount, 12);
+    expect(decoded.preparationSummary?.failedItemCount, 2);
+    expect(decoded.preparationSummary?.wasSkipped, isTrue);
     expect(decoded.lookupMode, MediaLookupMode.videoFromFrame);
     expect(decoded.lookupPrecision, VideoFrameLookupPrecision.maximum);
     expect(decoded.verificationSummary?.eligibleVideoCount, 20);
@@ -210,6 +221,18 @@ void main() {
 
     expect(decoded.verificationSummary, isNull);
     expect(decoded.hasStoppedVerification, isFalse);
+  });
+
+  test('legacy snapshots without preparation summary remain compatible', () {
+    const serializer = ImageLookupSessionSerializer();
+    final json = Map<String, dynamic>.from(
+      jsonDecode(serializer.encode(_session('legacy-preparation'))) as Map,
+    )..remove('preparationSummary');
+
+    final decoded = serializer.decode(jsonEncode(json));
+
+    expect(decoded.preparationSummary, isNull);
+    expect(decoded.preparationFailureCount, 0);
   });
 
   test('serializer defaults legacy snapshots to media matches', () {

@@ -21,6 +21,7 @@ import '../../../../shared/widgets/reveal_media_action.dart';
 import '../../../media_library/domain/entities/media_entity.dart';
 import '../../domain/entities/image_lookup_match.dart';
 import '../../domain/entities/image_lookup_progress.dart';
+import '../../domain/entities/image_lookup_preparation_summary.dart';
 import '../../domain/entities/duplicate_sensitivity.dart';
 import '../../domain/entities/image_lookup_result.dart';
 import '../../domain/entities/image_lookup_session.dart';
@@ -176,6 +177,9 @@ class _ImageLookupScreenState extends ConsumerState<ImageLookupScreen> {
                           unawaited(viewModel.setSensitivity(value)),
                       onSearchAgain: viewModel.canSearchAgain
                           ? () => unawaited(viewModel.searchAgain())
+                          : null,
+                      onRetryPreparation: viewModel.canRetryPreparation
+                          ? () => unawaited(viewModel.retryPreparation())
                           : null,
                       onChoose: () => unawaited(viewModel.pickMedia()),
                       onToggleExpanded: (path) {
@@ -637,6 +641,7 @@ class _SearchingViewState extends State<_SearchingView> {
           progress: _indicatorValue,
           elapsed: _elapsed,
           summary: phase.verificationSummary,
+          preparationSummary: phase.preparationSummary,
           matchCount: _accumulatedMatchCount(phase.results),
           actions: <Widget>[
             TextButton(onPressed: widget.onCancel, child: const Text('Cancel')),
@@ -810,6 +815,7 @@ class _LiveSearchBanner extends StatelessWidget {
     required this.description,
     required this.progress,
     required this.elapsed,
+    required this.preparationSummary,
     required this.summary,
     required this.matchCount,
     required this.actions,
@@ -819,6 +825,7 @@ class _LiveSearchBanner extends StatelessWidget {
   final String description;
   final double? progress;
   final Duration elapsed;
+  final ImageLookupPreparationSummary? preparationSummary;
   final ImageLookupVerificationSummary? summary;
   final int matchCount;
   final List<Widget> actions;
@@ -826,7 +833,7 @@ class _LiveSearchBanner extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final summaryText = _verificationProgressText(summary);
+    final summaryText = _liveProgressText(preparationSummary, summary);
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.fromLTRB(20, 16, 20, 14),
@@ -965,6 +972,7 @@ class _ResultsView extends StatelessWidget {
     required this.expandedQueries,
     required this.onSensitivityChanged,
     required this.onSearchAgain,
+    required this.onRetryPreparation,
     required this.onChoose,
     required this.onToggleExpanded,
   });
@@ -974,6 +982,7 @@ class _ResultsView extends StatelessWidget {
   final Set<String> expandedQueries;
   final ValueChanged<DuplicateSensitivity> onSensitivityChanged;
   final VoidCallback? onSearchAgain;
+  final VoidCallback? onRetryPreparation;
   final VoidCallback onChoose;
   final ValueChanged<String> onToggleExpanded;
 
@@ -985,44 +994,65 @@ class _ResultsView extends StatelessWidget {
       children: <Widget>[
         Padding(
           padding: const EdgeInsets.fromLTRB(20, 16, 20, 12),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: <Widget>[
-              Expanded(
-                child: SensitivitySelector(
-                  value: state.sensitivity,
-                  enabled: !phase.isHistorySnapshot,
-                  onChanged: onSensitivityChanged,
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final actions = <Widget>[
+                FilledButton.icon(
+                  onPressed: onChoose,
+                  icon: const Icon(Icons.perm_media_outlined),
+                  label: const Text('New Lookup'),
                 ),
-              ),
-              const SizedBox(width: 20),
-              FilledButton.icon(
-                onPressed: onChoose,
-                icon: const Icon(Icons.perm_media_outlined),
-                label: const Text('New Lookup'),
-              ),
-              if (onSearchAgain != null) ...[
-                const SizedBox(width: 8),
-                OutlinedButton.icon(
-                  onPressed: onSearchAgain,
-                  icon: const Icon(Icons.refresh),
-                  label: const Text('Search again'),
-                ),
-              ],
-            ],
+                if (onSearchAgain != null)
+                  OutlinedButton.icon(
+                    onPressed: onSearchAgain,
+                    icon: const Icon(Icons.refresh),
+                    label: const Text('Search again'),
+                  ),
+                if (onRetryPreparation != null)
+                  OutlinedButton.icon(
+                    onPressed: onRetryPreparation,
+                    icon: const Icon(Icons.build_circle_outlined),
+                    label: const Text('Retry preparation'),
+                  ),
+              ];
+              final sensitivity = SensitivitySelector(
+                value: state.sensitivity,
+                enabled: !phase.isHistorySnapshot,
+                onChanged: onSensitivityChanged,
+              );
+              if (constraints.maxWidth < 900) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    sensitivity,
+                    const SizedBox(height: 12),
+                    Wrap(spacing: 8, runSpacing: 8, children: actions),
+                  ],
+                );
+              }
+              return Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: <Widget>[
+                  Expanded(child: sensitivity),
+                  const SizedBox(width: 20),
+                  for (var index = 0; index < actions.length; index++) ...[
+                    if (index > 0) const SizedBox(width: 8),
+                    actions[index],
+                  ],
+                ],
+              );
+            },
           ),
         ),
         _LookupScopeSummary(session: session),
-        if (session.hasPartialCoverage)
+        if (session.hasPartialCoverage ||
+            (session.preparationSummary?.failedItemCount ?? 0) > 0)
           Container(
             width: double.infinity,
             color: theme.colorScheme.tertiaryContainer,
             padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
             child: Text(
-              'Library preparation was skipped. These results cover '
-              '${session.searchedLibraryImages} currently indexed '
-              '${_lookupCandidateNoun(session.lookupMode, count: session.searchedLibraryImages)} and '
-              'may be incomplete.',
+              _preparationCoverageText(session),
               style: TextStyle(color: theme.colorScheme.onTertiaryContainer),
             ),
           ),
@@ -1046,6 +1076,17 @@ class _ResultsView extends StatelessWidget {
             foregroundColor: theme.colorScheme.onErrorContainer,
             icon: Icons.rule_folder_outlined,
             message: _invalidIndexText(session),
+          ),
+        if (session.searchedLibraryImages == 0 &&
+            !session.hasStoppedVerification)
+          _ResultNotice(
+            color: theme.colorScheme.errorContainer,
+            foregroundColor: theme.colorScheme.onErrorContainer,
+            icon: Icons.search_off,
+            message:
+                'No indexed '
+                '${_lookupCandidateNoun(session.lookupMode, count: 0)} '
+                'were searched for this lookup.',
           ),
         if (phase.isHistorySnapshot)
           Container(
@@ -1796,6 +1837,7 @@ class _HistoryDialogState extends State<_HistoryDialog> {
                       '${session.lookupMode == MediaLookupMode.videoFromFrame ? '${session.lookupPrecision.label} · ' : ''}'
                       '${_searchedCandidateText(session)} · '
                       '${session.sensitivity.label}'
+                      '${session.preparationFailureCount > 0 ? ' · ${session.preparationFailureCount} preparation ${session.preparationFailureCount == 1 ? 'failure' : 'failures'}' : ''}'
                       '${session.hasPartialCoverage ? ' · partial index coverage' : ''}'
                       '${session.hasStoppedVerification ? ' · stopped early' : ''}',
                     ),
@@ -2182,6 +2224,30 @@ String _searchedCandidateText(ImageLookupSession session) {
       '${_lookupCandidateNoun(session.lookupMode, count: session.searchedLibraryImages)}';
 }
 
+String _preparationCoverageText(ImageLookupSession session) {
+  final summary = session.preparationSummary;
+  final count = summary?.failedItemCount ?? 0;
+  final noun = _lookupCandidateNoun(
+    session.lookupMode,
+    count: session.searchedLibraryImages,
+  );
+  final coverage =
+      'These results cover ${session.searchedLibraryImages} '
+      'currently indexed $noun and may be incomplete.';
+  if (count > 0) {
+    final itemNoun = count == 1 ? 'library item could' : 'library items could';
+    final skipped = summary?.wasSkipped == true
+        ? 'Library preparation was skipped after '
+              '$count $itemNoun not be prepared. '
+        : '$count $itemNoun not be prepared. ';
+    return skipped + coverage;
+  }
+  if (summary?.wasSkipped == true || summary == null) {
+    return 'Library preparation was skipped. $coverage';
+  }
+  return 'Library preparation is incomplete. $coverage';
+}
+
 int _accumulatedMatchCount(List<ImageLookupResult> results) {
   return results.fold<int>(0, (total, result) => total + result.matches.length);
 }
@@ -2257,6 +2323,30 @@ String? _verificationProgressText(ImageLookupVerificationSummary? summary) {
     parts.add('${summary.invalidIndexVideoCount} skipped');
   }
   return parts.join(' · ');
+}
+
+String? _liveProgressText(
+  ImageLookupPreparationSummary? preparationSummary,
+  ImageLookupVerificationSummary? verificationSummary,
+) {
+  final parts = <String>[];
+  final preparation = preparationSummary;
+  if (preparation != null) {
+    if (preparation.failedItemCount > 0) {
+      final noun = preparation.failedItemCount == 1
+          ? 'library item could not be prepared'
+          : 'library items could not be prepared';
+      parts.add('${preparation.failedItemCount} $noun');
+    }
+    if (preparation.wasSkipped) {
+      parts.add('preparation skipped');
+    }
+  }
+  final verification = _verificationProgressText(verificationSummary);
+  if (verification != null) {
+    parts.add(verification);
+  }
+  return parts.isEmpty ? null : parts.join(' · ');
 }
 
 String _stoppedVerificationText(ImageLookupSession session) {
