@@ -7,6 +7,7 @@ import 'package:media_fast_view/features/media_library/domain/entities/media_ent
 import 'package:media_fast_view/features/thumbnails/data/native_thumbnail_generator.dart';
 import 'package:media_fast_view/features/thumbnails/data/thumbnail_coordinator.dart';
 import 'package:media_fast_view/features/thumbnails/data/thumbnail_disk_cache.dart';
+import 'package:media_fast_view/features/thumbnails/data/thumbnail_progress.dart';
 import 'package:media_fast_view/features/thumbnails/domain/thumbnail_request.dart';
 import 'package:media_fast_view/features/thumbnails/domain/thumbnail_result.dart';
 
@@ -60,6 +61,38 @@ class _ControlledGenerator implements ThumbnailGenerator {
   }
 }
 
+class _ProgressGenerator extends _ControlledGenerator
+    implements ThumbnailGeneratorPreparationProgressSource {
+  ThumbnailPreparationProgressCallback? progressCallback;
+  String? progressRequestId;
+
+  @override
+  Future<NativeThumbnail> generateWithProgress(
+    ThumbnailRequest request, {
+    required String requestId,
+    required ThumbnailPreparationProgressCallback onProgress,
+  }) {
+    progressCallback = onProgress;
+    progressRequestId = requestId;
+    onProgress(
+      ThumbnailPreparationProgress(
+        requestId: requestId,
+        stage: ThumbnailPreparationStage.opening,
+      ),
+    );
+    return generate(request, requestId: requestId);
+  }
+
+  void emit(ThumbnailPreparationStage stage) {
+    final callback = progressCallback;
+    final requestId = progressRequestId;
+    if (callback == null || requestId == null) {
+      return;
+    }
+    callback(ThumbnailPreparationProgress(requestId: requestId, stage: stage));
+  }
+}
+
 ThumbnailRequest _request(String path) {
   return ThumbnailRequest(
     path: path,
@@ -107,6 +140,41 @@ void main() {
 
     expect((await first).isCacheHit, isFalse);
     expect((await second).isCacheHit, isFalse);
+  });
+
+  test('replays progress when a subscriber joins a running job', () async {
+    final progressGenerator = _ProgressGenerator();
+    final progressCoordinator = ThumbnailCoordinator(
+      generator: progressGenerator,
+      cache: ThumbnailDiskCache(
+        directoryResolver: () async => temporaryDirectory,
+      ),
+    );
+    addTearDown(progressCoordinator.dispose);
+
+    final request = _request('/library/in-flight.jpg');
+    final first = progressCoordinator.load(request);
+    await Future<void>.delayed(Duration.zero);
+    expect(progressGenerator.generations, hasLength(1));
+
+    final stages = <ThumbnailPreparationStage>[];
+    final second = progressCoordinator.loadWithProgress(
+      request,
+      onProgress: (progress) => stages.add(progress.stage),
+    );
+    // The first opening event happened before the second subscriber joined.
+    expect(stages, <ThumbnailPreparationStage>[
+      ThumbnailPreparationStage.opening,
+    ]);
+
+    progressGenerator.emit(ThumbnailPreparationStage.decoding);
+    progressGenerator.complete(0);
+    await first;
+    await second;
+    expect(stages, <ThumbnailPreparationStage>[
+      ThumbnailPreparationStage.opening,
+      ThumbnailPreparationStage.decoding,
+    ]);
   });
 
   test('reserves capacity for visible work while a batch is running', () async {

@@ -21,6 +21,7 @@ import 'package:media_fast_view/features/duplicates/domain/entities/image_lookup
 import 'package:media_fast_view/features/duplicates/domain/entities/image_lookup_verification_summary.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/matched_video_frame.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/video_frame_index_coverage.dart';
+import 'package:media_fast_view/features/duplicates/domain/entities/video_preparation_failure.dart';
 import 'package:media_fast_view/features/duplicates/domain/repositories/duplicate_repository.dart';
 import 'package:media_fast_view/features/duplicates/domain/repositories/image_lookup_history_repository.dart';
 import 'package:media_fast_view/features/duplicates/domain/use_cases/find_image_matches_use_case.dart';
@@ -30,7 +31,12 @@ import 'package:media_fast_view/features/duplicates/domain/use_cases/prepare_vid
 import 'package:media_fast_view/features/duplicates/domain/use_cases/scan_for_duplicates_use_case.dart';
 import 'package:media_fast_view/features/duplicates/presentation/screens/image_lookup_screen.dart';
 import 'package:media_fast_view/features/duplicates/presentation/view_models/image_lookup_view_model.dart';
+import 'package:media_fast_view/features/duplicates/presentation/widgets/preparation_issues_report.dart';
 import 'package:media_fast_view/features/media_library/domain/entities/media_entity.dart';
+import 'package:media_fast_view/features/media_library/domain/entities/directory_entity.dart';
+import 'package:media_fast_view/features/media_library/domain/repositories/directory_repository.dart';
+import 'package:media_fast_view/shared/providers/repository_providers.dart';
+import 'package:media_fast_view/shared/providers/active_profile_provider.dart';
 
 class _UnusedDuplicateRepository implements DuplicateRepository {
   @override
@@ -103,6 +109,47 @@ class _EmptyHistory implements ImageLookupHistoryRepository {
   Future<void> save(ImageLookupSession session) async {}
 }
 
+class _RegisteredDirectoryRepository implements DirectoryRepository {
+  @override
+  Future<List<DirectoryEntity>> getDirectories() async {
+    return <DirectoryEntity>[
+      DirectoryEntity(
+        id: 'library-root',
+        path: '/library',
+        name: 'Library',
+        thumbnailPath: null,
+        tagIds: const <String>[],
+        lastModified: DateTime(2024),
+      ),
+    ];
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) =>
+      throw UnimplementedError('${invocation.memberName}');
+}
+
+class _RecordingNavigatorObserver extends NavigatorObserver {
+  Route<dynamic>? pushedRoute;
+  bool poppedDialog = false;
+
+  @override
+  void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    pushedRoute = route;
+    super.didPush(route, previousRoute);
+  }
+
+  @override
+  void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    poppedDialog = true;
+    super.didPop(route, previousRoute);
+  }
+}
+
+class _SeededActiveProfileNotifier extends ActiveProfileIdNotifier {
+  _SeededActiveProfileNotifier() : super('profile');
+}
+
 class _TestImageLookupViewModel extends ImageLookupViewModel {
   _TestImageLookupViewModel({
     List<ImageLookupSession> history = const <ImageLookupSession>[],
@@ -135,14 +182,22 @@ class _TestImageLookupViewModel extends ImageLookupViewModel {
 
 Future<void> _pumpScreen(
   WidgetTester tester,
-  _TestImageLookupViewModel viewModel,
-) {
+  _TestImageLookupViewModel viewModel, {
+  List<Override> overrides = const <Override>[],
+  NavigatorObserver? navigatorObserver,
+}) {
   return tester.pumpWidget(
     ProviderScope(
       overrides: [
         imageLookupViewModelProvider.overrideWith((ref) => viewModel),
+        ...overrides,
       ],
-      child: const MaterialApp(home: ImageLookupScreen()),
+      child: MaterialApp(
+        home: const ImageLookupScreen(),
+        navigatorObservers: <NavigatorObserver>[
+          if (navigatorObserver != null) navigatorObserver,
+        ],
+      ),
     ),
   );
 }
@@ -338,6 +393,206 @@ void main() {
     expect(find.text('Run in Background'), findsOneWidget);
   });
 
+  testWidgets('preparation warning opens diagnostics without a failure', (
+    tester,
+  ) async {
+    final viewModel = _TestImageLookupViewModel();
+    viewModel.emit(
+      const ImageLookupViewState(
+        isHistoryLoading: false,
+        phase: ImageLookupPreparing(
+          sources: <ImageLookupSource>[],
+          progress: DuplicateScanProgress(
+            processed: 1,
+            total: 1,
+            isComplete: true,
+            storageWarning: 'Diagnostic storage is unavailable.',
+          ),
+        ),
+      ),
+    );
+
+    await _pumpScreen(tester, viewModel);
+    await tester.pump();
+    expect(find.text('Preparation diagnostics'), findsOneWidget);
+    await tester.tap(find.text('Preparation diagnostics'));
+    await tester.pump();
+    expect(find.text('Diagnostic storage is unavailable.'), findsOneWidget);
+  });
+
+  testWidgets('preparation report follows live progress and identifies video', (
+    tester,
+  ) async {
+    final viewModel = _TestImageLookupViewModel();
+    final source = _source();
+    VideoPreparationFailure failure(String id, VideoPreparationStage stage) {
+      return VideoPreparationFailure(
+        mediaId: id,
+        path: '/library/$id.mp4',
+        name: '$id.mp4',
+        pipeline: VideoPreparationPipeline.standard,
+        stage: stage,
+        sourceFingerprint: 'fingerprint-$id',
+        attemptedAt: DateTime(2026),
+        explanation: 'The video reader could not open this file.',
+        frameCount: 2,
+      );
+    }
+
+    viewModel.emit(
+      ImageLookupViewState(
+        isHistoryLoading: false,
+        phase: ImageLookupPreparing(
+          sources: <ImageLookupSource>[source],
+          progress: DuplicateScanProgress(
+            processed: 0,
+            total: 2,
+            currentVideoId: 'video-a',
+            currentVideoName: 'video-a.mp4',
+            currentVideoPath: '/library/video-a.mp4',
+            pipeline: VideoPreparationPipeline.standard,
+            stage: VideoPreparationStage.opening,
+            failed: 1,
+            failures: <VideoPreparationFailure>[
+              failure('video-a', VideoPreparationStage.opening),
+            ],
+          ),
+        ),
+      ),
+    );
+
+    await _pumpScreen(tester, viewModel);
+    await tester.pump();
+    expect(find.text('Current video: video-a.mp4'), findsOneWidget);
+    expect(find.text('Stage: opening'), findsOneWidget);
+    expect(find.text('Pipeline: Standard precision'), findsOneWidget);
+    await tester.tap(find.text('Preparation issues (1)'));
+    await tester.pump();
+    expect(find.text('video-a.mp4'), findsOneWidget);
+
+    viewModel.emit(
+      ImageLookupViewState(
+        isHistoryLoading: false,
+        phase: ImageLookupPreparing(
+          sources: <ImageLookupSource>[source],
+          progress: DuplicateScanProgress(
+            processed: 1,
+            total: 2,
+            currentVideoId: 'video-b',
+            currentVideoName: 'video-b.mp4',
+            currentVideoPath: '/library/video-b.mp4',
+            pipeline: VideoPreparationPipeline.standard,
+            stage: VideoPreparationStage.decoding,
+            currentItemProcessed: 4,
+            currentItemTotal: 10,
+            failed: 2,
+            failures: <VideoPreparationFailure>[
+              failure('video-a', VideoPreparationStage.opening),
+              failure('video-b', VideoPreparationStage.decoding),
+            ],
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    expect(find.textContaining('2 new failures'), findsOneWidget);
+    expect(
+      find.text('2 new failures. These videos were excluded from matching.'),
+      findsOneWidget,
+    );
+
+    // The report remains open while preparation hands off to searching. Its
+    // final preparation summary must keep every failure accumulated during
+    // the pass instead of reverting to the snapshot used when it opened.
+    viewModel.emit(
+      ImageLookupViewState(
+        isHistoryLoading: false,
+        phase: ImageLookupSearching(
+          sources: <ImageLookupSource>[source],
+          progress: const ImageLookupProgress(
+            stage: ImageLookupProgressStage.searchingIndexedMedia,
+            processed: 0,
+            total: 1,
+          ),
+          hasPartialCoverage: true,
+          preparationSummary: ImageLookupPreparationSummary(
+            totalItemCount: 2,
+            failedItemCount: 2,
+            failures: <VideoPreparationFailureSummary>[
+              failure('video-a', VideoPreparationStage.opening).toSummary(),
+              failure('video-b', VideoPreparationStage.decoding).toSummary(),
+            ],
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.drag(find.byType(ListView).last, const Offset(0, -500));
+    await tester.pump();
+    expect(find.text('video-b.mp4'), findsOneWidget);
+  });
+
+  testWidgets('go to directory closes report and pushes the library route', (
+    tester,
+  ) async {
+    final viewModel = _TestImageLookupViewModel();
+    final source = _source();
+    final failure = VideoPreparationFailure(
+      mediaId: 'video-a',
+      path: '/library/video-a.mp4',
+      name: 'video-a.mp4',
+      pipeline: VideoPreparationPipeline.standard,
+      stage: VideoPreparationStage.opening,
+      sourceFingerprint: 'fingerprint-video-a',
+      attemptedAt: DateTime(2026),
+      explanation: 'The video reader could not open this file.',
+      frameCount: 2,
+    );
+    final observer = _RecordingNavigatorObserver();
+    viewModel.emit(
+      ImageLookupViewState(
+        isHistoryLoading: false,
+        phase: ImageLookupPreparing(
+          sources: <ImageLookupSource>[source],
+          progress: DuplicateScanProgress(
+            processed: 0,
+            total: 1,
+            failed: 1,
+            failures: <VideoPreparationFailure>[failure],
+          ),
+        ),
+      ),
+    );
+
+    await _pumpScreen(
+      tester,
+      viewModel,
+      overrides: <Override>[
+        activeProfileIdProvider.overrideWith(_SeededActiveProfileNotifier.new),
+        directoryRepositoryProvider.overrideWith(
+          (ref) =>
+              DirectoryRepositoryNotifier(_RegisteredDirectoryRepository()),
+        ),
+      ],
+      navigatorObserver: observer,
+    );
+    await tester.tap(find.text('Preparation issues (1)'));
+    await tester.pump();
+    expect(find.text('Preparation issues'), findsOneWidget);
+
+    await tester.tap(find.text('Go to directory'));
+    // The destination grid starts a real media load, so settling the whole
+    // route would wait on the platform filesystem. One frame is enough to
+    // verify the route transition and its modal teardown.
+    await tester.pump(const Duration(seconds: 1));
+
+    expect(observer.poppedDialog, isTrue);
+    expect(find.byType(PreparationIssuesReport), findsNothing);
+    expect(observer.pushedRoute, isA<MaterialPageRoute<void>>());
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('partial matching identifies the indexed-video scope', (
     tester,
   ) async {
@@ -520,6 +775,49 @@ void main() {
       findsOneWidget,
     );
     expect(find.text('Retry preparation'), findsNothing);
+  });
+
+  testWidgets('warning-only result and history reports remain visible', (
+    tester,
+  ) async {
+    final source = _source();
+    const summary = ImageLookupPreparationSummary(
+      storageWarning: 'Diagnostic storage is unavailable.',
+    );
+    final viewModel = _TestImageLookupViewModel();
+    viewModel.emit(
+      ImageLookupViewState(
+        isHistoryLoading: false,
+        phase: ImageLookupResults(
+          session: _session(source, preparationSummary: summary),
+        ),
+      ),
+    );
+
+    await _pumpScreen(tester, viewModel);
+    await tester.pump();
+    expect(find.text('Preparation issues'), findsOneWidget);
+    await tester.tap(find.text('Preparation issues'));
+    await tester.pump();
+    expect(find.text('Diagnostic storage is unavailable.'), findsOneWidget);
+    await tester.tap(find.text('Done'));
+    await tester.pump();
+
+    viewModel.emit(
+      ImageLookupViewState(
+        isHistoryLoading: false,
+        phase: ImageLookupResults(
+          session: _session(source, preparationSummary: summary),
+          isHistorySnapshot: true,
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('Preparation issues'), findsOneWidget);
+    await tester.tap(find.text('Preparation issues'));
+    await tester.pump();
+    expect(find.text('Diagnostic storage is unavailable.'), findsOneWidget);
+    expect(find.text('Retry failed'), findsNothing);
   });
 
   testWidgets('zero searchable candidates show an explicit notice', (

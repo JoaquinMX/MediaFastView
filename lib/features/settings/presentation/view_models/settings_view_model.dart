@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../../core/models/media_lookup_mode.dart';
 import '../../../../core/models/video_frame_lookup_precision.dart';
+import '../../../duplicates/domain/entities/video_preparation_failure.dart';
 import '../../domain/entities/app_settings.dart';
 import '../../domain/entities/playback_settings.dart';
 import '../../domain/use_cases/get_app_settings_use_case.dart';
@@ -167,6 +168,11 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
 
   Future<void> clearMaximumPrecisionIndex() async {
     await ref.read(videoMaximumFrameIndexDataSourceProvider).clear();
+    await ref
+        .read(duplicateRepositoryProvider)
+        .clearVideoPreparationFailures(
+          pipeline: VideoPreparationPipeline.maximum,
+        );
     ref.invalidate(maximumPrecisionCacheSizeProvider);
   }
 

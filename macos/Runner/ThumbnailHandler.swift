@@ -32,7 +32,10 @@ final class ThumbnailHandler: NSObject {
     private var visionSessions: [String: VisionVerificationSession] = [:]
     private var visionSessionPreparationTokens: [String: VisionCancellationToken] = [:]
     private var cancelledVisionSessionIds: Set<String> = []
+    private let videoPreparationLock = NSLock()
+    private var videoPreparationTokens: [String: VisionCancellationToken] = [:]
     private var visionSessionProgressEmitter: (([String: Any]) -> Void)?
+    private var videoPreparationProgressEmitter: (([String: Any]) -> Void)?
 
     /// Receives request-scoped progress events that are forwarded to Dart by
     /// [MainFlutterWindow].
@@ -40,6 +43,13 @@ final class ThumbnailHandler: NSObject {
         _ emitter: @escaping ([String: Any]) -> Void
     ) {
         visionSessionProgressEmitter = emitter
+    }
+
+    /// Receives request-scoped video opening and decoding events.
+    func setVideoPreparationProgressEmitter(
+        _ emitter: @escaping ([String: Any]) -> Void
+    ) {
+        videoPreparationProgressEmitter = emitter
     }
 
     func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
@@ -170,65 +180,113 @@ final class ThumbnailHandler: NSObject {
         bookmarkData: String?,
         result: @escaping FlutterResult
     ) {
-        do {
-            let acquiredBookmark = try acquire(bookmarkData)
-            guard FileManager.default.fileExists(atPath: path) else {
-                release(acquiredBookmark)
-                result(flutterError(for: ThumbnailGenerationError.fileNotFound(path)))
-                return
+        let preparation = beginVideoPreparation(requestId: requestId)
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            var acquiredBookmark: String?
+            do {
+                try preparation.checkCancelled()
+                acquiredBookmark = try self.acquire(bookmarkData)
+                guard FileManager.default.fileExists(atPath: path) else {
+                    throw ThumbnailGenerationError.fileNotFound(path)
+                }
+
+                self.emitVideoPreparationProgress(
+                    requestId: requestId,
+                    stage: .opening
+                )
+                let asset = AVURLAsset(url: URL(fileURLWithPath: path))
+                _ = try VideoPreparationAssetLoader.videoTrack(
+                    in: asset,
+                    path: path,
+                    cancellation: preparation
+                )
+                try preparation.checkCancelled()
+                self.emitVideoPreparationProgress(
+                    requestId: requestId,
+                    stage: .decoding
+                )
+                let generator = AVAssetImageGenerator(asset: asset)
+                generator.appliesPreferredTrackTransform = true
+                generator.maximumSize = CGSize(width: maxPixelSize, height: maxPixelSize)
+                generator.requestedTimeToleranceBefore = CMTime(seconds: 0.5, preferredTimescale: 600)
+                generator.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
+
+                let durationSeconds = CMTimeGetSeconds(asset.duration)
+                let requestedSeconds: Double
+                if durationSeconds.isFinite && durationSeconds > 0 {
+                    let fraction = min(max(positionFraction ?? 0.1, 0), 1)
+                    requestedSeconds = min(max(durationSeconds * fraction, 0), max(durationSeconds - 0.05, 0))
+                } else {
+                    requestedSeconds = 0
+                }
+                let requestedTime = CMTime(seconds: requestedSeconds, preferredTimescale: 600)
+
+                self.setGenerator(generator, for: requestId)
+                let removeCancellation = preparation.register {
+                    generator.cancelAllCGImageGeneration()
+                }
+                let callbackBookmark = acquiredBookmark
+                acquiredBookmark = nil
+                generator.generateCGImagesAsynchronously(
+                    forTimes: [NSValue(time: requestedTime)]
+                ) { [weak self] _, image, _, generationResult, error in
+                    guard let self else { return }
+                    removeCancellation()
+                    self.removeGenerator(for: requestId)
+                    self.removeVideoPreparation(requestId, token: preparation)
+                    defer { self.release(callbackBookmark) }
+
+                    if generationResult == .cancelled {
+                        self.finish(result, error: ThumbnailGenerationError.cancelled)
+                        return
+                    }
+                    if let error {
+                        self.finish(
+                            result,
+                            error: VideoPreparationFailure.wrapping(
+                                error,
+                                path: path,
+                                stage: .decoding
+                            )
+                        )
+                        return
+                    }
+                    guard let image else {
+                        self.finish(
+                            result,
+                            error: VideoPreparationFailure(
+                                path: path,
+                                stage: .decoding,
+                                diagnosis: "AVFoundation returned no image for the requested video frame."
+                            )
+                        )
+                        return
+                    }
+
+                    do {
+                        let data = try self.encode(
+                            image,
+                            type: "public.jpeg" as CFString,
+                            quality: 0.82
+                        )
+                        self.finish(result, payload: self.payload(data, extension: "jpg"))
+                    } catch {
+                        self.finish(
+                            result,
+                            error: VideoPreparationFailure.wrapping(
+                                error,
+                                path: path,
+                                stage: .descriptorGeneration
+                            )
+                        )
+                    }
+                }
+            } catch {
+                self.removeVideoPreparation(requestId, token: preparation)
+                self.release(acquiredBookmark)
+                self.finish(result, error: error)
             }
-
-            let asset = AVURLAsset(url: URL(fileURLWithPath: path))
-            let generator = AVAssetImageGenerator(asset: asset)
-            generator.appliesPreferredTrackTransform = true
-            generator.maximumSize = CGSize(width: maxPixelSize, height: maxPixelSize)
-            generator.requestedTimeToleranceBefore = CMTime(seconds: 0.5, preferredTimescale: 600)
-            generator.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
-
-            let durationSeconds = CMTimeGetSeconds(asset.duration)
-            let requestedSeconds: Double
-            if durationSeconds.isFinite && durationSeconds > 0 {
-                let fraction = min(max(positionFraction ?? 0.1, 0), 1)
-                requestedSeconds = min(max(durationSeconds * fraction, 0), max(durationSeconds - 0.05, 0))
-            } else {
-                requestedSeconds = 0
-            }
-            let requestedTime = CMTime(seconds: requestedSeconds, preferredTimescale: 600)
-
-            setGenerator(generator, for: requestId)
-            generator.generateCGImagesAsynchronously(
-                forTimes: [NSValue(time: requestedTime)]
-            ) { [weak self] _, image, _, generationResult, error in
-                guard let self else { return }
-                self.removeGenerator(for: requestId)
-                defer { self.release(acquiredBookmark) }
-
-                if generationResult == .cancelled {
-                    self.finish(result, error: ThumbnailGenerationError.cancelled)
-                    return
-                }
-                if let error {
-                    self.finish(result, error: error)
-                    return
-                }
-                guard let image else {
-                    self.finish(result, error: ThumbnailGenerationError.decodeFailed(path))
-                    return
-                }
-
-                do {
-                    let data = try self.encode(
-                        image,
-                        type: "public.jpeg" as CFString,
-                        quality: 0.82
-                    )
-                    self.finish(result, payload: self.payload(data, extension: "jpg"))
-                } catch {
-                    self.finish(result, error: error)
-                }
-            }
-        } catch {
-            result(flutterError(for: error))
         }
     }
 
@@ -256,109 +314,154 @@ final class ThumbnailHandler: NSObject {
         let maxPixelSize = min(max(requestedMaxPixelSize, 64), 2048)
         let bookmarkData = arguments["bookmarkData"] as? String
 
-        do {
-            let acquiredBookmark = try acquire(bookmarkData)
-            guard FileManager.default.fileExists(atPath: path) else {
-                release(acquiredBookmark)
-                result(flutterError(for: ThumbnailGenerationError.fileNotFound(path)))
-                return
-            }
-
-            let asset = AVURLAsset(url: URL(fileURLWithPath: path))
-            let durationSeconds = CMTimeGetSeconds(asset.duration)
-            guard durationSeconds.isFinite && durationSeconds > 0 else {
-                release(acquiredBookmark)
-                result(flutterError(for: ThumbnailGenerationError.decodeFailed(path)))
-                return
-            }
-
-            let generator = AVAssetImageGenerator(asset: asset)
-            generator.appliesPreferredTrackTransform = true
-            generator.maximumSize = CGSize(width: maxPixelSize, height: maxPixelSize)
-            generator.requestedTimeToleranceBefore = CMTime(seconds: 0.5, preferredTimescale: 600)
-            generator.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
-
-            let requestedSamples = positionPercents.map { positionPercent in
-                let requestedSeconds = min(
-                    max(durationSeconds * Double(positionPercent) / 100, 0),
-                    max(durationSeconds - 0.05, 0)
-                )
-                return (
-                    positionPercent: positionPercent,
-                    time: CMTime(seconds: requestedSeconds, preferredTimescale: 600)
-                )
-            }
-            let requestedTimes = requestedSamples.map { NSValue(time: $0.time) }
-            let stateQueue = DispatchQueue(
-                label: "com.joaquinmx.media_fast_view.thumbnail-video-frame-result"
-            )
-            var frames: [[String: Any]] = []
-            var firstError: Error?
-            var remaining = requestedSamples.count
-            var didFinish = false
-
-            setGenerator(generator, for: requestId)
-            generator.generateCGImagesAsynchronously(forTimes: requestedTimes) {
-                [weak self] requestedTime, image, actualTime, generationResult, error in
-                guard let self else { return }
-
-                var frame: [String: Any]?
-                var callbackError: Error?
-                if generationResult == .cancelled {
-                    callbackError = ThumbnailGenerationError.cancelled
-                } else if let error {
-                    callbackError = error
-                } else if let image {
-                    do {
-                        let data = try self.encode(
-                            image,
-                            type: "public.jpeg" as CFString,
-                            quality: 0.82
-                        )
-                        let requestedSeconds = CMTimeGetSeconds(requestedTime)
-                        let sample = requestedSamples.min { first, second in
-                            abs(CMTimeGetSeconds(first.time) - requestedSeconds)
-                                < abs(CMTimeGetSeconds(second.time) - requestedSeconds)
-                        }!
-                        let actualSeconds = max(CMTimeGetSeconds(actualTime), 0)
-                        frame = [
-                            "positionPercent": sample.positionPercent,
-                            "timestampMilliseconds": Int((actualSeconds * 1000).rounded()),
-                            "bytes": FlutterStandardTypedData(bytes: data),
-                        ]
-                    } catch {
-                        callbackError = error
-                    }
-                } else {
-                    callbackError = ThumbnailGenerationError.decodeFailed(path)
+        let preparation = beginVideoPreparation(requestId: requestId)
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            var acquiredBookmark: String?
+            do {
+                try preparation.checkCancelled()
+                acquiredBookmark = try self.acquire(bookmarkData)
+                guard FileManager.default.fileExists(atPath: path) else {
+                    throw ThumbnailGenerationError.fileNotFound(path)
                 }
 
-                stateQueue.async {
-                    guard !didFinish else { return }
-                    if let frame {
-                        frames.append(frame)
-                    }
-                    if firstError == nil, let callbackError {
-                        firstError = callbackError
-                    }
-                    remaining -= 1
-                    guard remaining == 0 else { return }
-                    didFinish = true
-                    self.removeGenerator(for: requestId)
-                    self.release(acquiredBookmark)
-                    if let firstError {
-                        self.finish(result, error: firstError)
-                    } else {
-                        frames.sort {
-                            ($0["positionPercent"] as? Int ?? 0)
-                                < ($1["positionPercent"] as? Int ?? 0)
+                self.emitVideoPreparationProgress(
+                    requestId: requestId,
+                    stage: .opening
+                )
+                let asset = AVURLAsset(url: URL(fileURLWithPath: path))
+                _ = try VideoPreparationAssetLoader.videoTrack(
+                    in: asset,
+                    path: path,
+                    cancellation: preparation
+                )
+                try preparation.checkCancelled()
+                let durationSeconds = CMTimeGetSeconds(asset.duration)
+                guard durationSeconds.isFinite && durationSeconds > 0 else {
+                    throw VideoPreparationFailure(
+                        path: path,
+                        stage: .opening,
+                        diagnosis: "AVFoundation did not provide a finite video duration."
+                    )
+                }
+
+                self.emitVideoPreparationProgress(
+                    requestId: requestId,
+                    stage: .decoding
+                )
+                let generator = AVAssetImageGenerator(asset: asset)
+                generator.appliesPreferredTrackTransform = true
+                generator.maximumSize = CGSize(width: maxPixelSize, height: maxPixelSize)
+                generator.requestedTimeToleranceBefore = CMTime(seconds: 0.5, preferredTimescale: 600)
+                generator.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
+
+                let requestedSamples = positionPercents.map { positionPercent in
+                    let requestedSeconds = min(
+                        max(durationSeconds * Double(positionPercent) / 100, 0),
+                        max(durationSeconds - 0.05, 0)
+                    )
+                    return (
+                        positionPercent: positionPercent,
+                        time: CMTime(seconds: requestedSeconds, preferredTimescale: 600)
+                    )
+                }
+                let requestedTimes = requestedSamples.map { NSValue(time: $0.time) }
+                let stateQueue = DispatchQueue(
+                    label: "com.joaquinmx.media_fast_view.thumbnail-video-frame-result"
+                )
+                var frames: [[String: Any]] = []
+                var firstError: Error?
+                var remaining = requestedSamples.count
+                var didFinish = false
+
+                self.setGenerator(generator, for: requestId)
+                let removeCancellation = preparation.register {
+                    generator.cancelAllCGImageGeneration()
+                }
+                let callbackBookmark = acquiredBookmark
+                acquiredBookmark = nil
+                generator.generateCGImagesAsynchronously(forTimes: requestedTimes) {
+                    [weak self] requestedTime, image, actualTime, generationResult, error in
+                    guard let self else { return }
+
+                    stateQueue.async {
+                        guard !didFinish else { return }
+                        if generationResult == .cancelled {
+                            if firstError == nil {
+                                firstError = ThumbnailGenerationError.cancelled
+                            }
+                        } else if let error {
+                            if firstError == nil {
+                                firstError = VideoPreparationFailure.wrapping(
+                                    error,
+                                    path: path,
+                                    stage: .decoding,
+                                    availableFrameCount: frames.count,
+                                    lastTimestampMilliseconds: frames.last?["timestampMilliseconds"] as? Int
+                                )
+                            }
+                        } else if let image {
+                            do {
+                                let data = try self.encode(
+                                    image,
+                                    type: "public.jpeg" as CFString,
+                                    quality: 0.82
+                                )
+                                let requestedSeconds = CMTimeGetSeconds(requestedTime)
+                                let sample = requestedSamples.min { first, second in
+                                    abs(CMTimeGetSeconds(first.time) - requestedSeconds)
+                                        < abs(CMTimeGetSeconds(second.time) - requestedSeconds)
+                                }!
+                                let actualSeconds = max(CMTimeGetSeconds(actualTime), 0)
+                                frames.append([
+                                    "positionPercent": sample.positionPercent,
+                                    "timestampMilliseconds": Int((actualSeconds * 1000).rounded()),
+                                    "bytes": FlutterStandardTypedData(bytes: data),
+                                ])
+                            } catch {
+                                if firstError == nil {
+                                    firstError = VideoPreparationFailure.wrapping(
+                                        error,
+                                        path: path,
+                                        stage: .descriptorGeneration,
+                                        availableFrameCount: frames.count,
+                                        lastTimestampMilliseconds: frames.last?["timestampMilliseconds"] as? Int
+                                    )
+                                }
+                            }
+                        } else if firstError == nil {
+                            firstError = VideoPreparationFailure(
+                                path: path,
+                                stage: .decoding,
+                                diagnosis: "AVFoundation returned no image for a requested video frame.",
+                                availableFrameCount: frames.count,
+                                lastTimestampMilliseconds: frames.last?["timestampMilliseconds"] as? Int
+                            )
                         }
-                        self.finish(result, payload: ["frames": frames])
+
+                        remaining -= 1
+                        guard remaining == 0 else { return }
+                        didFinish = true
+                        removeCancellation()
+                        self.removeGenerator(for: requestId)
+                        self.removeVideoPreparation(requestId, token: preparation)
+                        self.release(callbackBookmark)
+                        if let firstError {
+                            self.finish(result, error: firstError)
+                        } else {
+                            frames.sort {
+                                ($0["positionPercent"] as? Int ?? 0)
+                                    < ($1["positionPercent"] as? Int ?? 0)
+                            }
+                            self.finish(result, payload: ["frames": frames])
+                        }
                     }
                 }
+            } catch {
+                self.removeVideoPreparation(requestId, token: preparation)
+                self.release(acquiredBookmark)
+                self.finish(result, error: error)
             }
-        } catch {
-            result(flutterError(for: error))
         }
     }
 
@@ -376,6 +479,10 @@ final class ThumbnailHandler: NSObject {
         let generator = videoGenerators[requestId]
         generatorLock.unlock()
         generator?.cancelAllCGImageGeneration()
+        videoPreparationLock.lock()
+        let preparation = videoPreparationTokens[requestId]
+        videoPreparationLock.unlock()
+        preparation?.cancel()
         maximumReaderLock.lock()
         let maximumReader = maximumReaders.removeValue(forKey: requestId)
         if maximumReader == nil, requestId.hasPrefix("maximum-") {
@@ -416,39 +523,55 @@ final class ThumbnailHandler: NSObject {
         maximumReaderLock.unlock()
         previous?.cancel()
 
-        var acquiredBookmark: String?
-        do {
-            acquiredBookmark = try acquire(bookmarkData)
-            guard FileManager.default.fileExists(atPath: path) else {
-                release(acquiredBookmark)
+        let preparation = beginVideoPreparation(requestId: requestId)
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            var acquiredBookmark: String?
+            do {
+                try preparation.checkCancelled()
+                acquiredBookmark = try self.acquire(bookmarkData)
+                guard FileManager.default.fileExists(atPath: path) else {
+                    throw ThumbnailGenerationError.fileNotFound(path)
+                }
+                self.emitVideoPreparationProgress(
+                    requestId: requestId,
+                    stage: .opening
+                )
+                let reader = try MaximumVideoFrameReader(
+                    path: path,
+                    bookmarkData: acquiredBookmark,
+                    accessRegistry: self.accessRegistry,
+                    cancellation: preparation
+                )
+                try preparation.checkCancelled()
+                self.emitVideoPreparationProgress(
+                    requestId: requestId,
+                    stage: .decoding
+                )
+                var cancelledBeforeRegistration = false
+                self.maximumReaderLock.lock()
+                if preparation.isCancelled ||
+                    self.cancelledMaximumReaderRequestIds.remove(requestId) != nil {
+                    cancelledBeforeRegistration = true
+                } else {
+                    self.maximumReaders[requestId] = reader
+                }
+                self.maximumReaderLock.unlock()
+                if cancelledBeforeRegistration {
+                    reader.cancel()
+                    acquiredBookmark = nil
+                    self.removeVideoPreparation(requestId, token: preparation)
+                    self.finish(result, error: ThumbnailGenerationError.cancelled)
+                    return
+                }
                 acquiredBookmark = nil
-                result(flutterError(for: ThumbnailGenerationError.fileNotFound(path)))
-                return
+                self.removeVideoPreparation(requestId, token: preparation)
+                self.finish(result)
+            } catch {
+                self.removeVideoPreparation(requestId, token: preparation)
+                self.release(acquiredBookmark)
+                self.finish(result, error: error)
             }
-            let reader = try MaximumVideoFrameReader(
-                path: path,
-                bookmarkData: acquiredBookmark,
-                accessRegistry: accessRegistry
-            )
-            var cancelledBeforeRegistration = false
-            maximumReaderLock.lock()
-            if cancelledMaximumReaderRequestIds.remove(requestId) != nil {
-                cancelledBeforeRegistration = true
-            } else {
-                maximumReaders[requestId] = reader
-            }
-            maximumReaderLock.unlock()
-            if cancelledBeforeRegistration {
-                reader.cancel()
-                acquiredBookmark = nil
-                result(flutterError(for: ThumbnailGenerationError.cancelled))
-                return
-            }
-            acquiredBookmark = nil
-            result(nil)
-        } catch {
-            release(acquiredBookmark)
-            result(flutterError(for: error))
         }
     }
 
@@ -968,6 +1091,40 @@ final class ThumbnailHandler: NSObject {
         accessRegistry.release(bookmarkData)
     }
 
+    private func beginVideoPreparation(requestId: String) -> VisionCancellationToken {
+        let token = VisionCancellationToken()
+        videoPreparationLock.lock()
+        let previous = videoPreparationTokens.updateValue(token, forKey: requestId)
+        videoPreparationLock.unlock()
+        previous?.cancel()
+        return token
+    }
+
+    private func removeVideoPreparation(
+        _ requestId: String,
+        token: VisionCancellationToken
+    ) {
+        videoPreparationLock.lock()
+        if videoPreparationTokens[requestId] === token {
+            videoPreparationTokens.removeValue(forKey: requestId)
+        }
+        videoPreparationLock.unlock()
+    }
+
+    private func emitVideoPreparationProgress(
+        requestId: String,
+        stage: VideoPreparationStage,
+        currentItemProcessed: Int = 0,
+        currentItemTotal: Int = 0
+    ) {
+        videoPreparationProgressEmitter?([
+            "requestId": requestId,
+            "stage": stage.rawValue,
+            "currentItemProcessed": max(currentItemProcessed, 0),
+            "currentItemTotal": max(currentItemTotal, 0),
+        ])
+    }
+
     private func setGenerator(_ generator: AVAssetImageGenerator, for requestId: String) {
         generatorLock.lock()
         videoGenerators[requestId] = generator
@@ -1010,6 +1167,10 @@ final class ThumbnailHandler: NSObject {
 
     private func finish(_ result: @escaping FlutterResult, payload: [String: Any]) {
         DispatchQueue.main.async { result(payload) }
+    }
+
+    private func finish(_ result: @escaping FlutterResult) {
+        DispatchQueue.main.async { result(nil) }
     }
 
     private func finish(_ result: @escaping FlutterResult, error: Error) {
@@ -1060,6 +1221,13 @@ final class ThumbnailHandler: NSObject {
         if case ThumbnailGenerationError.cancelled = error {
             return FlutterError(code: "CANCELLED", message: "Thumbnail generation was cancelled", details: nil)
         }
+        if let failure = error as? VideoPreparationFailure {
+            return FlutterError(
+                code: "VIDEO_PREPARATION_FAILED",
+                message: failure.localizedDescription,
+                details: failure.diagnosticDetails
+            )
+        }
         return FlutterError(
             code: "THUMBNAIL_GENERATION_FAILED",
             message: error.localizedDescription,
@@ -1080,15 +1248,31 @@ final class MaximumVideoFrameReader {
     init(
         path: String,
         bookmarkData: String?,
-        accessRegistry: SecurityScopedAccessRegistry
+        accessRegistry: SecurityScopedAccessRegistry,
+        cancellation: VisionCancellationToken? = nil
     ) throws {
+        self.path = path
         self.bookmarkData = bookmarkData
         self.accessRegistry = accessRegistry
         let asset = AVURLAsset(url: URL(fileURLWithPath: path))
-        guard let track = asset.tracks(withMediaType: .video).first else {
-            throw ThumbnailGenerationError.decodeFailed(path)
+        let track = try VideoPreparationAssetLoader.videoTrack(
+            in: asset,
+            path: path,
+            cancellation: cancellation
+        )
+        let newReader: AVAssetReader
+        do {
+            newReader = try AVAssetReader(asset: asset)
+        } catch {
+            throw VideoPreparationFailure(
+                path: path,
+                stage: .opening,
+                error: error,
+                diagnosis: VideoContainerHeaderInspector.openingDiagnosis(
+                    for: path
+                )
+            )
         }
-        let newReader = try AVAssetReader(asset: asset)
         let newOutput = AVAssetReaderTrackOutput(
             track: track,
             outputSettings: [
@@ -1098,11 +1282,22 @@ final class MaximumVideoFrameReader {
         )
         newOutput.alwaysCopiesSampleData = false
         guard newReader.canAdd(newOutput) else {
-            throw ThumbnailGenerationError.decodeFailed(path)
+            throw VideoPreparationFailure(
+                path: path,
+                stage: .opening,
+                diagnosis: "AVFoundation could not attach a video decoder to the loaded track."
+            )
         }
         newReader.add(newOutput)
         guard newReader.startReading() else {
-            throw newReader.error ?? ThumbnailGenerationError.decodeFailed(path)
+            throw VideoPreparationFailure(
+                path: path,
+                stage: .opening,
+                error: newReader.error,
+                diagnosis: VideoContainerHeaderInspector.openingDiagnosis(
+                    for: path
+                )
+            )
         }
         reader = newReader
         output = newOutput
@@ -1112,10 +1307,12 @@ final class MaximumVideoFrameReader {
     private let reader: AVAssetReader
     private let output: AVAssetReaderTrackOutput
     private let transform: CGAffineTransform
+    private let path: String
     private let bookmarkData: String?
     private let accessRegistry: SecurityScopedAccessRegistry
     private let lock = NSLock()
     private var frameIndex = 0
+    private var lastTimestampMilliseconds: Int?
     private var didReachEnd = false
     private var didCancel = false
     private var didReleaseBookmark = false
@@ -1145,34 +1342,80 @@ final class MaximumVideoFrameReader {
                     throw ThumbnailGenerationError.cancelled
                 }
                 if status == .failed {
-                    throw reader.error ?? ThumbnailGenerationError.decodeFailed("video frame reader")
+                    throw VideoPreparationFailure(
+                        path: path,
+                        stage: .decoding,
+                        error: reader.error,
+                        availableFrameCount: frameIndex,
+                        lastTimestampMilliseconds: lastTimestampMilliseconds
+                    )
                 }
                 if status != .completed {
-                    throw ThumbnailGenerationError.decodeFailed("video frame reader ended before completion")
+                    throw VideoPreparationFailure(
+                        path: path,
+                        stage: .decoding,
+                        diagnosis: "The video frame reader ended before it reported completion.",
+                        availableFrameCount: frameIndex,
+                        lastTimestampMilliseconds: lastTimestampMilliseconds
+                    )
                 }
                 break
             }
             guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
-                throw ThumbnailGenerationError.pixelBufferMissing
+                throw VideoPreparationFailure(
+                    path: path,
+                    stage: .decoding,
+                    diagnosis: "A decoded frame did not contain a pixel buffer.",
+                    availableFrameCount: frameIndex,
+                    lastTimestampMilliseconds: lastTimestampMilliseconds
+                )
             }
             let presentationTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
             guard presentationTime.isValid,
                   !presentationTime.isIndefinite,
                   presentationTime.timescale > 0,
                   CMTimeGetSeconds(presentationTime).isFinite else {
-                throw ThumbnailGenerationError.invalidPresentationTime
+                throw VideoPreparationFailure(
+                    path: path,
+                    stage: .decoding,
+                    diagnosis: "A decoded frame had an invalid presentation timestamp.",
+                    availableFrameCount: frameIndex,
+                    lastTimestampMilliseconds: lastTimestampMilliseconds
+                )
             }
-            let orientedImage = try MaximumVideoFrameDescriptorBuilder.orientedImage(
-                pixelBuffer: pixelBuffer,
-                transform: transform
-            )
-            let descriptor = try MaximumVideoFrameDescriptorBuilder.payload(
-                for: orientedImage,
-                frameIndex: frameIndex,
-                presentationTime: presentationTime
-            )
+            let descriptor: [String: Any]
+            do {
+                let orientedImage = try MaximumVideoFrameDescriptorBuilder.orientedImage(
+                    pixelBuffer: pixelBuffer,
+                    transform: transform
+                )
+                descriptor = try MaximumVideoFrameDescriptorBuilder.payload(
+                    for: orientedImage,
+                    frameIndex: frameIndex,
+                    presentationTime: presentationTime
+                )
+            } catch let error as ThumbnailGenerationError {
+                throw VideoPreparationFailure(
+                    path: path,
+                    stage: .descriptorGeneration,
+                    error: error,
+                    availableFrameCount: frameIndex,
+                    lastTimestampMilliseconds: lastTimestampMilliseconds
+                )
+            } catch {
+                throw VideoPreparationFailure.wrapping(
+                    error,
+                    path: path,
+                    stage: .descriptorGeneration,
+                    availableFrameCount: frameIndex,
+                    lastTimestampMilliseconds: lastTimestampMilliseconds
+                )
+            }
             frames.append(descriptor)
             frameIndex += 1
+            lastTimestampMilliseconds = Int(
+                (CMTimeGetSeconds(presentationTime) * 1000).rounded()
+            )
         }
         try checkCancelled()
         return Chunk(
@@ -1894,6 +2137,257 @@ final class VisionVerificationSession {
 
     func cancel() {
         cancellation.cancel()
+    }
+}
+
+/// Identifies the part of video preparation that produced a failure.
+enum VideoPreparationStage: String {
+    case opening
+    case decoding
+    case descriptorGeneration
+
+    var displayName: String {
+        switch self {
+        case .opening:
+            return "opening"
+        case .decoding:
+            return "decoding frames"
+        case .descriptorGeneration:
+            return "generating frame descriptors"
+        }
+    }
+}
+
+/// An actionable video preparation failure with bounded native diagnostics.
+struct VideoPreparationFailure: LocalizedError {
+    let path: String
+    let stage: VideoPreparationStage
+    let nativeErrorDomain: String?
+    let nativeErrorCode: Int?
+    let nativeErrorDescription: String?
+    let underlyingError: String?
+    let underlyingErrorDomain: String?
+    let underlyingErrorCode: Int?
+    let diagnosis: String?
+    let availableFrameCount: Int
+    let lastTimestampMilliseconds: Int?
+
+    init(
+        path: String,
+        stage: VideoPreparationStage,
+        error: Error? = nil,
+        diagnosis: String? = nil,
+        availableFrameCount: Int = 0,
+        lastTimestampMilliseconds: Int? = nil
+    ) {
+        self.path = path
+        self.stage = stage
+        let native = error.map { $0 as NSError }
+        let underlying = native?.userInfo[NSUnderlyingErrorKey] as? NSError
+        nativeErrorDomain = native.map { Self.bound($0.domain) }
+        nativeErrorCode = native?.code
+        nativeErrorDescription = native.map { Self.bound($0.localizedDescription) }
+        underlyingError = underlying.map { Self.bound($0.localizedDescription) }
+        underlyingErrorDomain = underlying.map { Self.bound($0.domain) }
+        underlyingErrorCode = underlying?.code
+        self.diagnosis = diagnosis.map(Self.bound)
+        self.availableFrameCount = max(availableFrameCount, 0)
+        self.lastTimestampMilliseconds = lastTimestampMilliseconds
+    }
+
+    /// Wraps an error once so its original native error is never discarded.
+    static func wrapping(
+        _ error: Error,
+        path: String,
+        stage: VideoPreparationStage,
+        availableFrameCount: Int = 0,
+        lastTimestampMilliseconds: Int? = nil
+    ) -> VideoPreparationFailure {
+        if let failure = error as? VideoPreparationFailure {
+            return failure
+        }
+        return VideoPreparationFailure(
+            path: path,
+            stage: stage,
+            error: error,
+            availableFrameCount: availableFrameCount,
+            lastTimestampMilliseconds: lastTimestampMilliseconds
+        )
+    }
+
+    var errorDescription: String? {
+        var message = "Could not prepare video while \(stage.displayName) at \(path)"
+        if let diagnosis, !diagnosis.isEmpty {
+            message += ". \(diagnosis)"
+        } else if let nativeErrorDescription, !nativeErrorDescription.isEmpty {
+            message += ": \(nativeErrorDescription)"
+        }
+        return message
+    }
+
+    /// Data sent over Flutter's method channel. Values are deliberately kept
+    /// small because this payload is also copied into preparation history.
+    var diagnosticDetails: [String: Any] {
+        var details: [String: Any] = [
+            "path": path,
+            "stage": stage.rawValue,
+            "availableFrameCount": availableFrameCount,
+        ]
+        if let lastTimestampMilliseconds {
+            details["lastTimestampMilliseconds"] = lastTimestampMilliseconds
+        }
+        if let nativeErrorDomain {
+            details["nativeErrorDomain"] = nativeErrorDomain
+            details["domain"] = nativeErrorDomain
+        }
+        if let nativeErrorCode {
+            details["nativeErrorCode"] = nativeErrorCode
+            details["code"] = nativeErrorCode
+        }
+        if let nativeErrorDescription {
+            details["nativeErrorDescription"] = nativeErrorDescription
+        }
+        if let underlyingError {
+            details["underlyingError"] = underlyingError
+            details["underlyingMessage"] = underlyingError
+        }
+        if let underlyingErrorDomain {
+            details["underlyingErrorDomain"] = underlyingErrorDomain
+            details["underlyingDomain"] = underlyingErrorDomain
+        }
+        if let underlyingErrorCode {
+            details["underlyingErrorCode"] = underlyingErrorCode
+            details["underlyingCode"] = underlyingErrorCode
+        }
+        if let diagnosis {
+            details["diagnosis"] = diagnosis
+        }
+        return details
+    }
+
+    private static func bound(_ value: String) -> String {
+        String(value.prefix(512))
+    }
+}
+
+/// Performs bounded header inspection for opening failures.
+enum VideoContainerHeaderInspector {
+    private static let headerLength = 4096
+    private static let packetLength = 188
+
+    static func openingDiagnosis(for path: String) -> String {
+        guard let data = boundedHeader(at: path), !data.isEmpty else {
+            return "The container format is unknown from the file header."
+        }
+        if looksLikeMPEGTransportStream(data) {
+            let extensionName = URL(fileURLWithPath: path).pathExtension
+            if ["mp4", "m4v", "mov"].contains(extensionName.lowercased()) {
+                return "The file header is an MPEG transport stream, but the .\(extensionName) extension declares an ISO Base Media container. Create a compatible converted copy; changing the extension alone is not conversion."
+            }
+            return "The file header is an MPEG transport stream, which AVFoundation could not open as a video asset. Create a compatible converted copy."
+        }
+        if data.starts(with: [0x1A, 0x45, 0xDF, 0xA3]) {
+            return "The file header appears to be an EBML/Matroska container. The container format may be unsupported by this macOS reader."
+        }
+        if data.count >= 12,
+           data[0..<4].elementsEqual([0x52, 0x49, 0x46, 0x46]),
+           data[8..<12].elementsEqual([0x41, 0x56, 0x49, 0x20]) {
+            return "The file header appears to be an AVI container. The container format may be unsupported by this macOS reader."
+        }
+        if data.count >= 8,
+           data[4..<8].elementsEqual([0x66, 0x74, 0x79, 0x70]) {
+            return "The file header appears to be an ISO Base Media container, but AVFoundation did not expose a video track."
+        }
+        return "The container format is unknown from the bounded file header."
+    }
+
+    private static func boundedHeader(at path: String) -> [UInt8]? {
+        guard let handle = try? FileHandle(
+            forReadingFrom: URL(fileURLWithPath: path)
+        ) else {
+            return nil
+        }
+        defer { handle.closeFile() }
+        return Array(handle.readData(ofLength: headerLength))
+    }
+
+    private static func looksLikeMPEGTransportStream(_ data: [UInt8]) -> Bool {
+        guard data.count >= packetLength * 3 else { return false }
+        let maximumOffset = min(packetLength, data.count - packetLength * 3)
+        for offset in 0...maximumOffset {
+            if (0..<3).allSatisfy({ packet in
+                data[offset + packet * packetLength] == 0x47
+            }) {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+/// Loads the track key before asking AVFoundation for tracks so a native
+/// loading error (including its domain, code, and underlying error) survives
+/// the bridge instead of becoming a generic "no video track" message.
+enum VideoPreparationAssetLoader {
+    static func videoTrack(
+        in asset: AVAsset,
+        path: String,
+        cancellation: VisionCancellationToken? = nil
+    ) throws -> AVAssetTrack {
+        let key = "tracks"
+        let semaphore = DispatchSemaphore(value: 0)
+        let removeCancellation = cancellation?.register {
+            asset.cancelLoading()
+            semaphore.signal()
+        }
+        defer { removeCancellation?() }
+        asset.loadValuesAsynchronously(forKeys: [key]) {
+            semaphore.signal()
+        }
+        while semaphore.wait(timeout: .now() + 0.05) == .timedOut {
+            try cancellation?.checkCancelled()
+        }
+        try cancellation?.checkCancelled()
+
+        var loadingError: NSError?
+        switch asset.statusOfValue(forKey: key, error: &loadingError) {
+        case .loaded:
+            break
+        case .failed, .cancelled:
+            throw VideoPreparationFailure(
+                path: path,
+                stage: .opening,
+                error: loadingError,
+                diagnosis: VideoContainerHeaderInspector.openingDiagnosis(
+                    for: path
+                )
+            )
+        case .unknown, .loading:
+            throw VideoPreparationFailure(
+                path: path,
+                stage: .opening,
+                error: loadingError,
+                diagnosis: "AVFoundation did not finish loading the video's tracks."
+            )
+        @unknown default:
+            throw VideoPreparationFailure(
+                path: path,
+                stage: .opening,
+                error: loadingError,
+                diagnosis: "AVFoundation returned an unknown track-loading status."
+            )
+        }
+
+        guard let track = asset.tracks(withMediaType: .video).first else {
+            throw VideoPreparationFailure(
+                path: path,
+                stage: .opening,
+                diagnosis: VideoContainerHeaderInspector.openingDiagnosis(
+                    for: path
+                )
+            )
+        }
+        return track
     }
 }
 

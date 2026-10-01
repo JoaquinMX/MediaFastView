@@ -25,6 +25,7 @@ import '../../domain/entities/image_lookup_session.dart';
 import '../../domain/entities/image_lookup_source.dart';
 import '../../domain/entities/image_lookup_update.dart';
 import '../../domain/entities/image_lookup_verification_summary.dart';
+import '../../domain/entities/video_preparation_failure.dart';
 import '../../domain/repositories/image_lookup_history_repository.dart';
 import '../../domain/use_cases/find_image_matches_use_case.dart';
 import '../../domain/use_cases/get_duplicate_library_coverage_use_case.dart';
@@ -300,6 +301,7 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
     List<ImageLookupSource> sources, {
     List<ImageLookupAssetLease> managedAssetLeases =
         const <ImageLookupAssetLease>[],
+    bool retryFailed = false,
   }) async {
     final operation = ++_operation;
     _cancellation?.cancel();
@@ -346,7 +348,11 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
           );
           return;
         }
-        await _prepareVideoFrames(operation, activeSources);
+        await _prepareVideoFrames(
+          operation,
+          activeSources,
+          retryFailed: retryFailed,
+        );
         return;
       }
       final mediaTypes = activeSources
@@ -364,7 +370,12 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
         );
         return;
       }
-      await _prepare(operation, activeSources, mediaTypes);
+      await _prepare(
+        operation,
+        activeSources,
+        mediaTypes,
+        retryFailed: retryFailed,
+      );
     } catch (error) {
       if (mounted && operation == _operation) {
         state = state.copyWith(
@@ -377,8 +388,9 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
 
   Future<void> _prepareVideoFrames(
     int operation,
-    List<ImageLookupSource> sources,
-  ) async {
+    List<ImageLookupSource> sources, {
+    bool retryFailed = false,
+  }) async {
     final cancellation = DuplicateScanCancellation();
     _cancellation = cancellation;
     DuplicateScanProgress? lastProgress;
@@ -386,6 +398,7 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
     await for (final progress in _prepareVideoFramesUseCase(
       cancellation: cancellation,
       lookupPrecision: state.lookupPrecision,
+      retryFailed: retryFailed,
     )) {
       lastProgress = progress;
       preparationWasCancelled = preparationWasCancelled || progress.isCancelled;
@@ -407,7 +420,7 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
     await _search(
       operation: operation,
       sources: sources,
-      hasPartialCoverage: preparationSummary != null,
+      hasPartialCoverage: preparationSummary?.hasPartialCoverage ?? false,
       preparationSummary: preparationSummary,
     );
   }
@@ -433,6 +446,7 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
     await startLookup(
       List<ImageLookupSource>.from(sources),
       managedAssetLeases: _activeManagedLeases,
+      retryFailed: true,
     );
   }
 
@@ -553,7 +567,12 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
     bool wasSkipped = false,
   }) {
     final failedItemCount = progress?.failed ?? 0;
-    if (!wasSkipped && failedItemCount <= 0) {
+    final failures = progress?.failures ?? const <VideoPreparationFailure>[];
+    final storageWarning = progress?.storageWarning;
+    if (!wasSkipped &&
+        failedItemCount <= 0 &&
+        failures.isEmpty &&
+        storageWarning == null) {
       return null;
     }
     final totalItemCount = progress?.total ?? 0;
@@ -561,6 +580,11 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
       totalItemCount: totalItemCount,
       failedItemCount: failedItemCount,
       wasSkipped: wasSkipped,
+      failures: failures
+          .map((failure) => failure.toSummary())
+          .toList(growable: false),
+      excludedFailureCount: progress?.excludedFailureCount ?? 0,
+      storageWarning: storageWarning,
     );
   }
 
@@ -576,8 +600,9 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
   Future<void> _prepare(
     int operation,
     List<ImageLookupSource> sources,
-    Set<MediaType> mediaTypes,
-  ) async {
+    Set<MediaType> mediaTypes, {
+    bool retryFailed = false,
+  }) async {
     final cancellation = DuplicateScanCancellation();
     _cancellation = cancellation;
     DuplicateScanProgress? lastProgress;
@@ -585,6 +610,8 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
     await for (final progress in _scanUseCase(
       cancellation: cancellation,
       mediaTypes: mediaTypes,
+      retryFailed: retryFailed,
+      trackVideoPreparation: mediaTypes.contains(MediaType.video),
     )) {
       lastProgress = progress;
       preparationWasCancelled = preparationWasCancelled || progress.isCancelled;
@@ -606,7 +633,7 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
     await _search(
       operation: operation,
       sources: sources,
-      hasPartialCoverage: preparationSummary != null,
+      hasPartialCoverage: preparationSummary?.hasPartialCoverage ?? false,
       preparationSummary: preparationSummary,
     );
   }

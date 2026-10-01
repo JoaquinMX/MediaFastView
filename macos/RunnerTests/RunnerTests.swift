@@ -131,6 +131,143 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(resource.stopCount, 1)
   }
 
+  func testCancelledTrackLoadingStopsBeforeReturningToCaller() throws {
+    let fixture = try makeVideoFixture(colors: [(255, 0, 0)])
+    defer { try? FileManager.default.removeItem(at: fixture.url) }
+    let cancellation = VisionCancellationToken()
+    cancellation.cancel()
+    let asset = AVURLAsset(url: fixture.url)
+
+    let started = Date()
+    XCTAssertThrowsError(
+      try VideoPreparationAssetLoader.videoTrack(
+        in: asset,
+        path: fixture.url.path,
+        cancellation: cancellation
+      )
+    ) { error in
+      XCTAssertEqual(
+        (error as NSError).localizedDescription,
+        "Thumbnail generation was cancelled"
+      )
+    }
+    XCTAssertLessThan(Date().timeIntervalSince(started), 1)
+  }
+
+  func testVideoPreparationFailurePreservesNativeErrorDetails() {
+    let underlying = NSError(
+      domain: "CoreMediaErrorDomain",
+      code: -12848,
+      userInfo: [NSLocalizedDescriptionKey: "unsupported container"]
+    )
+    let native = NSError(
+      domain: "AVFoundationErrorDomain",
+      code: -11829,
+      userInfo: [
+        NSLocalizedDescriptionKey: "Cannot Open",
+        NSUnderlyingErrorKey: underlying,
+      ]
+    )
+    let failure = VideoPreparationFailure(
+      path: "/library/video.mp4",
+      stage: .opening,
+      error: native,
+      diagnosis: "The container format is unknown from the bounded file header."
+    )
+
+    XCTAssertEqual(failure.stage, .opening)
+    XCTAssertEqual(failure.nativeErrorDomain, "AVFoundationErrorDomain")
+    XCTAssertEqual(failure.nativeErrorCode, -11829)
+    XCTAssertEqual(failure.underlyingErrorDomain, "CoreMediaErrorDomain")
+    XCTAssertEqual(failure.underlyingErrorCode, -12848)
+    XCTAssertEqual(failure.nativeErrorDescription, "Cannot Open")
+    XCTAssertEqual(failure.underlyingError, "unsupported container")
+    XCTAssertEqual(failure.diagnosticDetails["domain"] as? String, "AVFoundationErrorDomain")
+    XCTAssertEqual(failure.diagnosticDetails["code"] as? Int, -11829)
+    XCTAssertEqual(failure.diagnosticDetails["underlyingDomain"] as? String, "CoreMediaErrorDomain")
+    XCTAssertEqual(failure.diagnosticDetails["underlyingCode"] as? Int, -12848)
+  }
+
+  func testLateDecodeFailureRetainsFramesAlreadyDecoded() {
+    let native = NSError(
+      domain: "AVFoundationErrorDomain",
+      code: -11800,
+      userInfo: [NSLocalizedDescriptionKey: "The decoder failed after a bad sample"]
+    )
+    let failure = VideoPreparationFailure(
+      path: "/library/late-failure.mov",
+      stage: .decoding,
+      error: native,
+      availableFrameCount: 17,
+      lastTimestampMilliseconds: 566
+    )
+
+    XCTAssertEqual(failure.stage, .decoding)
+    XCTAssertEqual(failure.availableFrameCount, 17)
+    XCTAssertEqual(failure.lastTimestampMilliseconds, 566)
+    XCTAssertEqual(failure.diagnosticDetails["availableFrameCount"] as? Int, 17)
+    XCTAssertEqual(failure.diagnosticDetails["lastTimestampMilliseconds"] as? Int, 566)
+  }
+
+  func testMpegTransportStreamInMp4HeaderGetsActionableDiagnosis() throws {
+    let url = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString)
+      .appendingPathExtension("mp4")
+    let packet = [UInt8](repeating: 0, count: 188)
+    var data = Data()
+    for _ in 0..<3 {
+      var mpegPacket = packet
+      mpegPacket[0] = 0x47
+      data.append(contentsOf: mpegPacket)
+    }
+    try data.write(to: url)
+    defer { try? FileManager.default.removeItem(at: url) }
+
+    let diagnosis = VideoContainerHeaderInspector.openingDiagnosis(for: url.path)
+
+    XCTAssertTrue(diagnosis.contains("MPEG transport stream"))
+    XCTAssertTrue(diagnosis.contains(".mp4"))
+    XCTAssertTrue(diagnosis.contains("Create a compatible converted copy"))
+    XCTAssertTrue(diagnosis.contains("changing the extension alone is not conversion"))
+  }
+
+  func testBundledMpegTransportStreamFixtureUsesBookmarkScope() throws {
+    let fixture = try XCTUnwrap(
+      Bundle(for: RunnerTests.self).url(
+        forResource: "mpeg_transport_stream",
+        withExtension: "mp4"
+      )
+    )
+    let resource = FakeSecurityScopedResource(path: fixture.path)
+    let registry = SecurityScopedAccessRegistry(
+      resolver: { _ in resource },
+      logWarning: { _ in }
+    )
+    let bookmark = Data([77]).base64EncodedString()
+
+    _ = try registry.acquire(bookmark)
+    defer { registry.release(bookmark) }
+
+    XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.path))
+    XCTAssertTrue(
+      VideoContainerHeaderInspector.openingDiagnosis(for: fixture.path)
+        .contains("MPEG transport stream")
+    )
+    do {
+      _ = try MaximumVideoFrameReader(
+        path: fixture.path,
+        bookmarkData: bookmark,
+        accessRegistry: registry
+      )
+      XCTFail("The MPEG-TS fixture should not be accepted as an MP4 asset")
+    } catch let failure as VideoPreparationFailure {
+      XCTAssertEqual(failure.stage, .opening)
+      XCTAssertTrue(failure.localizedDescription.contains("MPEG transport stream"))
+    }
+    XCTAssertEqual(resource.startCount, 1)
+    XCTAssertEqual(resource.stopCount, 0)
+  }
+
   func testLongVideoChunksStayBoundedAndCancellationIsPrompt() throws {
     let fixture = try makeVideoFixture(
       colors: Array(repeating: (255, 0, 0), count: 180)

@@ -1,6 +1,7 @@
 import 'package:flutter/services.dart';
 import 'package:media_fast_view/features/thumbnails/domain/thumbnail_request.dart';
 import 'package:media_fast_view/features/thumbnails/domain/thumbnail_result.dart';
+import 'thumbnail_progress.dart';
 
 class NativeThumbnail {
   const NativeThumbnail({required this.bytes, required this.fileExtension});
@@ -18,14 +19,41 @@ abstract interface class ThumbnailGenerator {
   Future<void> cancel(String requestId);
 }
 
+/// Optional progress capability for native thumbnail generation.
+abstract interface class ThumbnailGeneratorPreparationProgressSource {
+  Future<NativeThumbnail> generateWithProgress(
+    ThumbnailRequest request, {
+    required String requestId,
+    required ThumbnailPreparationProgressCallback onProgress,
+  });
+}
+
 /// Method-channel adapter for the ImageIO/AVFoundation Apple implementation.
-class NativeThumbnailGenerator implements ThumbnailGenerator {
+class NativeThumbnailGenerator
+    implements ThumbnailGenerator, ThumbnailGeneratorPreparationProgressSource {
   const NativeThumbnailGenerator({MethodChannel? channel})
     : _channel = channel ?? const MethodChannel(_channelName);
 
   static const String _channelName = 'com.joaquinmx.media_fast_view/thumbnails';
 
   final MethodChannel _channel;
+
+  @override
+  Future<NativeThumbnail> generateWithProgress(
+    ThumbnailRequest request, {
+    required String requestId,
+    required ThumbnailPreparationProgressCallback onProgress,
+  }) async {
+    final subscription = listenForThumbnailPreparationProgress(
+      requestId: requestId,
+      onProgress: onProgress,
+    );
+    try {
+      return await generate(request, requestId: requestId);
+    } finally {
+      await subscription.cancel();
+    }
+  }
 
   @override
   Future<NativeThumbnail> generate(

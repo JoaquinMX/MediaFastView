@@ -1,6 +1,28 @@
 import Cocoa
 import FlutterMacOS
 
+private final class VideoPreparationProgressStreamHandler: NSObject,
+    FlutterStreamHandler {
+  private var eventSink: FlutterEventSink?
+
+  func onListen(
+    withArguments arguments: Any?,
+    eventSink events: @escaping FlutterEventSink
+  ) -> FlutterError? {
+    eventSink = events
+    return nil
+  }
+
+  func onCancel(withArguments arguments: Any?) -> FlutterError? {
+    eventSink = nil
+    return nil
+  }
+
+  func send(_ payload: [String: Any]) {
+    eventSink?(payload)
+  }
+}
+
 class MainFlutterWindow: NSWindow {
   override func awakeFromNib() {
     // Hosted native tests instantiate their own handlers. Starting Flutter here
@@ -27,10 +49,21 @@ class MainFlutterWindow: NSWindow {
 
     let thumbnailChannel = FlutterMethodChannel(name: "com.joaquinmx.media_fast_view/thumbnails",
                                                 binaryMessenger: flutterViewController.engine.binaryMessenger)
+    let videoProgressStreamHandler = VideoPreparationProgressStreamHandler()
+    let videoProgressChannel = FlutterEventChannel(
+      name: "com.joaquinmx.media_fast_view/videoPreparationProgress",
+      binaryMessenger: flutterViewController.engine.binaryMessenger
+    )
+    videoProgressChannel.setStreamHandler(videoProgressStreamHandler)
     let thumbnailHandler = ThumbnailHandler(accessRegistry: accessRegistry)
     thumbnailHandler.setVisionSessionProgressEmitter { payload in
       DispatchQueue.main.async {
         thumbnailChannel.invokeMethod("visionSessionUpdate", arguments: payload)
+      }
+    }
+    thumbnailHandler.setVideoPreparationProgressEmitter { payload in
+      DispatchQueue.main.async {
+        videoProgressStreamHandler.send(payload)
       }
     }
     thumbnailChannel.setMethodCallHandler(thumbnailHandler.handle)

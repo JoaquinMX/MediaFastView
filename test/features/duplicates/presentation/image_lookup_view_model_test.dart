@@ -21,6 +21,7 @@ import 'package:media_fast_view/features/duplicates/domain/entities/image_lookup
 import 'package:media_fast_view/features/duplicates/domain/entities/image_lookup_update.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/image_lookup_verification_summary.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/video_frame_index_coverage.dart';
+import 'package:media_fast_view/features/duplicates/domain/entities/video_preparation_failure.dart';
 import 'package:media_fast_view/features/duplicates/domain/repositories/duplicate_repository.dart';
 import 'package:media_fast_view/features/duplicates/domain/repositories/image_lookup_history_repository.dart';
 import 'package:media_fast_view/features/duplicates/domain/use_cases/find_image_matches_use_case.dart';
@@ -51,6 +52,9 @@ class _FakeDuplicateRepository implements DuplicateRepository {
   var rematchCalls = 0;
   Set<MediaType>? coverageMediaTypes;
   Set<MediaType>? scanMediaTypes;
+  final List<bool> scanRetryFlags = <bool>[];
+  final List<bool> videoRetryFlags = <bool>[];
+  final List<bool> trackVideoPreparationFlags = <bool>[];
   MediaLookupMode? lookupMode;
   VideoFrameLookupPrecision? lookupPrecision;
   bool failVideoPreparation = false;
@@ -127,8 +131,10 @@ class _FakeDuplicateRepository implements DuplicateRepository {
     DuplicateScanCancellation? cancellation,
     VideoFrameLookupPrecision lookupPrecision =
         VideoFrameLookupPrecision.standard,
+    bool retryFailed = false,
   }) async* {
     this.lookupPrecision = lookupPrecision;
+    videoRetryFlags.add(retryFailed);
     yield videoPreparationInitialProgress ??
         const DuplicateScanProgress(processed: 0, total: 1);
     final gate = videoPreparationGate;
@@ -157,9 +163,13 @@ class _FakeDuplicateRepository implements DuplicateRepository {
   Stream<DuplicateScanProgress> hashLibrary({
     DuplicateScanCancellation? cancellation,
     Set<MediaType> mediaTypes = const <MediaType>{MediaType.image},
+    bool retryFailed = false,
+    bool trackVideoPreparation = false,
   }) async* {
     scanCalls++;
     scanMediaTypes = mediaTypes;
+    scanRetryFlags.add(retryFailed);
+    trackVideoPreparationFlags.add(trackVideoPreparation);
     yield const DuplicateScanProgress(processed: 0, total: 1);
     await scanGate.future;
     final preparationError = scanError;
@@ -217,6 +227,16 @@ class _FakeDuplicateRepository implements DuplicateRepository {
     }
     return rematchedBatch ?? batch;
   }
+
+  @override
+  Future<List<VideoPreparationFailure>> getVideoPreparationFailures({
+    VideoPreparationPipeline? pipeline,
+  }) async => const <VideoPreparationFailure>[];
+
+  @override
+  Future<void> clearVideoPreparationFailures({
+    VideoPreparationPipeline? pipeline,
+  }) async {}
 
   @override
   dynamic noSuchMethod(Invocation invocation) =>
@@ -497,10 +517,55 @@ void main() {
     },
   );
 
+  test('storage warning is retained in result and history snapshots', () async {
+    final source = _source();
+    final duplicateRepository = _FakeDuplicateRepository()
+      ..coverage = const DuplicateLibraryCoverage(
+        totalImages: 2,
+        readyImages: 1,
+      )
+      ..scanProgress = const DuplicateScanProgress(
+        processed: 2,
+        total: 2,
+        isComplete: true,
+        storageWarning: 'Diagnostic storage is unavailable.',
+      )
+      ..batch = _batch(source);
+    duplicateRepository.scanGate.complete();
+    final historyRepository = _FakeHistoryRepository();
+    final viewModel = _viewModel(
+      duplicateRepository: duplicateRepository,
+      historyRepository: historyRepository,
+    );
+
+    await viewModel.startLookup(<ImageLookupSource>[source]);
+
+    final phase = viewModel.state.phase as ImageLookupResults;
+    expect(
+      phase.session.preparationSummary?.storageWarning,
+      'Diagnostic storage is unavailable.',
+    );
+    expect(
+      historyRepository.sessions.single.preparationSummary?.storageWarning,
+      'Diagnostic storage is unavailable.',
+    );
+    viewModel.dispose();
+  });
+
   test('video lookup prepares and searches only indexed videos', () async {
     final source = _source(mediaType: MediaType.video);
     final duplicateRepository = _FakeDuplicateRepository()
+      ..coverage = const DuplicateLibraryCoverage(
+        totalImages: 2,
+        readyImages: 1,
+      )
+      ..scanProgress = const DuplicateScanProgress(
+        processed: 2,
+        total: 2,
+        isComplete: true,
+      )
       ..batch = _batch(source);
+    duplicateRepository.scanGate.complete();
     final viewModel = ImageLookupViewModel(
       profileId: 'profile-a',
       scanUseCase: ScanForDuplicatesUseCase(duplicateRepository),
@@ -524,6 +589,7 @@ void main() {
     expect(duplicateRepository.coverageMediaTypes, <MediaType>{
       MediaType.video,
     });
+    expect(duplicateRepository.trackVideoPreparationFlags, <bool>[true]);
     expect(viewModel.state.phase, isA<ImageLookupResults>());
     viewModel.dispose();
   });
@@ -728,6 +794,7 @@ void main() {
       );
       await viewModel.retryPreparation();
       expect(duplicateRepository.scanCalls, 2);
+      expect(duplicateRepository.scanRetryFlags, <bool>[false, true]);
       final retried = viewModel.state.phase as ImageLookupResults;
       expect(retried.session.preparationSummary, isNull);
       expect(viewModel.canRetryPreparation, isFalse);
@@ -778,6 +845,7 @@ void main() {
     await viewModel.retryPreparation();
 
     expect(duplicateRepository.scanCalls, 2);
+    expect(duplicateRepository.scanRetryFlags, <bool>[false, true]);
     expect(store.activeLeases, contains(same(handedOffLease)));
     expect(store.releaseCalls, 2);
     viewModel.dispose();
@@ -812,6 +880,67 @@ void main() {
       expect(phase.session.preparationSummary?.failedItemCount, 2);
       expect(phase.session.searchedLibraryImages, 0);
       expect(phase.session.results, hasLength(1));
+      viewModel.dispose();
+    },
+  );
+
+  test(
+    'suppressed failures remain counted when retry finds nothing new',
+    () async {
+      final source = _source();
+      final failures = <VideoPreparationFailure>[
+        VideoPreparationFailure(
+          mediaId: 'video-a',
+          path: '/library/video-a.mp4',
+          name: 'video-a.mp4',
+          pipeline: VideoPreparationPipeline.mediaMatches,
+          stage: VideoPreparationStage.opening,
+          sourceFingerprint: 'fingerprint-a',
+          attemptedAt: DateTime(2026),
+          explanation: 'Previously failed.',
+          previouslyFailed: true,
+        ),
+        VideoPreparationFailure(
+          mediaId: 'video-b',
+          path: '/library/video-b.mp4',
+          name: 'video-b.mp4',
+          pipeline: VideoPreparationPipeline.mediaMatches,
+          stage: VideoPreparationStage.opening,
+          sourceFingerprint: 'fingerprint-b',
+          attemptedAt: DateTime(2026),
+          explanation: 'Previously failed.',
+          previouslyFailed: true,
+        ),
+      ];
+      final duplicateRepository = _FakeDuplicateRepository()
+        ..coverage = const DuplicateLibraryCoverage(
+          totalImages: 2,
+          readyImages: 0,
+        )
+        ..scanProgress = DuplicateScanProgress(
+          processed: 2,
+          total: 2,
+          failed: 2,
+          excludedFailureCount: 2,
+          failures: failures,
+          isComplete: true,
+        )
+        ..batch = _batch(source, searchedLibraryImages: 0);
+      duplicateRepository.scanGate.complete();
+      final viewModel = _viewModel(
+        duplicateRepository: duplicateRepository,
+        historyRepository: _FakeHistoryRepository(),
+        historyEnabled: false,
+      );
+
+      await viewModel.startLookup(<ImageLookupSource>[source]);
+
+      final phase = viewModel.state.phase as ImageLookupResults;
+      final summary = phase.session.preparationSummary!;
+      expect(summary.failedItemCount, 2);
+      expect(summary.excludedFailureCount, 2);
+      expect(summary.attemptedFailureCount, 0);
+      expect(summary.failures, hasLength(2));
       viewModel.dispose();
     },
   );

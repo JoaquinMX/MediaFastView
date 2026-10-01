@@ -83,9 +83,56 @@ abstract interface class GenerationAwareVideoMaximumFrameIndexDataSource {
   );
 }
 
+/// Optional coordination hook that also scopes writes to one video attempt.
+///
+/// A new preparation can start while an older native stream is still unwinding.
+/// The attempt token makes every mutation conditional on the most recent build
+/// for that media id, so a late chunk or cleanup cannot overwrite it.
+abstract interface class AttemptAwareVideoMaximumFrameIndexDataSource
+    implements GenerationAwareVideoMaximumFrameIndexDataSource {
+  bool isCurrentAttempt(String mediaId, int attempt);
+
+  Future<bool> beginIfCurrentAttempt(
+    VideoMaximumFrameIndexStatus status,
+    int generation,
+    int attempt,
+  );
+
+  Future<bool> putChunkIfCurrentAttempt(
+    VideoMaximumFrameIndexChunk chunk,
+    int generation,
+    int attempt,
+  );
+
+  Future<bool> completeIfCurrentAttempt(
+    VideoMaximumFrameIndexStatus status,
+    int generation,
+    int attempt,
+  );
+
+  Future<bool> deleteIfCurrentAttempt(
+    String mediaId,
+    int generation,
+    int attempt,
+  );
+}
+
 /// Optional integrity check used when reporting coverage from persisted data.
 abstract interface class MaximumVideoFrameIndexIntegrityDataSource {
   Future<bool> hasCompleteChunks(VideoMaximumFrameIndexStatus status);
+}
+
+/// Explains why a complete maximum-precision index could not be validated.
+///
+/// A stale attempt still returns `false`; this exception is reserved for data
+/// that belongs to the current attempt but is structurally incomplete.
+final class MaximumVideoFrameIndexValidationException implements Exception {
+  const MaximumVideoFrameIndexValidationException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
 }
 
 /// Isar-backed incremental maximum-index storage.
@@ -93,6 +140,7 @@ class IsarVideoMaximumFrameIndexDataSource
     implements
         VideoMaximumFrameIndexDataSource,
         GenerationAwareVideoMaximumFrameIndexDataSource,
+        AttemptAwareVideoMaximumFrameIndexDataSource,
         MaximumVideoFrameIndexIntegrityDataSource,
         PackedVideoMaximumFrameIndexDataSource {
   IsarVideoMaximumFrameIndexDataSource(this._database);
@@ -100,10 +148,20 @@ class IsarVideoMaximumFrameIndexDataSource
   final IsarDatabase _database;
   int _generation = 0;
   final Set<String> _buildingMediaIds = <String>{};
+  // Attempt identity survives cleanup of a partial build. This lets the
+  // repository classify that cleanup as an ordinary failure while a later
+  // begin replaces the identity and makes late work stale.
+  final Map<String, int> _buildingAttempts = <String, int>{};
+  final Map<String, int> _attemptIds = <String, int>{};
   Future<void>? _metadataBackfill;
 
   @override
   int get generation => _generation;
+
+  @override
+  bool isCurrentAttempt(String mediaId, int attempt) {
+    return _attemptIds[mediaId] == attempt;
+  }
 
   Isar get _isar => _database.instance;
 
@@ -297,15 +355,28 @@ class IsarVideoMaximumFrameIndexDataSource
     var frameCount = 0;
     var expectedFrameIndex = 0;
     await for (final chunk in streamChunks(status.mediaId)) {
-      if (_generation != generation ||
-          chunk.chunkIndex != chunkCount ||
-          chunk.fingerprint != status.fingerprint) {
+      if (_generation != generation) {
         return false;
+      }
+      if (chunk.chunkIndex != chunkCount) {
+        throw MaximumVideoFrameIndexValidationException(
+          'Maximum index validation failed: expected chunk '
+          '$chunkCount but found ${chunk.chunkIndex}.',
+        );
+      }
+      if (chunk.fingerprint != status.fingerprint) {
+        throw const MaximumVideoFrameIndexValidationException(
+          'Maximum index validation failed: a chunk has a different source '
+          'fingerprint.',
+        );
       }
       for (final descriptor in chunk.descriptors) {
         if (descriptor.mediaId != status.mediaId ||
             descriptor.frameIndex != expectedFrameIndex) {
-          return false;
+          throw MaximumVideoFrameIndexValidationException(
+            'Maximum index validation failed: expected frame '
+            '$expectedFrameIndex but found ${descriptor.frameIndex}.',
+          );
         }
         expectedFrameIndex++;
       }
@@ -313,7 +384,11 @@ class IsarVideoMaximumFrameIndexDataSource
       frameCount += chunk.descriptors.length;
     }
     if (chunkCount != status.chunkCount || frameCount != status.frameCount) {
-      return false;
+      throw MaximumVideoFrameIndexValidationException(
+        'Maximum index validation failed: expected '
+        '${status.chunkCount} chunks and ${status.frameCount} frames, found '
+        '$chunkCount chunks and $frameCount frames.',
+      );
     }
     var didWrite = false;
     await _isar.writeTxn(() async {
@@ -329,12 +404,164 @@ class IsarVideoMaximumFrameIndexDataSource
   }
 
   @override
+  Future<bool> beginIfCurrentAttempt(
+    VideoMaximumFrameIndexStatus status,
+    int generation,
+    int attempt,
+  ) async {
+    if (_generation != generation) {
+      return false;
+    }
+    _attemptIds[status.mediaId] = attempt;
+    await _ensureReady();
+    if (_generation != generation || _attemptIds[status.mediaId] != attempt) {
+      return false;
+    }
+    var didWrite = false;
+    await _isar.writeTxn(() async {
+      if (_generation != generation || _attemptIds[status.mediaId] != attempt) {
+        return;
+      }
+      await _deleteInTxn(status.mediaId);
+      await _statuses.put(status.toCollection());
+      _buildingMediaIds.add(status.mediaId);
+      _buildingAttempts[status.mediaId] = attempt;
+      didWrite = true;
+    });
+    return didWrite;
+  }
+
+  @override
+  Future<bool> putChunkIfCurrentAttempt(
+    VideoMaximumFrameIndexChunk chunk,
+    int generation,
+    int attempt,
+  ) async {
+    await _ensureReady();
+    if (_generation != generation ||
+        _attemptIds[chunk.mediaId] != attempt ||
+        _buildingAttempts[chunk.mediaId] != attempt ||
+        !_buildingMediaIds.contains(chunk.mediaId)) {
+      return false;
+    }
+    var didWrite = false;
+    await _isar.writeTxn(() async {
+      if (_generation != generation ||
+          _attemptIds[chunk.mediaId] != attempt ||
+          _buildingAttempts[chunk.mediaId] != attempt ||
+          !_buildingMediaIds.contains(chunk.mediaId)) {
+        return;
+      }
+      await _chunks.put(chunk.toCollection());
+      didWrite = true;
+    });
+    return didWrite;
+  }
+
+  @override
+  Future<bool> completeIfCurrentAttempt(
+    VideoMaximumFrameIndexStatus status,
+    int generation,
+    int attempt,
+  ) async {
+    await _ensureReady();
+    if (_generation != generation ||
+        _attemptIds[status.mediaId] != attempt ||
+        _buildingAttempts[status.mediaId] != attempt ||
+        !_buildingMediaIds.contains(status.mediaId)) {
+      return false;
+    }
+    var chunkCount = 0;
+    var frameCount = 0;
+    var expectedFrameIndex = 0;
+    await for (final chunk in streamChunks(status.mediaId)) {
+      if (_generation != generation ||
+          _attemptIds[status.mediaId] != attempt ||
+          _buildingAttempts[status.mediaId] != attempt) {
+        return false;
+      }
+      if (chunk.chunkIndex != chunkCount) {
+        throw MaximumVideoFrameIndexValidationException(
+          'Maximum index validation failed: expected chunk '
+          '$chunkCount but found ${chunk.chunkIndex}.',
+        );
+      }
+      if (chunk.fingerprint != status.fingerprint) {
+        throw const MaximumVideoFrameIndexValidationException(
+          'Maximum index validation failed: a chunk has a different source '
+          'fingerprint.',
+        );
+      }
+      for (final descriptor in chunk.descriptors) {
+        if (descriptor.mediaId != status.mediaId ||
+            descriptor.frameIndex != expectedFrameIndex) {
+          throw MaximumVideoFrameIndexValidationException(
+            'Maximum index validation failed: expected frame '
+            '$expectedFrameIndex but found ${descriptor.frameIndex}.',
+          );
+        }
+        expectedFrameIndex++;
+      }
+      chunkCount++;
+      frameCount += chunk.descriptors.length;
+    }
+    if (chunkCount != status.chunkCount || frameCount != status.frameCount) {
+      throw MaximumVideoFrameIndexValidationException(
+        'Maximum index validation failed: expected '
+        '${status.chunkCount} chunks and ${status.frameCount} frames, found '
+        '$chunkCount chunks and $frameCount frames.',
+      );
+    }
+    var didWrite = false;
+    await _isar.writeTxn(() async {
+      if (_generation != generation ||
+          _attemptIds[status.mediaId] != attempt ||
+          _buildingAttempts[status.mediaId] != attempt ||
+          !_buildingMediaIds.contains(status.mediaId)) {
+        return;
+      }
+      await _statuses.put(status.toCollection());
+      _buildingMediaIds.remove(status.mediaId);
+      didWrite = true;
+    });
+    return didWrite;
+  }
+
+  @override
+  Future<bool> deleteIfCurrentAttempt(
+    String mediaId,
+    int generation,
+    int attempt,
+  ) async {
+    await _ensureReady();
+    if (_generation != generation ||
+        _attemptIds[mediaId] != attempt ||
+        _buildingAttempts[mediaId] != attempt) {
+      return false;
+    }
+    var didDelete = false;
+    await _isar.writeTxn(() async {
+      if (_generation != generation ||
+          _attemptIds[mediaId] != attempt ||
+          _buildingAttempts[mediaId] != attempt) {
+        return;
+      }
+      await _deleteInTxn(mediaId);
+      _buildingMediaIds.remove(mediaId);
+      didDelete = true;
+    });
+    return didDelete;
+  }
+
+  @override
   Future<void> delete(String mediaId) async {
     await _ensureReady();
     await _isar.writeTxn(() async {
       await _deleteInTxn(mediaId);
     });
     _buildingMediaIds.remove(mediaId);
+    _buildingAttempts.remove(mediaId);
+    _attemptIds.remove(mediaId);
   }
 
   Future<void> _deleteInTxn(String mediaId) async {
@@ -347,6 +574,8 @@ class IsarVideoMaximumFrameIndexDataSource
     await _ensureReady();
     _generation++;
     _buildingMediaIds.clear();
+    _buildingAttempts.clear();
+    _attemptIds.clear();
     await _isar.writeTxn(() async {
       await _statuses.clear();
       await _chunks.clear();

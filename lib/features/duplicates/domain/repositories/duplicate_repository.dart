@@ -6,6 +6,7 @@ import '../entities/duplicate_library_coverage.dart';
 import '../entities/duplicate_scan_progress.dart';
 import '../entities/video_frame_index_coverage.dart';
 import '../entities/duplicate_sensitivity.dart';
+import '../entities/video_preparation_failure.dart';
 import '../entities/image_lookup_batch.dart';
 import '../entities/image_lookup_progress.dart';
 import '../entities/image_lookup_query.dart';
@@ -22,10 +23,25 @@ import '../entities/keeper_strategy.dart';
 /// so retuning sensitivity never rescans.
 abstract class DuplicateRepository {
   /// Hashes the selected visual [mediaTypes], reusing current cached hashes.
+  /// Video diagnostics are recorded only when [trackVideoPreparation] is true;
+  /// standalone duplicate scans can therefore keep their existing behavior.
   Stream<DuplicateScanProgress> hashLibrary({
     DuplicateScanCancellation? cancellation,
     Set<MediaType> mediaTypes = const <MediaType>{MediaType.image},
+    bool retryFailed = false,
+    bool trackVideoPreparation = false,
   });
+
+  /// Returns the current profile's latest per-video preparation diagnostics.
+  Future<List<VideoPreparationFailure>> getVideoPreparationFailures({
+    VideoPreparationPipeline? pipeline,
+  }) async => const <VideoPreparationFailure>[];
+
+  /// Removes all diagnostics for the current profile, usually after clearing
+  /// the corresponding derived index.
+  Future<void> clearVideoPreparationFailures({
+    VideoPreparationPipeline? pipeline,
+  }) async {}
 
   /// Reports current hash coverage for the selected visual [mediaTypes].
   Future<DuplicateLibraryCoverage> getLibraryCoverage({
@@ -43,6 +59,7 @@ abstract class DuplicateRepository {
     DuplicateScanCancellation? cancellation,
     VideoFrameLookupPrecision lookupPrecision =
         VideoFrameLookupPrecision.standard,
+    bool retryFailed = false,
   });
 
   /// Hashes [sources] and finds their closest matches in the active profile's

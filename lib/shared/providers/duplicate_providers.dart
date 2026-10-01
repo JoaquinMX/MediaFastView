@@ -14,6 +14,7 @@ import '../../features/duplicates/data/services/video_thumbnail_hasher.dart';
 import '../../features/duplicates/data/services/native_compact_descriptor_generator.dart';
 import '../../features/duplicates/data/services/native_maximum_video_frame_indexer.dart';
 import '../../features/duplicates/data/services/native_vision_frame_matcher.dart';
+import '../../features/duplicates/data/services/preparation_failure_store.dart';
 import '../../features/duplicates/domain/repositories/duplicate_repository.dart';
 import '../../features/duplicates/domain/repositories/image_lookup_history_repository.dart';
 import '../../features/duplicates/domain/use_cases/dismiss_duplicate_group_use_case.dart';
@@ -23,10 +24,19 @@ import '../../features/duplicates/domain/use_cases/get_video_frame_index_coverag
 import '../../features/duplicates/domain/use_cases/load_duplicate_groups_use_case.dart';
 import '../../features/duplicates/domain/use_cases/scan_for_duplicates_use_case.dart';
 import '../../features/duplicates/domain/use_cases/prepare_video_frame_index_use_case.dart';
+import '../../features/duplicates/domain/use_cases/get_video_preparation_failures_use_case.dart';
+import '../../features/duplicates/domain/use_cases/clear_video_preparation_failures_use_case.dart';
 import 'repository_providers.dart';
 import 'image_lookup_link_providers.dart';
 import '../../features/thumbnails/presentation/thumbnail_providers.dart';
 import 'settings_providers.dart';
+import 'active_profile_provider.dart';
+
+/// Lightweight diagnostics live in a profile file beside the application
+/// support data, independently of the Isar database.
+final preparationFailureStoreProvider = Provider<PreparationFailureStore>(
+  (ref) => PreparationFailureStore(),
+);
 
 /// Cached perceptual hashes. Global (content-keyed), so it survives profile
 /// switches and is shared across profiles that hold the same file.
@@ -120,6 +130,8 @@ final duplicateRepositoryProvider = Provider.autoDispose<DuplicateRepository>((
       compactImageDescriptorGeneratorProvider,
     ),
     visionFrameMatcher: ref.watch(visionFrameMatcherProvider),
+    preparationFailureStore: ref.watch(preparationFailureStoreProvider),
+    profileId: ref.watch(activeProfileIdProvider),
   );
 });
 
@@ -145,6 +157,20 @@ final getVideoFrameIndexCoverageUseCaseProvider =
 final prepareVideoFrameIndexUseCaseProvider =
     Provider.autoDispose<PrepareVideoFrameIndexUseCase>((ref) {
       return PrepareVideoFrameIndexUseCase(
+        ref.watch(duplicateRepositoryProvider),
+      );
+    });
+
+final getVideoPreparationFailuresUseCaseProvider =
+    Provider.autoDispose<GetVideoPreparationFailuresUseCase>((ref) {
+      return GetVideoPreparationFailuresUseCase(
+        ref.watch(duplicateRepositoryProvider),
+      );
+    });
+
+final clearVideoPreparationFailuresUseCaseProvider =
+    Provider.autoDispose<ClearVideoPreparationFailuresUseCase>((ref) {
+      return ClearVideoPreparationFailuresUseCase(
         ref.watch(duplicateRepositoryProvider),
       );
     });

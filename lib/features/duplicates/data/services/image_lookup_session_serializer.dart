@@ -14,6 +14,7 @@ import '../../domain/entities/image_lookup_source.dart';
 import '../../domain/entities/image_lookup_verification_summary.dart';
 import '../../domain/entities/matched_video_frame.dart';
 import '../../domain/entities/video_frame_presentation_time.dart';
+import '../../domain/entities/video_preparation_failure.dart';
 
 /// Encodes lookup snapshots without persisting copies of the original images.
 class ImageLookupSessionSerializer {
@@ -103,17 +104,42 @@ class ImageLookupSessionSerializer {
     'totalItemCount': summary.totalItemCount,
     'failedItemCount': summary.failedItemCount,
     'wasSkipped': summary.wasSkipped,
+    'excludedFailureCount': summary.excludedFailureCount,
+    if (summary.storageWarning != null)
+      'storageWarning': summary.storageWarning,
+    if (summary.failures.isNotEmpty)
+      'failures': summary.failures
+          .map(_failureSummaryJson)
+          .toList(growable: false),
   };
 
   ImageLookupPreparationSummary? _preparationSummary(Object? json) {
     if (json is! Map) {
       return null;
     }
+    final rawFailures = json['failures'];
+    final failures = rawFailures is List
+        ? rawFailures
+              .map(_failureSummary)
+              .whereType<VideoPreparationFailureSummary>()
+              .toList(growable: false)
+        : const <VideoPreparationFailureSummary>[];
     return ImageLookupPreparationSummary(
       totalItemCount: json['totalItemCount'] as int? ?? 0,
       failedItemCount: json['failedItemCount'] as int? ?? 0,
       wasSkipped: json['wasSkipped'] as bool? ?? false,
+      excludedFailureCount: json['excludedFailureCount'] as int? ?? 0,
+      storageWarning: json['storageWarning'] as String?,
+      failures: failures,
     );
+  }
+
+  Map<String, dynamic> _failureSummaryJson(
+    VideoPreparationFailureSummary failure,
+  ) => failure.toJson();
+
+  VideoPreparationFailureSummary? _failureSummary(Object? json) {
+    return VideoPreparationFailureSummary.fromJson(json);
   }
 
   Map<String, dynamic> _resultJson(ImageLookupResult result) =>

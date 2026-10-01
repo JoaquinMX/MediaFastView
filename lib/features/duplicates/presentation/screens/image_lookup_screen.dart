@@ -19,6 +19,7 @@ import '../../../../shared/widgets/app_bar.dart';
 import '../../../../shared/widgets/finder_media_actions.dart';
 import '../../../../shared/widgets/reveal_media_action.dart';
 import '../../../media_library/domain/entities/media_entity.dart';
+import '../../domain/entities/duplicate_scan_progress.dart';
 import '../../domain/entities/image_lookup_match.dart';
 import '../../domain/entities/image_lookup_progress.dart';
 import '../../domain/entities/image_lookup_preparation_summary.dart';
@@ -27,11 +28,14 @@ import '../../domain/entities/image_lookup_result.dart';
 import '../../domain/entities/image_lookup_session.dart';
 import '../../domain/entities/image_lookup_source.dart';
 import '../../domain/entities/image_lookup_verification_summary.dart';
+import '../../domain/entities/video_preparation_failure.dart';
 import '../../data/services/image_lookup_asset_store.dart';
+import '../models/preparation_issue_view_data.dart';
 import '../view_models/image_lookup_view_model.dart';
 import '../controllers/image_link_import_controller.dart';
 import '../widgets/duplicate_thumbnail.dart';
 import '../widgets/image_link_lookup_dialog.dart';
+import '../widgets/preparation_issues_report.dart';
 import '../widgets/sensitivity_selector.dart';
 
 /// Read-only lookup of selected visual media against the active profile.
@@ -146,9 +150,21 @@ class _ImageLookupScreenState extends ConsumerState<ImageLookupScreen> {
                       phase: phase,
                       mode: state.lookupMode,
                       precision: state.lookupPrecision,
+                      preparationIssues: PreparationIssuesViewData.fromProgress(
+                        phase.progress,
+                      ),
                       onSkip: viewModel.skipPreparation,
                       onCancel: () => unawaited(viewModel.cancel()),
                       onBackground: () => _runInBackground(context, viewModel),
+                      onShowPreparationIssues: () => unawaited(
+                        _showPreparationIssues(
+                          context,
+                          PreparationIssuesViewData.fromProgress(
+                            phase.progress,
+                          ),
+                          live: true,
+                        ),
+                      ),
                     ),
                     ImageLookupSearching() => _SearchingView(
                       phase: phase,
@@ -181,6 +197,15 @@ class _ImageLookupScreenState extends ConsumerState<ImageLookupScreen> {
                       onRetryPreparation: viewModel.canRetryPreparation
                           ? () => unawaited(viewModel.retryPreparation())
                           : null,
+                      onShowPreparationIssues: () => unawaited(
+                        _showPreparationIssues(
+                          context,
+                          _preparationIssuesForSession(
+                            phase.session,
+                            isHistorySnapshot: phase.isHistorySnapshot,
+                          ),
+                        ),
+                      ),
                       onChoose: () => unawaited(viewModel.pickMedia()),
                       onToggleExpanded: (path) {
                         setState(() {
@@ -205,6 +230,55 @@ class _ImageLookupScreenState extends ConsumerState<ImageLookupScreen> {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  Future<void> _showPreparationIssues(
+    BuildContext context,
+    PreparationIssuesViewData data, {
+    bool live = false,
+  }) {
+    final viewModel = ref.read(imageLookupViewModelProvider.notifier);
+    return showDialog<void>(
+      context: context,
+      builder: (dialogContext) => _PreparationIssuesDialog(
+        initialData: data,
+        live: live,
+        onGoToDirectory: (issue) async {
+          // Close the report before the library route unwinds the lookup
+          // screen. Keeping the dialog open while the directory load awaits
+          // leaves a stale modal barrier over the destination grid.
+          if (dialogContext.mounted) {
+            Navigator.of(dialogContext).pop();
+          }
+          await _goToPreparationIssueDirectory(context, issue);
+        },
+        onRetry: viewModel.canRetryPreparation
+            ? () {
+                Navigator.of(dialogContext).pop();
+                unawaited(viewModel.retryPreparation());
+              }
+            : null,
+      ),
+    );
+  }
+
+  Future<void> _goToPreparationIssueDirectory(
+    BuildContext context,
+    PreparationIssueViewData issue,
+  ) {
+    return revealMediaInLibrary(
+      context,
+      MediaEntity(
+        id: issue.mediaId,
+        path: issue.path,
+        name: issue.name,
+        type: MediaType.video,
+        size: 0,
+        lastModified: issue.attemptedAt,
+        tagIds: const <String>[],
+        directoryId: p.dirname(issue.path),
       ),
     );
   }
@@ -374,6 +448,71 @@ class _ImageLookupScreenState extends ConsumerState<ImageLookupScreen> {
   }
 }
 
+/// Rebuilds the report from the active preparation phase while it is open.
+class _PreparationIssuesDialog extends ConsumerStatefulWidget {
+  const _PreparationIssuesDialog({
+    required this.initialData,
+    required this.live,
+    required this.onGoToDirectory,
+    this.onRetry,
+  });
+
+  final PreparationIssuesViewData initialData;
+  final bool live;
+  final Future<void> Function(PreparationIssueViewData issue) onGoToDirectory;
+  final VoidCallback? onRetry;
+
+  @override
+  ConsumerState<_PreparationIssuesDialog> createState() =>
+      _PreparationIssuesDialogState();
+}
+
+class _PreparationIssuesDialogState
+    extends ConsumerState<_PreparationIssuesDialog> {
+  late PreparationIssuesViewData _latestData;
+
+  @override
+  void initState() {
+    super.initState();
+    _latestData = widget.initialData;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final data = widget.live
+        ? _livePreparationIssues(ref, _latestData)
+        : widget.initialData;
+    if (widget.live && !identical(data, _latestData)) {
+      _latestData = data;
+    }
+    return Dialog(
+      child: PreparationIssuesReport(
+        data: data,
+        onRetry: widget.onRetry,
+        onGoToDirectory: widget.onGoToDirectory,
+      ),
+    );
+  }
+}
+
+PreparationIssuesViewData _livePreparationIssues(
+  WidgetRef ref,
+  PreparationIssuesViewData fallback,
+) {
+  final phase = ref.watch(imageLookupViewModelProvider).phase;
+  return switch (phase) {
+    ImageLookupPreparing(:final progress) =>
+      PreparationIssuesViewData.fromProgress(progress),
+    ImageLookupSearching(:final preparationSummary)
+        when preparationSummary != null =>
+      PreparationIssuesViewData.fromSummary(preparationSummary),
+    ImageLookupResults(:final session)
+        when session.preparationSummary != null =>
+      PreparationIssuesViewData.fromSummary(session.preparationSummary!),
+    _ => fallback,
+  };
+}
+
 class _LookupModeBar extends StatelessWidget {
   const _LookupModeBar({
     required this.mode,
@@ -525,17 +664,21 @@ class _PreparingView extends StatelessWidget {
     required this.phase,
     required this.mode,
     required this.precision,
+    required this.preparationIssues,
     required this.onSkip,
     required this.onCancel,
     required this.onBackground,
+    required this.onShowPreparationIssues,
   });
 
   final ImageLookupPreparing phase;
   final MediaLookupMode mode;
   final VideoFrameLookupPrecision precision;
+  final PreparationIssuesViewData preparationIssues;
   final VoidCallback onSkip;
   final VoidCallback onCancel;
   final VoidCallback onBackground;
+  final VoidCallback onShowPreparationIssues;
 
   @override
   Widget build(BuildContext context) {
@@ -543,18 +686,43 @@ class _PreparingView extends StatelessWidget {
     final inVideoFramePass =
         mode == MediaLookupMode.videoFromFrame &&
         precision == VideoFrameLookupPrecision.maximum &&
-        progress.currentItemProcessed > 0;
+        (progress.currentItemProcessed > 0 || progress.currentItemTotal > 0);
+    final currentVideo = _currentVideoText(progress);
+    final stage = _preparationStageText(progress);
+    final currentVideoDetails = _CurrentPreparationVideo(
+      name: progress.currentVideoName,
+      path: progress.currentVideoPath,
+      stage: stage,
+      pipeline: progress.pipeline == null
+          ? null
+          : _preparationPipelineText(progress.pipeline!),
+    );
     return _OperationView(
       icon: Icons.photo_library_outlined,
       title: 'Preparing Library',
+      detail: currentVideo == null && stage == null
+          ? null
+          : currentVideoDetails,
       description: progress.total == 0
           ? 'Checking indexed media…'
           : 'Processed ${progress.processed} of ${progress.total} '
                 '${mode == MediaLookupMode.videoFromFrame ? 'videos' : 'media items'}'
                 '${progress.reused > 0 ? ' · ${progress.reused} reused' : ''}'
-                '${inVideoFramePass ? ' · ${progress.currentItemProcessed} frames in current video' : ''}',
+                '${inVideoFramePass ? ' · ${progress.currentItemProcessed} frames in current video' : ''}'
+                '${currentVideo == null ? '' : ' · $currentVideo'}'
+                '${stage == null ? '' : ' · $stage'}',
       progress: progress.total == 0 ? null : progress.fraction,
       actions: <Widget>[
+        if (preparationIssues.hasIssues)
+          OutlinedButton.icon(
+            onPressed: onShowPreparationIssues,
+            icon: const Icon(Icons.report_problem_outlined),
+            label: Text(
+              preparationIssues.totalFailureCount > 0
+                  ? 'Preparation issues (${preparationIssues.totalFailureCount})'
+                  : 'Preparation diagnostics',
+            ),
+          ),
         TextButton(onPressed: onCancel, child: const Text('Cancel')),
         OutlinedButton(onPressed: onSkip, child: const Text('Skip & Search')),
         FilledButton.icon(
@@ -774,7 +942,7 @@ class _SearchingViewState extends State<_SearchingView> {
       return 'Checking for completed video indexes…';
     }
     final videoNumber = (progress.processed + 1).clamp(1, progress.total);
-    if (progress.currentItemTotal > 0 && progress.currentItemProcessed > 0) {
+    if (progress.currentItemTotal > 0) {
       return 'Scanning video $videoNumber of ${progress.total} · '
           '${progress.currentItemProcessed} of '
           '${progress.currentItemTotal} frames';
@@ -798,7 +966,7 @@ class _SearchingViewState extends State<_SearchingView> {
     if (progress.processed >= progress.total) {
       return 'Finalizing verified matches…';
     }
-    if (progress.currentItemTotal > 0 && progress.currentItemProcessed > 0) {
+    if (progress.currentItemTotal > 0) {
       return '$passDescription · ${progress.processed} of '
           '${progress.total} videos checked · '
           '${progress.currentItemProcessed} of ${progress.currentItemTotal} '
@@ -880,6 +1048,7 @@ class _OperationView extends StatelessWidget {
     required this.description,
     required this.progress,
     required this.actions,
+    this.detail,
   });
 
   final IconData icon;
@@ -887,30 +1056,86 @@ class _OperationView extends StatelessWidget {
   final String description;
   final double? progress;
   final List<Widget> actions;
+  final Widget? detail;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 520),
-        child: Padding(
-          padding: const EdgeInsets.all(32),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              Icon(icon, size: 56, color: theme.colorScheme.primary),
-              const SizedBox(height: 16),
-              Text(title, style: theme.textTheme.headlineSmall),
-              const SizedBox(height: 16),
-              LinearProgressIndicator(value: progress),
-              const SizedBox(height: 12),
-              Text(description, textAlign: TextAlign.center),
-              const SizedBox(height: 24),
-              Wrap(spacing: 10, runSpacing: 10, children: actions),
-            ],
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(24),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 520),
+          child: Padding(
+            padding: const EdgeInsets.all(8),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Icon(icon, size: 56, color: theme.colorScheme.primary),
+                const SizedBox(height: 16),
+                Text(title, style: theme.textTheme.headlineSmall),
+                const SizedBox(height: 16),
+                LinearProgressIndicator(value: progress),
+                const SizedBox(height: 12),
+                if (detail != null) ...[detail!, const SizedBox(height: 12)],
+                Text(description, textAlign: TextAlign.center),
+                const SizedBox(height: 24),
+                Wrap(spacing: 10, runSpacing: 10, children: actions),
+              ],
+            ),
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _CurrentPreparationVideo extends StatelessWidget {
+  const _CurrentPreparationVideo({
+    required this.name,
+    required this.path,
+    required this.stage,
+    required this.pipeline,
+  });
+
+  final String? name;
+  final String? path;
+  final String? stage;
+  final String? pipeline;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          if (name case final name?)
+            Text(
+              'Current video: $name',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.titleSmall,
+            ),
+          if (path case final path?)
+            SelectableText(
+              path,
+              maxLines: 2,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+          if (stage case final stage?)
+            Text('Stage: $stage', style: theme.textTheme.bodySmall),
+          if (pipeline case final pipeline?)
+            Text('Pipeline: $pipeline', style: theme.textTheme.bodySmall),
+        ],
       ),
     );
   }
@@ -973,6 +1198,7 @@ class _ResultsView extends StatelessWidget {
     required this.onSensitivityChanged,
     required this.onSearchAgain,
     required this.onRetryPreparation,
+    required this.onShowPreparationIssues,
     required this.onChoose,
     required this.onToggleExpanded,
   });
@@ -983,6 +1209,7 @@ class _ResultsView extends StatelessWidget {
   final ValueChanged<DuplicateSensitivity> onSensitivityChanged;
   final VoidCallback? onSearchAgain;
   final VoidCallback? onRetryPreparation;
+  final VoidCallback onShowPreparationIssues;
   final VoidCallback onChoose;
   final ValueChanged<String> onToggleExpanded;
 
@@ -1013,6 +1240,15 @@ class _ResultsView extends StatelessWidget {
                     onPressed: onRetryPreparation,
                     icon: const Icon(Icons.build_circle_outlined),
                     label: const Text('Retry preparation'),
+                  ),
+                if (_preparationIssuesForSession(
+                  session,
+                  isHistorySnapshot: phase.isHistorySnapshot,
+                ).hasIssues)
+                  OutlinedButton.icon(
+                    onPressed: onShowPreparationIssues,
+                    icon: const Icon(Icons.report_problem_outlined),
+                    label: const Text('Preparation issues'),
                   ),
               ];
               final sensitivity = SensitivitySelector(
@@ -2222,6 +2458,51 @@ String _lookupCandidateNoun(MediaLookupMode mode, {required int count}) {
 String _searchedCandidateText(ImageLookupSession session) {
   return 'Searched ${session.searchedLibraryImages} indexed '
       '${_lookupCandidateNoun(session.lookupMode, count: session.searchedLibraryImages)}';
+}
+
+PreparationIssuesViewData _preparationIssuesForSession(
+  ImageLookupSession session, {
+  required bool isHistorySnapshot,
+}) {
+  final summary = session.preparationSummary;
+  if (summary == null) {
+    return PreparationIssuesViewData(isHistorySnapshot: isHistorySnapshot);
+  }
+  return PreparationIssuesViewData.fromSummary(
+    summary,
+    isHistorySnapshot: isHistorySnapshot,
+  );
+}
+
+String? _currentVideoText(DuplicateScanProgress progress) {
+  final name = progress.currentVideoName;
+  final path = progress.currentVideoPath;
+  if (name == null && path == null) {
+    return null;
+  }
+  if (name == null || name.isEmpty) {
+    return path;
+  }
+  if (path == null || path.isEmpty || path == name) {
+    return 'Video: $name';
+  }
+  return 'Video: $name ($path)';
+}
+
+String? _preparationStageText(DuplicateScanProgress progress) {
+  final stage = progress.stage;
+  if (stage == null) {
+    return null;
+  }
+  return stage.label;
+}
+
+String _preparationPipelineText(VideoPreparationPipeline pipeline) {
+  return switch (pipeline) {
+    VideoPreparationPipeline.mediaMatches => 'Media matches',
+    VideoPreparationPipeline.standard => 'Standard precision',
+    VideoPreparationPipeline.maximum => 'Maximum precision',
+  };
 }
 
 String _preparationCoverageText(ImageLookupSession session) {

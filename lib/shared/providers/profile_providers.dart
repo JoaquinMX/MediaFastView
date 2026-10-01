@@ -66,6 +66,8 @@ final deleteProfileUseCaseProvider = Provider<DeleteProfileUseCase>((ref) {
         await (await assets).deleteProfile(profileId);
       }
     },
+    cleanupPreparationFailures: (profileId) =>
+        ref.read(preparationFailureStoreProvider).clearProfile(profileId),
   );
 });
 

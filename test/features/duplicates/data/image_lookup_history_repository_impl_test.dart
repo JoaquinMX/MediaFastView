@@ -18,6 +18,7 @@ import 'package:media_fast_view/features/duplicates/domain/entities/image_lookup
 import 'package:media_fast_view/features/duplicates/domain/entities/image_lookup_verification_summary.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/matched_video_frame.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/video_frame_presentation_time.dart';
+import 'package:media_fast_view/features/duplicates/domain/entities/video_preparation_failure.dart';
 import 'package:media_fast_view/features/media_library/domain/entities/media_entity.dart';
 
 class _FakeHistoryDataSource implements ImageLookupHistoryDataSource {
@@ -130,6 +131,79 @@ ImageLookupSession _session(
 }
 
 void main() {
+  test('serializer preserves diagnostic summaries and legacy omissions', () {
+    const serializer = ImageLookupSessionSerializer();
+    final failure = VideoPreparationFailureSummary(
+      mediaId: 'video-1',
+      path: '/library/video-1.mp4',
+      name: 'video-1.mp4',
+      pipeline: VideoPreparationPipeline.standard,
+      stage: VideoPreparationStage.chunkPersistence,
+      sourceFingerprint: 'fingerprint-1',
+      attemptedAt: DateTime(2026, 1, 2),
+      frameCount: 17,
+      lastTimestamp: const Duration(seconds: 23),
+      explanation: 'The index could not be saved.',
+      nativeErrorDomain: 'AVFoundation',
+      nativeErrorCode: -11829,
+      underlyingErrorDomain: 'NSOSStatusErrorDomain',
+      underlyingErrorCode: -12848,
+      underlyingErrorMessage: 'The media could not be opened.',
+      details: '{"assetStatus":"failed"}',
+      previouslyFailed: true,
+    );
+    final original = _session(
+      'diagnostics',
+      preparationSummary: ImageLookupPreparationSummary(
+        totalItemCount: 4,
+        failedItemCount: 2,
+        excludedFailureCount: 1,
+        storageWarning: 'Diagnostic storage is unavailable.',
+        failures: <VideoPreparationFailureSummary>[failure],
+      ),
+    );
+
+    final decoded = serializer.decode(serializer.encode(original));
+    final summary = decoded.preparationSummary!;
+    expect(summary.excludedFailureCount, 1);
+    expect(summary.storageWarning, 'Diagnostic storage is unavailable.');
+    expect(summary.failures, hasLength(1));
+    expect(summary.failures.single.mediaId, 'video-1');
+    expect(
+      summary.failures.single.stage,
+      VideoPreparationStage.chunkPersistence,
+    );
+    expect(summary.failures.single.frameCount, 17);
+    expect(summary.failures.single.nativeErrorCode, -11829);
+    expect(
+      summary.failures.single.underlyingErrorDomain,
+      'NSOSStatusErrorDomain',
+    );
+    expect(summary.failures.single.underlyingErrorCode, -12848);
+    expect(
+      summary.failures.single.underlyingErrorMessage,
+      'The media could not be opened.',
+    );
+    expect(summary.failures.single.details, '{"assetStatus":"failed"}');
+    expect(summary.failures.single.previouslyFailed, isTrue);
+
+    final legacyJson = Map<String, dynamic>.from(
+      jsonDecode(serializer.encode(original)) as Map<dynamic, dynamic>,
+    );
+    final legacySummary =
+        Map<String, dynamic>.from(
+            legacyJson['preparationSummary'] as Map<dynamic, dynamic>,
+          )
+          ..remove('failures')
+          ..remove('excludedFailureCount')
+          ..remove('storageWarning');
+    legacyJson['preparationSummary'] = legacySummary;
+    final legacy = serializer.decode(jsonEncode(legacyJson));
+    expect(legacy.preparationSummary!.failures, isEmpty);
+    expect(legacy.preparationSummary!.excludedFailureCount, 0);
+    expect(legacy.preparationSummary!.storageWarning, isNull);
+  });
+
   test('serializer preserves the lookup snapshot and bookmark', () {
     const serializer = ImageLookupSessionSerializer();
     final original = _session(

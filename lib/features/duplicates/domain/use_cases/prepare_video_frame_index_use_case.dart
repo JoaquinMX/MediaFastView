@@ -11,10 +11,12 @@ class PrepareVideoFrameIndexUseCase {
     DuplicateScanCancellation? cancellation,
     VideoFrameLookupPrecision lookupPrecision =
         VideoFrameLookupPrecision.standard,
+    bool retryFailed = false,
   }) {
     return _repository.hashVideoFrames(
       cancellation: cancellation,
       lookupPrecision: lookupPrecision,
+      retryFailed: retryFailed,
     );
   }
 }

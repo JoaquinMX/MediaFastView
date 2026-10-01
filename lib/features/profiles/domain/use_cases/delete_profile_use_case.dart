@@ -38,7 +38,9 @@ class DeleteProfileUseCase {
     this._profiles,
     this._sourcesFor, {
     Future<void> Function(String profileId)? cleanupLookup,
-  }) : _cleanupLookup = cleanupLookup;
+    Future<void> Function(String profileId)? cleanupPreparationFailures,
+  }) : _cleanupLookup = cleanupLookup,
+       _cleanupPreparationFailures = cleanupPreparationFailures;
 
   final ProfileRepository _profiles;
 
@@ -51,6 +53,9 @@ class DeleteProfileUseCase {
   /// The callback is intentionally scoped to app-owned cache data. It must not
   /// delete any user-selected original file.
   final Future<void> Function(String profileId)? _cleanupLookup;
+
+  /// Removes diagnostics stored outside Isar for the deleted profile.
+  final Future<void> Function(String profileId)? _cleanupPreparationFailures;
 
   Future<DeleteProfileReport> call(String profileId) async {
     final profiles = await _profiles.getProfiles();
@@ -95,6 +100,7 @@ class DeleteProfileUseCase {
     await sources.covers?.clearCovers();
 
     await _cleanupLookup?.call(profileId);
+    await _cleanupPreparationFailures?.call(profileId);
 
     await _profiles.removeProfile(profileId);
 

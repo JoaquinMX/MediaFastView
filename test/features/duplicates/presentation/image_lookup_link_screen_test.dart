@@ -23,6 +23,7 @@ import 'package:media_fast_view/features/duplicates/domain/entities/image_lookup
 import 'package:media_fast_view/features/duplicates/domain/entities/image_lookup_update.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/keeper_strategy.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/video_frame_index_coverage.dart';
+import 'package:media_fast_view/features/duplicates/domain/entities/video_preparation_failure.dart';
 import 'package:media_fast_view/features/duplicates/domain/repositories/duplicate_repository.dart';
 import 'package:media_fast_view/features/duplicates/domain/repositories/image_lookup_history_repository.dart';
 import 'package:media_fast_view/features/duplicates/domain/use_cases/find_image_matches_use_case.dart';
@@ -69,6 +70,8 @@ class _TrackingRepository implements DuplicateRepository {
   Stream<DuplicateScanProgress> hashLibrary({
     DuplicateScanCancellation? cancellation,
     Set<MediaType> mediaTypes = const <MediaType>{MediaType.image},
+    bool retryFailed = false,
+    bool trackVideoPreparation = false,
   }) => const Stream<DuplicateScanProgress>.empty();
 
   @override
@@ -76,7 +79,18 @@ class _TrackingRepository implements DuplicateRepository {
     DuplicateScanCancellation? cancellation,
     VideoFrameLookupPrecision lookupPrecision =
         VideoFrameLookupPrecision.standard,
+    bool retryFailed = false,
   }) => const Stream<DuplicateScanProgress>.empty();
+
+  @override
+  Future<List<VideoPreparationFailure>> getVideoPreparationFailures({
+    VideoPreparationPipeline? pipeline,
+  }) async => const <VideoPreparationFailure>[];
+
+  @override
+  Future<void> clearVideoPreparationFailures({
+    VideoPreparationPipeline? pipeline,
+  }) async {}
 
   @override
   Future<ImageLookupBatch> findImageMatches({

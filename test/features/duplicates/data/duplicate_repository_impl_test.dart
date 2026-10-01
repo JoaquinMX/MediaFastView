@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_fast_view/core/models/media_lookup_mode.dart';
 import 'package:media_fast_view/features/duplicates/data/data_sources/dismissed_group_data_source.dart';
@@ -7,6 +10,7 @@ import 'package:media_fast_view/features/duplicates/data/repositories/duplicate_
 import 'package:media_fast_view/features/duplicates/data/services/perceptual_hasher.dart';
 import 'package:media_fast_view/features/duplicates/data/services/video_thumbnail_hasher.dart';
 import 'package:media_fast_view/features/duplicates/data/services/video_frame_hasher.dart';
+import 'package:media_fast_view/features/duplicates/data/services/preparation_failure_store.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/duplicate_scan_progress.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/duplicate_sensitivity.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/keeper_strategy.dart';
@@ -15,6 +19,7 @@ import 'package:media_fast_view/features/duplicates/domain/entities/image_lookup
 import 'package:media_fast_view/features/duplicates/domain/entities/image_lookup_query.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/perceptual_hash.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/video_frame_hash.dart';
+import 'package:media_fast_view/features/duplicates/domain/entities/video_preparation_failure.dart';
 import 'package:media_fast_view/features/media_library/domain/entities/media_entity.dart';
 import 'package:media_fast_view/features/media_library/domain/repositories/media_repository.dart';
 
@@ -53,6 +58,38 @@ class _FakeHashDataSource implements PerceptualHashDataSource {
   Future<void> putAll(List<PerceptualHash> hashes) async {
     writes.add(hashes);
     store.addAll({for (final hash in hashes) hash.mediaId: hash});
+  }
+}
+
+class _BlockingRejectingHashDataSource extends _FakeHashDataSource {
+  _BlockingRejectingHashDataSource(super.store);
+
+  final Completer<void> writeStarted = Completer<void>();
+  final Completer<void> rejectWrite = Completer<void>();
+
+  @override
+  Future<void> putAll(List<PerceptualHash> hashes) async {
+    if (!writeStarted.isCompleted) {
+      writeStarted.complete();
+    }
+    await rejectWrite.future;
+    throw StateError('database write failed');
+  }
+}
+
+class _BlockingSuccessfulHashDataSource extends _FakeHashDataSource {
+  _BlockingSuccessfulHashDataSource(super.store);
+
+  final Completer<void> writeStarted = Completer<void>();
+  final Completer<void> completeWrite = Completer<void>();
+
+  @override
+  Future<void> putAll(List<PerceptualHash> hashes) async {
+    if (!writeStarted.isCompleted) {
+      writeStarted.complete();
+    }
+    await completeWrite.future;
+    await super.putAll(hashes);
   }
 }
 
@@ -121,6 +158,44 @@ class _FakeVideoFrameHashDataSource implements VideoFrameHashDataSource {
   ) async {
     writes.add(hashesByMediaId);
     store.addAll(hashesByMediaId);
+  }
+}
+
+class _BlockingRejectingVideoFrameHashDataSource
+    extends _FakeVideoFrameHashDataSource {
+  _BlockingRejectingVideoFrameHashDataSource(super.store);
+
+  final Completer<void> writeStarted = Completer<void>();
+  final Completer<void> rejectWrite = Completer<void>();
+
+  @override
+  Future<void> replaceAll(
+    Map<String, List<VideoFrameHash>> hashesByMediaId,
+  ) async {
+    if (!writeStarted.isCompleted) {
+      writeStarted.complete();
+    }
+    await rejectWrite.future;
+    throw StateError('database write failed');
+  }
+}
+
+class _BlockingSuccessfulVideoFrameHashDataSource
+    extends _FakeVideoFrameHashDataSource {
+  _BlockingSuccessfulVideoFrameHashDataSource(super.store);
+
+  final Completer<void> writeStarted = Completer<void>();
+  final Completer<void> completeWrite = Completer<void>();
+
+  @override
+  Future<void> replaceAll(
+    Map<String, List<VideoFrameHash>> hashesByMediaId,
+  ) async {
+    if (!writeStarted.isCompleted) {
+      writeStarted.complete();
+    }
+    await completeWrite.future;
+    await super.replaceAll(hashesByMediaId);
   }
 }
 
@@ -327,9 +402,286 @@ void main() {
       expect(events.last.isCancelled, isTrue);
       expect(events.last.processed, lessThan(50));
     });
+
+    test(
+      'reports cancellation when a media batch write rejects after cancellation',
+      () async {
+        final media = List.generate(
+          64,
+          (index) => buildMedia('batch-video-$index', type: MediaType.video),
+        );
+        final dataSource = _BlockingRejectingHashDataSource({});
+        final videoHasher = _FakeVideoThumbnailHasher({
+          for (final video in media)
+            video.path: const ImageHashResult(hash: 0, width: 512, height: 288),
+        });
+        final root = await Directory.systemTemp.createTemp(
+          'cancelled-media-batch-',
+        );
+        addTearDown(() async {
+          if (await root.exists()) {
+            await root.delete(recursive: true);
+          }
+        });
+        final failureStore = PreparationFailureStore(rootDirectory: root);
+        final repository = DuplicateRepositoryImpl(
+          mediaRepository: _FakeMediaRepository(media),
+          hashDataSource: dataSource,
+          dismissedDataSource: _FakeDismissedDataSource(),
+          videoThumbnailHasher: videoHasher,
+          preparationFailureStore: failureStore,
+        );
+        final cancellation = DuplicateScanCancellation();
+        final events = <DuplicateScanProgress>[];
+        final done = Completer<void>();
+        final subscription = repository
+            .hashLibrary(
+              cancellation: cancellation,
+              mediaTypes: const <MediaType>{MediaType.video},
+              trackVideoPreparation: true,
+            )
+            .listen(
+              events.add,
+              onError: (Object error, StackTrace stackTrace) {
+                if (!done.isCompleted) {
+                  done.completeError(error, stackTrace);
+                }
+              },
+              onDone: () {
+                if (!done.isCompleted) {
+                  done.complete();
+                }
+              },
+            );
+
+        await dataSource.writeStarted.future;
+        expect(events.last.stage, VideoPreparationStage.chunkPersistence);
+        expect(events.last.currentVideoId, media.last.id);
+        expect(events.last.currentVideoPath, media.last.path);
+        expect(events.last.isComplete, isFalse);
+
+        cancellation.cancel();
+        dataSource.rejectWrite.complete();
+        await done.future;
+        await subscription.cancel();
+
+        expect(events.last.isCancelled, isTrue);
+        expect(events.last.outcome, isA<VideoPreparationCancelled>());
+        expect(await failureStore.getFailures(profileId: 'default'), isEmpty);
+      },
+    );
+
+    test(
+      'reports cancellation when a media final write rejects after cancellation',
+      () async {
+        final video = buildMedia('final-video', type: MediaType.video);
+        final dataSource = _BlockingRejectingHashDataSource({});
+        final videoHasher = _FakeVideoThumbnailHasher({
+          video.path: const ImageHashResult(hash: 0, width: 512, height: 288),
+        });
+        final root = await Directory.systemTemp.createTemp(
+          'cancelled-media-final-',
+        );
+        addTearDown(() async {
+          if (await root.exists()) {
+            await root.delete(recursive: true);
+          }
+        });
+        final failureStore = PreparationFailureStore(rootDirectory: root);
+        final repository = DuplicateRepositoryImpl(
+          mediaRepository: _FakeMediaRepository(<MediaEntity>[video]),
+          hashDataSource: dataSource,
+          dismissedDataSource: _FakeDismissedDataSource(),
+          videoThumbnailHasher: videoHasher,
+          preparationFailureStore: failureStore,
+        );
+        final cancellation = DuplicateScanCancellation();
+        final events = <DuplicateScanProgress>[];
+        final done = Completer<void>();
+        final subscription = repository
+            .hashLibrary(
+              cancellation: cancellation,
+              mediaTypes: const <MediaType>{MediaType.video},
+              trackVideoPreparation: true,
+            )
+            .listen(
+              events.add,
+              onError: (Object error, StackTrace stackTrace) {
+                if (!done.isCompleted) {
+                  done.completeError(error, stackTrace);
+                }
+              },
+              onDone: () {
+                if (!done.isCompleted) {
+                  done.complete();
+                }
+              },
+            );
+
+        await dataSource.writeStarted.future;
+        expect(events.last.stage, VideoPreparationStage.chunkPersistence);
+        expect(events.last.currentVideoId, video.id);
+        expect(events.last.currentVideoPath, video.path);
+        expect(events.last.isComplete, isFalse);
+
+        cancellation.cancel();
+        dataSource.rejectWrite.complete();
+        await done.future;
+        await subscription.cancel();
+
+        expect(events.last.isCancelled, isTrue);
+        expect(events.last.outcome, isA<VideoPreparationCancelled>());
+        expect(await failureStore.getFailures(profileId: 'default'), isEmpty);
+      },
+    );
+
+    test(
+      'does not complete after a successful media batch write is cancelled',
+      () async {
+        final media = List.generate(
+          64,
+          (index) => buildMedia(
+            'successful-batch-video-$index',
+            type: MediaType.video,
+          ),
+        );
+        final dataSource = _BlockingSuccessfulHashDataSource({});
+        final videoHasher = _FakeVideoThumbnailHasher({
+          for (final video in media)
+            video.path: const ImageHashResult(hash: 0, width: 512, height: 288),
+        });
+        final root = await Directory.systemTemp.createTemp(
+          'cancelled-successful-media-batch-',
+        );
+        addTearDown(() async {
+          if (await root.exists()) {
+            await root.delete(recursive: true);
+          }
+        });
+        final failureStore = PreparationFailureStore(rootDirectory: root);
+        final repository = DuplicateRepositoryImpl(
+          mediaRepository: _FakeMediaRepository(media),
+          hashDataSource: dataSource,
+          dismissedDataSource: _FakeDismissedDataSource(),
+          videoThumbnailHasher: videoHasher,
+          preparationFailureStore: failureStore,
+        );
+        final cancellation = DuplicateScanCancellation();
+        final events = <DuplicateScanProgress>[];
+        final done = Completer<void>();
+        final subscription = repository
+            .hashLibrary(
+              cancellation: cancellation,
+              mediaTypes: const <MediaType>{MediaType.video},
+              trackVideoPreparation: true,
+            )
+            .listen(
+              events.add,
+              onError: (Object error, StackTrace stackTrace) {
+                if (!done.isCompleted) {
+                  done.completeError(error, stackTrace);
+                }
+              },
+              onDone: () {
+                if (!done.isCompleted) {
+                  done.complete();
+                }
+              },
+            );
+
+        await dataSource.writeStarted.future;
+        expect(events.last.stage, VideoPreparationStage.chunkPersistence);
+        expect(events.last.currentVideoId, media.last.id);
+        expect(events.last.isComplete, isFalse);
+
+        cancellation.cancel();
+        dataSource.completeWrite.complete();
+        await done.future;
+        await subscription.cancel();
+
+        expect(events.last.isCancelled, isTrue);
+        expect(events.last.isComplete, isFalse);
+        expect(events.where((event) => event.isComplete), isEmpty);
+        expect(await failureStore.getFailures(profileId: 'default'), isEmpty);
+      },
+    );
   });
 
   group('DuplicateRepositoryImpl image lookup', () {
+    test(
+      'suppresses an unchanged failure after restart until explicit retry',
+      () async {
+        final video = buildMedia('failed-video', type: MediaType.video);
+        final root = await Directory.systemTemp.createTemp(
+          'duplicate-diagnostics-',
+        );
+        addTearDown(() async {
+          if (await root.exists()) {
+            await root.delete(recursive: true);
+          }
+        });
+        final hashes = _FakeHashDataSource(<String, PerceptualHash>{});
+        final videoHasher = _FakeVideoThumbnailHasher(
+          <String, ImageHashResult?>{video.path: null},
+        );
+
+        final firstRepository = DuplicateRepositoryImpl(
+          mediaRepository: _FakeMediaRepository(<MediaEntity>[video]),
+          hashDataSource: hashes,
+          dismissedDataSource: _FakeDismissedDataSource(),
+          videoThumbnailHasher: videoHasher,
+          preparationFailureStore: PreparationFailureStore(rootDirectory: root),
+          profileId: 'profile',
+        );
+        final first = await firstRepository
+            .hashLibrary(
+              mediaTypes: const <MediaType>{MediaType.video},
+              trackVideoPreparation: true,
+            )
+            .toList();
+        expect(first.last.newFailureCount, 1);
+        expect(videoHasher.hashedPaths, <String>[video.path]);
+
+        final restartedRepository = DuplicateRepositoryImpl(
+          mediaRepository: _FakeMediaRepository(<MediaEntity>[video]),
+          hashDataSource: hashes,
+          dismissedDataSource: _FakeDismissedDataSource(),
+          videoThumbnailHasher: videoHasher,
+          preparationFailureStore: PreparationFailureStore(rootDirectory: root),
+          profileId: 'profile',
+        );
+        final suppressed = await restartedRepository
+            .hashLibrary(
+              mediaTypes: const <MediaType>{MediaType.video},
+              trackVideoPreparation: true,
+            )
+            .toList();
+        expect(suppressed.last.excludedFailureCount, 1);
+        expect(videoHasher.hashedPaths, <String>[video.path]);
+
+        videoHasher.results[video.path] = const ImageHashResult(
+          hash: 0,
+          width: 512,
+          height: 288,
+        );
+        final retried = await restartedRepository
+            .hashLibrary(
+              mediaTypes: const <MediaType>{MediaType.video},
+              retryFailed: true,
+              trackVideoPreparation: true,
+            )
+            .toList();
+        expect(retried.last.failed, 0);
+        expect(videoHasher.hashedPaths, <String>[video.path, video.path]);
+        expect(
+          await PreparationFailureStore(
+            rootDirectory: root,
+          ).getFailures(profileId: 'profile'),
+          isEmpty,
+        );
+      },
+    );
+
     test('reports current cache coverage and excludes stale hashes', () async {
       final current = buildMedia('current');
       final stale = buildMedia('stale');
@@ -651,6 +1003,607 @@ void main() {
         expect(events.last.reused, 1);
         expect(hasher.hashedPaths, <String>[pending.path]);
         expect(dataSource.store[pending.id], generated);
+      },
+    );
+
+    test(
+      'standard preparation suppresses retries until explicit retry or source change',
+      () async {
+        final video = buildMedia('standard-failed', type: MediaType.video);
+        final root = await Directory.systemTemp.createTemp(
+          'standard-diagnostics-',
+        );
+        addTearDown(() async {
+          if (await root.exists()) {
+            await root.delete(recursive: true);
+          }
+        });
+        final frameStore = _FakeVideoFrameHashDataSource(
+          <String, List<VideoFrameHash>>{},
+        );
+        final hasher = _FakeVideoFrameHasher(<String, List<VideoFrameHash>?>{
+          video.path: null,
+        });
+        PreparationFailureStore newStore() =>
+            PreparationFailureStore(rootDirectory: root);
+
+        Future<List<DuplicateScanProgress>> prepare(
+          MediaEntity currentVideo, {
+          bool retryFailed = false,
+        }) {
+          return DuplicateRepositoryImpl(
+            mediaRepository: _FakeMediaRepository(<MediaEntity>[currentVideo]),
+            hashDataSource: _FakeHashDataSource(<String, PerceptualHash>{}),
+            dismissedDataSource: _FakeDismissedDataSource(),
+            videoFrameHashDataSource: frameStore,
+            videoFrameHasher: hasher,
+            preparationFailureStore: newStore(),
+          ).hashVideoFrames(retryFailed: retryFailed).toList();
+        }
+
+        final first = await prepare(video);
+        expect(first.last.failed, 1);
+        expect(hasher.hashedPaths, <String>[video.path]);
+
+        final suppressed = await prepare(video);
+        expect(suppressed.last.excludedFailureCount, 1);
+        expect(hasher.hashedPaths, <String>[video.path]);
+
+        hasher.results[video.path] = frameHashesFor(video, <int>[
+          1,
+          2,
+          3,
+          4,
+          5,
+        ]);
+        final retried = await prepare(video, retryFailed: true);
+        expect(retried.last.failed, 0);
+        expect(hasher.hashedPaths, <String>[video.path, video.path]);
+
+        hasher.results[video.path] = null;
+        final changedVideo = video.copyWith(size: video.size + 1);
+        final changed = await prepare(changedVideo);
+        expect(changed.last.failed, 1);
+        expect(hasher.hashedPaths, <String>[
+          video.path,
+          video.path,
+          video.path,
+        ]);
+        final changedSuppressed = await prepare(changedVideo);
+        expect(changedSuppressed.last.excludedFailureCount, 1);
+        expect(hasher.hashedPaths, <String>[
+          video.path,
+          video.path,
+          video.path,
+        ]);
+
+        final changedAgainVideo = changedVideo.copyWith(
+          size: changedVideo.size + 1,
+        );
+        final changedAgain = await prepare(changedAgainVideo);
+        expect(changedAgain.last.failed, 1);
+        expect(changedAgain.last.excludedFailureCount, 0);
+        expect(hasher.hashedPaths, <String>[
+          video.path,
+          video.path,
+          video.path,
+          video.path,
+        ]);
+      },
+    );
+
+    test(
+      'does not save a queued standard failure after cancellation',
+      () async {
+        final video = buildMedia(
+          'queued-standard-cancel',
+          type: MediaType.video,
+        );
+        final root = await Directory.systemTemp.createTemp(
+          'queued-standard-cancel-',
+        );
+        addTearDown(() async {
+          if (await root.exists()) {
+            await root.delete(recursive: true);
+          }
+        });
+        final prior = VideoPreparationFailure.fromError(
+          video: video,
+          pipeline: VideoPreparationPipeline.standard,
+          stage: VideoPreparationStage.decoding,
+          sourceFingerprint: videoFrameLookupFingerprint(
+            size: video.size,
+            lastModified: video.lastModified,
+          ),
+          error: const VideoPreparationException(message: 'prior failure'),
+        );
+        final diagnosticsRoot = Directory('${root.path}/preparation_failures');
+        final seed = PreparationFailureStore(rootDirectory: diagnosticsRoot);
+        await seed.saveFailure(profileId: 'default', failure: prior);
+        final directoryReady = Completer<Directory>();
+        final saveStarted = Completer<void>();
+        var resolverCalls = 0;
+        final failureStore = PreparationFailureStore(
+          directoryResolver: () {
+            resolverCalls++;
+            if (resolverCalls == 2) {
+              saveStarted.complete();
+              return directoryReady.future;
+            }
+            return Future<Directory>.value(root);
+          },
+        );
+        final repository = DuplicateRepositoryImpl(
+          mediaRepository: _FakeMediaRepository(<MediaEntity>[video]),
+          hashDataSource: _FakeHashDataSource(<String, PerceptualHash>{}),
+          dismissedDataSource: _FakeDismissedDataSource(),
+          videoFrameHashDataSource: _FakeVideoFrameHashDataSource({}),
+          videoFrameHasher: _FakeVideoFrameHasher(
+            <String, List<VideoFrameHash>?>{video.path: null},
+          ),
+          preparationFailureStore: failureStore,
+        );
+        final cancellation = DuplicateScanCancellation();
+        final eventsFuture = repository
+            .hashVideoFrames(retryFailed: true, cancellation: cancellation)
+            .toList();
+
+        await saveStarted.future;
+        cancellation.cancel();
+        directoryReady.complete(root);
+        final events = await eventsFuture;
+
+        expect(events.last.isCancelled, isTrue);
+        expect(
+          (await failureStore.getFailure(
+            profileId: 'default',
+            mediaId: video.id,
+            pipeline: VideoPreparationPipeline.standard,
+          ))!.attemptedAt,
+          prior.attemptedAt,
+        );
+      },
+    );
+
+    test(
+      'does not save a queued standard failure after supersession',
+      () async {
+        final video = buildMedia(
+          'queued-standard-stale',
+          type: MediaType.video,
+        );
+        final root = await Directory.systemTemp.createTemp(
+          'queued-standard-stale-',
+        );
+        addTearDown(() async {
+          if (await root.exists()) {
+            await root.delete(recursive: true);
+          }
+        });
+        final prior = VideoPreparationFailure.fromError(
+          video: video,
+          pipeline: VideoPreparationPipeline.standard,
+          stage: VideoPreparationStage.decoding,
+          sourceFingerprint: videoFrameLookupFingerprint(
+            size: video.size,
+            lastModified: video.lastModified,
+          ),
+          error: const VideoPreparationException(message: 'prior failure'),
+        );
+        final diagnosticsRoot = Directory('${root.path}/preparation_failures');
+        final seed = PreparationFailureStore(rootDirectory: diagnosticsRoot);
+        await seed.saveFailure(profileId: 'default', failure: prior);
+        final directoryReady = Completer<Directory>();
+        final saveStarted = Completer<void>();
+        var resolverCalls = 0;
+        final failureStore = PreparationFailureStore(
+          directoryResolver: () {
+            resolverCalls++;
+            if (resolverCalls == 2) {
+              saveStarted.complete();
+              return directoryReady.future;
+            }
+            return Future<Directory>.value(root);
+          },
+        );
+        final repository = DuplicateRepositoryImpl(
+          mediaRepository: _FakeMediaRepository(<MediaEntity>[video]),
+          hashDataSource: _FakeHashDataSource(<String, PerceptualHash>{}),
+          dismissedDataSource: _FakeDismissedDataSource(),
+          videoFrameHashDataSource: _FakeVideoFrameHashDataSource({}),
+          videoFrameHasher: _FakeVideoFrameHasher(
+            <String, List<VideoFrameHash>?>{video.path: null},
+          ),
+          preparationFailureStore: failureStore,
+        );
+        final firstEventsFuture = repository
+            .hashVideoFrames(retryFailed: true)
+            .toList();
+
+        await saveStarted.future;
+        final supersedingCancellation = DuplicateScanCancellation()..cancel();
+        final supersedingEventsFuture = repository
+            .hashVideoFrames(cancellation: supersedingCancellation)
+            .toList();
+        directoryReady.complete(root);
+        final firstEvents = await firstEventsFuture;
+        final supersedingEvents = await supersedingEventsFuture;
+
+        expect(firstEvents.where((event) => event.isComplete), isEmpty);
+        expect(supersedingEvents.last.isCancelled, isTrue);
+        expect(
+          (await failureStore.getFailure(
+            profileId: 'default',
+            mediaId: video.id,
+            pipeline: VideoPreparationPipeline.standard,
+          ))!.attemptedAt,
+          prior.attemptedAt,
+        );
+      },
+    );
+
+    test(
+      'reports cancellation when a standard batch write rejects after cancellation',
+      () async {
+        final videos = List.generate(
+          64,
+          (index) => buildMedia('standard-batch-$index', type: MediaType.video),
+        );
+        final dataSource = _BlockingRejectingVideoFrameHashDataSource({});
+        final hasher = _FakeVideoFrameHasher({
+          for (var index = 0; index < videos.length; index++)
+            videos[index].path: frameHashesFor(videos[index], <int>[
+              index,
+              index + 1,
+              index + 2,
+              index + 3,
+              index + 4,
+            ]),
+        });
+        final root = await Directory.systemTemp.createTemp(
+          'cancelled-standard-batch-',
+        );
+        addTearDown(() async {
+          if (await root.exists()) {
+            await root.delete(recursive: true);
+          }
+        });
+        final failureStore = PreparationFailureStore(rootDirectory: root);
+        final repository = DuplicateRepositoryImpl(
+          mediaRepository: _FakeMediaRepository(videos),
+          hashDataSource: _FakeHashDataSource(<String, PerceptualHash>{}),
+          dismissedDataSource: _FakeDismissedDataSource(),
+          videoFrameHashDataSource: dataSource,
+          videoFrameHasher: hasher,
+          preparationFailureStore: failureStore,
+        );
+        final cancellation = DuplicateScanCancellation();
+        final events = <DuplicateScanProgress>[];
+        final done = Completer<void>();
+        final subscription = repository
+            .hashVideoFrames(cancellation: cancellation)
+            .listen(
+              events.add,
+              onError: (Object error, StackTrace stackTrace) {
+                if (!done.isCompleted) {
+                  done.completeError(error, stackTrace);
+                }
+              },
+              onDone: () {
+                if (!done.isCompleted) {
+                  done.complete();
+                }
+              },
+            );
+
+        await dataSource.writeStarted.future;
+        expect(events.last.stage, VideoPreparationStage.chunkPersistence);
+        expect(events.last.currentVideoId, videos.last.id);
+        expect(events.last.currentVideoPath, videos.last.path);
+        expect(events.last.isComplete, isFalse);
+
+        cancellation.cancel();
+        dataSource.rejectWrite.complete();
+        await done.future;
+        await subscription.cancel();
+
+        expect(events.last.isCancelled, isTrue);
+        expect(events.last.outcome, isA<VideoPreparationCancelled>());
+        expect(await failureStore.getFailures(profileId: 'default'), isEmpty);
+      },
+    );
+
+    test(
+      'reports cancellation when a standard final write rejects after cancellation',
+      () async {
+        final video = buildMedia('standard-final', type: MediaType.video);
+        final dataSource = _BlockingRejectingVideoFrameHashDataSource({});
+        final hasher = _FakeVideoFrameHasher(<String, List<VideoFrameHash>?>{
+          video.path: frameHashesFor(video, <int>[1, 2, 3, 4, 5]),
+        });
+        final root = await Directory.systemTemp.createTemp(
+          'cancelled-standard-final-',
+        );
+        addTearDown(() async {
+          if (await root.exists()) {
+            await root.delete(recursive: true);
+          }
+        });
+        final failureStore = PreparationFailureStore(rootDirectory: root);
+        final repository = DuplicateRepositoryImpl(
+          mediaRepository: _FakeMediaRepository(<MediaEntity>[video]),
+          hashDataSource: _FakeHashDataSource(<String, PerceptualHash>{}),
+          dismissedDataSource: _FakeDismissedDataSource(),
+          videoFrameHashDataSource: dataSource,
+          videoFrameHasher: hasher,
+          preparationFailureStore: failureStore,
+        );
+        final cancellation = DuplicateScanCancellation();
+        final events = <DuplicateScanProgress>[];
+        final done = Completer<void>();
+        final subscription = repository
+            .hashVideoFrames(cancellation: cancellation)
+            .listen(
+              events.add,
+              onError: (Object error, StackTrace stackTrace) {
+                if (!done.isCompleted) {
+                  done.completeError(error, stackTrace);
+                }
+              },
+              onDone: () {
+                if (!done.isCompleted) {
+                  done.complete();
+                }
+              },
+            );
+
+        await dataSource.writeStarted.future;
+        expect(events.last.stage, VideoPreparationStage.chunkPersistence);
+        expect(events.last.currentVideoId, video.id);
+        expect(events.last.currentVideoPath, video.path);
+        expect(events.last.isComplete, isFalse);
+
+        cancellation.cancel();
+        dataSource.rejectWrite.complete();
+        await done.future;
+        await subscription.cancel();
+
+        expect(events.last.isCancelled, isTrue);
+        expect(events.last.outcome, isA<VideoPreparationCancelled>());
+        expect(await failureStore.getFailures(profileId: 'default'), isEmpty);
+      },
+    );
+
+    test(
+      'does not complete after a successful standard final write is cancelled',
+      () async {
+        final video = buildMedia(
+          'successful-standard-final',
+          type: MediaType.video,
+        );
+        final dataSource = _BlockingSuccessfulVideoFrameHashDataSource({});
+        final hasher = _FakeVideoFrameHasher(<String, List<VideoFrameHash>?>{
+          video.path: frameHashesFor(video, <int>[1, 2, 3, 4, 5]),
+        });
+        final root = await Directory.systemTemp.createTemp(
+          'cancelled-successful-standard-final-',
+        );
+        addTearDown(() async {
+          if (await root.exists()) {
+            await root.delete(recursive: true);
+          }
+        });
+        final failureStore = PreparationFailureStore(rootDirectory: root);
+        final repository = DuplicateRepositoryImpl(
+          mediaRepository: _FakeMediaRepository(<MediaEntity>[video]),
+          hashDataSource: _FakeHashDataSource(<String, PerceptualHash>{}),
+          dismissedDataSource: _FakeDismissedDataSource(),
+          videoFrameHashDataSource: dataSource,
+          videoFrameHasher: hasher,
+          preparationFailureStore: failureStore,
+        );
+        final cancellation = DuplicateScanCancellation();
+        final events = <DuplicateScanProgress>[];
+        final done = Completer<void>();
+        final subscription = repository
+            .hashVideoFrames(cancellation: cancellation)
+            .listen(
+              events.add,
+              onError: (Object error, StackTrace stackTrace) {
+                if (!done.isCompleted) {
+                  done.completeError(error, stackTrace);
+                }
+              },
+              onDone: () {
+                if (!done.isCompleted) {
+                  done.complete();
+                }
+              },
+            );
+
+        await dataSource.writeStarted.future;
+        expect(events.last.stage, VideoPreparationStage.chunkPersistence);
+        expect(events.last.currentVideoId, video.id);
+        expect(events.last.isComplete, isFalse);
+
+        cancellation.cancel();
+        dataSource.completeWrite.complete();
+        await done.future;
+        await subscription.cancel();
+
+        expect(events.last.isCancelled, isTrue);
+        expect(events.last.isComplete, isFalse);
+        expect(events.where((event) => event.isComplete), isEmpty);
+        expect(await failureStore.getFailures(profileId: 'default'), isEmpty);
+      },
+    );
+
+    test(
+      'does not complete an exact batch after cancellation during final validation',
+      () async {
+        final videos = List.generate(
+          64,
+          (index) => buildMedia(
+            'final-validation-cancel-$index',
+            type: MediaType.video,
+          ),
+        );
+        final dataSource = _FakeVideoFrameHashDataSource({});
+        final hasher = _FakeVideoFrameHasher({
+          for (var index = 0; index < videos.length; index++)
+            videos[index].path: frameHashesFor(videos[index], <int>[
+              index,
+              index + 1,
+              index + 2,
+              index + 3,
+              index + 4,
+            ]),
+        });
+        final repository = DuplicateRepositoryImpl(
+          mediaRepository: _FakeMediaRepository(videos),
+          hashDataSource: _FakeHashDataSource(<String, PerceptualHash>{}),
+          dismissedDataSource: _FakeDismissedDataSource(),
+          videoFrameHashDataSource: dataSource,
+          videoFrameHasher: hasher,
+        );
+        final cancellation = DuplicateScanCancellation();
+        final events = <DuplicateScanProgress>[];
+        final done = Completer<void>();
+        final subscription = repository
+            .hashVideoFrames(cancellation: cancellation)
+            .listen(
+              (event) {
+                events.add(event);
+                if (event.stage == VideoPreparationStage.finalValidation &&
+                    event.currentVideoId == videos.last.id) {
+                  cancellation.cancel();
+                }
+              },
+              onError: (Object error, StackTrace stackTrace) {
+                if (!done.isCompleted) {
+                  done.completeError(error, stackTrace);
+                }
+              },
+              onDone: () {
+                if (!done.isCompleted) {
+                  done.complete();
+                }
+              },
+            );
+        await done.future;
+        await subscription.cancel();
+
+        expect(events.last.isCancelled, isTrue);
+        expect(events.where((event) => event.isComplete), isEmpty);
+      },
+    );
+
+    test(
+      'does not complete an exact batch superseded during final validation',
+      () async {
+        final videos = List.generate(
+          64,
+          (index) => buildMedia(
+            'final-validation-stale-$index',
+            type: MediaType.video,
+          ),
+        );
+        final dataSource = _FakeVideoFrameHashDataSource({});
+        final hasher = _FakeVideoFrameHasher({
+          for (var index = 0; index < videos.length; index++)
+            videos[index].path: frameHashesFor(videos[index], <int>[
+              index,
+              index + 1,
+              index + 2,
+              index + 3,
+              index + 4,
+            ]),
+        });
+        final repository = DuplicateRepositoryImpl(
+          mediaRepository: _FakeMediaRepository(videos),
+          hashDataSource: _FakeHashDataSource(<String, PerceptualHash>{}),
+          dismissedDataSource: _FakeDismissedDataSource(),
+          videoFrameHashDataSource: dataSource,
+          videoFrameHasher: hasher,
+        );
+        final firstEvents = <DuplicateScanProgress>[];
+        final firstDone = Completer<void>();
+        late Future<List<DuplicateScanProgress>> secondResult;
+        final firstSubscription = repository.hashVideoFrames().listen(
+          (event) {
+            firstEvents.add(event);
+            if (event.stage == VideoPreparationStage.finalValidation &&
+                event.currentVideoId == videos.last.id) {
+              final cancellation = DuplicateScanCancellation()..cancel();
+              secondResult = repository
+                  .hashVideoFrames(cancellation: cancellation)
+                  .toList();
+            }
+          },
+          onError: (Object error, StackTrace stackTrace) {
+            if (!firstDone.isCompleted) {
+              firstDone.completeError(error, stackTrace);
+            }
+          },
+          onDone: () {
+            if (!firstDone.isCompleted) {
+              firstDone.complete();
+            }
+          },
+        );
+
+        await firstDone.future;
+        await firstSubscription.cancel();
+        final secondEvents = await secondResult;
+
+        expect(firstEvents.where((event) => event.isComplete), isEmpty);
+        expect(secondEvents.last.isCancelled, isTrue);
+      },
+    );
+
+    test(
+      'does not complete a stale standard final write after a newer operation',
+      () async {
+        final video = buildMedia('stale-standard-final', type: MediaType.video);
+        final dataSource = _BlockingSuccessfulVideoFrameHashDataSource({});
+        final hasher = _FakeVideoFrameHasher(<String, List<VideoFrameHash>?>{
+          video.path: frameHashesFor(video, <int>[1, 2, 3, 4, 5]),
+        });
+        final repository = DuplicateRepositoryImpl(
+          mediaRepository: _FakeMediaRepository(<MediaEntity>[video]),
+          hashDataSource: _FakeHashDataSource(<String, PerceptualHash>{}),
+          dismissedDataSource: _FakeDismissedDataSource(),
+          videoFrameHashDataSource: dataSource,
+          videoFrameHasher: hasher,
+        );
+        final firstEvents = <DuplicateScanProgress>[];
+        final firstDone = Completer<void>();
+        final firstSubscription = repository.hashVideoFrames().listen(
+          firstEvents.add,
+          onError: (Object error, StackTrace stackTrace) {
+            if (!firstDone.isCompleted) {
+              firstDone.completeError(error, stackTrace);
+            }
+          },
+          onDone: () {
+            if (!firstDone.isCompleted) {
+              firstDone.complete();
+            }
+          },
+        );
+
+        await dataSource.writeStarted.future;
+        final secondCancellation = DuplicateScanCancellation()..cancel();
+        final secondEvents = await repository
+            .hashVideoFrames(cancellation: secondCancellation)
+            .toList();
+        dataSource.completeWrite.complete();
+        await firstDone.future;
+        await firstSubscription.cancel();
+
+        expect(firstEvents.where((event) => event.isComplete), isEmpty);
+        expect(firstEvents.last.isCancelled, isFalse);
+        expect(secondEvents.last.isCancelled, isTrue);
       },
     );
 

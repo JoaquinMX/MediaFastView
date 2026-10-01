@@ -12,6 +12,8 @@ import 'package:media_fast_view/features/duplicates/data/repositories/duplicate_
 import 'package:media_fast_view/features/duplicates/data/services/native_compact_descriptor_generator.dart';
 import 'package:media_fast_view/features/duplicates/data/services/native_maximum_video_frame_indexer.dart';
 import 'package:media_fast_view/features/duplicates/data/services/native_vision_frame_matcher.dart';
+import 'package:media_fast_view/features/duplicates/data/services/preparation_failure_store.dart';
+import 'package:media_fast_view/features/duplicates/data/services/video_preparation_progress.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/duplicate_scan_progress.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/duplicate_sensitivity.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/image_lookup_progress.dart';
@@ -23,6 +25,7 @@ import 'package:media_fast_view/features/duplicates/domain/entities/perceptual_h
 import 'package:media_fast_view/features/duplicates/domain/entities/video_maximum_frame_index_chunk.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/video_maximum_frame_index_status.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/video_frame_presentation_time.dart';
+import 'package:media_fast_view/features/duplicates/domain/entities/video_preparation_failure.dart';
 import 'package:media_fast_view/features/media_library/domain/entities/directory_entity.dart';
 import 'package:media_fast_view/features/media_library/domain/entities/media_entity.dart';
 import 'package:media_fast_view/features/media_library/domain/repositories/directory_repository.dart';
@@ -129,6 +132,115 @@ class _FakeMaximumIndexDataSource implements VideoMaximumFrameIndexDataSource {
   Future<int> getCacheSize() async => 0;
 }
 
+class _FailingChunkMaximumIndexDataSource extends _FakeMaximumIndexDataSource {
+  _FailingChunkMaximumIndexDataSource(super.statuses, super.chunksByMediaId);
+
+  @override
+  Future<void> putChunk(VideoMaximumFrameIndexChunk chunk) async {
+    throw const FileSystemException('index storage unavailable');
+  }
+}
+
+class _AttemptAwareFakeMaximumIndexDataSource
+    extends _FakeMaximumIndexDataSource
+    implements AttemptAwareVideoMaximumFrameIndexDataSource {
+  _AttemptAwareFakeMaximumIndexDataSource(
+    super.statuses,
+    super.chunksByMediaId,
+  );
+
+  @override
+  int generation = 0;
+
+  final Map<String, int> attempts = <String, int>{};
+
+  @override
+  bool isCurrentAttempt(String mediaId, int attempt) {
+    return attempts[mediaId] == attempt;
+  }
+
+  @override
+  Future<bool> beginIfCurrent(
+    VideoMaximumFrameIndexStatus status,
+    int expectedGeneration,
+  ) {
+    return beginIfCurrentAttempt(status, expectedGeneration, 0);
+  }
+
+  @override
+  Future<bool> putChunkIfCurrent(
+    VideoMaximumFrameIndexChunk chunk,
+    int expectedGeneration,
+  ) {
+    return putChunkIfCurrentAttempt(chunk, expectedGeneration, 0);
+  }
+
+  @override
+  Future<bool> completeIfCurrent(
+    VideoMaximumFrameIndexStatus status,
+    int expectedGeneration,
+  ) {
+    return completeIfCurrentAttempt(status, expectedGeneration, 0);
+  }
+
+  @override
+  Future<bool> beginIfCurrentAttempt(
+    VideoMaximumFrameIndexStatus status,
+    int expectedGeneration,
+    int attempt,
+  ) async {
+    if (expectedGeneration != generation) {
+      return false;
+    }
+    attempts[status.mediaId] = attempt;
+    await begin(status);
+    return true;
+  }
+
+  @override
+  Future<bool> putChunkIfCurrentAttempt(
+    VideoMaximumFrameIndexChunk chunk,
+    int expectedGeneration,
+    int attempt,
+  ) async {
+    if (expectedGeneration != generation ||
+        !isCurrentAttempt(chunk.mediaId, attempt)) {
+      return false;
+    }
+    await putChunk(chunk);
+    return true;
+  }
+
+  @override
+  Future<bool> completeIfCurrentAttempt(
+    VideoMaximumFrameIndexStatus status,
+    int expectedGeneration,
+    int attempt,
+  ) async {
+    if (expectedGeneration != generation ||
+        !isCurrentAttempt(status.mediaId, attempt)) {
+      return false;
+    }
+    await complete(status);
+    return true;
+  }
+
+  @override
+  Future<bool> deleteIfCurrentAttempt(
+    String mediaId,
+    int expectedGeneration,
+    int attempt,
+  ) async {
+    if (expectedGeneration != generation ||
+        !isCurrentAttempt(mediaId, attempt)) {
+      return false;
+    }
+    await delete(mediaId);
+    attempts.remove(mediaId);
+    return true;
+  }
+}
+
 class _FakeCompactDescriptorGenerator
     implements CompactImageDescriptorGenerator {
   @override
@@ -176,6 +288,7 @@ class _FakeMaximumIndexer implements MaximumVideoFrameIndexer {
   final bool waitForCancellation;
   final Set<String> failedPaths;
   final Completer<void> cancellationGate = Completer<void>();
+  final List<String> indexedPaths = <String>[];
   var cancelCalls = 0;
 
   @override
@@ -185,6 +298,7 @@ class _FakeMaximumIndexer implements MaximumVideoFrameIndexer {
     String? bookmarkData,
     DuplicateScanCancellation? cancellation,
   }) async* {
+    indexedPaths.add(path);
     if (failedPaths.contains(path)) {
       throw StateError('decode failed');
     }
@@ -213,6 +327,119 @@ class _FakeMaximumIndexer implements MaximumVideoFrameIndexer {
       cancellationGate.complete();
     }
   }
+}
+
+class _ProgressMaximumIndexer
+    implements
+        MaximumVideoFrameIndexer,
+        MaximumVideoFrameIndexerPreparationProgressSource {
+  _ProgressMaximumIndexer(this.chunk);
+
+  final NativeMaximumVideoFrameChunk chunk;
+  final Completer<void> release = Completer<void>();
+
+  @override
+  Stream<NativeMaximumVideoFrameChunk> index({
+    required String requestId,
+    required String path,
+    String? bookmarkData,
+    DuplicateScanCancellation? cancellation,
+  }) async* {
+    yield chunk;
+  }
+
+  @override
+  Stream<NativeMaximumVideoFrameChunk> indexWithProgress({
+    required String requestId,
+    required String path,
+    String? bookmarkData,
+    DuplicateScanCancellation? cancellation,
+    required VideoPreparationProgressCallback onProgress,
+  }) async* {
+    onProgress(
+      const VideoPreparationProgress(
+        requestId: 'maximum-progress',
+        stage: VideoPreparationStage.decoding,
+        currentItemProcessed: 4,
+        currentItemTotal: 42,
+      ),
+    );
+    await release.future;
+    yield chunk;
+  }
+
+  @override
+  Future<void> cancel(String requestId) async {
+    if (!release.isCompleted) {
+      release.complete();
+    }
+  }
+}
+
+class _BoundedMaximumIndexer implements MaximumVideoFrameIndexer {
+  _BoundedMaximumIndexer(this.chunks);
+
+  final List<NativeMaximumVideoFrameChunk> chunks;
+  var emittedChunks = 0;
+
+  @override
+  Stream<NativeMaximumVideoFrameChunk> index({
+    required String requestId,
+    required String path,
+    String? bookmarkData,
+    DuplicateScanCancellation? cancellation,
+  }) async* {
+    for (final chunk in chunks) {
+      emittedChunks++;
+      yield chunk;
+    }
+  }
+
+  @override
+  Future<void> cancel(String requestId) async {}
+}
+
+class _BlockingChunkMaximumIndexDataSource extends _FakeMaximumIndexDataSource {
+  _BlockingChunkMaximumIndexDataSource(super.statuses, super.chunksByMediaId);
+
+  final Completer<void> putStarted = Completer<void>();
+  final Completer<void> releasePut = Completer<void>();
+
+  @override
+  Future<void> putChunk(VideoMaximumFrameIndexChunk chunk) async {
+    if (!putStarted.isCompleted) {
+      putStarted.complete();
+    }
+    await releasePut.future;
+    await super.putChunk(chunk);
+  }
+}
+
+class _OverlappingMaximumIndexer implements MaximumVideoFrameIndexer {
+  _OverlappingMaximumIndexer(this.chunk);
+
+  final NativeMaximumVideoFrameChunk chunk;
+  final Completer<void> firstStarted = Completer<void>();
+  final Completer<void> releaseFirst = Completer<void>();
+  var calls = 0;
+
+  @override
+  Stream<NativeMaximumVideoFrameChunk> index({
+    required String requestId,
+    required String path,
+    String? bookmarkData,
+    DuplicateScanCancellation? cancellation,
+  }) async* {
+    calls++;
+    if (calls == 1) {
+      firstStarted.complete();
+      await releaseFirst.future;
+    }
+    yield chunk;
+  }
+
+  @override
+  Future<void> cancel(String requestId) async {}
 }
 
 class _RecordingVisionMatcher implements CancellableVisionFrameMatcher {
@@ -568,6 +795,129 @@ ImageLookupQuery _query(String name) {
 
 void main() {
   test(
+    'forwards native maximum progress before the first frame chunk',
+    () async {
+      final video = _video();
+      final dataSource = _FakeMaximumIndexDataSource(
+        <String, VideoMaximumFrameIndexStatus>{},
+        <String, List<VideoMaximumFrameIndexChunk>>{},
+      );
+      final indexer = _ProgressMaximumIndexer(
+        NativeMaximumVideoFrameChunk(
+          frames: <NativeMaximumVideoFrame>[
+            NativeMaximumVideoFrame(
+              frameIndex: 0,
+              timestamp: Duration.zero,
+              presentationTime: const VideoFramePresentationTime(
+                value: 0,
+                timescale: 600,
+              ),
+              fullFrameHash: 0,
+              centerCropHash: 0,
+              width: 1920,
+              height: 1080,
+            ),
+          ],
+          isComplete: true,
+        ),
+      );
+      final repository = DuplicateRepositoryImpl(
+        mediaRepository: _FakeMediaRepository(<MediaEntity>[video]),
+        hashDataSource: _FakeHashDataSource(),
+        dismissedDataSource: _FakeDismissedDataSource(),
+        videoMaximumFrameIndexDataSource: dataSource,
+        maximumVideoFrameIndexer: indexer,
+      );
+      final iterator = StreamIterator(
+        repository.hashVideoFrames(
+          lookupPrecision: VideoFrameLookupPrecision.maximum,
+        ),
+      );
+
+      expect(await iterator.moveNext(), isTrue);
+      expect(iterator.current.stage, VideoPreparationStage.opening);
+      final nativeProgress = iterator.moveNext();
+      expect(await nativeProgress.timeout(const Duration(seconds: 1)), isTrue);
+      expect(iterator.current.stage, VideoPreparationStage.decoding);
+      expect(iterator.current.currentItemProcessed, 4);
+      expect(iterator.current.currentItemTotal, 42);
+
+      indexer.release.complete();
+      DuplicateScanProgress? last;
+      while (await iterator.moveNext()) {
+        last = iterator.current;
+      }
+      expect(last?.isComplete, isTrue);
+    },
+  );
+
+  test(
+    'does not pull a second native chunk while the first write is blocked',
+    () async {
+      final video = _video();
+      final dataSource = _BlockingChunkMaximumIndexDataSource(
+        <String, VideoMaximumFrameIndexStatus>{},
+        <String, List<VideoMaximumFrameIndexChunk>>{},
+      );
+      final indexer = _BoundedMaximumIndexer(<NativeMaximumVideoFrameChunk>[
+        NativeMaximumVideoFrameChunk(
+          frames: <NativeMaximumVideoFrame>[
+            NativeMaximumVideoFrame(
+              frameIndex: 0,
+              timestamp: Duration.zero,
+              presentationTime: const VideoFramePresentationTime(
+                value: 0,
+                timescale: 600,
+              ),
+              fullFrameHash: 0,
+              centerCropHash: 0,
+              width: 1920,
+              height: 1080,
+            ),
+          ],
+          isComplete: false,
+        ),
+        NativeMaximumVideoFrameChunk(
+          frames: <NativeMaximumVideoFrame>[
+            NativeMaximumVideoFrame(
+              frameIndex: 1,
+              timestamp: Duration(seconds: 1),
+              presentationTime: const VideoFramePresentationTime(
+                value: 600,
+                timescale: 600,
+              ),
+              fullFrameHash: 0,
+              centerCropHash: 0,
+              width: 1920,
+              height: 1080,
+            ),
+          ],
+          isComplete: true,
+        ),
+      ]);
+      final repository = DuplicateRepositoryImpl(
+        mediaRepository: _FakeMediaRepository(<MediaEntity>[video]),
+        hashDataSource: _FakeHashDataSource(),
+        dismissedDataSource: _FakeDismissedDataSource(),
+        videoMaximumFrameIndexDataSource: dataSource,
+        maximumVideoFrameIndexer: indexer,
+      );
+
+      final eventsFuture = repository
+          .hashVideoFrames(lookupPrecision: VideoFrameLookupPrecision.maximum)
+          .toList();
+      await dataSource.putStarted.future.timeout(const Duration(seconds: 1));
+      expect(indexer.emittedChunks, 1);
+      dataSource.releasePut.complete();
+      final events = await eventsFuture;
+
+      expect(indexer.emittedChunks, 2);
+      expect(events.last.isComplete, isTrue);
+      expect(events.last.failed, 0);
+    },
+  );
+
+  test(
     'persists chunks only after a terminal native completion marker',
     () async {
       final video = _video();
@@ -681,6 +1031,127 @@ void main() {
       expect(batch.verificationSummary?.verifiedVideoCount, 1);
       expect(batch.verificationSummary?.failedVideoCount, 0);
       expect(batch.verificationSummary?.invalidIndexVideoCount, 0);
+    },
+  );
+
+  test('stops the maximum pass after an index persistence outage', () async {
+    final first = _video(id: 'first-video');
+    final second = _video(id: 'second-video');
+    final dataSource = _FailingChunkMaximumIndexDataSource(
+      <String, VideoMaximumFrameIndexStatus>{},
+      <String, List<VideoMaximumFrameIndexChunk>>{},
+    );
+    final indexer = _FakeMaximumIndexer(<NativeMaximumVideoFrameChunk>[
+      NativeMaximumVideoFrameChunk(
+        frames: <NativeMaximumVideoFrame>[
+          NativeMaximumVideoFrame(
+            frameIndex: 0,
+            timestamp: Duration.zero,
+            presentationTime: const VideoFramePresentationTime(
+              value: 0,
+              timescale: 600,
+            ),
+            fullFrameHash: 0,
+            centerCropHash: 0,
+            width: 1920,
+            height: 1080,
+          ),
+        ],
+        isComplete: true,
+      ),
+    ]);
+    final failureRoot = await Directory.systemTemp.createTemp(
+      'maximum-write-failure-',
+    );
+    try {
+      final diagnosticRepository = DuplicateRepositoryImpl(
+        mediaRepository: _FakeMediaRepository(<MediaEntity>[first, second]),
+        hashDataSource: _FakeHashDataSource(),
+        dismissedDataSource: _FakeDismissedDataSource(),
+        videoMaximumFrameIndexDataSource: dataSource,
+        maximumVideoFrameIndexer: indexer,
+        preparationFailureStore: PreparationFailureStore(
+          rootDirectory: failureRoot,
+        ),
+      );
+      await expectLater(
+        diagnosticRepository
+            .hashVideoFrames(lookupPrecision: VideoFrameLookupPrecision.maximum)
+            .toList(),
+        throwsA(isA<FileSystemException>()),
+      );
+      final failure = await PreparationFailureStore(rootDirectory: failureRoot)
+          .getFailure(
+            profileId: 'default',
+            mediaId: first.id,
+            pipeline: VideoPreparationPipeline.maximum,
+          );
+      expect(failure, isNotNull);
+      expect(failure!.stage, VideoPreparationStage.chunkPersistence);
+      expect(indexer.indexedPaths, <String>[first.path]);
+    } finally {
+      await failureRoot.delete(recursive: true);
+    }
+  });
+
+  test(
+    'stale maximum work cannot replace a newer repository attempt',
+    () async {
+      final video = _video();
+      final dataSource = _AttemptAwareFakeMaximumIndexDataSource(
+        <String, VideoMaximumFrameIndexStatus>{},
+        <String, List<VideoMaximumFrameIndexChunk>>{},
+      );
+      final indexer = _OverlappingMaximumIndexer(
+        NativeMaximumVideoFrameChunk(
+          frames: <NativeMaximumVideoFrame>[
+            NativeMaximumVideoFrame(
+              frameIndex: 0,
+              timestamp: Duration.zero,
+              presentationTime: const VideoFramePresentationTime(
+                value: 0,
+                timescale: 600,
+              ),
+              fullFrameHash: 0,
+              centerCropHash: 0,
+              width: 1920,
+              height: 1080,
+            ),
+          ],
+          isComplete: true,
+        ),
+      );
+      final root = await Directory.systemTemp.createTemp('stale-attempt-');
+      final store = PreparationFailureStore(rootDirectory: root);
+
+      DuplicateRepositoryImpl makeRepository() => DuplicateRepositoryImpl(
+        mediaRepository: _FakeMediaRepository(<MediaEntity>[video]),
+        hashDataSource: _FakeHashDataSource(),
+        dismissedDataSource: _FakeDismissedDataSource(),
+        videoMaximumFrameIndexDataSource: dataSource,
+        maximumVideoFrameIndexer: indexer,
+        preparationFailureStore: store,
+      );
+
+      try {
+        final firstFuture = makeRepository()
+            .hashVideoFrames(lookupPrecision: VideoFrameLookupPrecision.maximum)
+            .toList();
+        await indexer.firstStarted.future;
+        final secondFuture = makeRepository()
+            .hashVideoFrames(lookupPrecision: VideoFrameLookupPrecision.maximum)
+            .toList();
+        final secondEvents = await secondFuture;
+        indexer.releaseFirst.complete();
+        final firstEvents = await firstFuture;
+
+        expect(secondEvents.last.outcome, isA<VideoPreparationSucceeded>());
+        expect(firstEvents.last.outcome, isA<VideoPreparationStale>());
+        expect(dataSource.statuses[video.id]?.isComplete, isTrue);
+        expect(await store.getFailures(profileId: 'default'), isEmpty);
+      } finally {
+        await root.delete(recursive: true);
+      }
     },
   );
 

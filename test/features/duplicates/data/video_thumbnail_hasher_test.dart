@@ -1,20 +1,23 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_fast_view/features/duplicates/data/services/perceptual_hasher.dart';
 import 'package:media_fast_view/features/duplicates/data/services/video_thumbnail_hasher.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/duplicate_scan_progress.dart';
+import 'package:media_fast_view/features/duplicates/domain/entities/video_preparation_failure.dart';
 import 'package:media_fast_view/features/media_library/domain/entities/media_entity.dart';
 import 'package:media_fast_view/features/thumbnails/data/native_thumbnail_generator.dart';
 import 'package:media_fast_view/features/thumbnails/data/thumbnail_coordinator.dart';
 import 'package:media_fast_view/features/thumbnails/data/thumbnail_disk_cache.dart';
+import 'package:media_fast_view/features/thumbnails/data/thumbnail_progress.dart';
 import 'package:media_fast_view/features/thumbnails/domain/thumbnail_request.dart';
 import 'package:media_fast_view/features/thumbnails/domain/thumbnail_result.dart';
 
 class _ControllableThumbnailGenerator implements ThumbnailGenerator {
   bool waitForCancellation = false;
+  Object? failure;
   ThumbnailRequest? request;
   String? requestId;
   Completer<NativeThumbnail>? pending;
@@ -27,6 +30,9 @@ class _ControllableThumbnailGenerator implements ThumbnailGenerator {
   }) {
     this.request = request;
     this.requestId = requestId;
+    if (failure != null) {
+      return Future<NativeThumbnail>.error(failure!);
+    }
     if (!waitForCancellation) {
       return Future<NativeThumbnail>.value(
         NativeThumbnail(
@@ -48,12 +54,42 @@ class _ControllableThumbnailGenerator implements ThumbnailGenerator {
   }
 }
 
+class _ProgressControllableThumbnailGenerator
+    extends _ControllableThumbnailGenerator
+    implements ThumbnailGeneratorPreparationProgressSource {
+  @override
+  Future<NativeThumbnail> generateWithProgress(
+    ThumbnailRequest request, {
+    required String requestId,
+    required ThumbnailPreparationProgressCallback onProgress,
+  }) async {
+    onProgress(
+      ThumbnailPreparationProgress(
+        requestId: requestId,
+        stage: ThumbnailPreparationStage.opening,
+      ),
+    );
+    final thumbnail = await generate(request, requestId: requestId);
+    onProgress(
+      ThumbnailPreparationProgress(
+        requestId: requestId,
+        stage: ThumbnailPreparationStage.decoding,
+      ),
+    );
+    return thumbnail;
+  }
+}
+
 class _FakePerceptualHasher extends PerceptualHasher {
   String? hashedPath;
+  bool returnNull = false;
 
   @override
   Future<ImageHashResult?> hashFile(String path) async {
     hashedPath = path;
+    if (returnNull) {
+      return null;
+    }
     return const ImageHashResult(hash: 9, width: 512, height: 288);
   }
 }
@@ -106,6 +142,39 @@ void main() {
     expect(perceptualHasher.hashedPath, isNotNull);
   });
 
+  test(
+    'forwards native stage events while hashing a video miniature',
+    () async {
+      final progressGenerator = _ProgressControllableThumbnailGenerator();
+      final progressCoordinator = ThumbnailCoordinator(
+        generator: progressGenerator,
+        cache: ThumbnailDiskCache(
+          directoryResolver: () async => temporaryDirectory,
+        ),
+      );
+      addTearDown(progressCoordinator.dispose);
+      final progressHasher = CachedVideoThumbnailHasher(
+        coordinator: progressCoordinator,
+        perceptualHasher: perceptualHasher,
+      );
+      final stages = <VideoPreparationStage>[];
+
+      final result = await progressHasher.hashVideoWithProgress(
+        path: '/query.mov',
+        size: 5000,
+        lastModified: DateTime.utc(2025),
+        onProgress: (progress) => stages.add(progress.stage),
+      );
+
+      expect(result?.hash, 9);
+      expect(stages, <VideoPreparationStage>[
+        VideoPreparationStage.opening,
+        VideoPreparationStage.decoding,
+        VideoPreparationStage.descriptorGeneration,
+      ]);
+    },
+  );
+
   test('propagates lookup cancellation into native generation', () async {
     generator.waitForCancellation = true;
     final cancellation = DuplicateScanCancellation();
@@ -128,5 +197,53 @@ void main() {
 
     expect(await result, isNull);
     expect(generator.cancelledRequestIds, <String>[generator.requestId!]);
+  });
+
+  test('preserves native preparation failures for the caller', () async {
+    generator.failure = PlatformException(
+      code: 'VIDEO_PREPARATION_FAILED',
+      message: 'Could not prepare video while opening',
+      details: <String, dynamic>{
+        'stage': 'opening',
+        'domain': 'AVFoundationErrorDomain',
+        'code': -11829,
+      },
+    );
+
+    await expectLater(
+      hasher.hashVideo(
+        path: '/query.mp4',
+        size: 5000,
+        lastModified: DateTime.utc(2025),
+      ),
+      throwsA(
+        isA<PlatformException>().having(
+          (error) => error.code,
+          'code',
+          'VIDEO_PREPARATION_FAILED',
+        ),
+      ),
+    );
+  });
+
+  test('reports a null thumbnail descriptor as a descriptor failure', () async {
+    perceptualHasher.returnNull = true;
+
+    await expectLater(
+      hasher.hashVideo(
+        path: '/query.mp4',
+        size: 5000,
+        lastModified: DateTime.utc(2025),
+      ),
+      throwsA(
+        isA<VideoPreparationException>()
+            .having(
+              (error) => error.stage,
+              'stage',
+              VideoPreparationStage.descriptorGeneration,
+            )
+            .having((error) => error.frameCount, 'frameCount', 1),
+      ),
+    );
   });
 }

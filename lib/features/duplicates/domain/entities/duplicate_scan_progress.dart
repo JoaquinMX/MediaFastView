@@ -1,3 +1,5 @@
+import 'video_preparation_failure.dart';
+
 /// Progress of the perceptual-hashing pass over the library.
 ///
 /// Hashing decodes every image through the platform engine, so on a large
@@ -14,6 +16,17 @@ class DuplicateScanProgress {
     this.currentItemTotal = 0,
     this.isComplete = false,
     this.isCancelled = false,
+    this.pipeline,
+    this.currentVideoId,
+    this.currentVideoName,
+    this.currentVideoPath,
+    this.stage,
+    this.failures = const <VideoPreparationFailure>[],
+    this.newFailureCount = 0,
+    this.previousFailureCount = 0,
+    this.excludedFailureCount = 0,
+    this.storageWarning,
+    this.outcome,
   });
 
   const DuplicateScanProgress.initial()
@@ -24,7 +37,18 @@ class DuplicateScanProgress {
       currentItemProcessed = 0,
       currentItemTotal = 0,
       isComplete = false,
-      isCancelled = false;
+      isCancelled = false,
+      pipeline = null,
+      currentVideoId = null,
+      currentVideoName = null,
+      currentVideoPath = null,
+      stage = null,
+      failures = const <VideoPreparationFailure>[],
+      newFailureCount = 0,
+      previousFailureCount = 0,
+      excludedFailureCount = 0,
+      storageWarning = null,
+      outcome = null;
 
   /// Images hashed or reused so far.
   final int processed;
@@ -48,6 +72,35 @@ class DuplicateScanProgress {
   final bool isComplete;
   final bool isCancelled;
 
+  /// The preparation pipeline represented by this progress event.
+  final VideoPreparationPipeline? pipeline;
+
+  /// Identity of the video currently being prepared, if one is active.
+  final String? currentVideoId;
+  final String? currentVideoName;
+  final String? currentVideoPath;
+
+  /// The current preparation stage, when the pipeline can report it.
+  final VideoPreparationStage? stage;
+
+  /// Failures known by the end of this pass, including suppressed failures.
+  final List<VideoPreparationFailure> failures;
+
+  /// Failures recorded by this pass for the first time.
+  final int newFailureCount;
+
+  /// Previously recorded failures that were attempted again and failed.
+  final int previousFailureCount;
+
+  /// Recorded failures excluded without another decode attempt.
+  final int excludedFailureCount;
+
+  /// A warning when the file-backed diagnostic store could not be used.
+  final String? storageWarning;
+
+  /// Outcome of the current video when this is a per-video event.
+  final VideoPreparationOutcome? outcome;
+
   double get fraction {
     if (total <= 0) return 1;
     return (processed / total).clamp(0, 1).toDouble();
@@ -62,6 +115,17 @@ class DuplicateScanProgress {
     int? currentItemTotal,
     bool? isComplete,
     bool? isCancelled,
+    VideoPreparationPipeline? pipeline,
+    String? currentVideoId,
+    String? currentVideoName,
+    String? currentVideoPath,
+    VideoPreparationStage? stage,
+    List<VideoPreparationFailure>? failures,
+    int? newFailureCount,
+    int? previousFailureCount,
+    int? excludedFailureCount,
+    String? storageWarning,
+    VideoPreparationOutcome? outcome,
   }) {
     return DuplicateScanProgress(
       processed: processed ?? this.processed,
@@ -72,6 +136,17 @@ class DuplicateScanProgress {
       currentItemTotal: currentItemTotal ?? this.currentItemTotal,
       isComplete: isComplete ?? this.isComplete,
       isCancelled: isCancelled ?? this.isCancelled,
+      pipeline: pipeline ?? this.pipeline,
+      currentVideoId: currentVideoId ?? this.currentVideoId,
+      currentVideoName: currentVideoName ?? this.currentVideoName,
+      currentVideoPath: currentVideoPath ?? this.currentVideoPath,
+      stage: stage ?? this.stage,
+      failures: failures ?? this.failures,
+      newFailureCount: newFailureCount ?? this.newFailureCount,
+      previousFailureCount: previousFailureCount ?? this.previousFailureCount,
+      excludedFailureCount: excludedFailureCount ?? this.excludedFailureCount,
+      storageWarning: storageWarning ?? this.storageWarning,
+      outcome: outcome ?? this.outcome,
     );
   }
 }

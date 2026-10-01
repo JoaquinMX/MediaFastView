@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import '../../../../core/models/media_lookup_mode.dart';
@@ -29,6 +30,7 @@ import '../../domain/entities/maximum_video_frame_descriptor.dart';
 import '../../domain/entities/video_frame_presentation_time.dart';
 import '../../domain/entities/video_maximum_frame_index_chunk.dart';
 import '../../domain/entities/video_maximum_frame_index_status.dart';
+import '../../domain/entities/video_preparation_failure.dart';
 import '../../domain/repositories/duplicate_repository.dart';
 import '../data_sources/dismissed_group_data_source.dart';
 import '../data_sources/perceptual_hash_data_source.dart';
@@ -42,6 +44,8 @@ import '../services/video_frame_hasher.dart';
 import '../services/native_compact_descriptor_generator.dart';
 import '../services/native_maximum_video_frame_indexer.dart';
 import '../services/native_vision_frame_matcher.dart';
+import '../services/preparation_failure_store.dart';
+import '../services/video_preparation_progress.dart';
 
 class DuplicateRepositoryImpl implements DuplicateRepository {
   DuplicateRepositoryImpl({
@@ -58,6 +62,8 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
     VisionFrameMatcher? visionFrameMatcher,
     Future<bool> Function(List<MediaEntity> videos)?
     videoSourceSnapshotValidator,
+    PreparationFailureStore? preparationFailureStore,
+    String profileId = 'default',
     PerceptualHasher hasher = const PerceptualHasher(),
     DuplicateClusterer clusterer = const DuplicateClusterer(),
   }) : _mediaRepository = mediaRepository,
@@ -72,6 +78,8 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
        _compactDescriptorGenerator = compactDescriptorGenerator,
        _visionFrameMatcher = visionFrameMatcher,
        _videoSourceSnapshotValidator = videoSourceSnapshotValidator,
+       _preparationFailureStore = preparationFailureStore,
+       _profileId = profileId,
        _hasher = hasher,
        _clusterer = clusterer;
 
@@ -88,8 +96,12 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
   final VisionFrameMatcher? _visionFrameMatcher;
   final Future<bool> Function(List<MediaEntity> videos)?
   _videoSourceSnapshotValidator;
+  final PreparationFailureStore? _preparationFailureStore;
+  final String _profileId;
   final PerceptualHasher _hasher;
   final DuplicateClusterer _clusterer;
+  int _preparationOperation = 0;
+  final Map<String, int> _maximumPreparationAttempts = <String, int>{};
 
   /// Versioned raw-score cache for sensitivity-only rematches.
   ///
@@ -102,6 +114,53 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
   static const int _maximumCandidatePolicyVersion = 1;
   static const int _maximumVerificationBatchSize = 8;
   static const int _maximumInitialVideoCount = 16;
+  static int _nextMaximumPreparationAttempt = 0;
+
+  _PreparationOperation _beginPreparationOperation() {
+    final operation = _PreparationOperation(
+      id: ++_preparationOperation,
+      storeGeneration: _preparationFailureStore?.generationFor(_profileId),
+    );
+    return operation;
+  }
+
+  bool _isCurrentPreparationOperation(
+    _PreparationOperation operation, {
+    DuplicateScanCancellation? cancellation,
+  }) {
+    return (operation.isIndependent || operation.id == _preparationOperation) &&
+        !(cancellation?.isCancelled ?? false);
+  }
+
+  @override
+  Future<List<VideoPreparationFailure>> getVideoPreparationFailures({
+    VideoPreparationPipeline? pipeline,
+  }) async {
+    final store = _preparationFailureStore;
+    if (store == null) {
+      return const <VideoPreparationFailure>[];
+    }
+    return store.getFailures(profileId: _profileId, pipeline: pipeline);
+  }
+
+  @override
+  Future<void> clearVideoPreparationFailures({
+    VideoPreparationPipeline? pipeline,
+  }) async {
+    final store = _preparationFailureStore;
+    if (store == null) {
+      return;
+    }
+    if (pipeline == null) {
+      await store.clearProfile(_profileId);
+      return;
+    }
+    if (pipeline == VideoPreparationPipeline.maximum) {
+      await store.clearPipelineForAllProfiles(pipeline);
+      return;
+    }
+    await store.clearPipeline(_profileId, pipeline);
+  }
 
   /// How many hashed images to accumulate before flushing to the cache. Bounds
   /// memory and means a cancelled scan still banks the work it managed to do.
@@ -132,8 +191,25 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
   Stream<DuplicateScanProgress> hashLibrary({
     DuplicateScanCancellation? cancellation,
     Set<MediaType> mediaTypes = const <MediaType>{MediaType.image},
+    bool retryFailed = false,
+    bool trackVideoPreparation = false,
   }) async* {
+    // A standalone duplicate scan has no preparation state to invalidate.
+    // Keep the current operation token so it can coexist with background video
+    // preparation on the same repository instance.
+    final operation = trackVideoPreparation
+        ? _beginPreparationOperation()
+        : _PreparationOperation(
+            id: _preparationOperation,
+            isIndependent: true,
+            storeGeneration: _preparationFailureStore?.generationFor(
+              _profileId,
+            ),
+          );
     final media = await _libraryMedia(mediaTypes);
+    if (!_isCurrentPreparationOperation(operation)) {
+      return;
+    }
     final total = media.length;
     if (total == 0) {
       yield const DuplicateScanProgress(
@@ -147,78 +223,417 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
     final cached = await _hashDataSource.getByMediaIds(
       media.map((item) => item.id),
     );
+    if (!_isCurrentPreparationOperation(operation)) {
+      return;
+    }
+    final videoPipeline =
+        trackVideoPreparation && mediaTypes.contains(MediaType.video)
+        ? VideoPreparationPipeline.mediaMatches
+        : null;
+    if (videoPipeline != null) {
+      await _pruneFailures(videoPipeline, media, operation: operation);
+      if (!_isCurrentPreparationOperation(operation)) {
+        return;
+      }
+    }
+    final recordedFailures = videoPipeline == null
+        ? <String, VideoPreparationFailure>{}
+        : await _failureMap(videoPipeline);
+    if (!_isCurrentPreparationOperation(operation)) {
+      return;
+    }
     final directories = mediaTypes.contains(MediaType.video)
         ? await _loadDirectories()
         : const <DirectoryEntity>[];
+    if (!_isCurrentPreparationOperation(operation)) {
+      return;
+    }
 
     var processed = 0;
     var reused = 0;
     var failed = 0;
+    var newFailureCount = 0;
+    var previousFailureCount = 0;
+    var excludedFailureCount = 0;
+    final failures = <VideoPreparationFailure>[];
     final pending = <PerceptualHash>[];
+    final successfullyPreparedVideoIds = <String>{};
+    VideoPreparationOutcome? finalOutcome;
 
     for (var i = 0; i < media.length; i++) {
-      if (cancellation?.isCancelled ?? false) {
-        await _flush(pending);
-        yield DuplicateScanProgress(
-          processed: processed,
-          total: total,
-          reused: reused,
-          failed: failed,
-          isCancelled: true,
-        );
-        return;
-      }
-
-      final item = media[i];
-      final fingerprint = _fingerprint(item);
-      final existing = cached[item.id];
-
-      if (existing != null && existing.fingerprint == fingerprint) {
-        reused++;
-      } else {
-        final result = await _hashMedia(
-          item,
-          directories: directories,
-          cancellation: cancellation,
-        );
-        if (cancellation?.isCancelled ?? false) {
-          await _flush(pending);
+      if (!_isCurrentPreparationOperation(
+        operation,
+        cancellation: cancellation,
+      )) {
+        if (_isCurrentPreparationOperation(operation) &&
+            (cancellation?.isCancelled ?? false)) {
+          try {
+            await _flush(pending, operation: operation);
+          } catch (_) {
+            if (!_isCurrentPreparationOperation(operation)) {
+              return;
+            }
+          }
+          if (!_isCurrentPreparationOperation(operation)) {
+            return;
+          }
           yield DuplicateScanProgress(
             processed: processed,
             total: total,
             reused: reused,
             failed: failed,
             isCancelled: true,
+            outcome: const VideoPreparationCancelled(),
+            pipeline: videoPipeline,
+            failures: List<VideoPreparationFailure>.unmodifiable(failures),
+            newFailureCount: newFailureCount,
+            previousFailureCount: previousFailureCount,
+            excludedFailureCount: excludedFailureCount,
+            storageWarning: _storageWarning,
           );
-          return;
         }
-        if (result == null) {
+        return;
+      }
+
+      final item = media[i];
+      final fingerprint = _fingerprint(item);
+      final existing = cached[item.id];
+      VideoPreparationOutcome? outcome;
+
+      if (existing != null && existing.fingerprint == fingerprint) {
+        reused++;
+        if (videoPipeline != null && item.type == MediaType.video) {
+          outcome = const VideoPreparationSucceeded();
+        }
+        if (videoPipeline != null && item.type == MediaType.video) {
+          await _removeFailure(item, videoPipeline, operation: operation);
+        }
+      } else {
+        final isVideo = videoPipeline != null && item.type == MediaType.video;
+        final recorded = isVideo ? recordedFailures[item.id] : null;
+        if (!retryFailed &&
+            recorded != null &&
+            recorded.sourceFingerprint == fingerprint) {
           failed++;
-        } else {
-          pending.add(
-            PerceptualHash(
-              mediaId: item.id,
-              hash: result.hash,
-              width: result.width,
-              height: result.height,
-              fingerprint: fingerprint,
-            ),
+          excludedFailureCount++;
+          failures.add(recorded.copyWith(previouslyFailed: true));
+          outcome = VideoPreparationFailed(
+            recorded.copyWith(previouslyFailed: true),
           );
-          if (pending.length >= _persistBatchSize) {
-            await _flush(pending);
+        } else {
+          if (isVideo) {
+            yield DuplicateScanProgress(
+              processed: processed,
+              total: total,
+              reused: reused,
+              failed: failed,
+              pipeline: videoPipeline,
+              currentVideoId: item.id,
+              currentVideoName: item.name,
+              currentVideoPath: item.path,
+              stage: VideoPreparationStage.opening,
+              failures: List<VideoPreparationFailure>.unmodifiable(failures),
+              newFailureCount: newFailureCount,
+              previousFailureCount: previousFailureCount,
+              excludedFailureCount: excludedFailureCount,
+              storageWarning: _storageWarning,
+            );
+            yield DuplicateScanProgress(
+              processed: processed,
+              total: total,
+              reused: reused,
+              failed: failed,
+              pipeline: videoPipeline,
+              currentVideoId: item.id,
+              currentVideoName: item.name,
+              currentVideoPath: item.path,
+              stage: VideoPreparationStage.decoding,
+              failures: List<VideoPreparationFailure>.unmodifiable(failures),
+              newFailureCount: newFailureCount,
+              previousFailureCount: previousFailureCount,
+              excludedFailureCount: excludedFailureCount,
+              storageWarning: _storageWarning,
+            );
+          }
+          ImageHashResult? result;
+          Object? preparationError;
+          try {
+            final progressEvents = StreamController<VideoPreparationProgress>();
+            final resultFuture = _hashMedia(
+              item,
+              directories: directories,
+              cancellation: cancellation,
+              onProgress: progressEvents.add,
+            );
+            resultFuture.then<void>(
+              (_) => progressEvents.close(),
+              onError: (Object error, StackTrace stackTrace) {
+                progressEvents.addError(error, stackTrace);
+                return progressEvents.close();
+              },
+            );
+            await for (final preparationProgress in progressEvents.stream) {
+              if (!_isCurrentPreparationOperation(
+                    operation,
+                    cancellation: cancellation,
+                  ) ||
+                  !isVideo) {
+                continue;
+              }
+              yield DuplicateScanProgress(
+                processed: processed,
+                total: total,
+                reused: reused,
+                failed: failed,
+                pipeline: videoPipeline,
+                currentVideoId: item.id,
+                currentVideoName: item.name,
+                currentVideoPath: item.path,
+                stage: preparationProgress.stage,
+                currentItemProcessed: preparationProgress.currentItemProcessed,
+                currentItemTotal: preparationProgress.currentItemTotal,
+                failures: List<VideoPreparationFailure>.unmodifiable(failures),
+                newFailureCount: newFailureCount,
+                previousFailureCount: previousFailureCount,
+                excludedFailureCount: excludedFailureCount,
+                storageWarning: _storageWarning,
+              );
+            }
+            result = await resultFuture;
+            await progressEvents.close();
+          } catch (error) {
+            preparationError = error;
+          }
+          if (!_isCurrentPreparationOperation(
+            operation,
+            cancellation: cancellation,
+          )) {
+            if (_isCurrentPreparationOperation(operation) &&
+                (cancellation?.isCancelled ?? false)) {
+              try {
+                await _flush(pending, operation: operation);
+              } catch (_) {
+                if (!_isCurrentPreparationOperation(operation)) {
+                  return;
+                }
+              }
+              if (!_isCurrentPreparationOperation(operation)) {
+                return;
+              }
+              yield DuplicateScanProgress(
+                processed: processed,
+                total: total,
+                reused: reused,
+                failed: failed,
+                isCancelled: true,
+                outcome: const VideoPreparationCancelled(),
+                pipeline: videoPipeline,
+                failures: List<VideoPreparationFailure>.unmodifiable(failures),
+                newFailureCount: newFailureCount,
+                previousFailureCount: previousFailureCount,
+                excludedFailureCount: excludedFailureCount,
+                storageWarning: _storageWarning,
+              );
+            }
+            return;
+          }
+          if (result == null) {
+            failed++;
+            if (isVideo) {
+              final failure = preparationError == null
+                  ? _nullResultFailure(
+                      video: item,
+                      pipeline: videoPipeline,
+                      stage: VideoPreparationStage.decoding,
+                      fingerprint: fingerprint,
+                      previouslyFailed:
+                          recorded?.sourceFingerprint == fingerprint,
+                    )
+                  : VideoPreparationFailure.fromError(
+                      video: item,
+                      pipeline: videoPipeline,
+                      stage: VideoPreparationStage.decoding,
+                      sourceFingerprint: fingerprint,
+                      error: preparationError,
+                      previouslyFailed:
+                          recorded?.sourceFingerprint == fingerprint,
+                    );
+              failures.add(failure);
+              if (failure.previouslyFailed) {
+                previousFailureCount++;
+              } else {
+                newFailureCount++;
+              }
+              await _persistFailure(
+                failure,
+                operation: operation,
+                cancellation: cancellation,
+              );
+              outcome = VideoPreparationFailed(failure);
+            }
+          } else {
+            pending.add(
+              PerceptualHash(
+                mediaId: item.id,
+                hash: result.hash,
+                width: result.width,
+                height: result.height,
+                fingerprint: fingerprint,
+              ),
+            );
+            if (pending.length >= _persistBatchSize) {
+              if (isVideo) {
+                yield DuplicateScanProgress(
+                  processed: processed,
+                  total: total,
+                  reused: reused,
+                  failed: failed,
+                  pipeline: videoPipeline,
+                  currentVideoId: item.id,
+                  currentVideoName: item.name,
+                  currentVideoPath: item.path,
+                  stage: VideoPreparationStage.chunkPersistence,
+                  failures: List<VideoPreparationFailure>.unmodifiable(
+                    failures,
+                  ),
+                  newFailureCount: newFailureCount,
+                  previousFailureCount: previousFailureCount,
+                  excludedFailureCount: excludedFailureCount,
+                  storageWarning: _storageWarning,
+                );
+              }
+              try {
+                await _flush(pending, operation: operation);
+              } catch (error) {
+                if (!_isCurrentPreparationOperation(operation)) {
+                  return;
+                }
+                if (cancellation?.isCancelled ?? false) {
+                  yield DuplicateScanProgress(
+                    processed: processed,
+                    total: total,
+                    reused: reused,
+                    failed: failed,
+                    isCancelled: true,
+                    outcome: const VideoPreparationCancelled(),
+                    pipeline: videoPipeline,
+                    failures: List<VideoPreparationFailure>.unmodifiable(
+                      failures,
+                    ),
+                    newFailureCount: newFailureCount,
+                    previousFailureCount: previousFailureCount,
+                    excludedFailureCount: excludedFailureCount,
+                    storageWarning: _storageWarning,
+                  );
+                  return;
+                }
+                if (isVideo) {
+                  await _persistFailure(
+                    VideoPreparationFailure.fromError(
+                      video: item,
+                      pipeline: videoPipeline,
+                      stage: VideoPreparationStage.chunkPersistence,
+                      sourceFingerprint: fingerprint,
+                      error: error,
+                    ),
+                    operation: operation,
+                    cancellation: cancellation,
+                  );
+                }
+                if (!_isCurrentPreparationOperation(operation)) {
+                  return;
+                }
+                if (cancellation?.isCancelled ?? false) {
+                  yield DuplicateScanProgress(
+                    processed: processed,
+                    total: total,
+                    reused: reused,
+                    failed: failed,
+                    isCancelled: true,
+                    outcome: const VideoPreparationCancelled(),
+                    pipeline: videoPipeline,
+                    failures: List<VideoPreparationFailure>.unmodifiable(
+                      failures,
+                    ),
+                    newFailureCount: newFailureCount,
+                    previousFailureCount: previousFailureCount,
+                    excludedFailureCount: excludedFailureCount,
+                    storageWarning: _storageWarning,
+                  );
+                  return;
+                }
+                rethrow;
+              }
+              if (!_isCurrentPreparationOperation(operation)) {
+                return;
+              }
+              if (cancellation?.isCancelled ?? false) {
+                yield DuplicateScanProgress(
+                  processed: processed,
+                  total: total,
+                  reused: reused,
+                  failed: failed,
+                  isCancelled: true,
+                  outcome: const VideoPreparationCancelled(),
+                  pipeline: videoPipeline,
+                  failures: List<VideoPreparationFailure>.unmodifiable(
+                    failures,
+                  ),
+                  newFailureCount: newFailureCount,
+                  previousFailureCount: previousFailureCount,
+                  excludedFailureCount: excludedFailureCount,
+                  storageWarning: _storageWarning,
+                );
+                return;
+              }
+            }
+            if (isVideo) {
+              successfullyPreparedVideoIds.add(item.id);
+              outcome = const VideoPreparationSucceeded();
+            }
           }
         }
       }
-      processed++;
-
-      final isLast = i == media.length - 1;
-      if (processed % _emitEvery == 0 || isLast) {
+      if (!_isCurrentPreparationOperation(operation)) {
+        return;
+      }
+      if (cancellation?.isCancelled ?? false) {
         yield DuplicateScanProgress(
           processed: processed,
           total: total,
           reused: reused,
           failed: failed,
-          isComplete: isLast,
+          isCancelled: true,
+          outcome: const VideoPreparationCancelled(),
+          pipeline: videoPipeline,
+          failures: List<VideoPreparationFailure>.unmodifiable(failures),
+          newFailureCount: newFailureCount,
+          previousFailureCount: previousFailureCount,
+          excludedFailureCount: excludedFailureCount,
+          storageWarning: _storageWarning,
+        );
+        return;
+      }
+      processed++;
+
+      final isLast = i == media.length - 1;
+      if (processed % _emitEvery == 0 || isLast) {
+        if (isLast) {
+          finalOutcome = outcome;
+        }
+        yield DuplicateScanProgress(
+          processed: processed,
+          total: total,
+          reused: reused,
+          failed: failed,
+          isComplete: false,
+          pipeline: videoPipeline,
+          failures: List<VideoPreparationFailure>.unmodifiable(failures),
+          newFailureCount: newFailureCount,
+          previousFailureCount: previousFailureCount,
+          excludedFailureCount: excludedFailureCount,
+          storageWarning: _storageWarning,
+          outcome: outcome,
         );
         // Hand the frame back so the progress bar can paint and the decode does
         // not starve the UI.
@@ -226,7 +641,181 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
       }
     }
 
-    await _flush(pending);
+    if (!_isCurrentPreparationOperation(operation)) {
+      return;
+    }
+    if (cancellation?.isCancelled ?? false) {
+      try {
+        await _flush(pending, operation: operation);
+      } catch (_) {
+        if (!_isCurrentPreparationOperation(operation)) {
+          return;
+        }
+      }
+      if (!_isCurrentPreparationOperation(operation)) {
+        return;
+      }
+      yield DuplicateScanProgress(
+        processed: processed,
+        total: total,
+        reused: reused,
+        failed: failed,
+        isCancelled: true,
+        outcome: const VideoPreparationCancelled(),
+        pipeline: videoPipeline,
+        failures: List<VideoPreparationFailure>.unmodifiable(failures),
+        newFailureCount: newFailureCount,
+        previousFailureCount: previousFailureCount,
+        excludedFailureCount: excludedFailureCount,
+        storageWarning: _storageWarning,
+      );
+      return;
+    }
+    if (pending.isNotEmpty) {
+      MediaEntity? pendingVideo;
+      if (videoPipeline != null) {
+        for (final candidate in media) {
+          if (candidate.type == MediaType.video &&
+              pending.any((hash) => hash.mediaId == candidate.id)) {
+            pendingVideo = candidate;
+          }
+        }
+      }
+      yield DuplicateScanProgress(
+        processed: processed,
+        total: total,
+        reused: reused,
+        failed: failed,
+        pipeline: videoPipeline,
+        currentVideoId: pendingVideo?.id,
+        currentVideoName: pendingVideo?.name,
+        currentVideoPath: pendingVideo?.path,
+        stage: VideoPreparationStage.chunkPersistence,
+        failures: List<VideoPreparationFailure>.unmodifiable(failures),
+        newFailureCount: newFailureCount,
+        previousFailureCount: previousFailureCount,
+        excludedFailureCount: excludedFailureCount,
+        storageWarning: _storageWarning,
+      );
+      try {
+        await _flush(pending, operation: operation);
+      } catch (error) {
+        if (!_isCurrentPreparationOperation(operation)) {
+          return;
+        }
+        if (cancellation?.isCancelled ?? false) {
+          yield DuplicateScanProgress(
+            processed: processed,
+            total: total,
+            reused: reused,
+            failed: failed,
+            isCancelled: true,
+            outcome: const VideoPreparationCancelled(),
+            pipeline: videoPipeline,
+            failures: List<VideoPreparationFailure>.unmodifiable(failures),
+            newFailureCount: newFailureCount,
+            previousFailureCount: previousFailureCount,
+            excludedFailureCount: excludedFailureCount,
+            storageWarning: _storageWarning,
+          );
+          return;
+        }
+        if (pendingVideo != null && videoPipeline != null) {
+          await _persistFailure(
+            VideoPreparationFailure.fromError(
+              video: pendingVideo,
+              pipeline: videoPipeline,
+              stage: VideoPreparationStage.chunkPersistence,
+              sourceFingerprint: _fingerprint(pendingVideo),
+              error: error,
+            ),
+            operation: operation,
+            cancellation: cancellation,
+          );
+        }
+        if (!_isCurrentPreparationOperation(operation)) {
+          return;
+        }
+        if (cancellation?.isCancelled ?? false) {
+          yield DuplicateScanProgress(
+            processed: processed,
+            total: total,
+            reused: reused,
+            failed: failed,
+            isCancelled: true,
+            outcome: const VideoPreparationCancelled(),
+            pipeline: videoPipeline,
+            failures: List<VideoPreparationFailure>.unmodifiable(failures),
+            newFailureCount: newFailureCount,
+            previousFailureCount: previousFailureCount,
+            excludedFailureCount: excludedFailureCount,
+            storageWarning: _storageWarning,
+          );
+          return;
+        }
+        rethrow;
+      }
+      if (!_isCurrentPreparationOperation(operation)) {
+        return;
+      }
+      if (cancellation?.isCancelled ?? false) {
+        yield DuplicateScanProgress(
+          processed: processed,
+          total: total,
+          reused: reused,
+          failed: failed,
+          isCancelled: true,
+          outcome: const VideoPreparationCancelled(),
+          pipeline: videoPipeline,
+          failures: List<VideoPreparationFailure>.unmodifiable(failures),
+          newFailureCount: newFailureCount,
+          previousFailureCount: previousFailureCount,
+          excludedFailureCount: excludedFailureCount,
+          storageWarning: _storageWarning,
+        );
+        return;
+      }
+    }
+    if (videoPipeline != null) {
+      for (final mediaId in successfullyPreparedVideoIds) {
+        final video = media.firstWhere((item) => item.id == mediaId);
+        await _removeFailure(video, videoPipeline, operation: operation);
+      }
+    }
+    if (!_isCurrentPreparationOperation(operation)) {
+      return;
+    }
+    if (cancellation?.isCancelled ?? false) {
+      yield DuplicateScanProgress(
+        processed: processed,
+        total: total,
+        reused: reused,
+        failed: failed,
+        isCancelled: true,
+        outcome: const VideoPreparationCancelled(),
+        pipeline: videoPipeline,
+        failures: List<VideoPreparationFailure>.unmodifiable(failures),
+        newFailureCount: newFailureCount,
+        previousFailureCount: previousFailureCount,
+        excludedFailureCount: excludedFailureCount,
+        storageWarning: _storageWarning,
+      );
+      return;
+    }
+    yield DuplicateScanProgress(
+      processed: processed,
+      total: total,
+      reused: reused,
+      failed: failed,
+      isComplete: true,
+      pipeline: videoPipeline,
+      failures: List<VideoPreparationFailure>.unmodifiable(failures),
+      newFailureCount: newFailureCount,
+      previousFailureCount: previousFailureCount,
+      excludedFailureCount: excludedFailureCount,
+      storageWarning: _storageWarning,
+      outcome: finalOutcome,
+    );
   }
 
   @override
@@ -246,6 +835,9 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
       final hash = cached[item.id];
       if (hash != null && hash.fingerprint == _fingerprint(item)) {
         ready++;
+        if (item.type == MediaType.video) {
+          await _removeFailure(item, VideoPreparationPipeline.mediaMatches);
+        }
       }
     }
     return DuplicateLibraryCoverage(
@@ -273,6 +865,7 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
     for (final video in videos) {
       if (_hasCurrentVideoFrames(video, cached?[video.id])) {
         ready++;
+        await _removeFailure(video, VideoPreparationPipeline.standard);
       }
     }
     return VideoFrameIndexCoverage(
@@ -305,11 +898,12 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
     var indexedFrames = 0;
     for (final video in videos) {
       final status = statuses[video.id];
-      if (!_hasCurrentMaximumVideoIndex(video, status)) {
+      if (!await _hasReusableMaximumVideoIndex(dataSource, video, status)) {
         continue;
       }
       ready++;
       indexedFrames += status!.frameCount;
+      await _removeFailure(video, VideoPreparationPipeline.maximum);
     }
     return VideoFrameIndexCoverage(
       totalVideos: videos.length,
@@ -324,12 +918,21 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
     DuplicateScanCancellation? cancellation,
     VideoFrameLookupPrecision lookupPrecision =
         VideoFrameLookupPrecision.standard,
+    bool retryFailed = false,
   }) async* {
+    final operation = _beginPreparationOperation();
     if (lookupPrecision == VideoFrameLookupPrecision.maximum) {
-      yield* _hashMaximumVideoFrames(cancellation: cancellation);
+      yield* _hashMaximumVideoFrames(
+        cancellation: cancellation,
+        retryFailed: retryFailed,
+        operation: operation,
+      );
       return;
     }
     final videos = await _libraryMedia(const <MediaType>{MediaType.video});
+    if (!_isCurrentPreparationOperation(operation)) {
+      return;
+    }
     final total = videos.length;
     if (total == 0) {
       yield const DuplicateScanProgress(
@@ -342,79 +945,621 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
     final cached = await _videoFrameHashDataSource?.getByMediaIds(
       videos.map((video) => video.id),
     );
+    if (!_isCurrentPreparationOperation(operation)) {
+      return;
+    }
+    const pipeline = VideoPreparationPipeline.standard;
+    await _pruneFailures(pipeline, videos, operation: operation);
+    if (!_isCurrentPreparationOperation(operation)) {
+      return;
+    }
+    final recordedFailures = await _failureMap(pipeline);
+    if (!_isCurrentPreparationOperation(operation)) {
+      return;
+    }
     final directories = await _loadDirectories();
+    if (!_isCurrentPreparationOperation(operation)) {
+      return;
+    }
     var processed = 0;
     var reused = 0;
     var failed = 0;
+    var newFailureCount = 0;
+    var previousFailureCount = 0;
+    var excludedFailureCount = 0;
+    final failures = <VideoPreparationFailure>[];
     final pending = <String, List<VideoFrameHash>>{};
+    final successfullyPreparedVideoIds = <String>{};
+    VideoPreparationOutcome? finalOutcome;
 
     for (var index = 0; index < videos.length; index++) {
-      if (cancellation?.isCancelled ?? false) {
-        await _flushVideoFrames(pending);
-        yield DuplicateScanProgress(
-          processed: processed,
-          total: total,
-          reused: reused,
-          failed: failed,
-          isCancelled: true,
-        );
-        return;
-      }
-      final video = videos[index];
-      if (_hasCurrentVideoFrames(video, cached?[video.id])) {
-        reused++;
-      } else {
-        final bookmark =
-            video.bookmarkData ??
-            resolveBookmarkForPath(video.path, directories);
-        final hashes = await _videoFrameHasher?.hashVideo(
-          mediaId: video.id,
-          path: video.path,
-          size: video.size,
-          lastModified: video.lastModified,
-          bookmarkData: bookmark,
-          cancellation: cancellation,
-        );
-        if (cancellation?.isCancelled ?? false) {
-          await _flushVideoFrames(pending);
+      if (!_isCurrentPreparationOperation(
+        operation,
+        cancellation: cancellation,
+      )) {
+        if (_isCurrentPreparationOperation(operation) &&
+            (cancellation?.isCancelled ?? false)) {
+          try {
+            await _flushVideoFrames(pending, operation: operation);
+          } catch (_) {
+            if (!_isCurrentPreparationOperation(operation)) {
+              return;
+            }
+          }
+          if (!_isCurrentPreparationOperation(operation)) {
+            return;
+          }
           yield DuplicateScanProgress(
             processed: processed,
             total: total,
             reused: reused,
             failed: failed,
             isCancelled: true,
+            outcome: const VideoPreparationCancelled(),
+            pipeline: pipeline,
+            failures: List<VideoPreparationFailure>.unmodifiable(failures),
+            newFailureCount: newFailureCount,
+            previousFailureCount: previousFailureCount,
+            excludedFailureCount: excludedFailureCount,
+            storageWarning: _storageWarning,
           );
-          return;
         }
-        if (hashes == null) {
-          failed++;
-        } else {
-          pending[video.id] = hashes;
-          if (pending.length >= _persistBatchSize) {
-            await _flushVideoFrames(pending);
-          }
-        }
+        return;
       }
-      processed++;
-      final isLast = index == videos.length - 1;
-      if (processed % _emitEvery == 0 || isLast) {
+      final video = videos[index];
+      final fingerprint = _videoFingerprint(video, pipeline);
+      VideoPreparationOutcome? outcome;
+      if (_hasCurrentVideoFrames(video, cached?[video.id])) {
+        reused++;
+        outcome = const VideoPreparationSucceeded();
+        await _removeFailure(video, pipeline, operation: operation);
+      } else {
+        final recorded = recordedFailures[video.id];
+        if (!retryFailed &&
+            recorded != null &&
+            recorded.sourceFingerprint == fingerprint) {
+          failed++;
+          excludedFailureCount++;
+          failures.add(recorded.copyWith(previouslyFailed: true));
+          outcome = VideoPreparationFailed(
+            recorded.copyWith(previouslyFailed: true),
+          );
+          if (!_isCurrentPreparationOperation(operation)) {
+            return;
+          }
+          if (cancellation?.isCancelled ?? false) {
+            yield DuplicateScanProgress(
+              processed: processed,
+              total: total,
+              reused: reused,
+              failed: failed,
+              isCancelled: true,
+              outcome: const VideoPreparationCancelled(),
+              pipeline: pipeline,
+              failures: List<VideoPreparationFailure>.unmodifiable(failures),
+              newFailureCount: newFailureCount,
+              previousFailureCount: previousFailureCount,
+              excludedFailureCount: excludedFailureCount,
+              storageWarning: _storageWarning,
+            );
+            return;
+          }
+          processed++;
+          final isLast = index == videos.length - 1;
+          if (processed % _emitEvery == 0 || isLast) {
+            if (isLast) {
+              finalOutcome = outcome;
+            }
+            yield DuplicateScanProgress(
+              processed: processed,
+              total: total,
+              reused: reused,
+              failed: failed,
+              isComplete: false,
+              pipeline: pipeline,
+              failures: List<VideoPreparationFailure>.unmodifiable(failures),
+              newFailureCount: newFailureCount,
+              previousFailureCount: previousFailureCount,
+              excludedFailureCount: excludedFailureCount,
+              storageWarning: _storageWarning,
+            );
+            await Future<void>.delayed(Duration.zero);
+          }
+          continue;
+        }
         yield DuplicateScanProgress(
           processed: processed,
           total: total,
           reused: reused,
           failed: failed,
-          isComplete: isLast,
+          pipeline: pipeline,
+          currentVideoId: video.id,
+          currentVideoName: video.name,
+          currentVideoPath: video.path,
+          stage: VideoPreparationStage.opening,
+          failures: List<VideoPreparationFailure>.unmodifiable(failures),
+          newFailureCount: newFailureCount,
+          previousFailureCount: previousFailureCount,
+          excludedFailureCount: excludedFailureCount,
+          storageWarning: _storageWarning,
+        );
+        yield DuplicateScanProgress(
+          processed: processed,
+          total: total,
+          reused: reused,
+          failed: failed,
+          pipeline: pipeline,
+          currentVideoId: video.id,
+          currentVideoName: video.name,
+          currentVideoPath: video.path,
+          stage: VideoPreparationStage.decoding,
+          failures: List<VideoPreparationFailure>.unmodifiable(failures),
+          newFailureCount: newFailureCount,
+          previousFailureCount: previousFailureCount,
+          excludedFailureCount: excludedFailureCount,
+          storageWarning: _storageWarning,
+        );
+        final bookmark =
+            video.bookmarkData ??
+            resolveBookmarkForPath(video.path, directories);
+        List<VideoFrameHash>? hashes;
+        Object? preparationError;
+        try {
+          final progressEvents = StreamController<VideoPreparationProgress>();
+          final hashesFuture = _hashVideoFramesWithProgress(
+            mediaId: video.id,
+            path: video.path,
+            size: video.size,
+            lastModified: video.lastModified,
+            bookmarkData: bookmark,
+            cancellation: cancellation,
+            onProgress: progressEvents.add,
+          );
+          hashesFuture.then<void>(
+            (_) => progressEvents.close(),
+            onError: (Object error, StackTrace stackTrace) {
+              progressEvents.addError(error, stackTrace);
+              return progressEvents.close();
+            },
+          );
+          await for (final preparationProgress in progressEvents.stream) {
+            if (!_isCurrentPreparationOperation(
+              operation,
+              cancellation: cancellation,
+            )) {
+              continue;
+            }
+            yield DuplicateScanProgress(
+              processed: processed,
+              total: total,
+              reused: reused,
+              failed: failed,
+              pipeline: pipeline,
+              currentVideoId: video.id,
+              currentVideoName: video.name,
+              currentVideoPath: video.path,
+              stage: preparationProgress.stage,
+              currentItemProcessed: preparationProgress.currentItemProcessed,
+              currentItemTotal: preparationProgress.currentItemTotal,
+              failures: List<VideoPreparationFailure>.unmodifiable(failures),
+              newFailureCount: newFailureCount,
+              previousFailureCount: previousFailureCount,
+              excludedFailureCount: excludedFailureCount,
+              storageWarning: _storageWarning,
+            );
+          }
+          hashes = await hashesFuture;
+          await progressEvents.close();
+        } catch (error) {
+          preparationError = error;
+        }
+        if (!_isCurrentPreparationOperation(
+          operation,
+          cancellation: cancellation,
+        )) {
+          if (_isCurrentPreparationOperation(operation) &&
+              (cancellation?.isCancelled ?? false)) {
+            try {
+              await _flushVideoFrames(pending, operation: operation);
+            } catch (_) {
+              if (!_isCurrentPreparationOperation(operation)) {
+                return;
+              }
+            }
+            if (!_isCurrentPreparationOperation(operation)) {
+              return;
+            }
+            yield DuplicateScanProgress(
+              processed: processed,
+              total: total,
+              reused: reused,
+              failed: failed,
+              isCancelled: true,
+              outcome: const VideoPreparationCancelled(),
+              pipeline: pipeline,
+              failures: List<VideoPreparationFailure>.unmodifiable(failures),
+              newFailureCount: newFailureCount,
+              previousFailureCount: previousFailureCount,
+              excludedFailureCount: excludedFailureCount,
+              storageWarning: _storageWarning,
+            );
+          }
+          return;
+        }
+        if (hashes == null) {
+          failed++;
+          final failure = preparationError == null
+              ? _nullResultFailure(
+                  video: video,
+                  pipeline: pipeline,
+                  stage: VideoPreparationStage.decoding,
+                  fingerprint: fingerprint,
+                  previouslyFailed: recorded?.sourceFingerprint == fingerprint,
+                )
+              : VideoPreparationFailure.fromError(
+                  video: video,
+                  pipeline: pipeline,
+                  stage: VideoPreparationStage.decoding,
+                  sourceFingerprint: fingerprint,
+                  error: preparationError,
+                  previouslyFailed: recorded?.sourceFingerprint == fingerprint,
+                );
+          failures.add(failure);
+          if (failure.previouslyFailed) {
+            previousFailureCount++;
+          } else {
+            newFailureCount++;
+          }
+          await _persistFailure(
+            failure,
+            operation: operation,
+            cancellation: cancellation,
+          );
+          outcome = VideoPreparationFailed(failure);
+        } else {
+          yield DuplicateScanProgress(
+            processed: processed,
+            total: total,
+            reused: reused,
+            failed: failed,
+            pipeline: pipeline,
+            currentVideoId: video.id,
+            currentVideoName: video.name,
+            currentVideoPath: video.path,
+            stage: VideoPreparationStage.chunkPersistence,
+            failures: List<VideoPreparationFailure>.unmodifiable(failures),
+            newFailureCount: newFailureCount,
+            previousFailureCount: previousFailureCount,
+            excludedFailureCount: excludedFailureCount,
+            storageWarning: _storageWarning,
+          );
+          pending[video.id] = hashes;
+          if (pending.length >= _persistBatchSize) {
+            try {
+              await _flushVideoFrames(pending, operation: operation);
+            } catch (error) {
+              if (!_isCurrentPreparationOperation(operation)) {
+                return;
+              }
+              if (cancellation?.isCancelled ?? false) {
+                yield DuplicateScanProgress(
+                  processed: processed,
+                  total: total,
+                  reused: reused,
+                  failed: failed,
+                  isCancelled: true,
+                  outcome: const VideoPreparationCancelled(),
+                  pipeline: pipeline,
+                  failures: List<VideoPreparationFailure>.unmodifiable(
+                    failures,
+                  ),
+                  newFailureCount: newFailureCount,
+                  previousFailureCount: previousFailureCount,
+                  excludedFailureCount: excludedFailureCount,
+                  storageWarning: _storageWarning,
+                );
+                return;
+              }
+              await _persistFailure(
+                VideoPreparationFailure.fromError(
+                  video: video,
+                  pipeline: pipeline,
+                  stage: VideoPreparationStage.chunkPersistence,
+                  sourceFingerprint: fingerprint,
+                  error: error,
+                ),
+                operation: operation,
+                cancellation: cancellation,
+              );
+              if (!_isCurrentPreparationOperation(operation)) {
+                return;
+              }
+              if (cancellation?.isCancelled ?? false) {
+                yield DuplicateScanProgress(
+                  processed: processed,
+                  total: total,
+                  reused: reused,
+                  failed: failed,
+                  isCancelled: true,
+                  outcome: const VideoPreparationCancelled(),
+                  pipeline: pipeline,
+                  failures: List<VideoPreparationFailure>.unmodifiable(
+                    failures,
+                  ),
+                  newFailureCount: newFailureCount,
+                  previousFailureCount: previousFailureCount,
+                  excludedFailureCount: excludedFailureCount,
+                  storageWarning: _storageWarning,
+                );
+                return;
+              }
+              rethrow;
+            }
+            if (!_isCurrentPreparationOperation(operation)) {
+              return;
+            }
+            if (cancellation?.isCancelled ?? false) {
+              yield DuplicateScanProgress(
+                processed: processed,
+                total: total,
+                reused: reused,
+                failed: failed,
+                isCancelled: true,
+                outcome: const VideoPreparationCancelled(),
+                pipeline: pipeline,
+                failures: List<VideoPreparationFailure>.unmodifiable(failures),
+                newFailureCount: newFailureCount,
+                previousFailureCount: previousFailureCount,
+                excludedFailureCount: excludedFailureCount,
+                storageWarning: _storageWarning,
+              );
+              return;
+            }
+          }
+          successfullyPreparedVideoIds.add(video.id);
+          outcome = const VideoPreparationSucceeded();
+          yield DuplicateScanProgress(
+            processed: processed,
+            total: total,
+            reused: reused,
+            failed: failed,
+            pipeline: pipeline,
+            currentVideoId: video.id,
+            currentVideoName: video.name,
+            currentVideoPath: video.path,
+            stage: VideoPreparationStage.finalValidation,
+            failures: List<VideoPreparationFailure>.unmodifiable(failures),
+            newFailureCount: newFailureCount,
+            previousFailureCount: previousFailureCount,
+            excludedFailureCount: excludedFailureCount,
+            storageWarning: _storageWarning,
+          );
+        }
+      }
+      if (!_isCurrentPreparationOperation(operation)) {
+        return;
+      }
+      if (cancellation?.isCancelled ?? false) {
+        yield DuplicateScanProgress(
+          processed: processed,
+          total: total,
+          reused: reused,
+          failed: failed,
+          isCancelled: true,
+          outcome: const VideoPreparationCancelled(),
+          pipeline: pipeline,
+          failures: List<VideoPreparationFailure>.unmodifiable(failures),
+          newFailureCount: newFailureCount,
+          previousFailureCount: previousFailureCount,
+          excludedFailureCount: excludedFailureCount,
+          storageWarning: _storageWarning,
+        );
+        return;
+      }
+      processed++;
+      final isLast = index == videos.length - 1;
+      if (processed % _emitEvery == 0 || isLast) {
+        if (isLast) {
+          finalOutcome = outcome;
+        }
+        yield DuplicateScanProgress(
+          processed: processed,
+          total: total,
+          reused: reused,
+          failed: failed,
+          isComplete: false,
+          pipeline: pipeline,
+          failures: List<VideoPreparationFailure>.unmodifiable(failures),
+          newFailureCount: newFailureCount,
+          previousFailureCount: previousFailureCount,
+          excludedFailureCount: excludedFailureCount,
+          storageWarning: _storageWarning,
+          outcome: outcome,
         );
         await Future<void>.delayed(Duration.zero);
       }
     }
-    await _flushVideoFrames(pending);
+    if (!_isCurrentPreparationOperation(operation)) {
+      return;
+    }
+    if (cancellation?.isCancelled ?? false) {
+      try {
+        await _flushVideoFrames(pending, operation: operation);
+      } catch (_) {
+        if (!_isCurrentPreparationOperation(operation)) {
+          return;
+        }
+      }
+      if (!_isCurrentPreparationOperation(operation)) {
+        return;
+      }
+      yield DuplicateScanProgress(
+        processed: processed,
+        total: total,
+        reused: reused,
+        failed: failed,
+        isCancelled: true,
+        outcome: const VideoPreparationCancelled(),
+        pipeline: pipeline,
+        failures: List<VideoPreparationFailure>.unmodifiable(failures),
+        newFailureCount: newFailureCount,
+        previousFailureCount: previousFailureCount,
+        excludedFailureCount: excludedFailureCount,
+        storageWarning: _storageWarning,
+      );
+      return;
+    }
+    if (pending.isNotEmpty) {
+      MediaEntity? pendingVideo;
+      for (final candidate in videos) {
+        if (pending.containsKey(candidate.id)) {
+          pendingVideo = candidate;
+        }
+      }
+      yield DuplicateScanProgress(
+        processed: processed,
+        total: total,
+        reused: reused,
+        failed: failed,
+        pipeline: pipeline,
+        currentVideoId: pendingVideo?.id,
+        currentVideoName: pendingVideo?.name,
+        currentVideoPath: pendingVideo?.path,
+        stage: VideoPreparationStage.chunkPersistence,
+        failures: List<VideoPreparationFailure>.unmodifiable(failures),
+        newFailureCount: newFailureCount,
+        previousFailureCount: previousFailureCount,
+        excludedFailureCount: excludedFailureCount,
+        storageWarning: _storageWarning,
+      );
+      try {
+        await _flushVideoFrames(pending, operation: operation);
+      } catch (error) {
+        if (!_isCurrentPreparationOperation(operation)) {
+          return;
+        }
+        if (cancellation?.isCancelled ?? false) {
+          yield DuplicateScanProgress(
+            processed: processed,
+            total: total,
+            reused: reused,
+            failed: failed,
+            isCancelled: true,
+            outcome: const VideoPreparationCancelled(),
+            pipeline: pipeline,
+            failures: List<VideoPreparationFailure>.unmodifiable(failures),
+            newFailureCount: newFailureCount,
+            previousFailureCount: previousFailureCount,
+            excludedFailureCount: excludedFailureCount,
+            storageWarning: _storageWarning,
+          );
+          return;
+        }
+        if (pendingVideo != null) {
+          await _persistFailure(
+            VideoPreparationFailure.fromError(
+              video: pendingVideo,
+              pipeline: pipeline,
+              stage: VideoPreparationStage.chunkPersistence,
+              sourceFingerprint: _videoFingerprint(pendingVideo, pipeline),
+              error: error,
+            ),
+            operation: operation,
+            cancellation: cancellation,
+          );
+        }
+        if (!_isCurrentPreparationOperation(operation)) {
+          return;
+        }
+        if (cancellation?.isCancelled ?? false) {
+          yield DuplicateScanProgress(
+            processed: processed,
+            total: total,
+            reused: reused,
+            failed: failed,
+            isCancelled: true,
+            outcome: const VideoPreparationCancelled(),
+            pipeline: pipeline,
+            failures: List<VideoPreparationFailure>.unmodifiable(failures),
+            newFailureCount: newFailureCount,
+            previousFailureCount: previousFailureCount,
+            excludedFailureCount: excludedFailureCount,
+            storageWarning: _storageWarning,
+          );
+          return;
+        }
+        rethrow;
+      }
+      if (!_isCurrentPreparationOperation(operation)) {
+        return;
+      }
+      if (cancellation?.isCancelled ?? false) {
+        yield DuplicateScanProgress(
+          processed: processed,
+          total: total,
+          reused: reused,
+          failed: failed,
+          isCancelled: true,
+          outcome: const VideoPreparationCancelled(),
+          pipeline: pipeline,
+          failures: List<VideoPreparationFailure>.unmodifiable(failures),
+          newFailureCount: newFailureCount,
+          previousFailureCount: previousFailureCount,
+          excludedFailureCount: excludedFailureCount,
+          storageWarning: _storageWarning,
+        );
+        return;
+      }
+    }
+    for (final mediaId in successfullyPreparedVideoIds) {
+      final video = videos.firstWhere((item) => item.id == mediaId);
+      await _removeFailure(video, pipeline, operation: operation);
+    }
+    if (!_isCurrentPreparationOperation(operation)) {
+      return;
+    }
+    if (cancellation?.isCancelled ?? false) {
+      yield DuplicateScanProgress(
+        processed: processed,
+        total: total,
+        reused: reused,
+        failed: failed,
+        isCancelled: true,
+        outcome: const VideoPreparationCancelled(),
+        pipeline: pipeline,
+        failures: List<VideoPreparationFailure>.unmodifiable(failures),
+        newFailureCount: newFailureCount,
+        previousFailureCount: previousFailureCount,
+        excludedFailureCount: excludedFailureCount,
+        storageWarning: _storageWarning,
+      );
+      return;
+    }
+    yield DuplicateScanProgress(
+      processed: processed,
+      total: total,
+      failed: failed,
+      reused: reused,
+      isComplete: true,
+      pipeline: pipeline,
+      failures: List<VideoPreparationFailure>.unmodifiable(failures),
+      newFailureCount: newFailureCount,
+      previousFailureCount: previousFailureCount,
+      excludedFailureCount: excludedFailureCount,
+      storageWarning: _storageWarning,
+      outcome: finalOutcome,
+    );
   }
 
   Stream<DuplicateScanProgress> _hashMaximumVideoFrames({
     DuplicateScanCancellation? cancellation,
+    bool retryFailed = false,
+    required _PreparationOperation operation,
   }) async* {
     final videos = await _libraryMedia(const <MediaType>{MediaType.video});
+    if (!_isCurrentPreparationOperation(operation)) {
+      return;
+    }
     final dataSource = _videoMaximumFrameIndexDataSource;
     final indexer = _maximumVideoFrameIndexer;
     final total = videos.length;
@@ -427,24 +1572,81 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
       return;
     }
     if (dataSource == null || indexer == null) {
+      if (cancellation?.isCancelled ?? false) {
+        yield DuplicateScanProgress(
+          processed: 0,
+          total: total,
+          isCancelled: true,
+          outcome: const VideoPreparationCancelled(),
+          pipeline: VideoPreparationPipeline.maximum,
+        );
+        return;
+      }
       yield DuplicateScanProgress(
         processed: 0,
         total: total,
         failed: total,
         isComplete: true,
+        pipeline: VideoPreparationPipeline.maximum,
       );
       return;
     }
 
     final directories = await _loadDirectories();
+    if (!_isCurrentPreparationOperation(operation)) {
+      return;
+    }
     final GenerationAwareVideoMaximumFrameIndexDataSource? generationAware =
         dataSource is GenerationAwareVideoMaximumFrameIndexDataSource
         ? dataSource as GenerationAwareVideoMaximumFrameIndexDataSource
         : null;
+    final AttemptAwareVideoMaximumFrameIndexDataSource? attemptAware =
+        dataSource is AttemptAwareVideoMaximumFrameIndexDataSource
+        ? dataSource as AttemptAwareVideoMaximumFrameIndexDataSource
+        : null;
     var processed = 0;
     var reused = 0;
     var failed = 0;
+    var newFailureCount = 0;
+    var previousFailureCount = 0;
+    var excludedFailureCount = 0;
+    final failures = <VideoPreparationFailure>[];
+    VideoPreparationOutcome? finalOutcome;
+    await _pruneFailures(
+      VideoPreparationPipeline.maximum,
+      videos,
+      operation: operation,
+    );
+    final recordedFailures = await _failureMap(
+      VideoPreparationPipeline.maximum,
+    );
+    if (!_isCurrentPreparationOperation(operation)) {
+      return;
+    }
     for (final video in videos) {
+      if (!_isCurrentPreparationOperation(
+        operation,
+        cancellation: cancellation,
+      )) {
+        if (_isCurrentPreparationOperation(operation) &&
+            (cancellation?.isCancelled ?? false)) {
+          yield DuplicateScanProgress(
+            processed: processed,
+            total: total,
+            reused: reused,
+            failed: failed,
+            isCancelled: true,
+            outcome: const VideoPreparationCancelled(),
+            pipeline: VideoPreparationPipeline.maximum,
+            failures: List<VideoPreparationFailure>.unmodifiable(failures),
+            newFailureCount: newFailureCount,
+            previousFailureCount: previousFailureCount,
+            excludedFailureCount: excludedFailureCount,
+            storageWarning: _storageWarning,
+          );
+        }
+        return;
+      }
       if (cancellation?.isCancelled ?? false) {
         yield DuplicateScanProgress(
           processed: processed,
@@ -452,17 +1654,130 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
           reused: reused,
           failed: failed,
           isCancelled: true,
+          outcome: const VideoPreparationCancelled(),
+          pipeline: VideoPreparationPipeline.maximum,
+          failures: List<VideoPreparationFailure>.unmodifiable(failures),
+          newFailureCount: newFailureCount,
+          previousFailureCount: previousFailureCount,
+          excludedFailureCount: excludedFailureCount,
+          storageWarning: _storageWarning,
         );
         return;
       }
+      final fingerprint = _videoFingerprint(
+        video,
+        VideoPreparationPipeline.maximum,
+      );
+      VideoPreparationOutcome? outcome;
       final existing = (await dataSource.getStatuses(<String>[
         video.id,
       ]))[video.id];
-      if (_hasCurrentMaximumVideoIndex(video, existing)) {
+      if (!_isCurrentPreparationOperation(
+        operation,
+        cancellation: cancellation,
+      )) {
+        return;
+      }
+      if (await _hasReusableMaximumVideoIndex(dataSource, video, existing)) {
         reused++;
+        outcome = const VideoPreparationSucceeded();
+        await _removeFailure(
+          video,
+          VideoPreparationPipeline.maximum,
+          operation: operation,
+        );
+        if (!_isCurrentPreparationOperation(operation)) {
+          return;
+        }
+        if (cancellation?.isCancelled ?? false) {
+          yield DuplicateScanProgress(
+            processed: processed,
+            total: total,
+            reused: reused,
+            failed: failed,
+            isCancelled: true,
+            outcome: const VideoPreparationCancelled(),
+            pipeline: VideoPreparationPipeline.maximum,
+            failures: List<VideoPreparationFailure>.unmodifiable(failures),
+            newFailureCount: newFailureCount,
+            previousFailureCount: previousFailureCount,
+            excludedFailureCount: excludedFailureCount,
+            storageWarning: _storageWarning,
+          );
+          return;
+        }
       } else {
+        final recorded = recordedFailures[video.id];
+        if (!retryFailed &&
+            recorded != null &&
+            recorded.sourceFingerprint == fingerprint) {
+          failed++;
+          excludedFailureCount++;
+          final excluded = recorded.copyWith(previouslyFailed: true);
+          failures.add(excluded);
+          outcome = VideoPreparationFailed(excluded);
+          if (!_isCurrentPreparationOperation(operation)) {
+            return;
+          }
+          if (cancellation?.isCancelled ?? false) {
+            yield DuplicateScanProgress(
+              processed: processed,
+              total: total,
+              reused: reused,
+              failed: failed,
+              isCancelled: true,
+              outcome: const VideoPreparationCancelled(),
+              pipeline: VideoPreparationPipeline.maximum,
+              failures: List<VideoPreparationFailure>.unmodifiable(failures),
+              newFailureCount: newFailureCount,
+              previousFailureCount: previousFailureCount,
+              excludedFailureCount: excludedFailureCount,
+              storageWarning: _storageWarning,
+            );
+            return;
+          }
+          processed++;
+          if (processed == total) {
+            finalOutcome = outcome;
+          }
+          yield DuplicateScanProgress(
+            processed: processed,
+            total: total,
+            reused: reused,
+            failed: failed,
+            isComplete: false,
+            pipeline: VideoPreparationPipeline.maximum,
+            failures: List<VideoPreparationFailure>.unmodifiable(failures),
+            newFailureCount: newFailureCount,
+            previousFailureCount: previousFailureCount,
+            excludedFailureCount: excludedFailureCount,
+            storageWarning: _storageWarning,
+            outcome: outcome,
+          );
+          await Future<void>.delayed(Duration.zero);
+          continue;
+        }
         final generation = generationAware?.generation;
+        yield DuplicateScanProgress(
+          processed: processed,
+          total: total,
+          reused: reused,
+          failed: failed,
+          pipeline: VideoPreparationPipeline.maximum,
+          currentVideoId: video.id,
+          currentVideoName: video.name,
+          currentVideoPath: video.path,
+          stage: VideoPreparationStage.opening,
+          failures: List<VideoPreparationFailure>.unmodifiable(failures),
+          newFailureCount: newFailureCount,
+          previousFailureCount: previousFailureCount,
+          excludedFailureCount: excludedFailureCount,
+          storageWarning: _storageWarning,
+        );
         var indexed = false;
+        _MaximumIndexEvent? failureEvent;
+        final attempt = ++_nextMaximumPreparationAttempt;
+        _maximumPreparationAttempts[video.id] = attempt;
         await for (final event in _indexMaximumVideo(
           video,
           directories: directories,
@@ -470,7 +1785,10 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
           indexer: indexer,
           cancellation: cancellation,
           generation: generation,
+          operation: operation,
+          attempt: attempt,
         )) {
+          failureEvent = event;
           if (event.isComplete) {
             indexed = event.succeeded;
           } else {
@@ -481,8 +1799,114 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
               failed: failed,
               currentItemProcessed: event.frameCount,
               currentItemTotal: event.totalFrameCount,
+              pipeline: VideoPreparationPipeline.maximum,
+              currentVideoId: video.id,
+              currentVideoName: video.name,
+              currentVideoPath: video.path,
+              stage: event.stage ?? VideoPreparationStage.decoding,
+              failures: List<VideoPreparationFailure>.unmodifiable(failures),
+              newFailureCount: newFailureCount,
+              previousFailureCount: previousFailureCount,
+              excludedFailureCount: excludedFailureCount,
+              storageWarning: _storageWarning,
             );
           }
+        }
+        if (failureEvent?.operationError case final operationError?) {
+          if (!_isCurrentPreparationOperation(operation)) {
+            return;
+          }
+          if (cancellation?.isCancelled ?? false) {
+            yield DuplicateScanProgress(
+              processed: processed,
+              total: total,
+              reused: reused,
+              failed: failed,
+              isCancelled: true,
+              outcome: const VideoPreparationCancelled(),
+              pipeline: VideoPreparationPipeline.maximum,
+              failures: List<VideoPreparationFailure>.unmodifiable(failures),
+              newFailureCount: newFailureCount,
+              previousFailureCount: previousFailureCount,
+              excludedFailureCount: excludedFailureCount,
+              storageWarning: _storageWarning,
+            );
+            return;
+          }
+          final failure = failureEvent?.failure;
+          if (failure != null &&
+              _isCurrentPreparationOperation(
+                operation,
+                cancellation: cancellation,
+              ) &&
+              !(cancellation?.isCancelled ?? false)) {
+            // A persistence error aborts this pass, but its diagnostic must
+            // reach the profile-local store before the exception escapes.
+            await _persistFailure(
+              failure,
+              operation: operation,
+              cancellation: cancellation,
+            );
+            if (!_isCurrentPreparationOperation(operation)) {
+              return;
+            }
+            if (cancellation?.isCancelled ?? false) {
+              yield DuplicateScanProgress(
+                processed: processed,
+                total: total,
+                reused: reused,
+                failed: failed,
+                isCancelled: true,
+                outcome: const VideoPreparationCancelled(),
+                pipeline: VideoPreparationPipeline.maximum,
+                failures: List<VideoPreparationFailure>.unmodifiable(failures),
+                newFailureCount: newFailureCount,
+                previousFailureCount: previousFailureCount,
+                excludedFailureCount: excludedFailureCount,
+                storageWarning: _storageWarning,
+              );
+              return;
+            }
+          }
+          if (failure != null) {
+            yield DuplicateScanProgress(
+              processed: processed,
+              total: total,
+              reused: reused,
+              failed: failed + 1,
+              pipeline: VideoPreparationPipeline.maximum,
+              currentVideoId: video.id,
+              currentVideoName: video.name,
+              currentVideoPath: video.path,
+              stage: failure.stage,
+              failures: <VideoPreparationFailure>[...failures, failure],
+              newFailureCount: newFailureCount,
+              previousFailureCount: previousFailureCount,
+              excludedFailureCount: excludedFailureCount,
+              storageWarning: _storageWarning,
+            );
+          }
+          throw operationError;
+        }
+        if (failureEvent?.isStale ?? false) {
+          yield DuplicateScanProgress(
+            processed: processed,
+            total: total,
+            reused: reused,
+            failed: failed,
+            isCancelled: true,
+            outcome: const VideoPreparationStale(),
+            pipeline: VideoPreparationPipeline.maximum,
+            failures: List<VideoPreparationFailure>.unmodifiable(failures),
+            newFailureCount: newFailureCount,
+            previousFailureCount: previousFailureCount,
+            excludedFailureCount: excludedFailureCount,
+            storageWarning: _storageWarning,
+          );
+          return;
+        }
+        if (!_isCurrentPreparationOperation(operation)) {
+          return;
         }
         if (cancellation?.isCancelled ?? false) {
           yield DuplicateScanProgress(
@@ -491,6 +1915,32 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
             reused: reused,
             failed: failed,
             isCancelled: true,
+            outcome: const VideoPreparationCancelled(),
+            pipeline: VideoPreparationPipeline.maximum,
+            failures: List<VideoPreparationFailure>.unmodifiable(failures),
+            newFailureCount: newFailureCount,
+            previousFailureCount: previousFailureCount,
+            excludedFailureCount: excludedFailureCount,
+            storageWarning: _storageWarning,
+          );
+          return;
+        }
+        if (failureEvent == null &&
+            attemptAware != null &&
+            !attemptAware.isCurrentAttempt(video.id, attempt)) {
+          yield DuplicateScanProgress(
+            processed: processed,
+            total: total,
+            reused: reused,
+            failed: failed,
+            isCancelled: true,
+            outcome: const VideoPreparationStale(),
+            pipeline: VideoPreparationPipeline.maximum,
+            failures: List<VideoPreparationFailure>.unmodifiable(failures),
+            newFailureCount: newFailureCount,
+            previousFailureCount: previousFailureCount,
+            excludedFailureCount: excludedFailureCount,
+            storageWarning: _storageWarning,
           );
           return;
         }
@@ -503,23 +1953,127 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
               reused: reused,
               failed: failed,
               isCancelled: true,
+              outcome: const VideoPreparationStale(),
+              pipeline: VideoPreparationPipeline.maximum,
+              failures: List<VideoPreparationFailure>.unmodifiable(failures),
+              newFailureCount: newFailureCount,
+              previousFailureCount: previousFailureCount,
+              excludedFailureCount: excludedFailureCount,
+              storageWarning: _storageWarning,
             );
             return;
           }
           failed++;
+          if (!(cancellation?.isCancelled ?? false) &&
+              (generationAware == null ||
+                  generationAware.generation == generation)) {
+            var failure =
+                failureEvent?.failure ??
+                _nullResultFailure(
+                  video: video,
+                  pipeline: VideoPreparationPipeline.maximum,
+                  stage: VideoPreparationStage.finalValidation,
+                  fingerprint: fingerprint,
+                  previouslyFailed: recorded?.sourceFingerprint == fingerprint,
+                );
+            if (recorded?.sourceFingerprint == fingerprint) {
+              failure = failure.copyWith(previouslyFailed: true);
+            }
+            failures.add(failure);
+            if (failure.previouslyFailed) {
+              previousFailureCount++;
+            } else {
+              newFailureCount++;
+            }
+            await _persistFailure(
+              failure,
+              operation: operation,
+              cancellation: cancellation,
+            );
+            outcome = VideoPreparationFailed(failure);
+          }
+        }
+        if (indexed) {
+          outcome = const VideoPreparationSucceeded();
+          await _removeFailure(
+            video,
+            VideoPreparationPipeline.maximum,
+            operation: operation,
+          );
         }
       }
+      if (!_isCurrentPreparationOperation(operation)) {
+        return;
+      }
+      if (cancellation?.isCancelled ?? false) {
+        yield DuplicateScanProgress(
+          processed: processed,
+          total: total,
+          reused: reused,
+          failed: failed,
+          isCancelled: true,
+          outcome: const VideoPreparationCancelled(),
+          pipeline: VideoPreparationPipeline.maximum,
+          failures: List<VideoPreparationFailure>.unmodifiable(failures),
+          newFailureCount: newFailureCount,
+          previousFailureCount: previousFailureCount,
+          excludedFailureCount: excludedFailureCount,
+          storageWarning: _storageWarning,
+        );
+        return;
+      }
       processed++;
-      final isLast = processed == total;
+      finalOutcome = outcome;
       yield DuplicateScanProgress(
         processed: processed,
         total: total,
         reused: reused,
         failed: failed,
-        isComplete: isLast,
+        isComplete: false,
+        pipeline: VideoPreparationPipeline.maximum,
+        failures: List<VideoPreparationFailure>.unmodifiable(failures),
+        newFailureCount: newFailureCount,
+        previousFailureCount: previousFailureCount,
+        excludedFailureCount: excludedFailureCount,
+        storageWarning: _storageWarning,
+        outcome: outcome,
       );
       await Future<void>.delayed(Duration.zero);
     }
+    if (!_isCurrentPreparationOperation(operation)) {
+      return;
+    }
+    if (cancellation?.isCancelled ?? false) {
+      yield DuplicateScanProgress(
+        processed: processed,
+        total: total,
+        reused: reused,
+        failed: failed,
+        isCancelled: true,
+        outcome: const VideoPreparationCancelled(),
+        pipeline: VideoPreparationPipeline.maximum,
+        failures: List<VideoPreparationFailure>.unmodifiable(failures),
+        newFailureCount: newFailureCount,
+        previousFailureCount: previousFailureCount,
+        excludedFailureCount: excludedFailureCount,
+        storageWarning: _storageWarning,
+      );
+      return;
+    }
+    yield DuplicateScanProgress(
+      processed: processed,
+      total: total,
+      reused: reused,
+      failed: failed,
+      isComplete: true,
+      pipeline: VideoPreparationPipeline.maximum,
+      failures: List<VideoPreparationFailure>.unmodifiable(failures),
+      newFailureCount: newFailureCount,
+      previousFailureCount: previousFailureCount,
+      excludedFailureCount: excludedFailureCount,
+      storageWarning: _storageWarning,
+      outcome: finalOutcome,
+    );
   }
 
   Future<bool> _beginMaximumIndex(
@@ -552,19 +2106,63 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
     required VideoMaximumFrameIndexDataSource dataSource,
     required MaximumVideoFrameIndexer indexer,
     required int? generation,
+    required _PreparationOperation operation,
+    required int attempt,
     DuplicateScanCancellation? cancellation,
   }) async* {
     final GenerationAwareVideoMaximumFrameIndexDataSource? generationAware =
         dataSource is GenerationAwareVideoMaximumFrameIndexDataSource
         ? dataSource as GenerationAwareVideoMaximumFrameIndexDataSource
         : null;
+    final AttemptAwareVideoMaximumFrameIndexDataSource? attemptAware =
+        dataSource is AttemptAwareVideoMaximumFrameIndexDataSource
+        ? dataSource as AttemptAwareVideoMaximumFrameIndexDataSource
+        : null;
     bool isCurrentGeneration() {
       return generationAware == null ||
           generationAware.generation == generation;
     }
 
-    if (!isCurrentGeneration()) {
-      yield const _MaximumIndexEvent.failure();
+    var beganAttempt = false;
+    bool isCurrentAttempt() {
+      return _maximumPreparationAttempts[video.id] == attempt &&
+          (!beganAttempt ||
+              attemptAware == null ||
+              attemptAware.isCurrentAttempt(video.id, attempt));
+    }
+
+    Future<bool> deleteIfCurrentAttempt() async {
+      if (!_isCurrentPreparationOperation(operation) ||
+          !isCurrentGeneration() ||
+          !isCurrentAttempt()) {
+        return false;
+      }
+      if (attemptAware != null) {
+        try {
+          return await attemptAware.deleteIfCurrentAttempt(
+            video.id,
+            generation!,
+            attempt,
+          );
+        } catch (_) {
+          return false;
+        }
+      }
+      try {
+        await dataSource.delete(video.id);
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    if (!_isCurrentPreparationOperation(
+          operation,
+          cancellation: cancellation,
+        ) ||
+        !isCurrentGeneration() ||
+        !isCurrentAttempt()) {
+      yield const _MaximumIndexEvent.stale();
       return;
     }
     final fingerprint = maximumVideoFrameLookupFingerprint(
@@ -583,13 +2181,41 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
       state: MaximumVideoFrameIndexState.building,
       computedAt: DateTime.now(),
     );
-    final began = generationAware == null
-        ? await _beginMaximumIndex(dataSource, building)
-        : await generationAware.beginIfCurrent(building, generation!);
-    if (!began) {
-      yield const _MaximumIndexEvent.failure();
+    bool began;
+    try {
+      began = generationAware == null
+          ? await _beginMaximumIndex(dataSource, building)
+          : attemptAware != null
+          ? await attemptAware.beginIfCurrentAttempt(
+              building,
+              generation!,
+              attempt,
+            )
+          : await generationAware.beginIfCurrent(building, generation!);
+    } catch (error) {
+      yield _MaximumIndexEvent.failure(
+        failure: VideoPreparationFailure.fromError(
+          video: video,
+          pipeline: VideoPreparationPipeline.maximum,
+          stage: VideoPreparationStage.chunkPersistence,
+          sourceFingerprint: fingerprint,
+          error: error,
+        ),
+        operationError: error,
+      );
       return;
     }
+    if (!began ||
+        !_isCurrentPreparationOperation(
+          operation,
+          cancellation: cancellation,
+        ) ||
+        !isCurrentGeneration() ||
+        !isCurrentAttempt()) {
+      yield const _MaximumIndexEvent.stale();
+      return;
+    }
+    beganAttempt = true;
     final bookmark =
         resolveBookmarkForPath(video.path, directories) ?? video.bookmarkData;
     final requestId =
@@ -597,20 +2223,72 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
     var frameCount = 0;
     var chunkCount = 0;
     var sawComplete = false;
+    var currentStage = VideoPreparationStage.opening;
+    final mergedEvents = StreamController<_MaximumNativeIndexEvent>();
+    final nativeChunks =
+        indexer is MaximumVideoFrameIndexerPreparationProgressSource
+        ? (indexer as MaximumVideoFrameIndexerPreparationProgressSource)
+              .indexWithProgress(
+                requestId: requestId,
+                path: video.path,
+                bookmarkData: bookmark,
+                cancellation: cancellation,
+                onProgress: (progress) {
+                  if (!mergedEvents.isClosed) {
+                    mergedEvents.add(
+                      _MaximumNativeIndexEvent.progress(progress),
+                    );
+                  }
+                },
+              )
+        : indexer.index(
+            requestId: requestId,
+            path: video.path,
+            bookmarkData: bookmark,
+            cancellation: cancellation,
+          );
+    late final StreamSubscription<NativeMaximumVideoFrameChunk>
+    nativeSubscription;
+    nativeSubscription = nativeChunks.listen(
+      (chunk) {
+        // Read the next native chunk only after this chunk has been saved.
+        nativeSubscription.pause();
+        if (!mergedEvents.isClosed) {
+          mergedEvents.add(_MaximumNativeIndexEvent.chunk(chunk));
+        }
+      },
+      onError: (Object error, StackTrace stackTrace) {
+        if (!mergedEvents.isClosed) {
+          mergedEvents.addError(error, stackTrace);
+          unawaited(mergedEvents.close());
+        }
+      },
+      onDone: mergedEvents.close,
+      cancelOnError: true,
+    );
     try {
-      await for (final nativeChunk in indexer.index(
-        requestId: requestId,
-        path: video.path,
-        bookmarkData: bookmark,
-        cancellation: cancellation,
-      )) {
-        if ((cancellation?.isCancelled ?? false) || !isCurrentGeneration()) {
-          if (isCurrentGeneration()) {
-            await dataSource.delete(video.id);
-          }
-          yield const _MaximumIndexEvent.failure();
+      await for (final event in mergedEvents.stream) {
+        if (!_isCurrentPreparationOperation(
+              operation,
+              cancellation: cancellation,
+            ) ||
+            !isCurrentGeneration() ||
+            !isCurrentAttempt()) {
+          await deleteIfCurrentAttempt();
+          yield const _MaximumIndexEvent.stale();
           return;
         }
+        if (event.progress case final progress?) {
+          currentStage = progress.stage;
+          yield _MaximumIndexEvent.progress(
+            progress.currentItemProcessed,
+            stage: progress.stage,
+            totalFrameCount: progress.currentItemTotal,
+          );
+          continue;
+        }
+        final nativeChunk = event.chunk!;
+        currentStage = VideoPreparationStage.descriptorGeneration;
         final descriptors = nativeChunk.frames
             .map((frame) {
               final presentationTime = frame.presentationTime;
@@ -639,36 +2317,104 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
             descriptors: descriptors,
             computedAt: DateTime.now(),
           );
+          currentStage = VideoPreparationStage.chunkPersistence;
           final persisted = generationAware == null
               ? await _putMaximumIndexChunk(dataSource, chunk)
+              : attemptAware != null
+              ? await attemptAware.putChunkIfCurrentAttempt(
+                  chunk,
+                  generation!,
+                  attempt,
+                )
               : await generationAware.putChunkIfCurrent(chunk, generation!);
           if (!persisted) {
-            yield const _MaximumIndexEvent.failure();
+            if (!_isCurrentPreparationOperation(
+                  operation,
+                  cancellation: cancellation,
+                ) ||
+                !isCurrentGeneration() ||
+                !isCurrentAttempt()) {
+              yield const _MaximumIndexEvent.stale();
+              return;
+            }
+            yield _MaximumIndexEvent.failure(
+              failure: VideoPreparationFailure.fromError(
+                video: video,
+                pipeline: VideoPreparationPipeline.maximum,
+                stage: VideoPreparationStage.chunkPersistence,
+                sourceFingerprint: fingerprint,
+                error: const VideoPreparationException(
+                  message: 'The index write was superseded by a newer scan.',
+                ),
+              ),
+            );
             return;
           }
           frameCount += descriptors.length;
           chunkCount++;
-          yield _MaximumIndexEvent.progress(frameCount);
+          yield _MaximumIndexEvent.progress(
+            frameCount,
+            stage: VideoPreparationStage.chunkPersistence,
+          );
         }
         if (nativeChunk.isComplete) {
           sawComplete = true;
           break;
         }
+        currentStage = VideoPreparationStage.decoding;
+        nativeSubscription.resume();
       }
-      if ((cancellation?.isCancelled ?? false) ||
+      if (!_isCurrentPreparationOperation(
+            operation,
+            cancellation: cancellation,
+          ) ||
           !isCurrentGeneration() ||
+          !isCurrentAttempt() ||
           !sawComplete ||
           frameCount == 0) {
-        if (isCurrentGeneration()) {
-          await dataSource.delete(video.id);
+        await deleteIfCurrentAttempt();
+        if ((cancellation?.isCancelled ?? false) ||
+            !_isCurrentPreparationOperation(
+              operation,
+              cancellation: cancellation,
+            ) ||
+            !isCurrentGeneration() ||
+            !isCurrentAttempt()) {
+          yield const _MaximumIndexEvent.stale();
+          return;
         }
-        yield const _MaximumIndexEvent.failure();
+        final reason = !sawComplete
+            ? 'The native reader ended before completing the video index.'
+            : 'The video produced no indexable frames.';
+        yield _MaximumIndexEvent.failure(
+          failure: VideoPreparationFailure.fromError(
+            video: video,
+            pipeline: VideoPreparationPipeline.maximum,
+            stage: VideoPreparationStage.finalValidation,
+            sourceFingerprint: fingerprint,
+            error: VideoPreparationException(
+              message: reason,
+              frameCount: frameCount,
+            ),
+            frameCount: frameCount,
+          ),
+        );
         return;
       }
-      if (!isCurrentGeneration()) {
-        yield const _MaximumIndexEvent.failure();
+      if (!_isCurrentPreparationOperation(
+            operation,
+            cancellation: cancellation,
+          ) ||
+          !isCurrentGeneration() ||
+          !isCurrentAttempt()) {
+        yield const _MaximumIndexEvent.stale();
         return;
       }
+      currentStage = VideoPreparationStage.finalValidation;
+      yield _MaximumIndexEvent.progress(
+        frameCount,
+        stage: VideoPreparationStage.finalValidation,
+      );
       final completed = building.copyWith(
         frameCount: frameCount,
         chunkCount: chunkCount,
@@ -676,23 +2422,83 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
       );
       final completedSuccessfully = generationAware == null
           ? await _completeMaximumIndex(dataSource, completed)
+          : attemptAware != null
+          ? await attemptAware.completeIfCurrentAttempt(
+              completed,
+              generation!,
+              attempt,
+            )
           : await generationAware.completeIfCurrent(completed, generation!);
       if (!completedSuccessfully) {
-        yield const _MaximumIndexEvent.failure();
+        if (!_isCurrentPreparationOperation(
+              operation,
+              cancellation: cancellation,
+            ) ||
+            !isCurrentGeneration() ||
+            !isCurrentAttempt()) {
+          yield const _MaximumIndexEvent.stale();
+          return;
+        }
+        yield _MaximumIndexEvent.failure(
+          failure: VideoPreparationFailure.fromError(
+            video: video,
+            pipeline: VideoPreparationPipeline.maximum,
+            stage: VideoPreparationStage.finalValidation,
+            sourceFingerprint: fingerprint,
+            error: const VideoPreparationException(
+              message: 'The completed index could not be saved.',
+            ),
+          ),
+        );
+        return;
+      }
+      if (!_isCurrentPreparationOperation(
+            operation,
+            cancellation: cancellation,
+          ) ||
+          !isCurrentGeneration() ||
+          !isCurrentAttempt()) {
+        yield const _MaximumIndexEvent.stale();
         return;
       }
       yield _MaximumIndexEvent.complete(frameCount);
     } on MaximumVideoFrameIndexCancelledException {
-      if (isCurrentGeneration()) {
-        await dataSource.delete(video.id);
+      if (_isCurrentPreparationOperation(operation) &&
+          isCurrentGeneration() &&
+          isCurrentAttempt()) {
+        await deleteIfCurrentAttempt();
       }
       yield const _MaximumIndexEvent.failure();
-    } catch (_) {
-      if (isCurrentGeneration()) {
-        await dataSource.delete(video.id);
+    } catch (error) {
+      if (!_isCurrentPreparationOperation(
+            operation,
+            cancellation: cancellation,
+          ) ||
+          !isCurrentGeneration() ||
+          !isCurrentAttempt()) {
+        yield const _MaximumIndexEvent.stale();
+        return;
       }
-      yield const _MaximumIndexEvent.failure();
+      await deleteIfCurrentAttempt();
+      yield _MaximumIndexEvent.failure(
+        failure: VideoPreparationFailure.fromError(
+          video: video,
+          pipeline: VideoPreparationPipeline.maximum,
+          stage: currentStage,
+          sourceFingerprint: fingerprint,
+          error: error,
+          frameCount: frameCount,
+        ),
+        operationError:
+            error is! MaximumVideoFrameIndexValidationException &&
+                (currentStage == VideoPreparationStage.chunkPersistence ||
+                    currentStage == VideoPreparationStage.finalValidation)
+            ? error
+            : null,
+      );
     } finally {
+      await nativeSubscription.cancel();
+      await mergedEvents.close();
       if (!sawComplete || (cancellation?.isCancelled ?? false)) {
         try {
           await indexer.cancel(requestId);
@@ -1085,7 +2891,11 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
     );
     final readyVideos = <MediaEntity>[];
     for (final video in videos) {
-      if (_hasCurrentMaximumVideoIndex(video, statuses[video.id])) {
+      if (await _hasReusableMaximumVideoIndex(
+        dataSource,
+        video,
+        statuses[video.id],
+      )) {
         readyVideos.add(video);
       }
     }
@@ -2464,6 +4274,27 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
         status.chunkCount > 0;
   }
 
+  Future<bool> _hasReusableMaximumVideoIndex(
+    VideoMaximumFrameIndexDataSource dataSource,
+    MediaEntity video,
+    VideoMaximumFrameIndexStatus? status,
+  ) async {
+    if (!_hasCurrentMaximumVideoIndex(video, status)) {
+      return false;
+    }
+    final integrity = dataSource is MaximumVideoFrameIndexIntegrityDataSource
+        ? dataSource as MaximumVideoFrameIndexIntegrityDataSource
+        : null;
+    if (integrity == null) {
+      return true;
+    }
+    try {
+      return await integrity.hasCompleteChunks(status!);
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<ImageHashResult?> _hashSource(
     ImageLookupSource source, {
     DuplicateScanCancellation? cancellation,
@@ -2485,11 +4316,25 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
     MediaEntity media, {
     required List<DirectoryEntity> directories,
     DuplicateScanCancellation? cancellation,
+    VideoPreparationProgressCallback? onProgress,
   }) {
     if (media.type == MediaType.video) {
       final bookmark =
           media.bookmarkData ?? resolveBookmarkForPath(media.path, directories);
-      return _videoThumbnailHasher?.hashVideo(
+      final hasher = _videoThumbnailHasher;
+      if (hasher is VideoThumbnailPreparationProgressSource &&
+          onProgress != null) {
+        return (hasher as VideoThumbnailPreparationProgressSource)
+            .hashVideoWithProgress(
+              path: media.path,
+              size: media.size,
+              lastModified: media.lastModified,
+              bookmarkData: bookmark,
+              cancellation: cancellation,
+              onProgress: onProgress,
+            );
+      }
+      return hasher?.hashVideo(
             path: media.path,
             size: media.size,
             lastModified: media.lastModified,
@@ -2499,6 +4344,39 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
           Future<ImageHashResult?>.value();
     }
     return _hasher.hashFile(media.path);
+  }
+
+  Future<List<VideoFrameHash>?> _hashVideoFramesWithProgress({
+    required String mediaId,
+    required String path,
+    required int size,
+    required DateTime lastModified,
+    String? bookmarkData,
+    DuplicateScanCancellation? cancellation,
+    required VideoPreparationProgressCallback onProgress,
+  }) {
+    final hasher = _videoFrameHasher;
+    if (hasher is VideoFramePreparationProgressSource) {
+      return (hasher as VideoFramePreparationProgressSource)
+          .hashVideoWithProgress(
+            mediaId: mediaId,
+            path: path,
+            size: size,
+            lastModified: lastModified,
+            bookmarkData: bookmarkData,
+            cancellation: cancellation,
+            onProgress: onProgress,
+          );
+    }
+    return hasher?.hashVideo(
+          mediaId: mediaId,
+          path: path,
+          size: size,
+          lastModified: lastModified,
+          bookmarkData: bookmarkData,
+          cancellation: cancellation,
+        ) ??
+        Future<List<VideoFrameHash>?>.value();
   }
 
   Future<List<DirectoryEntity>> _loadDirectories() async {
@@ -2517,8 +4395,158 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
     );
   }
 
-  Future<void> _flush(List<PerceptualHash> pending) async {
+  String _videoFingerprint(
+    MediaEntity video,
+    VideoPreparationPipeline pipeline,
+  ) {
+    return switch (pipeline) {
+      VideoPreparationPipeline.mediaMatches => _fingerprint(video),
+      VideoPreparationPipeline.standard => videoFrameLookupFingerprint(
+        size: video.size,
+        lastModified: video.lastModified,
+      ),
+      VideoPreparationPipeline.maximum => maximumVideoFrameLookupFingerprint(
+        size: video.size,
+        lastModified: video.lastModified,
+        descriptorVersion: maximumVideoFrameDescriptorVersion,
+        visionRevision: maximumVideoFrameVisionRevision,
+      ),
+    };
+  }
+
+  Future<Map<String, VideoPreparationFailure>> _failureMap(
+    VideoPreparationPipeline pipeline,
+  ) async {
+    final store = _preparationFailureStore;
+    if (store == null) {
+      return <String, VideoPreparationFailure>{};
+    }
+    final failures = await store.getFailures(
+      profileId: _profileId,
+      pipeline: pipeline,
+    );
+    return <String, VideoPreparationFailure>{
+      for (final failure in failures) failure.mediaId: failure,
+    };
+  }
+
+  Future<void> _pruneFailures(
+    VideoPreparationPipeline pipeline,
+    Iterable<MediaEntity> videos, {
+    _PreparationOperation? operation,
+  }) async {
+    final store = _preparationFailureStore;
+    if (store == null) {
+      return;
+    }
+    try {
+      await store.prune(
+        profileId: _profileId,
+        currentVideos: [
+          for (final video in videos)
+            (id: video.id, fingerprint: _videoFingerprint(video, pipeline)),
+        ],
+        pipelines: <VideoPreparationPipeline>{pipeline},
+        expectedGeneration: operation?.storeGeneration,
+      );
+    } catch (_) {
+      // A diagnostics outage is surfaced through the store warning while the
+      // actual preparation remains usable for this operation.
+    }
+  }
+
+  Future<void> _saveFailure(
+    VideoPreparationFailure failure, {
+    _PreparationOperation? operation,
+    DuplicateScanCancellation? cancellation,
+  }) async {
+    final store = _preparationFailureStore;
+    if (store == null) {
+      return;
+    }
+    await store.saveFailure(
+      profileId: _profileId,
+      failure: failure,
+      expectedGeneration: operation?.storeGeneration,
+      isStillValid: operation == null && cancellation == null
+          ? null
+          : () =>
+                (operation == null ||
+                    _isCurrentPreparationOperation(operation)) &&
+                !(cancellation?.isCancelled ?? false),
+    );
+  }
+
+  Future<void> _removeFailure(
+    MediaEntity video,
+    VideoPreparationPipeline pipeline, {
+    _PreparationOperation? operation,
+  }) async {
+    final store = _preparationFailureStore;
+    if (store == null) {
+      return;
+    }
+    if (operation != null && !_isCurrentPreparationOperation(operation)) {
+      return;
+    }
+    await store.removeFailure(
+      profileId: _profileId,
+      mediaId: video.id,
+      pipeline: pipeline,
+      expectedGeneration: operation?.storeGeneration,
+    );
+  }
+
+  Future<void> _persistFailure(
+    VideoPreparationFailure failure, {
+    _PreparationOperation? operation,
+    DuplicateScanCancellation? cancellation,
+  }) async {
+    try {
+      if ((operation != null && !_isCurrentPreparationOperation(operation)) ||
+          (cancellation?.isCancelled ?? false)) {
+        return;
+      }
+      await _saveFailure(
+        failure,
+        operation: operation,
+        cancellation: cancellation,
+      );
+    } catch (_) {
+      // Diagnostics must not turn a video-specific decode failure into an
+      // operation-wide search failure. The store retains its memory fallback.
+    }
+  }
+
+  String? get _storageWarning => _preparationFailureStore?.storageWarning;
+
+  VideoPreparationFailure _nullResultFailure({
+    required MediaEntity video,
+    required VideoPreparationPipeline pipeline,
+    required VideoPreparationStage stage,
+    required String fingerprint,
+    required bool previouslyFailed,
+  }) {
+    return VideoPreparationFailure.fromError(
+      video: video,
+      pipeline: pipeline,
+      stage: stage,
+      sourceFingerprint: fingerprint,
+      error: const VideoPreparationException(
+        message: 'The video reader returned no usable frames.',
+      ),
+      previouslyFailed: previouslyFailed,
+    );
+  }
+
+  Future<void> _flush(
+    List<PerceptualHash> pending, {
+    _PreparationOperation? operation,
+  }) async {
     if (pending.isEmpty) {
+      return;
+    }
+    if (operation != null && !_isCurrentPreparationOperation(operation)) {
       return;
     }
     await _hashDataSource.putAll(List<PerceptualHash>.from(pending));
@@ -2526,9 +4554,13 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
   }
 
   Future<void> _flushVideoFrames(
-    Map<String, List<VideoFrameHash>> pending,
-  ) async {
+    Map<String, List<VideoFrameHash>> pending, {
+    _PreparationOperation? operation,
+  }) async {
     if (pending.isEmpty) {
+      return;
+    }
+    if (operation != null && !_isCurrentPreparationOperation(operation)) {
       return;
     }
     final dataSource = _videoFrameHashDataSource;
@@ -2595,27 +4627,73 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
   }
 }
 
+final class _MaximumNativeIndexEvent {
+  const _MaximumNativeIndexEvent.progress(this.progress) : chunk = null;
+
+  const _MaximumNativeIndexEvent.chunk(this.chunk) : progress = null;
+
+  final VideoPreparationProgress? progress;
+  final NativeMaximumVideoFrameChunk? chunk;
+}
+
 class _MaximumIndexEvent {
-  const _MaximumIndexEvent.progress(this.frameCount)
-    : isComplete = false,
-      succeeded = false,
-      totalFrameCount = 0;
+  const _MaximumIndexEvent.progress(
+    this.frameCount, {
+    this.stage = VideoPreparationStage.decoding,
+    this.totalFrameCount = 0,
+  }) : isComplete = false,
+       succeeded = false,
+       failure = null,
+       operationError = null,
+       isStale = false;
 
   const _MaximumIndexEvent.complete(this.frameCount)
     : isComplete = true,
       succeeded = true,
-      totalFrameCount = 0;
+      totalFrameCount = 0,
+      stage = null,
+      failure = null,
+      operationError = null,
+      isStale = false;
 
-  const _MaximumIndexEvent.failure()
+  const _MaximumIndexEvent.failure({this.failure, this.operationError})
     : frameCount = 0,
       isComplete = true,
       succeeded = false,
-      totalFrameCount = 0;
+      totalFrameCount = 0,
+      stage = null,
+      isStale = false;
+
+  const _MaximumIndexEvent.stale()
+    : frameCount = 0,
+      isComplete = true,
+      succeeded = false,
+      totalFrameCount = 0,
+      stage = null,
+      failure = null,
+      operationError = null,
+      isStale = true;
 
   final int frameCount;
   final int totalFrameCount;
+  final VideoPreparationStage? stage;
   final bool isComplete;
   final bool succeeded;
+  final VideoPreparationFailure? failure;
+  final Object? operationError;
+  final bool isStale;
+}
+
+final class _PreparationOperation {
+  const _PreparationOperation({
+    required this.id,
+    required this.storeGeneration,
+    this.isIndependent = false,
+  });
+
+  final int id;
+  final int? storeGeneration;
+  final bool isIndependent;
 }
 
 /// Keeps the shortlist bounded and avoids repeatedly verifying adjacent frames

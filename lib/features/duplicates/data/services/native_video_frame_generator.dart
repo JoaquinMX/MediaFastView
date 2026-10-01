@@ -1,6 +1,8 @@
 import 'package:flutter/services.dart';
 
 import '../../../thumbnails/domain/thumbnail_result.dart';
+import '../../../thumbnails/data/video_preparation_progress_channel.dart';
+import 'video_preparation_progress.dart';
 
 /// One decoded representative video frame returned by the native platform.
 class NativeVideoFrame {
@@ -28,14 +30,57 @@ abstract interface class VideoFrameGenerator {
   Future<void> cancel(String requestId);
 }
 
+/// Optional progress capability for native representative-frame generation.
+abstract interface class VideoFrameGeneratorPreparationProgressSource {
+  Future<List<NativeVideoFrame>> generateWithProgress({
+    required String requestId,
+    required String path,
+    required List<int> positionPercents,
+    required int maximumPixelSize,
+    String? bookmarkData,
+    required VideoPreparationProgressCallback onProgress,
+  });
+}
+
 /// Method-channel adapter for the macOS AVFoundation implementation.
-class NativeVideoFrameGenerator implements VideoFrameGenerator {
+class NativeVideoFrameGenerator
+    implements
+        VideoFrameGenerator,
+        VideoFrameGeneratorPreparationProgressSource {
   const NativeVideoFrameGenerator({MethodChannel? channel})
     : _channel = channel ?? const MethodChannel(_channelName);
 
   static const String _channelName = 'com.joaquinmx.media_fast_view/thumbnails';
 
   final MethodChannel _channel;
+
+  @override
+  Future<List<NativeVideoFrame>> generateWithProgress({
+    required String requestId,
+    required String path,
+    required List<int> positionPercents,
+    required int maximumPixelSize,
+    String? bookmarkData,
+    required VideoPreparationProgressCallback onProgress,
+  }) async {
+    final subscription = VideoPreparationProgressChannel.instance.listen((raw) {
+      final progress = VideoPreparationProgress.fromNative(raw);
+      if (progress?.requestId == requestId) {
+        onProgress(progress!);
+      }
+    });
+    try {
+      return await generate(
+        requestId: requestId,
+        path: path,
+        positionPercents: positionPercents,
+        maximumPixelSize: maximumPixelSize,
+        bookmarkData: bookmarkData,
+      );
+    } finally {
+      await subscription.cancel();
+    }
+  }
 
   @override
   Future<List<NativeVideoFrame>> generate({

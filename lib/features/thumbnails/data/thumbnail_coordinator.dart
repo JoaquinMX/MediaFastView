@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:uuid/uuid.dart';
 import 'package:media_fast_view/features/thumbnails/data/native_thumbnail_generator.dart';
 import 'package:media_fast_view/features/thumbnails/data/thumbnail_disk_cache.dart';
+import 'package:media_fast_view/features/thumbnails/data/thumbnail_progress.dart';
 import 'package:media_fast_view/features/thumbnails/domain/thumbnail_request.dart';
 import 'package:media_fast_view/features/thumbnails/domain/thumbnail_result.dart';
 
@@ -69,6 +70,34 @@ class ThumbnailCoordinator {
     ThumbnailRequest request, {
     ThumbnailPriority priority = ThumbnailPriority.visible,
     ThumbnailCancellationToken? cancellationToken,
+  }) {
+    return _load(
+      request,
+      priority: priority,
+      cancellationToken: cancellationToken,
+    );
+  }
+
+  /// Loads a thumbnail and forwards native opening/decoding events.
+  Future<ThumbnailResult> loadWithProgress(
+    ThumbnailRequest request, {
+    ThumbnailPriority priority = ThumbnailPriority.visible,
+    ThumbnailCancellationToken? cancellationToken,
+    required ThumbnailPreparationProgressCallback onProgress,
+  }) {
+    return _load(
+      request,
+      priority: priority,
+      cancellationToken: cancellationToken,
+      onProgress: onProgress,
+    );
+  }
+
+  Future<ThumbnailResult> _load(
+    ThumbnailRequest request, {
+    required ThumbnailPriority priority,
+    ThumbnailCancellationToken? cancellationToken,
+    ThumbnailPreparationProgressCallback? onProgress,
   }) async {
     if (!request.isSupported) {
       throw UnsupportedError(
@@ -96,6 +125,7 @@ class ThumbnailCoordinator {
       request,
       priority: priority,
       cancellationToken: cancellationToken,
+      onProgress: onProgress,
     );
   }
 
@@ -103,6 +133,7 @@ class ThumbnailCoordinator {
     ThumbnailRequest request, {
     required ThumbnailPriority priority,
     ThumbnailCancellationToken? cancellationToken,
+    ThumbnailPreparationProgressCallback? onProgress,
   }) {
     final cacheKey = _cache.keyFor(request);
     final jobKey = '${request.diskCacheEnabled ? 'disk' : 'memory'}:$cacheKey';
@@ -129,11 +160,14 @@ class ThumbnailCoordinator {
       job.request = request;
     }
 
-    final subscriber = _ThumbnailSubscriber(cancellationToken);
+    final subscriber = _ThumbnailSubscriber(cancellationToken, onProgress);
     job.subscribers.add(subscriber);
     subscriber.removeCancellationListener = cancellationToken?.addListener(() {
       _cancelSubscriber(job!, subscriber);
     });
+    if (job.isRunning && onProgress != null && job.latestProgress != null) {
+      _sendProgress(subscriber, job.latestProgress!);
+    }
     _drain();
     return subscriber.completer.future;
   }
@@ -207,10 +241,21 @@ class ThumbnailCoordinator {
 
   Future<void> _run(_ThumbnailJob job) async {
     try {
-      final native = await _generator.generate(
-        job.request,
-        requestId: job.requestId,
-      );
+      final progressGenerator =
+          _generator is ThumbnailGeneratorPreparationProgressSource
+          ? _generator as ThumbnailGeneratorPreparationProgressSource
+          : null;
+      // Start the progress-capable native operation whenever it is available.
+      // A subscriber can join after this job starts, so choosing the legacy
+      // operation based on the subscribers present here would leave that
+      // subscriber without the real in-flight stage events.
+      final native = progressGenerator != null
+          ? await progressGenerator.generateWithProgress(
+              job.request,
+              requestId: job.requestId,
+              onProgress: (progress) => _notifyProgress(job, progress),
+            )
+          : await _generator.generate(job.request, requestId: job.requestId);
       late final ThumbnailPayload payload;
       if (job.request.diskCacheEnabled) {
         try {
@@ -234,6 +279,31 @@ class ThumbnailCoordinator {
         _jobs.remove(job.key);
       }
       _drain();
+    }
+  }
+
+  void _notifyProgress(
+    _ThumbnailJob job,
+    ThumbnailPreparationProgress progress,
+  ) {
+    job.latestProgress = progress;
+    for (final subscriber in List<_ThumbnailSubscriber>.from(job.subscribers)) {
+      _sendProgress(subscriber, progress);
+    }
+  }
+
+  void _sendProgress(
+    _ThumbnailSubscriber subscriber,
+    ThumbnailPreparationProgress progress,
+  ) {
+    final onProgress = subscriber.onProgress;
+    if (onProgress == null) {
+      return;
+    }
+    try {
+      onProgress(progress);
+    } catch (_) {
+      // Progress reporting must not interrupt thumbnail generation.
     }
   }
 
@@ -296,13 +366,15 @@ class _ThumbnailJob {
   ThumbnailRequest request;
   ThumbnailPriority priority;
   bool isRunning = false;
+  ThumbnailPreparationProgress? latestProgress;
   final Set<_ThumbnailSubscriber> subscribers = <_ThumbnailSubscriber>{};
 }
 
 class _ThumbnailSubscriber {
-  _ThumbnailSubscriber(this.cancellationToken);
+  _ThumbnailSubscriber(this.cancellationToken, this.onProgress);
 
   final ThumbnailCancellationToken? cancellationToken;
+  final ThumbnailPreparationProgressCallback? onProgress;
   final Completer<ThumbnailResult> completer = Completer<ThumbnailResult>();
   VoidCallback? removeCancellationListener;
 }

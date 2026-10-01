@@ -8,13 +8,18 @@ class ScanForDuplicatesUseCase {
 
   final DuplicateRepository _repository;
 
+  /// Runs preparation and optionally records per-video diagnostics.
   Stream<DuplicateScanProgress> call({
     DuplicateScanCancellation? cancellation,
     Set<MediaType> mediaTypes = const <MediaType>{MediaType.image},
+    bool retryFailed = false,
+    bool trackVideoPreparation = false,
   }) {
     return _repository.hashLibrary(
       cancellation: cancellation,
       mediaTypes: mediaTypes,
+      retryFailed: retryFailed,
+      trackVideoPreparation: trackVideoPreparation,
     );
   }
 }

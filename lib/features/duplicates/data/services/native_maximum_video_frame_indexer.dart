@@ -5,6 +5,8 @@ import 'package:uuid/uuid.dart';
 
 import '../../domain/entities/duplicate_scan_progress.dart';
 import '../../domain/entities/video_frame_presentation_time.dart';
+import '../../../thumbnails/data/video_preparation_progress_channel.dart';
+import 'video_preparation_progress.dart';
 
 /// Compact descriptor for a decoded presentation frame.
 class NativeMaximumVideoFrame {
@@ -51,8 +53,22 @@ abstract interface class MaximumVideoFrameIndexer {
   Future<void> cancel(String requestId);
 }
 
+/// Optional progress capability for native maximum-precision indexing.
+abstract interface class MaximumVideoFrameIndexerPreparationProgressSource {
+  Stream<NativeMaximumVideoFrameChunk> indexWithProgress({
+    required String requestId,
+    required String path,
+    String? bookmarkData,
+    DuplicateScanCancellation? cancellation,
+    required VideoPreparationProgressCallback onProgress,
+  });
+}
+
 /// Method-channel adapter for the cancellable AVAssetReader implementation.
-class NativeMaximumVideoFrameIndexer implements MaximumVideoFrameIndexer {
+class NativeMaximumVideoFrameIndexer
+    implements
+        MaximumVideoFrameIndexer,
+        MaximumVideoFrameIndexerPreparationProgressSource {
   NativeMaximumVideoFrameIndexer({MethodChannel? channel, Uuid? uuid})
     : _channel = channel ?? const MethodChannel(_channelName),
       _uuid = uuid ?? const Uuid();
@@ -63,6 +79,33 @@ class NativeMaximumVideoFrameIndexer implements MaximumVideoFrameIndexer {
   final MethodChannel _channel;
   final Uuid _uuid;
   final Set<String> _cancelledRequestIds = <String>{};
+
+  @override
+  Stream<NativeMaximumVideoFrameChunk> indexWithProgress({
+    required String requestId,
+    required String path,
+    String? bookmarkData,
+    DuplicateScanCancellation? cancellation,
+    required VideoPreparationProgressCallback onProgress,
+  }) async* {
+    final effectiveRequestId = requestId.isEmpty ? _uuid.v4() : requestId;
+    final subscription = VideoPreparationProgressChannel.instance.listen((raw) {
+      final progress = VideoPreparationProgress.fromNative(raw);
+      if (progress?.requestId == effectiveRequestId) {
+        onProgress(progress!);
+      }
+    });
+    try {
+      yield* index(
+        requestId: effectiveRequestId,
+        path: path,
+        bookmarkData: bookmarkData,
+        cancellation: cancellation,
+      );
+    } finally {
+      await subscription.cancel();
+    }
+  }
 
   @override
   Stream<NativeMaximumVideoFrameChunk> index({
