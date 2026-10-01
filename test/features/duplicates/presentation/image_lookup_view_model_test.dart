@@ -1,6 +1,7 @@
 import 'dart:async';
-import 'dart:typed_data';
+import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_fast_view/core/models/media_lookup_mode.dart';
 import 'package:media_fast_view/core/models/video_frame_lookup_precision.dart';
@@ -57,6 +58,7 @@ class _FakeDuplicateRepository implements DuplicateRepository {
   final List<bool> trackVideoPreparationFlags = <bool>[];
   MediaLookupMode? lookupMode;
   VideoFrameLookupPrecision? lookupPrecision;
+  List<ImageLookupSource>? lookupSources;
   bool failVideoPreparation = false;
   var scanCalls = 0;
   int videoPreparationFailedCount = 0;
@@ -77,6 +79,7 @@ class _FakeDuplicateRepository implements DuplicateRepository {
     void Function(ImageLookupProgress progress)? onProgress,
     void Function(ImageLookupUpdate update)? onUpdate,
   }) async {
+    lookupSources = List<ImageLookupSource>.unmodifiable(sources);
     this.lookupMode = lookupMode;
     this.lookupPrecision = lookupPrecision;
     findUpdate = onUpdate;
@@ -433,6 +436,26 @@ ImageLookupBatch _batch(
   ],
 );
 
+ImageLookupBatch _batchForSources(
+  List<ImageLookupSource> sources, {
+  int searchedLibraryImages = 4,
+}) => ImageLookupBatch(
+  searchedLibraryImages: searchedLibraryImages,
+  results: <ImageLookupResult>[
+    for (final source in sources)
+      ImageLookupResult(
+        source: source,
+        query: ImageLookupQuery(
+          source: source,
+          hash: 0,
+          width: 800,
+          height: 600,
+        ),
+        matches: const <ImageLookupMatch>[],
+      ),
+  ],
+);
+
 ImageLookupMatch _testMatch() => ImageLookupMatch(
   candidate: DuplicateCandidate(
     media: MediaEntity(
@@ -495,6 +518,8 @@ ImageLookupViewModel _viewModel({
 }
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
   test(
     'completed lookup is exposed and saved when history is enabled',
     () async {
@@ -619,6 +644,160 @@ void main() {
       expect(duplicateRepository.lookupMode, MediaLookupMode.videoFromFrame);
       final phase = viewModel.state.phase as ImageLookupResults;
       expect(phase.session.lookupMode, MediaLookupMode.videoFromFrame);
+      viewModel.dispose();
+    },
+  );
+
+  test(
+    'video-from-frames action reuses only image queries at current precision',
+    () async {
+      final imageSource = _source();
+      final videoSource = _source(mediaType: MediaType.video);
+      final duplicateRepository = _FakeDuplicateRepository()
+        ..batch = _batchForSources(<ImageLookupSource>[
+          imageSource,
+          videoSource,
+        ], searchedLibraryImages: 2)
+        ..videoFrameCoverage = const VideoFrameIndexCoverage(
+          totalVideos: 2,
+          readyVideos: 2,
+        );
+      final savedModes = <MediaLookupMode>[];
+      final viewModel = _viewModel(
+        duplicateRepository: duplicateRepository,
+        historyRepository: _FakeHistoryRepository(),
+        saveLookupMode: (mode) async => savedModes.add(mode),
+        initialLookupPrecision: VideoFrameLookupPrecision.maximum,
+      );
+
+      await viewModel.startLookup(<ImageLookupSource>[
+        imageSource,
+        videoSource,
+      ]);
+
+      expect(viewModel.canSearchVideosFromFrames, isTrue);
+      await viewModel.searchVideosFromFrames();
+
+      expect(duplicateRepository.lookupMode, MediaLookupMode.videoFromFrame);
+      expect(duplicateRepository.lookupSources, hasLength(1));
+      expect(duplicateRepository.lookupSources!.single, same(imageSource));
+      expect(
+        duplicateRepository.lookupPrecision,
+        VideoFrameLookupPrecision.maximum,
+      );
+      expect(savedModes, <MediaLookupMode>[MediaLookupMode.videoFromFrame]);
+      expect(viewModel.state.lookupMode, MediaLookupMode.videoFromFrame);
+      expect(viewModel.canSearchVideosFromFrames, isFalse);
+      viewModel.dispose();
+    },
+  );
+
+  test('video-from-frames action is hidden for video-only results', () async {
+    final source = _source(mediaType: MediaType.video);
+    final duplicateRepository = _FakeDuplicateRepository()
+      ..batch = _batch(source);
+    final viewModel = _viewModel(
+      duplicateRepository: duplicateRepository,
+      historyRepository: _FakeHistoryRepository(),
+    );
+
+    await viewModel.startLookup(<ImageLookupSource>[source]);
+
+    expect(viewModel.canSearchVideosFromFrames, isFalse);
+    viewModel.dispose();
+  });
+
+  test('video-from-frames action retains handed-off image leases', () async {
+    final imageSource = _managedSource();
+    final videoSource = _source(mediaType: MediaType.video);
+    final duplicateRepository = _FakeDuplicateRepository()
+      ..batch = _batchForSources(<ImageLookupSource>[imageSource, videoSource])
+      ..videoFrameCoverage = const VideoFrameIndexCoverage(
+        totalVideos: 1,
+        readyVideos: 1,
+      );
+    final store = _TrackingAssetStore();
+    final handedOffLease = await store.acquire(
+      profileId: 'profile-a',
+      assetId: 'asset-query',
+      ownerId: 'image-lookup:profile-a',
+    );
+    final viewModel = _viewModel(
+      duplicateRepository: duplicateRepository,
+      historyRepository: _FakeHistoryRepository(),
+      historyEnabled: false,
+      imageLinkAssetStore: store,
+    );
+
+    await viewModel.startLookup(
+      <ImageLookupSource>[imageSource, videoSource],
+      managedAssetLeases: <ImageLookupAssetLease>[handedOffLease],
+    );
+    expect(store.activeLeases, hasLength(1));
+    expect(viewModel.canSearchVideosFromFrames, isTrue);
+
+    await viewModel.searchVideosFromFrames();
+
+    expect(store.activeLeases, hasLength(1));
+    expect(store.activeLeases.single, same(handedOffLease));
+    viewModel.dispose();
+  });
+
+  test(
+    'video-from-frames handoff cannot skip while bookmark access is pending',
+    () async {
+      if (!Platform.isMacOS && !Platform.isIOS) {
+        return;
+      }
+      const bookmarkChannel = MethodChannel(
+        'com.joaquinmx.media_fast_view/bookmarks',
+      );
+      final accessGate = Completer<String>();
+      var accessCalls = 0;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(bookmarkChannel, (call) async {
+            if (call.method == 'startAccessingBookmark') {
+              accessCalls++;
+              if (accessCalls == 1) {
+                return '/query.jpg';
+              }
+              return accessGate.future;
+            }
+            if (call.method == 'stopAccessingBookmark') {
+              return null;
+            }
+            return null;
+          });
+      addTearDown(
+        () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(bookmarkChannel, null),
+      );
+
+      final source = _managedSource().copyWith(bookmarkData: 'bookmark-data');
+      final duplicateRepository = _FakeDuplicateRepository()
+        ..batch = _batch(source)
+        ..videoFrameCoverage = const VideoFrameIndexCoverage(
+          totalVideos: 1,
+          readyVideos: 1,
+        );
+      final viewModel = _viewModel(
+        duplicateRepository: duplicateRepository,
+        historyRepository: _FakeHistoryRepository(),
+        historyEnabled: false,
+      );
+
+      await viewModel.startLookup(<ImageLookupSource>[source]);
+      final handoff = viewModel.searchVideosFromFrames();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(viewModel.state.canSkipPreparation, isFalse);
+      expect(viewModel.state.phase, isA<ImageLookupPreparing>());
+      viewModel.skipPreparation();
+      expect(duplicateRepository.lookupMode, MediaLookupMode.mediaMatches);
+
+      accessGate.complete('/query.jpg');
+      await handoff;
+      expect(duplicateRepository.lookupMode, MediaLookupMode.videoFromFrame);
       viewModel.dispose();
     },
   );

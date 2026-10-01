@@ -153,7 +153,9 @@ class _ImageLookupScreenState extends ConsumerState<ImageLookupScreen> {
                       preparationIssues: PreparationIssuesViewData.fromProgress(
                         phase.progress,
                       ),
-                      onSkip: viewModel.skipPreparation,
+                      onSkip: state.canSkipPreparation
+                          ? viewModel.skipPreparation
+                          : null,
                       onCancel: () => unawaited(viewModel.cancel()),
                       onBackground: () => _runInBackground(context, viewModel),
                       onShowPreparationIssues: () => unawaited(
@@ -193,6 +195,10 @@ class _ImageLookupScreenState extends ConsumerState<ImageLookupScreen> {
                           unawaited(viewModel.setSensitivity(value)),
                       onSearchAgain: viewModel.canSearchAgain
                           ? () => unawaited(viewModel.searchAgain())
+                          : null,
+                      onSearchVideosFromFrames:
+                          viewModel.canSearchVideosFromFrames
+                          ? () => unawaited(viewModel.searchVideosFromFrames())
                           : null,
                       onRetryPreparation: viewModel.canRetryPreparation
                           ? () => unawaited(viewModel.retryPreparation())
@@ -675,7 +681,7 @@ class _PreparingView extends StatelessWidget {
   final MediaLookupMode mode;
   final VideoFrameLookupPrecision precision;
   final PreparationIssuesViewData preparationIssues;
-  final VoidCallback onSkip;
+  final VoidCallback? onSkip;
   final VoidCallback onCancel;
   final VoidCallback onBackground;
   final VoidCallback onShowPreparationIssues;
@@ -724,7 +730,8 @@ class _PreparingView extends StatelessWidget {
             ),
           ),
         TextButton(onPressed: onCancel, child: const Text('Cancel')),
-        OutlinedButton(onPressed: onSkip, child: const Text('Skip & Search')),
+        if (onSkip != null)
+          OutlinedButton(onPressed: onSkip, child: const Text('Skip & Search')),
         FilledButton.icon(
           onPressed: onBackground,
           icon: const Icon(Icons.arrow_back),
@@ -1197,6 +1204,7 @@ class _ResultsView extends StatelessWidget {
     required this.expandedQueries,
     required this.onSensitivityChanged,
     required this.onSearchAgain,
+    required this.onSearchVideosFromFrames,
     required this.onRetryPreparation,
     required this.onShowPreparationIssues,
     required this.onChoose,
@@ -1208,6 +1216,7 @@ class _ResultsView extends StatelessWidget {
   final Set<String> expandedQueries;
   final ValueChanged<DuplicateSensitivity> onSensitivityChanged;
   final VoidCallback? onSearchAgain;
+  final VoidCallback? onSearchVideosFromFrames;
   final VoidCallback? onRetryPreparation;
   final VoidCallback onShowPreparationIssues;
   final VoidCallback onChoose;
@@ -1235,6 +1244,15 @@ class _ResultsView extends StatelessWidget {
                     icon: const Icon(Icons.refresh),
                     label: const Text('Search again'),
                   ),
+                if (onSearchVideosFromFrames != null)
+                  Tooltip(
+                    message: 'Search videos from these original query images',
+                    child: OutlinedButton.icon(
+                      onPressed: onSearchVideosFromFrames,
+                      icon: const Icon(Icons.video_library_outlined),
+                      label: const Text('Search videos from frames'),
+                    ),
+                  ),
                 if (onRetryPreparation != null)
                   OutlinedButton.icon(
                     onPressed: onRetryPreparation,
@@ -1256,7 +1274,7 @@ class _ResultsView extends StatelessWidget {
                 enabled: !phase.isHistorySnapshot,
                 onChanged: onSensitivityChanged,
               );
-              if (constraints.maxWidth < 900) {
+              if (constraints.maxWidth < 1200) {
                 return Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
@@ -1271,10 +1289,17 @@ class _ResultsView extends StatelessWidget {
                 children: <Widget>[
                   Expanded(child: sensitivity),
                   const SizedBox(width: 20),
-                  for (var index = 0; index < actions.length; index++) ...[
-                    if (index > 0) const SizedBox(width: 8),
-                    actions[index],
-                  ],
+                  Expanded(
+                    child: Align(
+                      alignment: Alignment.bottomRight,
+                      child: Wrap(
+                        alignment: WrapAlignment.end,
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: actions,
+                      ),
+                    ),
+                  ),
                 ],
               );
             },

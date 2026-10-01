@@ -202,12 +202,16 @@ Future<void> _pumpScreen(
   );
 }
 
-ImageLookupSource _source({String path = '/query.jpg'}) {
+ImageLookupSource _source({
+  String path = '/query.jpg',
+  MediaType mediaType = MediaType.image,
+}) {
   return ImageLookupSource(
     path: path,
     name: path.split('/').last,
     size: 100,
     lastModified: DateTime(2024),
+    mediaType: mediaType,
   );
 }
 
@@ -392,6 +396,32 @@ void main() {
     expect(find.text('Cancel'), findsOneWidget);
     expect(find.text('Run in Background'), findsOneWidget);
   });
+
+  testWidgets(
+    'preparation handoff keeps skip disabled until sources are ready',
+    (tester) async {
+      final viewModel = _TestImageLookupViewModel();
+      final source = _source();
+      viewModel.emit(
+        ImageLookupViewState(
+          isHistoryLoading: false,
+          canSkipPreparation: false,
+          phase: ImageLookupPreparing(
+            sources: <ImageLookupSource>[source],
+            progress: const DuplicateScanProgress.initial(),
+          ),
+        ),
+      );
+
+      await _pumpScreen(tester, viewModel);
+      await tester.pump();
+
+      expect(find.text('Preparing Library'), findsOneWidget);
+      expect(find.text('Skip & Search'), findsNothing);
+      expect(find.text('Cancel'), findsOneWidget);
+      expect(find.text('Run in Background'), findsOneWidget);
+    },
+  );
 
   testWidgets('preparation warning opens diagnostics without a failure', (
     tester,
@@ -742,6 +772,87 @@ void main() {
       findsOneWidget,
     );
     expect(find.textContaining('could not be prepared'), findsNothing);
+  });
+
+  testWidgets(
+    'live media results offer video-from-frames for image queries only',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(880, 700));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final imageSource = _source();
+      final videoSource = _source(
+        path: '/query.mov',
+        mediaType: MediaType.video,
+      );
+      final viewModel = _TestImageLookupViewModel();
+      viewModel.emit(
+        ImageLookupViewState(
+          isHistoryLoading: false,
+          phase: ImageLookupResults(
+            session: ImageLookupSession(
+              id: 'mixed-media-session',
+              profileId: 'profile',
+              createdAt: DateTime(2024),
+              sensitivity: DuplicateSensitivity.balanced,
+              results: <ImageLookupResult>[
+                _result(imageSource),
+                _result(videoSource),
+              ],
+              hasPartialCoverage: false,
+              searchedLibraryImages: 2,
+            ),
+          ),
+        ),
+      );
+
+      await _pumpScreen(tester, viewModel);
+      await tester.pump();
+
+      expect(find.text('Search videos from frames'), findsOneWidget);
+      expect(
+        find.byTooltip('Search videos from these original query images'),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+
+      await tester.tap(find.text('Search videos from frames'));
+      await tester.pump();
+
+      expect(viewModel.state.lookupMode, MediaLookupMode.videoFromFrame);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('video-from-frames action is hidden for history and video-only', (
+    tester,
+  ) async {
+    final videoSource = _source(path: '/query.mov', mediaType: MediaType.video);
+    final session = _session(videoSource);
+    final viewModel = _TestImageLookupViewModel();
+    viewModel.emit(
+      ImageLookupViewState(
+        isHistoryLoading: false,
+        phase: ImageLookupResults(session: session),
+      ),
+    );
+
+    await _pumpScreen(tester, viewModel);
+    await tester.pump();
+    expect(find.text('Search videos from frames'), findsNothing);
+
+    final imageSession = _session(_source());
+    viewModel.emit(
+      ImageLookupViewState(
+        isHistoryLoading: false,
+        phase: ImageLookupResults(
+          session: imageSession,
+          isHistorySnapshot: true,
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('Search videos from frames'), findsNothing);
   });
 
   testWidgets('history reopening retains preparation warning without retry', (

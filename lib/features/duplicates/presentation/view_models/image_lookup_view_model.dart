@@ -100,6 +100,7 @@ class ImageLookupViewState {
     this.sensitivity = DuplicateSensitivity.balanced,
     this.lookupMode = MediaLookupMode.mediaMatches,
     this.lookupPrecision = VideoFrameLookupPrecision.standard,
+    this.canSkipPreparation = true,
     this.history = const <ImageLookupSession>[],
     this.isHistoryLoading = true,
     this.isRunningInBackground = false,
@@ -109,6 +110,7 @@ class ImageLookupViewState {
   final DuplicateSensitivity sensitivity;
   final MediaLookupMode lookupMode;
   final VideoFrameLookupPrecision lookupPrecision;
+  final bool canSkipPreparation;
   final List<ImageLookupSession> history;
   final bool isHistoryLoading;
   final bool isRunningInBackground;
@@ -121,6 +123,7 @@ class ImageLookupViewState {
     DuplicateSensitivity? sensitivity,
     MediaLookupMode? lookupMode,
     VideoFrameLookupPrecision? lookupPrecision,
+    bool? canSkipPreparation,
     List<ImageLookupSession>? history,
     bool? isHistoryLoading,
     bool? isRunningInBackground,
@@ -130,6 +133,7 @@ class ImageLookupViewState {
       sensitivity: sensitivity ?? this.sensitivity,
       lookupMode: lookupMode ?? this.lookupMode,
       lookupPrecision: lookupPrecision ?? this.lookupPrecision,
+      canSkipPreparation: canSkipPreparation ?? this.canSkipPreparation,
       history: history ?? this.history,
       isHistoryLoading: isHistoryLoading ?? this.isHistoryLoading,
       isRunningInBackground:
@@ -329,6 +333,7 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
         sources: activeSources,
         progress: const DuplicateScanProgress.initial(),
       ),
+      canSkipPreparation: true,
       isRunningInBackground: false,
     );
 
@@ -519,6 +524,68 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
         phase.session.lookupPrecision != state.lookupPrecision;
   }
 
+  /// Whether the live media-match result has image queries that can be reused
+  /// as video frames.
+  bool get canSearchVideosFromFrames {
+    final phase = state.phase;
+    if (phase is! ImageLookupResults ||
+        phase.isHistorySnapshot ||
+        state.isBusy ||
+        state.lookupMode != MediaLookupMode.mediaMatches ||
+        phase.session.lookupMode != MediaLookupMode.mediaMatches) {
+      return false;
+    }
+    return phase.session.results.any(
+      (result) => result.source.mediaType == MediaType.image,
+    );
+  }
+
+  /// Starts a video-from-frame lookup with the original image query sources.
+  ///
+  /// The mode and preparing phase are published before mode persistence is
+  /// awaited so a rapid cancellation or replacement lookup cannot start from
+  /// the stale media-match result.
+  Future<void> searchVideosFromFrames() async {
+    final phase = state.phase;
+    if (!canSearchVideosFromFrames || phase is! ImageLookupResults) {
+      return;
+    }
+    final imageSources = phase.session.results
+        .map((result) => result.source)
+        .where((source) => source.mediaType == MediaType.image)
+        .toList(growable: false);
+    if (imageSources.isEmpty) {
+      return;
+    }
+
+    final managedAssetLeases = _activeManagedLeases;
+    final expectedOperation = _operation + 1;
+    state = state.copyWith(
+      lookupMode: MediaLookupMode.videoFromFrame,
+      phase: ImageLookupPreparing(
+        sources: imageSources,
+        progress: const DuplicateScanProgress.initial(),
+      ),
+      canSkipPreparation: false,
+      isRunningInBackground: false,
+    );
+    if (!mounted ||
+        _operation + 1 != expectedOperation ||
+        state.lookupMode != MediaLookupMode.videoFromFrame) {
+      return;
+    }
+    final lookup = startLookup(
+      List<ImageLookupSource>.from(imageSources),
+      managedAssetLeases: managedAssetLeases,
+    );
+    try {
+      await _saveLookupMode(MediaLookupMode.videoFromFrame);
+    } catch (_) {
+      // Preference persistence is non-fatal; the active lookup remains valid.
+    }
+    await lookup;
+  }
+
   Future<void> searchAgain() async {
     final phase = state.phase;
     if (phase is! ImageLookupResults ||
@@ -642,7 +709,7 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
   /// complete. Cleanup for the abandoned preparation continues independently.
   void skipPreparation() {
     final phase = state.phase;
-    if (phase is! ImageLookupPreparing) {
+    if (phase is! ImageLookupPreparing || !state.canSkipPreparation) {
       return;
     }
     final preparationCancellation = _cancellation;
@@ -691,6 +758,7 @@ class ImageLookupViewModel extends StateNotifier<ImageLookupViewState> {
     }
     state = state.copyWith(
       phase: const ImageLookupIdle(),
+      canSkipPreparation: true,
       isRunningInBackground: false,
     );
     final pendingPrecision = _pendingSettingsPrecision;
