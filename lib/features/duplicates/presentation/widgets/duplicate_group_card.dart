@@ -14,11 +14,13 @@ class DuplicateGroupCard extends StatelessWidget {
     required this.group,
     required this.selectedForDeletion,
     required this.onTap,
+    this.isProvisional = false,
   });
 
   final DuplicateGroup group;
   final Set<String> selectedForDeletion;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
+  final bool isProvisional;
 
   static const int _maxThumbnails = 5;
 
@@ -26,8 +28,6 @@ class DuplicateGroupCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final ordered = _orderedCandidates();
-    final shown = ordered.take(_maxThumbnails).toList();
-    final overflow = ordered.length - shown.length;
 
     return Card(
       clipBehavior: Clip.antiAlias,
@@ -38,23 +38,59 @@ class DuplicateGroupCard extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              SizedBox(
-                height: 88,
-                child: Row(
-                  children: [
-                    for (final candidate in shown) ...[
-                      _Thumb(
-                        candidate: candidate,
-                        isKeeper: candidate.id == group.keeperId,
-                        isMarkedForDeletion: selectedForDeletion.contains(
-                          candidate.id,
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                    ],
-                    if (overflow > 0) _OverflowChip(count: overflow),
-                  ],
-                ),
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  final gap = 8.0;
+                  var visibleCount = ((constraints.maxWidth + gap) / 48)
+                      .floor()
+                      .clamp(1, _maxThumbnails);
+                  while (visibleCount > 1) {
+                    final hasOverflow = ordered.length > visibleCount;
+                    final overflowWidth = hasOverflow ? 56.0 + gap : 0.0;
+                    final totalWidth =
+                        visibleCount * 40.0 +
+                        (visibleCount - 1) * gap +
+                        overflowWidth;
+                    if (totalWidth <= constraints.maxWidth) {
+                      break;
+                    }
+                    visibleCount--;
+                  }
+                  final shown = ordered.take(visibleCount).toList();
+                  final overflow = ordered.length - shown.length;
+                  final overflowWidth = overflow > 0 ? 56.0 + gap : 0.0;
+                  final width =
+                      ((constraints.maxWidth -
+                                  (shown.length - 1) * gap -
+                                  overflowWidth) /
+                              shown.length)
+                          .clamp(40.0, 88.0)
+                          .toDouble();
+                  return SizedBox(
+                    height: 88,
+                    child: Row(
+                      children: [
+                        for (var index = 0; index < shown.length; index++) ...[
+                          if (index > 0) SizedBox(width: gap),
+                          SizedBox(
+                            width: width,
+                            child: _Thumb(
+                              candidate: shown[index],
+                              isKeeper: shown[index].id == group.keeperId,
+                              isMarkedForDeletion: selectedForDeletion.contains(
+                                shown[index].id,
+                              ),
+                            ),
+                          ),
+                        ],
+                        if (overflow > 0) ...[
+                          SizedBox(width: gap),
+                          _OverflowChip(count: overflow),
+                        ],
+                      ],
+                    ),
+                  );
+                },
               ),
               const SizedBox(height: 12),
               Row(
@@ -64,7 +100,8 @@ class DuplicateGroupCard extends StatelessWidget {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          '${group.copyCount} similar images',
+                          '${group.copyCount} similar images'
+                          '${isProvisional ? ' · updating' : ''}',
                           style: theme.textTheme.titleMedium,
                         ),
                         const SizedBox(height: 2),
@@ -78,7 +115,7 @@ class DuplicateGroupCard extends StatelessWidget {
                       ],
                     ),
                   ),
-                  const Icon(Icons.chevron_right),
+                  if (onTap != null) const Icon(Icons.chevron_right),
                 ],
               ),
             ],
@@ -113,7 +150,6 @@ class _Thumb extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return SizedBox(
-      width: 88,
       height: 88,
       child: Stack(
         fit: StackFit.expand,

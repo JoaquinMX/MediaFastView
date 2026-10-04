@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:isolate';
 
 import '../../../../core/models/media_lookup_mode.dart';
 import '../../../../core/models/video_frame_lookup_precision.dart';
@@ -47,7 +48,8 @@ import '../services/native_vision_frame_matcher.dart';
 import '../services/preparation_failure_store.dart';
 import '../services/video_preparation_progress.dart';
 
-class DuplicateRepositoryImpl implements DuplicateRepository {
+class DuplicateRepositoryImpl
+    implements DuplicateRepository, IncrementalDuplicateRepository {
   DuplicateRepositoryImpl({
     required MediaRepository mediaRepository,
     required PerceptualHashDataSource hashDataSource,
@@ -193,6 +195,38 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
     Set<MediaType> mediaTypes = const <MediaType>{MediaType.image},
     bool retryFailed = false,
     bool trackVideoPreparation = false,
+  }) {
+    return _hashLibrary(
+      cancellation: cancellation,
+      mediaTypes: mediaTypes,
+      retryFailed: retryFailed,
+      trackVideoPreparation: trackVideoPreparation,
+      incremental: false,
+    );
+  }
+
+  @override
+  Stream<DuplicateScanProgress> hashLibraryIncremental({
+    DuplicateScanCancellation? cancellation,
+    Set<MediaType> mediaTypes = const <MediaType>{MediaType.image},
+    bool retryFailed = false,
+    bool trackVideoPreparation = false,
+  }) {
+    return _hashLibrary(
+      cancellation: cancellation,
+      mediaTypes: mediaTypes,
+      retryFailed: retryFailed,
+      trackVideoPreparation: trackVideoPreparation,
+      incremental: true,
+    );
+  }
+
+  Stream<DuplicateScanProgress> _hashLibrary({
+    DuplicateScanCancellation? cancellation,
+    Set<MediaType> mediaTypes = const <MediaType>{MediaType.image},
+    bool retryFailed = false,
+    bool trackVideoPreparation = false,
+    required bool incremental,
   }) async* {
     // A standalone duplicate scan has no preparation state to invalidate.
     // Keep the current operation token so it can coexist with background video
@@ -481,7 +515,7 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
                 fingerprint: fingerprint,
               ),
             );
-            if (pending.length >= _persistBatchSize) {
+            if (incremental || pending.length >= _persistBatchSize) {
               if (isVideo) {
                 yield DuplicateScanProgress(
                   processed: processed,
@@ -617,7 +651,7 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
       processed++;
 
       final isLast = i == media.length - 1;
-      if (processed % _emitEvery == 0 || isLast) {
+      if (incremental || processed % _emitEvery == 0 || isLast) {
         if (isLast) {
           finalOutcome = outcome;
         }
@@ -4589,7 +4623,7 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
     final candidates = <DuplicateCandidate>[];
     for (final image in images) {
       final hash = cached[image.id];
-      if (hash == null) {
+      if (hash == null || hash.fingerprint != _fingerprint(image)) {
         continue; // Not hashed yet, or undecodable — cannot be compared.
       }
       candidates.add(
@@ -4602,7 +4636,10 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
       );
     }
 
-    final clusters = _clusterer.cluster(candidates, sensitivity.threshold);
+    final clusters = await _clusterCandidates(
+      candidates,
+      sensitivity.threshold,
+    );
     if (clusters.isEmpty) {
       return const [];
     }
@@ -4619,6 +4656,29 @@ class DuplicateRepositoryImpl implements DuplicateRepository {
 
     groups.sort((a, b) => b.reclaimableBytes.compareTo(a.reclaimableBytes));
     return groups;
+  }
+
+  /// Runs the stateless default clusterer away from the UI isolate. Custom
+  /// clusterers remain synchronous so test and extension implementations keep
+  /// their exact behavior and dependency injection contract.
+  Future<List<List<DuplicateCandidate>>> _clusterCandidates(
+    List<DuplicateCandidate> candidates,
+    int threshold,
+  ) async {
+    if (_clusterer.runtimeType != DuplicateClusterer || candidates.length < 2) {
+      return _clusterer.cluster(candidates, threshold);
+    }
+
+    final hashes = candidates
+        .map((candidate) => candidate.hash)
+        .toList(growable: false);
+    final indexes = await Isolate.run(
+      () => clusterHashIndexes(hashes, threshold),
+    );
+    return [
+      for (final group in indexes)
+        [for (final index in group) candidates[index]],
+    ];
   }
 
   @override

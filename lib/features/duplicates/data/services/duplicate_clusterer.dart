@@ -17,31 +17,61 @@ class DuplicateClusterer {
     List<DuplicateCandidate> candidates,
     int threshold,
   ) {
-    if (candidates.length < 2) {
-      return const [];
-    }
-
-    final tree = _BkTree();
-    for (var i = 0; i < candidates.length; i++) {
-      tree.insert(candidates[i].hash, i);
-    }
-
-    final union = _UnionFind(candidates.length);
-    for (var i = 0; i < candidates.length; i++) {
-      for (final j in tree.within(candidates[i].hash, threshold)) {
-        if (j != i) {
-          union.unite(i, j);
-        }
-      }
-    }
-
-    final byRoot = <int, List<DuplicateCandidate>>{};
-    for (var i = 0; i < candidates.length; i++) {
-      byRoot.putIfAbsent(union.find(i), () => []).add(candidates[i]);
-    }
-
-    return byRoot.values.where((group) => group.length >= 2).toList();
+    final groups = clusterHashIndexes(
+      candidates.map((candidate) => candidate.hash).toList(growable: false),
+      threshold,
+    );
+    return [
+      for (final group in groups)
+        [for (final index in group) candidates[index]],
+    ];
   }
+}
+
+/// Returns connected duplicate components for raw hashes.
+///
+/// This intentionally has no media or repository dependencies so callers can
+/// run the expensive part in a worker isolate. The result preserves the input
+/// order used by [DuplicateClusterer.cluster].
+List<List<int>> clusterHashIndexes(List<int> hashes, int threshold) {
+  if (hashes.length < 2) {
+    return const [];
+  }
+
+  final tree = _BkTree();
+  for (var i = 0; i < hashes.length; i++) {
+    tree.insert(hashes[i], i);
+  }
+
+  final union = _UnionFind(hashes.length);
+
+  // Exact hashes are stored in one BK-tree node. Joining all indices in that
+  // node for every query is quadratic for a common library of identical
+  // exports. One representative preserves the same connected component.
+  final exactRepresentatives = <int, int>{};
+  for (var i = 0; i < hashes.length; i++) {
+    final representative = exactRepresentatives[hashes[i]];
+    if (representative == null) {
+      exactRepresentatives[hashes[i]] = i;
+    } else {
+      union.unite(representative, i);
+    }
+  }
+
+  for (final i in exactRepresentatives.values) {
+    for (final j in tree.within(hashes[i], threshold)) {
+      if (hashes[j] == hashes[i]) {
+        continue;
+      }
+      union.unite(i, j);
+    }
+  }
+
+  final byRoot = <int, List<int>>{};
+  for (var i = 0; i < hashes.length; i++) {
+    byRoot.putIfAbsent(union.find(i), () => []).add(i);
+  }
+  return byRoot.values.where((group) => group.length >= 2).toList();
 }
 
 /// A BK-tree over 64-bit hashes in Hamming space. Nodes sharing an exact hash
@@ -83,7 +113,10 @@ class _BkTree {
       final node = stack.removeLast();
       final distance = hammingDistance(node.hash, hash);
       if (distance <= threshold) {
-        results.addAll(node.indices);
+        // Exact indices have already been joined to one representative by
+        // [clusterHashIndexes]. Returning one index per node avoids expanding
+        // an otherwise quadratic list of repeated exports for every query.
+        results.add(node.indices.first);
       }
       // The triangle inequality bounds which children can hold a match: a child
       // at edge-distance d from this node can only contain items in

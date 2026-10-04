@@ -103,3 +103,15 @@ abstract class DuplicateRepository {
   /// changes.
   Future<void> dismissGroup(String signature);
 }
+
+/// Optional duplicate-scan capability for repositories that can expose
+/// persisted per-item progress. Other consumers keep using [DuplicateRepository
+/// .hashLibrary] with its original batching behavior.
+abstract interface class IncrementalDuplicateRepository {
+  Stream<DuplicateScanProgress> hashLibraryIncremental({
+    DuplicateScanCancellation? cancellation,
+    Set<MediaType> mediaTypes = const <MediaType>{MediaType.image},
+    bool retryFailed = false,
+    bool trackVideoPreparation = false,
+  });
+}

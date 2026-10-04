@@ -24,9 +24,26 @@ class DuplicateLoading extends DuplicateScanState {
 
 /// The hashing pass is running.
 class DuplicateScanning extends DuplicateScanState {
-  const DuplicateScanning(this.progress);
+  const DuplicateScanning(
+    this.progress, {
+    this.groups = const <DuplicateGroup>[],
+    this.selection = const <String, Set<String>>{},
+    this.sensitivity = DuplicateSensitivity.balanced,
+    this.keeperStrategy = KeeperStrategy.highestResolution,
+    this.snapshotWarning,
+  });
 
   final DuplicateScanProgress progress;
+
+  /// Groups built from hashes persisted so far. They may merge as the scan
+  /// discovers more media and are therefore read-only until the scan stops.
+  final List<DuplicateGroup> groups;
+  final Map<String, Set<String>> selection;
+  final DuplicateSensitivity sensitivity;
+  final KeeperStrategy keeperStrategy;
+
+  /// A non-terminal warning from a provisional regroup attempt.
+  final String? snapshotWarning;
 }
 
 /// Duplicate groups to review.
@@ -97,50 +114,163 @@ class DuplicateScanViewModel extends StateNotifier<DuplicateScanState> {
   KeeperStrategy _keeperStrategy = KeeperStrategy.highestResolution;
   bool _hasScanned = false;
   DuplicateScanCancellation? _cancellation;
+  Timer? _groupLoadTimer;
+  Future<void>? _groupLoadTask;
+  bool _groupLoadRequested = false;
+  int _operationGeneration = 0;
+  bool _scanActive = false;
+  String? _snapshotWarning;
+  List<DuplicateGroup> _provisionalGroups = const <DuplicateGroup>[];
+  Map<String, Set<String>> _provisionalSelection =
+      const <String, Set<String>>{};
 
   DuplicateSensitivity get sensitivity => _sensitivity;
   KeeperStrategy get keeperStrategy => _keeperStrategy;
 
   /// Runs the hashing pass, then clusters. Cancellable via [cancelScan].
   Future<void> scan() async {
+    final generation = ++_operationGeneration;
+    _cancellation?.cancel();
     _cancellation = DuplicateScanCancellation();
-    state = const DuplicateScanning(DuplicateScanProgress.initial());
+    _scanActive = true;
+    _snapshotWarning = null;
+    final current = state;
+    if (current is DuplicateResults) {
+      _provisionalGroups = current.groups;
+      _provisionalSelection = current.selection;
+    } else if (current is DuplicateScanning) {
+      _provisionalGroups = current.groups;
+      _provisionalSelection = current.selection;
+    } else {
+      _provisionalGroups = const <DuplicateGroup>[];
+      _provisionalSelection = const <String, Set<String>>{};
+    }
+    _groupLoadTimer?.cancel();
+    _groupLoadTimer = null;
+    _groupLoadRequested = false;
+    // An older regroup cannot be cancelled, but it must not block snapshots
+    // for this generation. Its completion is identity-checked below.
+    _groupLoadTask = null;
+    state = DuplicateScanning(
+      DuplicateScanProgress.initial(),
+      groups: _provisionalGroups,
+      selection: _provisionalSelection,
+      sensitivity: _sensitivity,
+      keeperStrategy: _keeperStrategy,
+      snapshotWarning: _snapshotWarning,
+    );
     try {
-      await for (final progress in _scanUseCase(cancellation: _cancellation)) {
-        if (!mounted) return;
-        state = DuplicateScanning(progress);
+      await for (final progress in _scanUseCase(
+        cancellation: _cancellation,
+        incremental: true,
+      )) {
+        if (!mounted || generation != _operationGeneration) return;
+        state = DuplicateScanning(
+          progress,
+          groups: _provisionalGroups,
+          selection: _provisionalSelection,
+          sensitivity: _sensitivity,
+          keeperStrategy: _keeperStrategy,
+          snapshotWarning: _snapshotWarning,
+        );
+        _scheduleGroupLoad(generation);
       }
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || generation != _operationGeneration) return;
+      _scanActive = false;
+      _operationGeneration++;
+      _groupLoadTimer?.cancel();
+      _groupLoadTimer = null;
+      _groupLoadRequested = false;
       state = DuplicateScanError('Failed to scan library: $error');
       return;
     }
+    if (!mounted || generation != _operationGeneration) return;
+    _groupLoadTimer?.cancel();
+    _groupLoadTimer = null;
+    _groupLoadRequested = false;
     // Cluster whatever was hashed — a cancelled run still banks partial work.
-    await _loadGroups(markScanned: true);
+    final runningLoad = _groupLoadTask;
+    if (runningLoad != null) {
+      await runningLoad;
+    }
+    if (!mounted || generation != _operationGeneration) return;
+    await _loadGroups(markScanned: true, generation: generation);
+    if (!mounted || generation != _operationGeneration) return;
+    _scanActive = false;
   }
 
   void cancelScan() => _cancellation?.cancel();
 
   Future<void> setSensitivity(DuplicateSensitivity value) async {
-    if (value == _sensitivity) return;
+    if (_scanActive || value == _sensitivity) return;
     _sensitivity = value;
-    await _loadGroups();
+    final generation = ++_operationGeneration;
+    await _loadGroups(generation: generation);
   }
 
   Future<void> setKeeperStrategy(KeeperStrategy value) async {
-    if (value == _keeperStrategy) return;
+    if (_scanActive || value == _keeperStrategy) return;
     _keeperStrategy = value;
-    await _loadGroups();
+    final generation = ++_operationGeneration;
+    await _loadGroups(generation: generation);
   }
 
-  Future<void> _loadGroups({bool markScanned = false}) async {
+  void _scheduleGroupLoad(int generation) {
+    if (!mounted || !_scanActive || generation != _operationGeneration) return;
+    _groupLoadRequested = true;
+    if (_groupLoadTask != null || _groupLoadTimer != null) return;
+    // Coalescing keeps a fast cache-reuse scan from starting a full regroup for
+    // every item while still making a first group visible during slow scans.
+    _groupLoadTimer = Timer(const Duration(milliseconds: 80), () {
+      _groupLoadTimer = null;
+      unawaited(_runScheduledGroupLoad(generation));
+    });
+  }
+
+  Future<void> _runScheduledGroupLoad(int generation) async {
+    if (!mounted || !_scanActive || generation != _operationGeneration) return;
+    _groupLoadRequested = false;
+    final task = _loadGroups(generation: generation);
+    _groupLoadTask = task;
+    try {
+      await task;
+    } finally {
+      if (identical(_groupLoadTask, task)) {
+        _groupLoadTask = null;
+      }
+    }
+    if (_groupLoadRequested && mounted && _scanActive) {
+      _scheduleGroupLoad(generation);
+    }
+  }
+
+  Future<void> _loadGroups({bool markScanned = false, int? generation}) async {
+    final requestedGeneration = generation ?? _operationGeneration;
     try {
       final groups = await _loadUseCase(
         sensitivity: _sensitivity,
         keeperStrategy: _keeperStrategy,
       );
-      if (!mounted) return;
+      if (!mounted || requestedGeneration != _operationGeneration) return;
       _hasScanned = _hasScanned || markScanned;
+      if (_scanActive && !markScanned) {
+        _provisionalGroups = groups;
+        _provisionalSelection = _defaultSelection(groups);
+        _snapshotWarning = null;
+        final progress = state is DuplicateScanning
+            ? (state as DuplicateScanning).progress
+            : const DuplicateScanProgress.initial();
+        state = DuplicateScanning(
+          progress,
+          groups: _provisionalGroups,
+          selection: _provisionalSelection,
+          sensitivity: _sensitivity,
+          keeperStrategy: _keeperStrategy,
+          snapshotWarning: _snapshotWarning,
+        );
+        return;
+      }
       if (groups.isEmpty) {
         state = DuplicateEmpty(hasScanned: _hasScanned);
         return;
@@ -152,7 +282,23 @@ class DuplicateScanViewModel extends StateNotifier<DuplicateScanState> {
         keeperStrategy: _keeperStrategy,
       );
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || requestedGeneration != _operationGeneration) return;
+      if (_scanActive && !markScanned) {
+        _snapshotWarning =
+            'Refreshing groups is temporarily delayed; scan continues.';
+        final progress = state is DuplicateScanning
+            ? (state as DuplicateScanning).progress
+            : const DuplicateScanProgress.initial();
+        state = DuplicateScanning(
+          progress,
+          groups: _provisionalGroups,
+          selection: _provisionalSelection,
+          sensitivity: _sensitivity,
+          keeperStrategy: _keeperStrategy,
+          snapshotWarning: _snapshotWarning,
+        );
+        return;
+      }
       state = DuplicateScanError('Failed to load duplicates: $error');
     }
   }
@@ -302,6 +448,10 @@ class DuplicateScanViewModel extends StateNotifier<DuplicateScanState> {
 
   @override
   void dispose() {
+    _operationGeneration++;
+    _scanActive = false;
+    _groupLoadTimer?.cancel();
+    _groupLoadTimer = null;
     _cancellation?.cancel();
     super.dispose();
   }

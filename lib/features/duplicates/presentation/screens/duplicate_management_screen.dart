@@ -62,10 +62,14 @@ class DuplicateManagementScreen extends ConsumerWidget {
       ),
       body: switch (state) {
         DuplicateLoading() => const Center(child: CircularProgressIndicator()),
-        DuplicateScanning(:final progress) => _ScanningView(
-          progress: progress,
-          onCancel: viewModel.cancelScan,
-        ),
+        DuplicateScanning(:final progress, :final snapshotWarning) =>
+          _ScanningView(
+            progress: progress,
+            groups: state.groups,
+            selection: state.selection,
+            snapshotWarning: snapshotWarning,
+            onCancel: viewModel.cancelScan,
+          ),
         DuplicateEmpty(:final hasScanned) => _EmptyView(
           hasScanned: hasScanned,
           onScan: () => unawaited(viewModel.scan()),
@@ -109,52 +113,135 @@ class _CoverageNote extends StatelessWidget {
 }
 
 class _ScanningView extends StatelessWidget {
-  const _ScanningView({required this.progress, required this.onCancel});
+  const _ScanningView({
+    required this.progress,
+    required this.groups,
+    required this.selection,
+    required this.snapshotWarning,
+    required this.onCancel,
+  });
 
   final DuplicateScanProgress progress;
+  final List<DuplicateGroup> groups;
+  final Map<String, Set<String>> selection;
+  final String? snapshotWarning;
   final VoidCallback onCancel;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    return Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 420),
-        child: Padding(
-          padding: const EdgeInsets.all(24),
+    return Column(
+      children: [
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 14),
+          color: theme.colorScheme.surfaceContainerLow,
           child: Column(
-            mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(
-                'Scanning for duplicates',
-                style: theme.textTheme.titleLarge,
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  final title = Row(
+                    children: [
+                      Icon(
+                        Icons.difference_outlined,
+                        color: theme.colorScheme.primary,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          'Finding duplicate groups',
+                          style: theme.textTheme.titleLarge,
+                        ),
+                      ),
+                    ],
+                  );
+                  final cancel = OutlinedButton.icon(
+                    onPressed: progress.isCancelled ? null : onCancel,
+                    icon: const Icon(Icons.stop_circle_outlined),
+                    label: const Text('Cancel'),
+                  );
+                  if (constraints.maxWidth < 420) {
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        title,
+                        const SizedBox(height: 8),
+                        Align(alignment: Alignment.centerRight, child: cancel),
+                      ],
+                    );
+                  }
+                  return Row(
+                    children: [
+                      Expanded(child: title),
+                      cancel,
+                    ],
+                  );
+                },
               ),
-              const SizedBox(height: 16),
+              const SizedBox(height: 10),
               LinearProgressIndicator(
                 value: progress.total == 0 ? null : progress.fraction,
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: 8),
               Text(
                 progress.total == 0
-                    ? 'Preparing…'
+                    ? 'Checking indexed images…'
+                    : progress.isCancelled
+                    ? 'Scan stopped · saving groups found so far…'
+                    : progress.processed >= progress.total
+                    ? 'Finalizing groups…'
                     : 'Hashing ${progress.processed} of ${progress.total} images'
                           '${progress.reused > 0 ? ' · ${progress.reused} reused from cache' : ''}',
                 style: theme.textTheme.bodyMedium,
               ),
-              const SizedBox(height: 20),
-              Align(
-                alignment: Alignment.centerRight,
-                child: OutlinedButton.icon(
-                  onPressed: onCancel,
-                  icon: const Icon(Icons.stop_circle_outlined),
-                  label: const Text('Cancel'),
+              if (snapshotWarning != null) ...[
+                const SizedBox(height: 4),
+                Text(
+                  snapshotWarning!,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.error,
+                  ),
                 ),
-              ),
+              ],
+              if (groups.isNotEmpty) ...[
+                const SizedBox(height: 4),
+                Text(
+                  '${groups.length} provisional group${groups.length == 1 ? '' : 's'} · '
+                  'Groups may merge as the scan continues',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
             ],
           ),
         ),
-      ),
+        Expanded(
+          child: groups.isEmpty
+              ? Center(
+                  child: Text(
+                    'Duplicate groups will appear as images are checked.',
+                    style: theme.textTheme.bodyMedium,
+                  ),
+                )
+              : ListView.separated(
+                  padding: const EdgeInsets.all(16),
+                  itemCount: groups.length,
+                  separatorBuilder: (_, __) => const SizedBox(height: 12),
+                  itemBuilder: (context, index) {
+                    final group = groups[index];
+                    return DuplicateGroupCard(
+                      group: group,
+                      selectedForDeletion:
+                          selection[group.signature] ?? const <String>{},
+                      onTap: null,
+                      isProvisional: true,
+                    );
+                  },
+                ),
+        ),
+      ],
     );
   }
 }
@@ -265,43 +352,52 @@ class _ResultsView extends StatelessWidget {
 
     return Column(
       children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                '${groups.length} group${groups.length == 1 ? '' : 's'} · '
-                '$extraCopies extra cop${extraCopies == 1 ? 'y' : 'ies'} · '
-                'up to ${formatFileSize(reclaimable)} reclaimable',
-                style: theme.textTheme.titleMedium,
-              ),
-              const SizedBox(height: 12),
-              SensitivitySelector(
-                value: state.sensitivity,
-                onChanged: (value) =>
-                    unawaited(viewModel.setSensitivity(value)),
-              ),
-              const SizedBox(height: 12),
-              const _CoverageNote(),
-            ],
-          ),
-        ),
-        const Divider(height: 1),
         Expanded(
-          child: ListView.separated(
-            padding: const EdgeInsets.all(16),
-            itemCount: groups.length,
-            separatorBuilder: (_, __) => const SizedBox(height: 12),
-            itemBuilder: (context, index) {
-              final group = groups[index];
-              return DuplicateGroupCard(
-                group: group,
-                selectedForDeletion:
-                    state.selection[group.signature] ?? const <String>{},
-                onTap: () => _openComparison(context, group),
-              );
-            },
+          child: CustomScrollView(
+            slivers: [
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '${groups.length} group${groups.length == 1 ? '' : 's'} · '
+                        '$extraCopies extra cop${extraCopies == 1 ? 'y' : 'ies'} · '
+                        'up to ${formatFileSize(reclaimable)} reclaimable',
+                        style: theme.textTheme.titleMedium,
+                      ),
+                      const SizedBox(height: 12),
+                      SensitivitySelector(
+                        value: state.sensitivity,
+                        onChanged: (value) =>
+                            unawaited(viewModel.setSensitivity(value)),
+                      ),
+                      const SizedBox(height: 12),
+                      const _CoverageNote(),
+                    ],
+                  ),
+                ),
+              ),
+              const SliverToBoxAdapter(child: Divider(height: 1)),
+              SliverPadding(
+                padding: const EdgeInsets.all(16),
+                sliver: SliverList(
+                  delegate: SliverChildBuilderDelegate((context, index) {
+                    if (index.isOdd) {
+                      return const SizedBox(height: 12);
+                    }
+                    final group = groups[index ~/ 2];
+                    return DuplicateGroupCard(
+                      group: group,
+                      selectedForDeletion:
+                          state.selection[group.signature] ?? const <String>{},
+                      onTap: () => _openComparison(context, group),
+                    );
+                  }, childCount: groups.length * 2 - 1),
+                ),
+              ),
+            ],
           ),
         ),
         _GlobalDeleteBar(viewModel: viewModel),
@@ -334,30 +430,33 @@ class _GlobalDeleteBar extends StatelessWidget {
       elevation: 8,
       child: Padding(
         padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
-        child: SafeArea(
-          top: false,
-          child: Row(
-            children: [
-              Expanded(
-                child: Text(
-                  count == 0
-                      ? 'Marked copies across all groups will show here'
-                      : '$count marked · ${formatFileSize(bytes)} to reclaim',
-                  style: theme.textTheme.bodyMedium,
+        child: SizedBox(
+          height: 48,
+          child: SafeArea(
+            top: false,
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    count == 0
+                        ? 'Marked copies across all groups will show here'
+                        : '$count marked · ${formatFileSize(bytes)} to reclaim',
+                    style: theme.textTheme.bodyMedium,
+                  ),
                 ),
-              ),
-              FilledButton.icon(
-                onPressed: count == 0
-                    ? null
-                    : () => unawaited(_deleteAll(context)),
-                style: FilledButton.styleFrom(
-                  backgroundColor: theme.colorScheme.error,
-                  foregroundColor: theme.colorScheme.onError,
+                FilledButton.icon(
+                  onPressed: count == 0
+                      ? null
+                      : () => unawaited(_deleteAll(context)),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: theme.colorScheme.error,
+                    foregroundColor: theme.colorScheme.onError,
+                  ),
+                  icon: const Icon(Icons.delete_outline),
+                  label: Text('Move $count to Trash'),
                 ),
-                icon: const Icon(Icons.delete_outline),
-                label: Text('Move $count to Trash'),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),

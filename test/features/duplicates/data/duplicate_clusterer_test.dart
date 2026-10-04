@@ -73,5 +73,26 @@ void main() {
         ]),
       );
     });
+
+    test('handles a large exact-hash set without quadratic expansion', () {
+      final hashes = List<int>.filled(10000, 0x1234);
+
+      final groups = clusterHashIndexes(hashes, 0);
+
+      expect(groups, hasLength(1));
+      expect(groups.single, hasLength(hashes.length));
+    });
+
+    test('handles large repeated near-hash sets without pair expansion', () {
+      final hashes = <int>[
+        ...List<int>.filled(5000, 0x1234),
+        ...List<int>.filled(5000, 0x1235),
+      ];
+
+      final groups = clusterHashIndexes(hashes, 1);
+
+      expect(groups, hasLength(1));
+      expect(groups.single, hasLength(hashes.length));
+    });
   });
 }

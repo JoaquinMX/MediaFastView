@@ -116,6 +116,24 @@ class _FakeHasher extends PerceptualHasher {
   }
 }
 
+class _GatedHasher extends PerceptualHasher {
+  _GatedHasher(this.results, this.gates, this.started);
+
+  final Map<String, ImageHashResult?> results;
+  final Map<String, Completer<void>> gates;
+  final Map<String, Completer<void>> started;
+
+  @override
+  Future<ImageHashResult?> hashFile(String path) async {
+    started[path]?.complete();
+    final gate = gates[path];
+    if (gate != null) {
+      await gate.future;
+    }
+    return results[path];
+  }
+}
+
 class _FakeVideoThumbnailHasher implements VideoThumbnailHasher {
   _FakeVideoThumbnailHasher(this.results);
 
@@ -317,6 +335,26 @@ void main() {
       expect(groups, isEmpty);
     });
 
+    test('excludes hashes whose source fingerprint is stale', () async {
+      final current = buildMedia('current');
+      final stale = buildMedia('stale');
+      final repository = DuplicateRepositoryImpl(
+        mediaRepository: _FakeMediaRepository([current, stale]),
+        hashDataSource: _FakeHashDataSource({
+          'current': hashFor(current, 0),
+          'stale': hashFor(stale, 0).copyWith(fingerprint: 'old-source'),
+        }),
+        dismissedDataSource: _FakeDismissedDataSource(),
+      );
+
+      final groups = await repository.loadGroups(
+        sensitivity: DuplicateSensitivity.strict,
+        keeperStrategy: KeeperStrategy.highestResolution,
+      );
+
+      expect(groups, isEmpty);
+    });
+
     test('sorts groups by reclaimable bytes, largest first', () async {
       // Group A: two 500-byte copies -> reclaim 500. Group B: two 9000 -> 9000.
       final a1 = buildMedia('a1', size: 500);
@@ -344,6 +382,33 @@ void main() {
       expect(groups.first.reclaimableBytes, 9000);
       expect(groups.last.reclaimableBytes, 500);
     });
+
+    test('clusters large candidate sets away from the event loop', () async {
+      final media = List<MediaEntity>.generate(
+        20000,
+        (index) => buildMedia('large-$index'),
+      );
+      final repository = DuplicateRepositoryImpl(
+        mediaRepository: _FakeMediaRepository(media),
+        hashDataSource: _FakeHashDataSource({
+          for (final item in media) item.id: hashFor(item, 0),
+        }),
+        dismissedDataSource: _FakeDismissedDataSource(),
+      );
+      var heartbeat = 0;
+      final timer = Timer.periodic(Duration.zero, (_) => heartbeat++);
+      addTearDown(timer.cancel);
+
+      final groups = await repository.loadGroups(
+        sensitivity: DuplicateSensitivity.strict,
+        keeperStrategy: KeeperStrategy.largestFile,
+      );
+      timer.cancel();
+
+      expect(groups, hasLength(1));
+      expect(groups.single.copyCount, media.length);
+      expect(heartbeat, greaterThan(0));
+    });
   });
 
   group('DuplicateRepositoryImpl.hashLibrary', () {
@@ -370,6 +435,92 @@ void main() {
       expect(last.failed, 0);
       expect(hashDataSource.writes, isEmpty);
     });
+
+    test(
+      'incremental scan emits each persisted item before completion',
+      () async {
+        final m1 = buildMedia('m1');
+        final m2 = buildMedia('m2');
+        final repository = DuplicateRepositoryImpl(
+          mediaRepository: _FakeMediaRepository([m1, m2]),
+          hashDataSource: _FakeHashDataSource({
+            'm1': hashFor(m1, 0),
+            'm2': hashFor(m2, 0),
+          }),
+          dismissedDataSource: _FakeDismissedDataSource(),
+        );
+
+        final events = await repository.hashLibraryIncremental().toList();
+
+        expect(events.any((event) => event.processed == 1), isTrue);
+        expect(events.last.isComplete, isTrue);
+        expect(events.last.processed, 2);
+      },
+    );
+
+    test(
+      'incremental scan publishes groups before a later image resolves',
+      () async {
+        final first = buildMedia('first');
+        final second = buildMedia('second');
+        final third = buildMedia('third');
+        final thirdGate = Completer<void>();
+        final thirdStarted = Completer<void>();
+        final hashDataSource = _FakeHashDataSource({});
+        final repository = DuplicateRepositoryImpl(
+          mediaRepository: _FakeMediaRepository([first, second, third]),
+          hashDataSource: hashDataSource,
+          dismissedDataSource: _FakeDismissedDataSource(),
+          hasher: _GatedHasher(
+            {
+              first.path: const ImageHashResult(
+                hash: 0,
+                width: 100,
+                height: 100,
+              ),
+              second.path: const ImageHashResult(
+                hash: 0,
+                width: 100,
+                height: 100,
+              ),
+              third.path: const ImageHashResult(
+                hash: 0xFFFF,
+                width: 100,
+                height: 100,
+              ),
+            },
+            {third.path: thirdGate},
+            {third.path: thirdStarted},
+          ),
+        );
+        final done = Completer<void>();
+        final subscription = repository.hashLibraryIncremental().listen(
+          (_) {},
+          onError: done.completeError,
+          onDone: done.complete,
+        );
+
+        await thirdStarted.future;
+        expect(hashDataSource.store.keys, containsAll([first.id, second.id]));
+        final groups = await repository.loadGroups(
+          sensitivity: DuplicateSensitivity.strict,
+          keeperStrategy: KeeperStrategy.highestResolution,
+        );
+        expect(groups, hasLength(1));
+        expect(
+          groups.single.candidates.map((candidate) => candidate.id),
+          containsAll([first.id, second.id]),
+        );
+        expect(
+          groups.single.candidates.map((candidate) => candidate.id),
+          isNot(contains(third.id)),
+        );
+
+        thirdGate.complete();
+        await done.future;
+        await subscription.cancel();
+      },
+    );
 
     test('emits a single complete event for an empty library', () async {
       final repository = DuplicateRepositoryImpl(

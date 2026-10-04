@@ -14,8 +14,15 @@ class ScanForDuplicatesUseCase {
     Set<MediaType> mediaTypes = const <MediaType>{MediaType.image},
     bool retryFailed = false,
     bool trackVideoPreparation = false,
+    bool incremental = false,
   }) {
-    return _repository.hashLibrary(
+    final incrementalRepository = _repository is IncrementalDuplicateRepository
+        ? _repository as IncrementalDuplicateRepository
+        : null;
+    final stream = incremental && incrementalRepository != null
+        ? incrementalRepository.hashLibraryIncremental
+        : _repository.hashLibrary;
+    return stream(
       cancellation: cancellation,
       mediaTypes: mediaTypes,
       retryFailed: retryFailed,
