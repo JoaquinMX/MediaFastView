@@ -26,6 +26,7 @@ import '../../../../shared/widgets/shortcut_help_overlay.dart';
 import '../../../favorites/presentation/view_models/favorites_view_model.dart';
 import '../../../full_screen/presentation/screens/full_screen_viewer_screen.dart';
 import '../../../full_screen/presentation/models/full_screen_exit_result.dart';
+import '../../../similar_media/presentation/similar_media_navigation.dart';
 import '../../../tagging/presentation/widgets/bulk_tag_assignment_dialog.dart';
 import '../../../tagging/presentation/widgets/tag_filter_chips.dart';
 import '../../../tagging/presentation/widgets/tag_management_dialog.dart';
@@ -1518,6 +1519,19 @@ class _MediaGridScreenState extends ConsumerState<MediaGridScreen> {
           child: const Text('Info'),
           onTap: () => _onMediaLongPress(context, media),
         ),
+        if (_isMacOS &&
+            (media.type == MediaType.image || media.type == MediaType.video))
+          PopupMenuItem(
+            child: const Text('Search for Similar Media'),
+            onTap: () => unawaited(
+              openSimilarMediaSearch(
+                context,
+                media: media.copyWith(
+                  bookmarkData: media.bookmarkData ?? widget.bookmarkData,
+                ),
+              ),
+            ),
+          ),
         if (media.type == MediaType.image)
           PopupMenuItem(
             child: const Text('Use as Folder Cover'),

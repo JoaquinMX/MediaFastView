@@ -1,0 +1,60 @@
+/// Progress for a similar-media operation.
+class SimilarMediaProgress {
+  const SimilarMediaProgress({
+    required this.processed,
+    required this.total,
+    this.currentMediaId,
+    this.currentMediaName,
+    this.currentMediaPath,
+    this.isComplete = false,
+    this.isCancelled = false,
+    this.storageWarning,
+  });
+
+  const SimilarMediaProgress.initial()
+    : processed = 0,
+      total = 0,
+      currentMediaId = null,
+      currentMediaName = null,
+      currentMediaPath = null,
+      isComplete = false,
+      isCancelled = false,
+      storageWarning = null;
+
+  final int processed;
+  final int total;
+  final String? currentMediaId;
+  final String? currentMediaName;
+  final String? currentMediaPath;
+  final bool isComplete;
+  final bool isCancelled;
+  final String? storageWarning;
+
+  double get fraction =>
+      total <= 0 ? 0 : (processed / total).clamp(0, 1).toDouble();
+
+  SimilarMediaProgress copyWith({
+    int? processed,
+    int? total,
+    String? currentMediaId,
+    String? currentMediaName,
+    String? currentMediaPath,
+    bool? isComplete,
+    bool? isCancelled,
+    String? storageWarning,
+    bool clearStorageWarning = false,
+  }) {
+    return SimilarMediaProgress(
+      processed: processed ?? this.processed,
+      total: total ?? this.total,
+      currentMediaId: currentMediaId ?? this.currentMediaId,
+      currentMediaName: currentMediaName ?? this.currentMediaName,
+      currentMediaPath: currentMediaPath ?? this.currentMediaPath,
+      isComplete: isComplete ?? this.isComplete,
+      isCancelled: isCancelled ?? this.isCancelled,
+      storageWarning: clearStorageWarning
+          ? null
+          : storageWarning ?? this.storageWarning,
+    );
+  }
+}

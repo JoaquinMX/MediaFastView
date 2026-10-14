@@ -1,0 +1,314 @@
+import 'dart:async';
+import 'package:flutter/services.dart';
+
+import '../../../media_library/domain/entities/media_entity.dart';
+import '../../domain/entities/similar_media_descriptor.dart';
+import '../../domain/entities/similar_media_mode.dart';
+
+const String similarMediaNativeRecipe = similarMediaVisionRecipe;
+
+/// One descriptor comparison returned by native Vision.
+class SimilarMediaDescriptorComparison {
+  const SimilarMediaDescriptorComparison({
+    required this.bestDistance,
+    required this.sourceIndex,
+    required this.candidateIndex,
+  });
+
+  final double bestDistance;
+  final int sourceIndex;
+  final int candidateIndex;
+}
+
+/// Boundary for the dedicated similar-media native channel.
+abstract interface class SimilarMediaNativeBridge {
+  Future<SimilarMediaDescriptor> describeMedia({
+    required String requestId,
+    required String path,
+    required MediaType mediaType,
+    String? bookmarkData,
+    int? timestampMs,
+  });
+
+  Future<SimilarMediaDescriptorComparison> compareVisualDescriptors({
+    required String requestId,
+    required List<Uint8List> sourceDescriptors,
+    required List<Uint8List> candidateDescriptors,
+  });
+
+  Future<void> cancel(String requestId);
+}
+
+/// Signals that native work was cancelled before it produced a complete
+/// description. Cancellations are never cached as failures.
+class SimilarMediaNativeCancelledException implements Exception {
+  const SimilarMediaNativeCancelledException();
+
+  @override
+  String toString() => 'Similar media native work was cancelled.';
+}
+
+/// Structured native failure retained in cache and shown in diagnostics.
+class SimilarMediaNativeException implements Exception {
+  const SimilarMediaNativeException({
+    required this.code,
+    this.message,
+    this.details,
+  });
+
+  final String code;
+  final String? message;
+  final Object? details;
+
+  Map<Object?, Object?>? get _detailMap => details is Map
+      ? Map<Object?, Object?>.from(details as Map<Object?, Object?>)
+      : null;
+
+  String? get stage => _detailMap?['stage'] as String?;
+  String? get nativeErrorDomain => _detailMap?['nativeErrorDomain'] as String?;
+  int? get nativeErrorCode {
+    final value = _detailMap?['nativeErrorCode'];
+    return value is num ? value.toInt() : null;
+  }
+
+  String? get diagnosticDetails {
+    final map = _detailMap;
+    if (map == null) {
+      return details?.toString();
+    }
+    final explicit = map['diagnosticDetails'];
+    if (explicit is String && explicit.isNotEmpty) {
+      return _boundedDiagnostic(explicit);
+    }
+    final fields = <String>[];
+    for (final key in <String>[
+      'nativeErrorDescription',
+      'underlyingErrorDomain',
+      'underlyingErrorCode',
+      'underlyingError',
+      'diagnosis',
+      'availableFrameCount',
+      'lastTimestampMs',
+      'lastTimestampMilliseconds',
+    ]) {
+      final value = map[key];
+      if (value != null) {
+        fields.add('$key: $value');
+      }
+    }
+    return _boundedDiagnostic(
+      fields.isEmpty ? map.toString() : fields.join('; '),
+    );
+  }
+
+  @override
+  String toString() =>
+      'Native similar-media error ($code): ${message ?? diagnosticDetails ?? 'unknown error'}';
+}
+
+String _boundedDiagnostic(String value) =>
+    value.length <= 8000 ? value : value.substring(0, 8000);
+
+/// Adapter for `media_fast_view/similar_media`.
+class NativeSimilarMediaBridge implements SimilarMediaNativeBridge {
+  NativeSimilarMediaBridge({MethodChannel? channel})
+    : _channel = channel ?? const MethodChannel(_channelName);
+
+  static const String _channelName = 'media_fast_view/similar_media';
+
+  final MethodChannel _channel;
+
+  @override
+  Future<SimilarMediaDescriptor> describeMedia({
+    required String requestId,
+    required String path,
+    required MediaType mediaType,
+    String? bookmarkData,
+    int? timestampMs,
+  }) async {
+    try {
+      final response = await _channel
+          .invokeMapMethod<String, dynamic>('describeMedia', <String, dynamic>{
+            'requestId': requestId,
+            'path': path,
+            if (bookmarkData != null) 'bookmarkData': bookmarkData,
+            'mediaType': mediaType.name,
+            if (timestampMs != null) 'timestampMs': timestampMs,
+          });
+      return _parseDescription(response);
+    } on PlatformException catch (error) {
+      _rethrowNativeError(error);
+    }
+  }
+
+  @override
+  Future<SimilarMediaDescriptorComparison> compareVisualDescriptors({
+    required String requestId,
+    required List<Uint8List> sourceDescriptors,
+    required List<Uint8List> candidateDescriptors,
+  }) async {
+    try {
+      final response = await _channel.invokeMapMethod<String, dynamic>(
+        'compareVisualDescriptors',
+        <String, dynamic>{
+          'requestId': requestId,
+          'sourceDescriptors': sourceDescriptors,
+          'candidateDescriptors': candidateDescriptors,
+        },
+      );
+      final distance = response?['bestDistance'];
+      final sourceIndex = response?['sourceIndex'];
+      final candidateIndex = response?['candidateIndex'];
+      if (distance is! num ||
+          sourceIndex is! int ||
+          candidateIndex is! int ||
+          !distance.isFinite ||
+          distance < 0 ||
+          sourceIndex < 0 ||
+          candidateIndex < 0 ||
+          sourceIndex >= sourceDescriptors.length ||
+          candidateIndex >= candidateDescriptors.length) {
+        throw const FormatException(
+          'Native visual descriptor comparison was incomplete.',
+        );
+      }
+      return SimilarMediaDescriptorComparison(
+        bestDistance: distance.toDouble(),
+        sourceIndex: sourceIndex,
+        candidateIndex: candidateIndex,
+      );
+    } on PlatformException catch (error) {
+      _rethrowNativeError(error);
+    }
+  }
+
+  @override
+  Future<void> cancel(String requestId) async {
+    try {
+      await _channel.invokeMethod<void>('cancel', <String, dynamic>{
+        'requestId': requestId,
+      });
+    } on MissingPluginException {
+      // Unit tests and unsupported platforms have no native work to cancel.
+    } on PlatformException {
+      // Cancellation is best effort when the native request already ended.
+    }
+  }
+
+  SimilarMediaDescriptor _parseDescription(Map<String, dynamic>? response) {
+    final recipe = response?['recipe'];
+    final rawFrames = response?['frames'];
+    if (recipe is! String || recipe.isEmpty || rawFrames is! List) {
+      throw const FormatException('Native media description was incomplete.');
+    }
+    final frames = <SimilarMediaDescriptorFrame>[];
+    for (final rawFrame in rawFrames) {
+      if (rawFrame is! Map) {
+        throw const FormatException(
+          'Native media description frame was malformed.',
+        );
+      }
+      final rawDescriptor = rawFrame['visualDescriptor'];
+      final descriptor = _bytes(rawDescriptor);
+      final rawSubjects = rawFrame['subjects'];
+      if (descriptor == null || rawSubjects is! Map) {
+        throw const FormatException(
+          'Native media description frame was incomplete.',
+        );
+      }
+      final subjects = <String, double>{};
+      for (final entry in rawSubjects.entries) {
+        if (entry.key is! String || entry.value is! num) {
+          throw const FormatException('Native subject vector was malformed.');
+        }
+        final value = (entry.value as num).toDouble();
+        if (!value.isFinite || value < 0 || value > 1) {
+          throw const FormatException('Native subject vector was invalid.');
+        }
+        subjects[entry.key as String] = value;
+      }
+      final rawTimestamp = rawFrame['timestampMs'];
+      if (rawTimestamp != null && rawTimestamp is! int) {
+        throw const FormatException('Native media timestamp was malformed.');
+      }
+      frames.add(
+        SimilarMediaDescriptorFrame(
+          timestampMs: rawTimestamp as int?,
+          visualDescriptor: descriptor,
+          subjects: subjects,
+        ),
+      );
+    }
+    if (frames.isEmpty) {
+      throw const FormatException('Native media description had no frames.');
+    }
+    final rawDuration = response?['durationMs'];
+    if (rawDuration != null && (rawDuration is! int || rawDuration <= 0)) {
+      throw const FormatException('Native media duration was malformed.');
+    }
+    return SimilarMediaDescriptor(
+      recipe: recipe,
+      visualDescriptors: frames
+          .map((frame) => frame.visualDescriptor)
+          .toList(growable: false),
+      subjects: _mergeSubjects(frames),
+      frameTimestampsMs: frames
+          .map((frame) => frame.timestampMs)
+          .toList(growable: false),
+      frameSubjects: frames
+          .map((frame) => frame.subjects)
+          .toList(growable: false),
+      durationMs: rawDuration as int?,
+      timestampMs: frames.length == 1 ? frames.single.timestampMs : null,
+    );
+  }
+
+  Map<String, double> _mergeSubjects(List<SimilarMediaDescriptorFrame> frames) {
+    final merged = <String, double>{};
+    for (final frame in frames) {
+      for (final entry in frame.subjects.entries) {
+        final current = merged[entry.key] ?? 0;
+        if (entry.value > current) {
+          merged[entry.key] = entry.value;
+        }
+      }
+    }
+    return merged;
+  }
+
+  Uint8List? _bytes(Object? value) {
+    if (value is Uint8List && value.isNotEmpty) {
+      return Uint8List.fromList(value);
+    }
+    if (value is List &&
+        value.isNotEmpty &&
+        value.every((item) => item is int)) {
+      return Uint8List.fromList(value.cast<int>());
+    }
+    return null;
+  }
+
+  Never _rethrowNativeError(PlatformException error) {
+    if (error.code == 'CANCELLED') {
+      throw const SimilarMediaNativeCancelledException();
+    }
+    throw SimilarMediaNativeException(
+      code: error.code,
+      message: error.message,
+      details: error.details,
+    );
+  }
+}
+
+/// Frame shape used while validating the native wire response.
+class SimilarMediaDescriptorFrame {
+  const SimilarMediaDescriptorFrame({
+    required this.visualDescriptor,
+    required this.subjects,
+    this.timestampMs,
+  });
+
+  final int? timestampMs;
+  final Uint8List visualDescriptor;
+  final Map<String, double> subjects;
+}

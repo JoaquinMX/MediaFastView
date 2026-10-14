@@ -1,0 +1,126 @@
+<div id="similar-media-concept">
+  <style>
+    #similar-media-concept { color-scheme: light dark; font-family: system-ui, sans-serif; color: light-dark(#25212b,#ece5f3); font-size: 14px; line-height: 1.5; }
+    #similar-media-concept * { box-sizing: border-box; }
+    #similar-media-concept .window { background: light-dark(#fffbff,#19161e); border: 1px solid light-dark(#d3cbdc,#49414f); border-radius: 14px; overflow: hidden; }
+    #similar-media-concept .bar { padding: 16px 20px; background: light-dark(#f0eafa,#25202d); display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+    #similar-media-concept .title { font-size: 18px; font-weight: 500; flex: 1; }
+    #similar-media-concept .muted { color: light-dark(#635c6c,#c2b9cb); font-size: 12px; }
+    #similar-media-concept .body { padding: 20px; }
+    #similar-media-concept .source { display: flex; gap: 16px; align-items: center; margin-bottom: 18px; flex-wrap: wrap; }
+    #similar-media-concept .source-thumb { width: 114px; flex-shrink: 0; }
+    #similar-media-concept .source-info { flex: 1; min-width: 140px; overflow-wrap: anywhere; }
+    #similar-media-concept .source-name { font-weight: 500; }
+    #similar-media-concept button, #similar-media-concept select { font: inherit; color: inherit; background: light-dark(#fffbff,#25202d); border: 1px solid light-dark(#c9bfd5,#706579); border-radius: 20px; padding: 7px 12px; cursor: pointer; max-width: 100%; }
+    #similar-media-concept button[aria-pressed="true"] { background: light-dark(#e9ddff,#4e3b70); border-color: light-dark(#76569c,#bb9ae9); }
+    #similar-media-concept .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 16px; }
+    #similar-media-concept .status { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 10px 0 14px; border-bottom: 1px solid light-dark(#e8e0ef,#3c3444); }
+    #similar-media-concept .status-text { flex: 1; min-width: 150px; }
+    #similar-media-concept .grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(180px,100%),1fr)); gap: 16px; padding-top: 18px; }
+    #similar-media-concept .result { min-width: 0; }
+    #similar-media-concept .result[hidden] { display: none; }
+    #similar-media-concept .thumb { position: relative; border-radius: 8px; overflow: hidden; background: light-dark(#ded5ed,#42354c); }
+    #similar-media-concept .thumb svg { width: 100%; display: block; aspect-ratio: 16/10; }
+    #similar-media-concept .sky { fill: light-dark(#c6dce6,#526d7b); }
+    #similar-media-concept .sea { fill: light-dark(#71a5ba,#356c80); }
+    #similar-media-concept .shore { fill: light-dark(#dfc8a2,#897555); }
+    #similar-media-concept .hill { fill: light-dark(#739289,#47675b); }
+    #similar-media-concept .tag { position: absolute; bottom: 7px; left: 7px; border-radius: 5px; padding: 2px 6px; background: light-dark(#fffbff,#25202d); font-size: 12px; }
+    #similar-media-concept .name { margin-top: 9px; overflow-wrap: anywhere; font-weight: 500; }
+    #similar-media-concept .result button { margin-top: 10px; }
+    #similar-media-concept .detail { background: light-dark(#f0eafa,#25202d); padding: 14px; border-radius: 8px; margin-top: 18px; }
+    #similar-media-concept .note { padding: 8px 0; }
+    @media (pointer: coarse) { #similar-media-concept button, #similar-media-concept select { min-height: 44px; } }
+    @media (max-width: 400px) { #similar-media-concept .body { padding: 14px; } #similar-media-concept .bar { padding: 14px; } }
+  </style>
+  <div class="muted note">UI concept · illustrative media and results</div>
+  <div class="window">
+    <div class="bar"><span class="title">Search for Similar Media</span><span class="muted">Current profile · Travel</span></div>
+    <div class="body">
+      <div class="source">
+        <div class="source-thumb thumb"><svg viewBox="0 0 160 100" role="img" aria-label="Illustrative coastal source image"><path class="sky" d="M0 0h160v100H0z"/><path class="sea" d="M0 43h160v57H0z"/><path class="hill" d="M0 32L55 48 78 61 0 90z"/><path class="shore" d="M0 90L80 55 67 78 160 100H0z"/></svg></div>
+        <div class="source-info"><div class="muted">Searching with</div><div class="source-name" data-source-name>coast.jpg</div><div class="muted" data-source-detail>Travel / Coast · Image</div></div>
+        <label class="muted">Example source<br><select data-source aria-label="Example source"><option value="image">Image</option><option value="video">Video</option></select></label>
+      </div>
+      <div class="controls" role="group" aria-label="Similarity mode" aria-describedby="similar-mode-help"><button type="button" data-mode="visual" aria-pressed="true">Visual similarity</button><button type="button" data-mode="subject" aria-pressed="false">Subject &amp; scene</button></div>
+      <p class="muted" id="similar-mode-help" data-mode-help aria-live="polite">Find similar colors, shapes, and composition.</p>
+      <div class="controls" aria-label="Result media type"><button type="button" data-filter="all" aria-pressed="true">All media</button><button type="button" data-filter="image" aria-pressed="false">Images</button><button type="button" data-filter="video" aria-pressed="false">Videos</button></div>
+      <div class="status"><div class="status-text" aria-live="polite"><span data-status>Finding visually similar media…</span><div class="muted" data-count>3 results so far · Closest first</div></div><button type="button" data-stop>Stop and keep results</button></div>
+      <div class="grid">
+        <div class="result" data-kind="image" data-result-mode="visual">
+          <div class="thumb"><svg viewBox="0 0 160 100" role="img" aria-label="Illustrative coastal image result"><path class="sky" d="M0 0h160v100H0z"/><path class="sea" d="M0 39h160v61H0z"/><path class="hill" d="M0 24L55 42 86 60 0 91z"/><path class="shore" d="M0 91L86 55 75 77 160 100H0z"/></svg><span class="tag">Image</span></div>
+          <div class="name">coast-wide.jpg</div><div class="muted">Travel / Coast / Exports</div><button type="button" data-preview="coast-wide.jpg">Compare</button>
+        </div>
+        <div class="result" data-kind="video" data-result-mode="visual">
+          <div class="thumb"><svg viewBox="0 0 160 100" role="img" aria-label="Illustrative matching moment from a coastal video"><path class="sky" d="M0 0h160v100H0z"/><path class="sea" d="M0 47h160v53H0z"/><path class="hill" d="M0 29L45 42 69 61 0 88z"/><path class="shore" d="M0 88L69 57 60 75 160 100H0z"/></svg><span class="tag">Video · 02:14</span></div>
+          <div class="name">coastal-walk.mp4</div><div class="muted">Similar moment at 00:42</div><button type="button" data-preview="coastal-walk.mp4">Preview moment</button>
+        </div>
+        <div class="result" data-kind="image" data-result-mode="visual">
+          <div class="thumb"><svg viewBox="0 0 160 100" role="img" aria-label="Illustrative wider bay image result"><path class="sky" d="M0 0h160v100H0z"/><path class="sea" d="M0 50h160v50H0z"/><path class="hill" d="M0 32L65 51 28 63 0 76z"/><path class="shore" d="M0 79L75 63 37 87 160 94v6H0z"/></svg><span class="tag">Image</span></div>
+          <div class="name">bay-overlook.jpg</div><div class="muted">Travel / Coast / Day 2</div><button type="button" data-preview="bay-overlook.jpg">Compare</button>
+        </div>
+        <div class="result" data-kind="video" data-result-mode="subject" hidden>
+          <div class="thumb"><svg viewBox="0 0 160 100" role="img" aria-label="Illustrative ocean waves viewed from above"><path class="sea" d="M0 0h160v100H0z"/><path class="shore" d="M105 0h55v100H62L93 65 81 36z"/><path class="sky" d="M81 0h8L63 34 77 58 38 100h-9L69 57 55 35z"/></svg><span class="tag">Video · 01:36</span></div>
+          <div class="name">waves-from-above.mp4</div><div class="muted">Related scene at 00:24</div><button type="button" data-preview="waves-from-above.mp4" data-time="00:24">Preview moment</button>
+        </div>
+        <div class="result" data-kind="image" data-result-mode="subject" hidden>
+          <div class="thumb"><svg viewBox="0 0 160 100" role="img" aria-label="Illustrative rocky seaside with a different composition"><path class="sky" d="M0 0h160v100H0z"/><path class="sea" d="M0 32h160v68H0z"/><path class="hill" d="M0 74L25 50 44 67 62 44 94 100H0zM110 100l13-50 22 20 15-10v40z"/></svg><span class="tag">Image</span></div>
+          <div class="name">rocky-seaside.jpg</div><div class="muted">Travel / North Shore</div><button type="button" data-preview="rocky-seaside.jpg">Compare</button>
+        </div>
+      </div>
+      <div class="detail" data-detail hidden aria-live="polite"></div>
+    </div>
+  </div>
+  <script>
+    (() => {
+      const root = document.getElementById('similar-media-concept');
+      const source = root.querySelector('[data-source]');
+      const detail = root.querySelector('[data-detail]');
+      let mode = 'visual';
+      let filter = 'all';
+      const stopped = { visual: false, subject: false };
+      function updateCount() {
+        const count = [...root.querySelectorAll('[data-kind]')].filter(item => !item.hidden).length;
+        root.querySelector('[data-count]').textContent = count + (count === 1 ? ' result' : ' results') + (stopped[mode] ? ' · Partial results' : ' so far · Closest first');
+      }
+      function updateResults() {
+        root.querySelectorAll('[data-kind]').forEach(item => {
+          item.hidden = item.dataset.resultMode !== mode || (filter !== 'all' && item.dataset.kind !== filter);
+        });
+        root.querySelector('[data-status]').textContent = stopped[mode] ? 'Search stopped · Results kept' : mode === 'visual' ? 'Finding visually similar media…' : 'Finding related subjects and scenes…';
+        root.querySelector('[data-stop]').textContent = stopped[mode] ? 'Resume example' : 'Stop and keep results';
+        detail.hidden = true;
+        updateCount();
+      }
+      root.querySelectorAll('[data-mode]').forEach(button => button.addEventListener('click', () => {
+        mode = button.dataset.mode;
+        root.querySelectorAll('[data-mode]').forEach(item => item.setAttribute('aria-pressed', String(item === button)));
+        root.querySelector('[data-mode-help]').textContent = mode === 'visual' ? 'Find similar colors, shapes, and composition.' : 'Find related subjects or scenes, even when the appearance is different.';
+        updateResults();
+      }));
+      root.querySelectorAll('[data-filter]').forEach(button => button.addEventListener('click', () => {
+        filter = button.dataset.filter;
+        root.querySelectorAll('[data-filter]').forEach(item => item.setAttribute('aria-pressed', String(item === button)));
+        updateResults();
+      }));
+      source.addEventListener('change', () => {
+        const isVideo = source.value === 'video';
+        root.querySelector('[data-source-name]').textContent = isVideo ? 'coast-trip.mp4' : 'coast.jpg';
+        root.querySelector('[data-source-detail]').textContent = isVideo ? 'Travel / Coast · Using sampled scenes across the video' : 'Travel / Coast · Image';
+        detail.hidden = true;
+      });
+      root.querySelector('[data-stop]').addEventListener('click', () => {
+        stopped[mode] = !stopped[mode];
+        updateResults();
+      });
+      root.querySelectorAll('[data-preview]').forEach(button => button.addEventListener('click', () => {
+        detail.hidden = false;
+        const name = button.dataset.preview;
+        const timestamp = button.dataset.time || '00:42';
+        detail.textContent = name.endsWith('.mp4')
+          ? (source.value === 'video' ? 'Source moment 00:18 ↔ Result moment ' : 'Source image ↔ Result moment ') + timestamp + '. The app would open this moment in the video preview.'
+          : 'The app would compare ' + (source.value === 'video' ? 'the closest source frame' : 'coast.jpg') + ' with ' + name + ' side by side.';
+      }));
+    })();
+  </script>
+</div>

@@ -17,12 +17,14 @@ import '../../../../core/services/directory_picker_service.dart';
 import '../../../duplicates/presentation/screens/duplicate_management_screen.dart';
 import '../../../duplicates/presentation/screens/image_lookup_screen.dart';
 import '../../../duplicates/presentation/view_models/image_lookup_view_model.dart';
+import '../../../similar_media/presentation/similar_media_navigation.dart';
 import '../../../profiles/presentation/widgets/profile_switcher.dart';
 
 import '../../../../shared/providers/grid_columns_provider.dart';
 import '../../../../shared/providers/navigation_provider.dart';
 import '../../../../shared/providers/repository_providers.dart';
 import '../../../../shared/providers/settings_providers.dart';
+import '../../../../shared/providers/similar_media_providers.dart';
 import '../../../../shared/widgets/permission_issue_panel.dart';
 import '../../../../shared/widgets/shortcut_help_overlay.dart';
 import '../../domain/entities/tag_entity.dart';
@@ -246,6 +248,13 @@ class _DirectoryGridScreenState extends ConsumerState<DirectoryGridScreen> {
     WidgetRef ref,
   ) {
     final imageLookupState = ref.watch(imageLookupViewModelProvider);
+    final similarSearchBusy =
+        _isMacOS &&
+        ref.watch(
+          similarMediaViewModelProvider.select(
+            (state) => state.modes.values.any((mode) => mode.isBusy),
+          ),
+        );
     return AppBar(
       title: const ProfileSwitcher(fallbackTitle: 'Directories'),
       actions: [
@@ -300,6 +309,17 @@ class _DirectoryGridScreenState extends ConsumerState<DirectoryGridScreen> {
                 builder: (context) => const ImageLookupScreen(),
               ),
             ),
+          ),
+        if (_isMacOS)
+          IconButton(
+            icon: Badge(
+              isLabelVisible: similarSearchBusy,
+              child: const Icon(Icons.manage_search_outlined),
+            ),
+            tooltip: similarSearchBusy
+                ? 'Similar media search running in background'
+                : 'Search for Similar Media',
+            onPressed: () => unawaited(openSimilarMediaSearch(context)),
           ),
         IconButton(
           icon: const Icon(Icons.help_outline),

@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../media_library/domain/entities/media_entity.dart';
+import '../../../similar_media/presentation/similar_media_navigation.dart';
 import '../../../media_library/presentation/models/directory_navigation_target.dart';
 import '../../../tagging/domain/entities/tag_entity.dart';
 import '../../../tagging/presentation/view_models/tags_view_model.dart';
@@ -385,6 +386,10 @@ class _FullScreenViewerScreenState
   }
 
   void _showContextMenu(MediaEntity media) {
+    final viewerState = ref.read(fullScreenViewModelProvider);
+    final framePosition = viewerState is FullScreenLoaded
+        ? viewerState.currentPosition
+        : null;
     showMenu(
       context: context,
       position: UiPosition.contextMenu,
@@ -393,6 +398,21 @@ class _FullScreenViewerScreenState
           child: const Text('Info'),
           onTap: () => _showMediaInfo(media),
         ),
+        if (Platform.isMacOS &&
+            (media.type == MediaType.image || media.type == MediaType.video))
+          PopupMenuItem(
+            child: const Text('Search for Similar Media'),
+            onTap: () => unawaited(_searchSimilarMedia(media)),
+          ),
+        if (Platform.isMacOS &&
+            media.type == MediaType.video &&
+            framePosition != null)
+          PopupMenuItem(
+            child: const Text('Search using this frame'),
+            onTap: () => unawaited(
+              _searchSimilarMedia(media, sourceTimestamp: framePosition),
+            ),
+          ),
         PopupMenuItem(
           child: const Text('Favorite'),
           onTap: () => _toggleFavoriteAndRefreshTags(),
@@ -434,6 +454,23 @@ class _FullScreenViewerScreenState
           ),
         ],
       ],
+    );
+  }
+
+  Future<void> _searchSimilarMedia(
+    MediaEntity media, {
+    Duration? sourceTimestamp,
+  }) async {
+    _viewModel.updatePlayingState(false);
+    if (!mounted) {
+      return;
+    }
+    await openSimilarMediaSearch(
+      context,
+      media: media.copyWith(
+        bookmarkData: media.bookmarkData ?? widget.bookmarkData,
+      ),
+      sourceTimestamp: sourceTimestamp,
     );
   }
 

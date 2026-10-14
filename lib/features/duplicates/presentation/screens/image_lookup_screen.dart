@@ -19,6 +19,7 @@ import '../../../../shared/widgets/app_bar.dart';
 import '../../../../shared/widgets/finder_media_actions.dart';
 import '../../../../shared/widgets/reveal_media_action.dart';
 import '../../../media_library/domain/entities/media_entity.dart';
+import '../../../similar_media/presentation/similar_media_navigation.dart';
 import '../../domain/entities/duplicate_scan_progress.dart';
 import '../../domain/entities/image_lookup_match.dart';
 import '../../domain/entities/image_lookup_progress.dart';
@@ -1846,16 +1847,26 @@ class _MediaActions extends StatelessWidget {
             unawaited(revealMediaInFinder(context, media));
           case 'copy':
             unawaited(copyMediaPath(context, media));
+          case 'similar':
+            unawaited(openSimilarMediaSearch(context, media: media));
         }
       },
-      itemBuilder: (context) => const <PopupMenuEntry<String>>[
-        PopupMenuItem<String>(value: 'preview', child: Text('Preview')),
-        PopupMenuItem<String>(
+      itemBuilder: (context) => <PopupMenuEntry<String>>[
+        const PopupMenuItem<String>(value: 'preview', child: Text('Preview')),
+        if (Platform.isMacOS)
+          const PopupMenuItem<String>(
+            value: 'similar',
+            child: Text('Search for Similar Media'),
+          ),
+        const PopupMenuItem<String>(
           value: 'directory',
           child: Text('Go to directory'),
         ),
-        PopupMenuItem<String>(value: 'reveal', child: Text('Reveal in Finder')),
-        PopupMenuItem<String>(value: 'copy', child: Text('Copy Path')),
+        const PopupMenuItem<String>(
+          value: 'reveal',
+          child: Text('Reveal in Finder'),
+        ),
+        const PopupMenuItem<String>(value: 'copy', child: Text('Copy Path')),
       ],
     );
   }

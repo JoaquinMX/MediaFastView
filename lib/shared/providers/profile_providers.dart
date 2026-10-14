@@ -14,6 +14,7 @@ import '../../features/profiles/domain/use_cases/set_directory_profiles_use_case
 import 'repository_providers.dart';
 import 'duplicate_providers.dart';
 import 'image_lookup_link_providers.dart';
+import 'similar_media_providers.dart';
 
 /// Kept out of `repository_providers.dart`, which is already the biggest file in
 /// the app. Nothing here is profile-scoped: this is the layer that hands profiles
@@ -66,8 +67,14 @@ final deleteProfileUseCaseProvider = Provider<DeleteProfileUseCase>((ref) {
         await (await assets).deleteProfile(profileId);
       }
     },
-    cleanupPreparationFailures: (profileId) =>
-        ref.read(preparationFailureStoreProvider).clearProfile(profileId),
+    cleanupPreparationFailures: (profileId) async {
+      final failures = ref.read(preparationFailureStoreProvider);
+      final similarCache = ref.read(similarMediaCacheStoreProvider);
+      final similarHistory = ref.read(similarMediaHistoryStoreProvider);
+      await similarCache.deleteProfile(profileId);
+      await similarHistory.deleteProfile(profileId);
+      await failures.clearProfile(profileId);
+    },
   );
 });
 

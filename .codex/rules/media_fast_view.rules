@@ -1,0 +1,179 @@
+# media_fast_view — Codex auto-approve allowlist
+# Project-local rules. Loads because this project is trusted in ~/.codex/config.toml.
+# These let Codex run tests/builds without prompting. Keep narrow: test/build/list only.
+# Tip: run commands directly (no `> log`, no `$()`, no `VAR=`) so Codex can split
+# `zsh -lc` wrappers and match these prefixes. See https://developers.openai.com/codex/rules
+
+# --- flutter test (all variants: flutter test, --no-pub, specific files, coverage) ---
+prefix_rule(
+    pattern=["flutter", "test"],
+    decision="allow",
+    justification="flutter unit/widget tests are read-only and safe to auto-run",
+    match=[
+        "flutter test",
+        "flutter test --no-pub --reporter expanded",
+        "flutter test test/features/duplicates/data/video_preparation_persistence_integration_test.dart",
+    ],
+)
+
+# --- flutter analyze / pub get (needed before tests) ---
+prefix_rule(
+    pattern=["flutter", "analyze"],
+    decision="allow",
+    justification="static analysis is read-only",
+    match=["flutter analyze", "flutter analyze --no-pub"],
+)
+
+prefix_rule(
+    pattern=["flutter", "pub", "get"],
+    decision="allow",
+    justification="fetch deps before test/build",
+    match=["flutter pub get"],
+)
+
+prefix_rule(
+    pattern=["flutter", "gen-l10n"],
+    decision="allow",
+    justification="generate localizations before build",
+    match=["flutter gen-l10n"],
+)
+
+# --- flutter build (ios + macos, any flavor) ---
+prefix_rule(
+    pattern=["flutter", "build"],
+    decision="allow",
+    justification="flutter builds are the standard verification step for this project",
+    match=[
+        "flutter build ios --debug",
+        "flutter build macos --debug --target lib/main.dart",
+        "flutter build ipa --export-only",
+    ],
+)
+
+# --- dart helpers used by the flutter toolchain ---
+prefix_rule(
+    pattern=["dart", "analyze"],
+    decision="allow",
+    justification="dart analysis is read-only",
+    match=["dart analyze"],
+)
+
+prefix_rule(
+    pattern=["dart", "test"],
+    decision="allow",
+    justification="dart tests are safe to auto-run",
+    match=["dart test"],
+)
+
+prefix_rule(
+    pattern=["dart", "pub", "get"],
+    decision="allow",
+    justification="fetch dart deps",
+    match=["dart pub get"],
+)
+
+prefix_rule(
+    pattern=["dart", "format"],
+    decision="allow",
+    justification="formatter check used in CI loop",
+    match=["dart format --output=none --set-exit-if-changed ."],
+)
+
+prefix_rule(
+    pattern=["dart", "run", "build_runner", "build"],
+    decision="allow",
+    justification="codegen before test/build",
+    match=["dart run build_runner build --delete-conflicting-outputs"],
+)
+
+# --- iOS native tests: xcodebuild test on ios/Runner.xcworkspace ---
+prefix_rule(
+    pattern=["xcodebuild", "test"],
+    decision="allow",
+    justification="iOS + macOS native XCTest runs",
+    match=[
+        "xcodebuild test -workspace ios/Runner.xcworkspace -scheme Runner -destination 'platform=iOS Simulator,name=iPhone 16'",
+        "xcodebuild test -workspace macos/Runner.xcworkspace -scheme Runner -configuration Debug -destination 'platform=macOS'",
+    ],
+)
+
+prefix_rule(
+    pattern=["xcodebuild", "build-for-testing"],
+    decision="allow",
+    justification="compile test bundles without running",
+    match=[
+        "xcodebuild build-for-testing -workspace ios/Runner.xcworkspace -scheme Runner -destination 'platform=iOS Simulator,name=iPhone 16'",
+        "xcodebuild build-for-testing -workspace macos/Runner.xcworkspace -scheme Runner -configuration Debug -destination 'platform=macOS'",
+    ],
+)
+
+prefix_rule(
+    pattern=["xcodebuild", "test-without-building"],
+    decision="allow",
+    justification="run already-built test bundles",
+    match=[
+        "xcodebuild test-without-building -workspace macos/Runner.xcworkspace -scheme Runner -destination 'platform=macOS' -only-testing:RunnerTests/SimilarMediaHandlerTests",
+    ],
+)
+
+# --- macOS / iOS builds via xcodebuild ---
+prefix_rule(
+    pattern=["xcodebuild", "build"],
+    decision="allow",
+    justification="native builds for ios/macos schemes",
+    match=[
+        "xcodebuild build -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug",
+        "xcodebuild build -workspace macos/Runner.xcworkspace -scheme Runner -configuration Debug -destination 'platform=macOS'",
+    ],
+)
+
+prefix_rule(
+    pattern=["xcodebuild", "-list"],
+    decision="allow",
+    justification="read-only project inspection",
+    match=["xcodebuild -list -workspace macos/Runner.xcworkspace"],
+)
+
+prefix_rule(
+    pattern=["xcodebuild", "-showdestinations"],
+    decision="allow",
+    justification="read-only destination listing",
+    match=["xcodebuild -showdestinations -workspace ios/Runner.xcworkspace -scheme Runner"],
+)
+
+# --- xcrun helpers for simulators and results ---
+prefix_rule(
+    pattern=["xcrun", "simctl", "list"],
+    decision="allow",
+    justification="list simulators before iOS tests",
+    match=["xcrun simctl list devices"],
+)
+
+prefix_rule(
+    pattern=["xcrun", "xcresulttool"],
+    decision="allow",
+    justification="read test result bundles",
+    match=["xcrun xcresulttool get --format json --path /tmp/Tests.xcresult"],
+)
+
+prefix_rule(
+    pattern=["xcrun", "xctest"],
+    decision="allow",
+    justification="direct XCTest runner for macOS bundles",
+    match=["xcrun xctest -XCTest RunnerTests/SimilarMediaHandlerTests /tmp/Debug/RunnerTests.xctest"],
+)
+
+# --- read-only git helpers for the test loop ---
+prefix_rule(
+    pattern=["git", "status"],
+    decision="allow",
+    justification="check working tree before/after tests",
+    match=["git status --short"],
+)
+
+prefix_rule(
+    pattern=["git", "diff"],
+    decision="allow",
+    justification="inspect test-driven changes",
+    match=["git diff --check", "git diff --stat"],
+)

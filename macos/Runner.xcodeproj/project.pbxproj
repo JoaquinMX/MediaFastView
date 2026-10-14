@@ -31,6 +31,8 @@
 		33D4F78A294CF78900263BE5 /* BookmarkHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 33D4F789294CF78900263BE5 /* BookmarkHandler.swift */; };
 		A5F000012F00000000000001 /* SecurityScopedAccessRegistry.swift in Sources */ = {isa = PBXBuildFile; fileRef = A5F000022F00000000000001 /* SecurityScopedAccessRegistry.swift */; };
 		A5F000032F00000000000001 /* ThumbnailHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = A5F000042F00000000000001 /* ThumbnailHandler.swift */; };
+		A5F0000A2F00000000000001 /* SimilarMediaHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = A5F0000B2F00000000000001 /* SimilarMediaHandler.swift */; };
+		A5F0000C2F00000000000001 /* SimilarMediaHandlerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A5F0000D2F00000000000001 /* SimilarMediaHandlerTests.swift */; };
 		C0FA34536CDBF71D0511D294 /* Pods_RunnerTests.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A1AC1EBB566906A3F4581005 /* Pods_RunnerTests.framework */; };
 		DAD2070F0BF0060341778CCC /* Pods_Runner.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F8F2E32922CC2CB5C6538647 /* Pods_Runner.framework */; };
 /* End PBXBuildFile section */
@@ -81,6 +83,8 @@
 		33D4F789294CF78900263BE5 /* BookmarkHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookmarkHandler.swift; sourceTree = "<group>"; };
 		A5F000022F00000000000001 /* SecurityScopedAccessRegistry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SecurityScopedAccessRegistry.swift; sourceTree = "<group>"; };
 		A5F000042F00000000000001 /* ThumbnailHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThumbnailHandler.swift; sourceTree = "<group>"; };
+		A5F0000B2F00000000000001 /* SimilarMediaHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SimilarMediaHandler.swift; sourceTree = "<group>"; };
+		A5F0000D2F00000000000001 /* SimilarMediaHandlerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SimilarMediaHandlerTests.swift; sourceTree = "<group>"; };
 		33CEB47222A05771004F2AC0 /* Flutter-Debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = "Flutter-Debug.xcconfig"; sourceTree = "<group>"; };
 		33CEB47422A05771004F2AC0 /* Flutter-Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = "Flutter-Release.xcconfig"; sourceTree = "<group>"; };
 		33CEB47722A0578A004F2AC0 /* Flutter-Generated.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = "Flutter-Generated.xcconfig"; path = "ephemeral/Flutter-Generated.xcconfig"; sourceTree = "<group>"; };
@@ -122,6 +126,7 @@
 			isa = PBXGroup;
 			children = (
 				331C80D7294CF71000263BE5 /* RunnerTests.swift */,
+				A5F0000D2F00000000000001 /* SimilarMediaHandlerTests.swift */,
 				A5F000072F00000000000001 /* mpeg_transport_stream.mp4 */,
 			);
 			path = RunnerTests;
@@ -188,6 +193,7 @@
 				33D4F789294CF78900263BE5 /* BookmarkHandler.swift */,
 				A5F000022F00000000000001 /* SecurityScopedAccessRegistry.swift */,
 				A5F000042F00000000000001 /* ThumbnailHandler.swift */,
+				A5F0000B2F00000000000001 /* SimilarMediaHandler.swift */,
 				33CC11122044BFA00003C045 /* MainFlutterWindow.swift */,
 				33E51913231747F40026EE4D /* DebugProfile.entitlements */,
 				33E51914231749380026EE4D /* Release.entitlements */,
@@ -443,6 +449,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				331C80D8294CF71000263BE5 /* RunnerTests.swift in Sources */,
+				A5F0000C2F00000000000001 /* SimilarMediaHandlerTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -455,6 +462,7 @@
 				33D4F78A294CF78900263BE5 /* BookmarkHandler.swift in Sources */,
 				A5F000012F00000000000001 /* SecurityScopedAccessRegistry.swift in Sources */,
 				A5F000032F00000000000001 /* ThumbnailHandler.swift in Sources */,
+				A5F0000A2F00000000000001 /* SimilarMediaHandler.swift in Sources */,
 				335BBD1B22A9A15E00E9071D /* GeneratedPluginRegistrant.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

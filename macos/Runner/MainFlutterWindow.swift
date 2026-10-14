@@ -68,6 +68,13 @@ class MainFlutterWindow: NSWindow {
     }
     thumbnailChannel.setMethodCallHandler(thumbnailHandler.handle)
 
+    let similarMediaChannel = FlutterMethodChannel(
+      name: "media_fast_view/similar_media",
+      binaryMessenger: flutterViewController.engine.binaryMessenger
+    )
+    let similarMediaHandler = SimilarMediaHandler(accessRegistry: accessRegistry)
+    similarMediaChannel.setMethodCallHandler(similarMediaHandler.handle)
+
     super.awakeFromNib()
   }
 }

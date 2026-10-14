@@ -10,6 +10,7 @@ import '../../../../shared/widgets/app_bar.dart';
 import '../../../../shared/widgets/delete_media_action.dart';
 import '../../../../shared/widgets/finder_media_actions.dart';
 import '../../../media_library/domain/entities/media_entity.dart';
+import '../../../similar_media/presentation/similar_media_navigation.dart';
 import '../../domain/entities/duplicate_candidate.dart';
 import '../../domain/entities/duplicate_group.dart';
 import '../view_models/duplicate_scan_view_model.dart';
@@ -368,11 +369,18 @@ class _CandidateMenu extends StatelessWidget {
               unawaited(revealMediaInFinder(context, media));
             case 'copy':
               unawaited(copyMediaPath(context, media));
+            case 'similar':
+              unawaited(openSimilarMediaSearch(context, media: media));
           }
         },
-        itemBuilder: (context) => const [
-          PopupMenuItem(value: 'reveal', child: Text('Reveal in Finder')),
-          PopupMenuItem(value: 'copy', child: Text('Copy path')),
+        itemBuilder: (context) => [
+          if (Platform.isMacOS)
+            const PopupMenuItem(
+              value: 'similar',
+              child: Text('Search for Similar Media'),
+            ),
+          const PopupMenuItem(value: 'reveal', child: Text('Reveal in Finder')),
+          const PopupMenuItem(value: 'copy', child: Text('Copy path')),
         ],
       ),
     );
