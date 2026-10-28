@@ -5,6 +5,11 @@ import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:media_fast_view/features/collections/domain/catalog/library_media_catalog.dart';
+import 'package:media_fast_view/features/collections/domain/entities/collection_asset.dart';
+import 'package:media_fast_view/features/collections/domain/entities/collection_entity.dart';
+import 'package:media_fast_view/features/collections/domain/entities/collection_types.dart';
+import 'package:media_fast_view/features/collections/domain/repositories/collections_repository.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/duplicate_scan_progress.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/image_lookup_source.dart';
 import 'package:media_fast_view/features/similar_media/domain/entities/similar_media_history_snapshot.dart';
@@ -28,6 +33,8 @@ import 'package:media_fast_view/features/similar_media/presentation/widgets/simi
 import 'package:media_fast_view/features/similar_media/presentation/widgets/similar_media_source_header.dart';
 import 'package:media_fast_view/features/media_library/domain/entities/media_entity.dart';
 import 'package:media_fast_view/shared/providers/similar_media_providers.dart';
+import 'package:media_fast_view/shared/providers/active_profile_provider.dart';
+import 'package:media_fast_view/shared/providers/collections_providers.dart';
 import 'package:uuid/uuid.dart';
 // The platform interface is needed to inject a deterministic player in tests.
 // ignore: depend_on_referenced_packages
@@ -406,6 +413,58 @@ void main() {
     await tester.tap(find.text('Search again'));
     await tester.pump(const Duration(milliseconds: 100));
     expect(repository.searchCount, 1);
+  });
+
+  testWidgets('saving partial results does not stop or rerun the search', (
+    tester,
+  ) async {
+    final repository = _FakeSimilarMediaRepository(blockSearch: true);
+    final collections = _SavedCollections();
+    final viewModel = SimilarMediaViewModel(
+      profileId: 'profile-1',
+      findSimilarMedia: FindSimilarMediaUseCase(repository),
+      repository: repository,
+    );
+    addTearDown(repository.releaseSearch);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          activeProfileIdProvider.overrideWith(
+            () => ActiveProfileIdNotifier('profile-1'),
+          ),
+          similarMediaViewModelProvider.overrideWith((ref) => viewModel),
+          collectionsRepositoryProvider.overrideWithValue(collections),
+          libraryMediaCatalogProvider.overrideWithValue(_SavedCatalog()),
+        ],
+        child: MaterialApp(
+          home: SimilarMediaScreen(
+            initialSource: SimilarMediaSource(
+              media: _source('/tmp/running-query.jpg'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(repository.searchCount, 1);
+    await tester.tap(find.byTooltip('Save displayed results (1)'));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('Saved from partial results'), findsOneWidget);
+    expect(find.text('Current search result limit: 100'), findsOneWidget);
+    await tester.enterText(find.byType(TextField), 'Running snapshot');
+    await tester.tap(find.text('Save'));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(collections.savedAssets.single.mediaId, 'match-1');
+    expect(collections.provenance, contains('Saved from partial results'));
+    expect(repository.searchCount, 1);
+    expect(repository.searchCancellation!.isCancelled, isFalse);
+    expect(find.text('Run in background'), findsOneWidget);
+    repository.releaseSearch();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('Run in background'), findsNothing);
+    expect(repository.searchCount, 1);
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   testWidgets('history dialog updates when a running search completes', (
@@ -1083,6 +1142,101 @@ MediaEntity _media(
   );
 }
 
+final class _SavedCatalog extends Fake implements LibraryMediaCatalog {
+  @override
+  int get generation => 0;
+
+  @override
+  Future<Map<String, LibraryCatalogAsset>> resolvePaths({
+    required String profileId,
+    required Iterable<String> paths,
+    List<String> rootDirectoryIds = const <String>[],
+  }) async {
+    final media = _media('match-1');
+    return <String, LibraryCatalogAsset>{
+      for (final path in paths)
+        if (path == media.path)
+          path: LibraryCatalogAsset(
+            mediaId: media.id,
+            path: path,
+            name: media.name,
+            revision: 'current-revision',
+            type: media.type,
+            size: media.size,
+            lastModified: media.lastModified,
+          ),
+    };
+  }
+}
+
+final class _SavedCollections extends Fake implements CollectionsRepository {
+  List<CollectionAsset> savedAssets = const <CollectionAsset>[];
+  String? provenance;
+
+  @override
+  Future<CollectionSummaryPage> pageCollections({
+    required String profileId,
+    String? afterCollectionId,
+    CollectionKind? kind,
+    String? nameQuery,
+    int limit = 100,
+  }) async => const CollectionSummaryPage(
+    collections: <CollectionSummary>[],
+    nextCursor: null,
+    hasMore: false,
+  );
+
+  @override
+  Future<CollectionEntity> saveManualCollection({
+    required String profileId,
+    String? collectionId,
+    String? name,
+    required List<CollectionAsset> assets,
+    required String provenance,
+    Map<String, int> videoTimestampMillisecondsByPath = const <String, int>{},
+  }) async {
+    savedAssets = assets;
+    this.provenance = provenance;
+    return CollectionEntity(
+      id: 'saved',
+      profileId: profileId,
+      kind: CollectionKind.manual,
+      name: name!,
+      createdAt: DateTime.utc(2026),
+      updatedAt: DateTime.utc(2026),
+    );
+  }
+
+  @override
+  Future<CollectionEntity> saveManualCollectionPages({
+    required String profileId,
+    String? collectionId,
+    String? name,
+    required Stream<ManualCollectionSavePage> pages,
+    required int expectedAssetCount,
+    required String provenance,
+    required bool Function() isSnapshotCurrent,
+  }) async {
+    final assets = <CollectionAsset>[];
+    final timestamps = <String, int>{};
+    await for (final page in pages) {
+      assets.addAll(page.assets);
+      timestamps.addAll(page.videoTimestampMillisecondsByPath);
+    }
+    if (assets.length != expectedAssetCount || !isSnapshotCurrent()) {
+      throw StateError('The captured test selection changed.');
+    }
+    return saveManualCollection(
+      profileId: profileId,
+      collectionId: collectionId,
+      name: name,
+      assets: assets,
+      provenance: provenance,
+      videoTimestampMillisecondsByPath: timestamps,
+    );
+  }
+}
+
 class _FakeSimilarMediaRepository implements SimilarMediaRepository {
   _FakeSimilarMediaRepository({
     List<SimilarMediaHistorySnapshot> history = const [],
@@ -1093,6 +1247,7 @@ class _FakeSimilarMediaRepository implements SimilarMediaRepository {
   final bool blockSearch;
   int searchCount = 0;
   Completer<void>? _searchGate;
+  DuplicateScanCancellation? searchCancellation;
 
   @override
   String? get storageWarning => null;
@@ -1106,6 +1261,7 @@ class _FakeSimilarMediaRepository implements SimilarMediaRepository {
     void Function(SimilarMediaUpdate update)? onUpdate,
   }) async {
     searchCount++;
+    searchCancellation = cancellation;
     final match = SimilarMediaMatch(media: _media('match-1'), distance: 0.2);
     onUpdate?.call(
       SimilarMediaUpdate(

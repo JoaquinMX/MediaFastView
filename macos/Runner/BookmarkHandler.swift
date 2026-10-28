@@ -74,13 +74,33 @@ private enum TransferOutcome {
     case failure(FlutterError)
 }
 
+struct BookmarkResolution {
+    let resolvedPath: String
+    let isStale: Bool
+}
+
 class BookmarkHandler: NSObject {
-    init(accessRegistry: SecurityScopedAccessRegistry = SecurityScopedAccessRegistry()) {
+    init(
+        accessRegistry: SecurityScopedAccessRegistry = SecurityScopedAccessRegistry(),
+        bookmarkResolver: @escaping (Data) throws -> BookmarkResolution = BookmarkHandler.resolveBookmarkData
+    ) {
         self.accessRegistry = accessRegistry
+        self.bookmarkResolver = bookmarkResolver
         super.init()
     }
 
     private let accessRegistry: SecurityScopedAccessRegistry
+    private let bookmarkResolver: (Data) throws -> BookmarkResolution
+    // Keep start/stop ordered while slow bookmark resolution stays off Flutter's platform thread.
+    private let bookmarkWorkQueue = DispatchQueue(
+        label: "com.joaquinmx.media_fast_view.bookmarks",
+        qos: .utility
+    )
+    // Long filesystem operations must not delay bookmark validation or access changes.
+    private let fileOperationQueue = DispatchQueue(
+        label: "com.joaquinmx.media_fast_view.bookmark-file-operations",
+        qos: .utility
+    )
 
     func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
         switch call.method {
@@ -90,6 +110,8 @@ class BookmarkHandler: NSObject {
             handleSelectDirectoryAndCreateBookmark(call, result: result)
         case "resolveBookmark":
             handleResolveBookmark(call, result: result)
+        case "inspectBookmark":
+            handleInspectBookmark(call, result: result)
         case "isBookmarkValid":
             handleIsBookmarkValid(call, result: result)
         case "startAccessingBookmark":
@@ -102,6 +124,8 @@ class BookmarkHandler: NSObject {
             handleTransfer(call, kind: .move, result: result)
         case "copyItem":
             handleTransfer(call, kind: .copy, result: result)
+        case "verifyFileSystemIdentity":
+            handleVerifyFileSystemIdentity(call, result: result)
         case "revealInFinder":
             handleRevealInFinder(call, result: result)
         default:
@@ -127,25 +151,84 @@ class BookmarkHandler: NSObject {
             return
         }
 
-        let scopes = ScopedAccess()
-        defer { scopes.endAll() }
-        scopes.begin(args["bookmarkData"] as? String, label: "enclosing directory") { self.logWarning($0) }
+        fileOperationQueue.async { [self] in
+            let scopes = ScopedAccess()
+            scopes.begin(args["bookmarkData"] as? String, label: "enclosing directory") {
+                self.logWarning($0)
+            }
 
-        guard FileManager.default.fileExists(atPath: path) else {
-            logError("Cannot reveal a path that does not exist: \(path)")
-            result(FlutterError(code: "NOT_FOUND",
-                               message: "File does not exist: \(path)",
-                               details: nil))
-            return
+            guard FileManager.default.fileExists(atPath: path) else {
+                scopes.endAll()
+                self.logError("Cannot reveal a path that does not exist: \(path)")
+                self.replyOnMain(
+                    result,
+                    value: FlutterError(
+                        code: "NOT_FOUND",
+                        message: "File does not exist: \(path)",
+                        details: nil
+                    )
+                )
+                return
+            }
+
+            DispatchQueue.main.async {
+                let fileURL = URL(fileURLWithPath: path)
+                NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+                self.logInfo("Revealed item in Finder: \(path)")
+                self.fileOperationQueue.async {
+                    scopes.endAll()
+                    self.replyOnMain(result, value: nil)
+                }
+            }
         }
-
-        let fileURL = URL(fileURLWithPath: path)
-        NSWorkspace.shared.activateFileViewerSelecting([fileURL])
-        logInfo("Revealed item in Finder: \(path)")
-        result(nil)
     }
 
     // MARK: - Transfer (move / copy)
+
+    /// Checks same-volume move continuity without assuming that a matching
+    /// directory name or size identifies the original item.
+    private func handleVerifyFileSystemIdentity(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+        guard let args = call.arguments as? [String: Any],
+              let path = args["path"] as? String,
+              let device = args["device"] as? NSNumber,
+              let inode = args["inode"] as? NSNumber else {
+            result(FlutterError(code: "INVALID_ARGUMENTS",
+                                message: "A path and filesystem identity are required",
+                                details: nil))
+            return
+        }
+        fileOperationQueue.async { [self] in
+            let response = self.verifyFileSystemIdentity(
+                path: path,
+                device: device,
+                inode: inode,
+                bookmarkData: args["bookmarkData"] as? String
+            )
+            self.replyOnMain(result, value: response)
+        }
+    }
+
+    private func verifyFileSystemIdentity(
+        path: String,
+        device: NSNumber,
+        inode: NSNumber,
+        bookmarkData: String?
+    ) -> Any {
+        let scopes = ScopedAccess()
+        defer { scopes.endAll() }
+        scopes.begin(bookmarkData, label: "destination") { self.logWarning($0) }
+        do {
+            let attributes = try FileManager.default.attributesOfItem(atPath: path)
+            return (attributes[.systemNumber] as? NSNumber) == device &&
+                (attributes[.systemFileNumber] as? NSNumber) == inode
+        } catch {
+            return FlutterError(
+                code: "FILE_IDENTITY_UNAVAILABLE",
+                message: "Could not verify the moved item's filesystem identity",
+                details: nil
+            )
+        }
+    }
 
     /// Moves or copies an item between directories inside security-scoped access
     /// to both the source and the destination.
@@ -163,6 +246,7 @@ class BookmarkHandler: NSObject {
         let sourceBookmark = args["sourceBookmarkData"] as? String
         let destinationBookmark = args["destinationBookmarkData"] as? String
         let keepBoth = (args["conflictStrategy"] as? String) == "keepBoth"
+        let receiptPath = args["journalReceiptPath"] as? String
 
         // A cross-volume transfer copies every byte, which for a large video can
         // take many seconds. Running that on the platform thread would freeze the
@@ -178,7 +262,8 @@ class BookmarkHandler: NSObject {
             let outcome = self.performTransfer(kind: kind,
                                                sourcePath: sourcePath,
                                                destinationPath: destinationPath,
-                                               keepBoth: keepBoth)
+                                               keepBoth: keepBoth,
+                                               receiptPath: receiptPath)
 
             DispatchQueue.main.async {
                 switch outcome {
@@ -194,7 +279,8 @@ class BookmarkHandler: NSObject {
     private func performTransfer(kind: TransferKind,
                                  sourcePath: String,
                                  destinationPath: String,
-                                 keepBoth: Bool) -> TransferOutcome {
+                                 keepBoth: Bool,
+                                 receiptPath: String? = nil) -> TransferOutcome {
         let fileManager = FileManager.default
 
         // Resolve symlinks on both sides so the containment checks below compare
@@ -264,6 +350,44 @@ class BookmarkHandler: NSObject {
         }
 
         let sameVolume = isSameVolume(source, destinationParent)
+        var journalSourceSize: Int?
+        var journalSourceModifiedEpochMs: Int?
+        var journalSourceDevice: NSNumber?
+        var journalSourceInode: NSNumber?
+
+        // Collections must recover the actual destination after a keep-both
+        // rename, even when the app exits before Dart receives the result.
+        // Fail before touching the source if its durable intent cannot be saved.
+        if let receiptPath {
+            do {
+                let attributes = try fileManager.attributesOfItem(atPath: source.path)
+                let modified = attributes[.modificationDate] as? Date ?? Date()
+                journalSourceSize = (attributes[.size] as? NSNumber)?.intValue ?? 0
+                journalSourceModifiedEpochMs = Int(modified.timeIntervalSince1970 * 1000)
+                journalSourceDevice = attributes[.systemNumber] as? NSNumber
+                journalSourceInode = attributes[.systemFileNumber] as? NSNumber
+                var prepared: [String: Any] = [
+                    "phase": "prepared",
+                    "requestedSourcePath": sourcePath,
+                    "sourcePath": source.path,
+                    "destinationPath": destination.path,
+                    "renamed": renamed,
+                    "sameVolume": sameVolume,
+                    "size": (attributes[.size] as? NSNumber)?.intValue ?? 0,
+                    "modifiedEpochMs": Int(modified.timeIntervalSince1970 * 1000),
+                    "isDirectory": sourceIsDirectory.boolValue,
+                    "sourceSize": journalSourceSize!,
+                    "sourceModifiedEpochMs": journalSourceModifiedEpochMs!,
+                ]
+                prepared["sourceDevice"] = journalSourceDevice
+                prepared["sourceInode"] = journalSourceInode
+                try writeTransferReceipt(prepared, path: receiptPath)
+            } catch {
+                return .failure(FlutterError(code: "TRANSFER_JOURNAL_FAILED",
+                                            message: "Could not save move recovery information: \(error)",
+                                            details: nil))
+            }
+        }
 
         do {
             switch kind {
@@ -275,8 +399,7 @@ class BookmarkHandler: NSObject {
                 // sha256(size_mtime_name), so without a fresh stamp the copy
                 // would hash to its source's id and overwrite the source's row
                 // in the cache.
-                try? fileManager.setAttributes([.modificationDate: Date()],
-                                               ofItemAtPath: destination.path)
+                stampCopiedItem(destination, recursively: sourceIsDirectory.boolValue)
             }
         } catch {
             logError("\(kind.verb) failed \(source.path) -> \(destination.path): \(error)")
@@ -292,7 +415,7 @@ class BookmarkHandler: NSObject {
 
         logInfo("\(kind.verb)d \(source.path) -> \(destination.path)")
 
-        return .success([
+        let payload: [String: Any] = [
             "sourcePath": source.path,
             "destinationPath": destination.path,
             "renamed": renamed,
@@ -300,7 +423,50 @@ class BookmarkHandler: NSObject {
             "size": size,
             "modifiedEpochMs": Int(modified.timeIntervalSince1970 * 1000),
             "isDirectory": destinationIsDirectory.boolValue,
-        ])
+        ]
+        if let receiptPath {
+            var receipt = payload
+            receipt["phase"] = "completed"
+            receipt["requestedSourcePath"] = sourcePath
+            receipt["sourceSize"] = journalSourceSize
+            receipt["sourceModifiedEpochMs"] = journalSourceModifiedEpochMs
+            receipt["sourceDevice"] = journalSourceDevice
+            receipt["sourceInode"] = journalSourceInode
+            do {
+                try writeTransferReceipt(receipt, path: receiptPath)
+            } catch {
+                // The move already succeeded; the prepared receipt still gives
+                // recovery the exact destination to verify without guessing.
+                logWarning("Could not finish move receipt: \(error)")
+            }
+        }
+        return .success(payload)
+    }
+
+    private func writeTransferReceipt(_ payload: [String: Any], path: String) throws {
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        try data.write(to: URL(fileURLWithPath: path), options: .atomic)
+    }
+
+    /// Copied descendants need independent metadata identities, not just the
+    /// directory's own stamp. Original files and their organization stay put.
+    private func stampCopiedItem(_ destination: URL, recursively: Bool) {
+        let fileManager = FileManager.default
+        func stamp(_ url: URL) {
+            let attributes = try? fileManager.attributesOfItem(atPath: url.path)
+            let previous = (attributes?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            let timestamp = max(Date().timeIntervalSince1970, previous + 0.002)
+            try? fileManager.setAttributes([.modificationDate: Date(timeIntervalSince1970: timestamp)], ofItemAtPath: url.path)
+        }
+        stamp(destination)
+        if recursively, let enumerator = fileManager.enumerator(at: destination,
+            includingPropertiesForKeys: [.isRegularFileKey], options: []) {
+            for case let url as URL in enumerator {
+                if (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+                    stamp(url)
+                }
+            }
+        }
     }
 
     /// Finds the first unused "name 2.ext", "name 3.ext", … next to `url`,
@@ -375,34 +541,45 @@ class BookmarkHandler: NSObject {
             return
         }
 
-        // Start security-scoped access on the enclosing directory bookmark so a
-        // sandboxed build is permitted to modify the user-selected location.
+        fileOperationQueue.async { [self] in
+            let response = self.moveItemToTrash(
+                path: path,
+                bookmarkData: args["bookmarkData"] as? String
+            )
+            self.replyOnMain(result, value: response)
+        }
+    }
+
+    private func moveItemToTrash(path: String, bookmarkData: String?) -> Any {
         let scopes = ScopedAccess()
         defer { scopes.endAll() }
-        scopes.begin(args["bookmarkData"] as? String, label: "enclosing directory") { self.logWarning($0) }
+        scopes.begin(bookmarkData, label: "enclosing directory") { self.logWarning($0) }
 
         let fileURL = URL(fileURLWithPath: path)
         guard FileManager.default.fileExists(atPath: path) else {
-            result(FlutterError(code: "NOT_FOUND",
-                               message: "File does not exist: \(path)",
-                               details: nil))
-            return
+            return FlutterError(
+                code: "NOT_FOUND",
+                message: "File does not exist: \(path)",
+                details: nil
+            )
         }
 
         do {
             var resultingURL: NSURL?
             try FileManager.default.trashItem(at: fileURL, resultingItemURL: &resultingURL)
             logInfo("Moved item to Trash: \(path)")
-            result(resultingURL?.path ?? path)
+            return resultingURL?.path ?? path
         } catch {
             logError("Failed to move item to Trash \(path): \(error)")
             let message = error.localizedDescription.lowercased()
             let code = (message.contains("permission") || message.contains("not permitted"))
                 ? "BOOKMARK_ACCESS"
                 : "TRASH_FAILED"
-            result(FlutterError(code: code,
-                               message: "Failed to move item to Trash: \(error.localizedDescription)",
-                               details: nil))
+            return FlutterError(
+                code: code,
+                message: "Failed to move item to Trash: \(error.localizedDescription)",
+                details: nil
+            )
         }
     }
 
@@ -446,119 +623,149 @@ class BookmarkHandler: NSObject {
     }
 
     private func handleResolveBookmark(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
-        guard let args = call.arguments as? [String: Any],
-              let bookmarkDataString = args["bookmarkData"] as? String else {
-            logError("Invalid arguments for resolveBookmark")
-            result(FlutterError(code: "INVALID_ARGUMENTS",
-                               message: "Bookmark data is required",
-                               details: nil))
+        guard let bookmarkData = bookmarkData(from: call, method: "resolveBookmark", result: result) else {
             return
         }
 
-        guard let bookmarkData = Data(base64Encoded: bookmarkDataString) else {
-            logError("Invalid base64 bookmark data")
-            result(FlutterError(code: "INVALID_BOOKMARK_DATA",
-                               message: "Bookmark data is not valid base64",
-                               details: nil))
+        bookmarkWorkQueue.async { [self] in
+            do {
+                let resolution = try self.bookmarkResolver(bookmarkData)
+                self.logStaleBookmarkIfNeeded(resolution, operation: "resolve")
+                self.replyOnMain(result, value: resolution.resolvedPath)
+            } catch {
+                self.logError("Failed to resolve bookmark: \(error)")
+                self.replyOnMain(
+                    result,
+                    value: FlutterError(
+                        code: "BOOKMARK_RESOLUTION_FAILED",
+                        message: "Failed to resolve bookmark: \(error.localizedDescription)",
+                        details: nil
+                    )
+                )
+            }
+        }
+    }
+
+    private func handleInspectBookmark(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+        guard let bookmarkData = bookmarkData(from: call, method: "inspectBookmark", result: result) else {
             return
         }
 
-        do {
-            let resolvedPath = try resolveBookmark(from: bookmarkData)
-            logInfo("Successfully resolved bookmark to path: \(resolvedPath)")
-            result(resolvedPath)
-        } catch {
-            logError("Failed to resolve bookmark: \(error)")
-            result(FlutterError(code: "BOOKMARK_RESOLUTION_FAILED",
-                               message: "Failed to resolve bookmark: \(error.localizedDescription)",
-                               details: nil))
+        bookmarkWorkQueue.async { [self] in
+            do {
+                let resolution = try self.bookmarkResolver(bookmarkData)
+                self.logStaleBookmarkIfNeeded(resolution, operation: "inspect")
+                self.replyOnMain(result, value: [
+                    "resolvedPath": resolution.resolvedPath,
+                    "isStale": resolution.isStale,
+                ])
+            } catch {
+                self.logError("Failed to inspect bookmark: \(error)")
+                self.replyOnMain(
+                    result,
+                    value: FlutterError(
+                        code: "BOOKMARK_RESOLUTION_FAILED",
+                        message: "Failed to resolve bookmark: \(error.localizedDescription)",
+                        details: nil
+                    )
+                )
+            }
         }
     }
 
     private func handleStartAccessingBookmark(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
-        guard let args = call.arguments as? [String: Any],
-              let bookmarkDataString = args["bookmarkData"] as? String else {
-            logError("Invalid arguments for startAccessingBookmark")
-            result(FlutterError(code: "INVALID_ARGUMENTS",
-                               message: "Bookmark data is required",
-                               details: nil))
+        guard let bookmarkData = bookmarkData(from: call, method: "startAccessingBookmark", result: result) else {
             return
         }
 
-        guard let bookmarkData = Data(base64Encoded: bookmarkDataString) else {
-            logError("Invalid base64 bookmark data")
-            result(FlutterError(code: "INVALID_BOOKMARK_DATA",
-                               message: "Bookmark data is not valid base64",
-                               details: nil))
-            return
-        }
-
-        do {
-            let resolvedPath = try startAccessingBookmark(bookmarkData)
-            logInfo("Successfully started accessing bookmark at path: \(resolvedPath)")
-            result(resolvedPath)
-        } catch {
-            logError("Failed to start accessing bookmark: \(error)")
-            result(FlutterError(code: "START_ACCESS_FAILED",
-                               message: "Failed to start accessing bookmark: \(error.localizedDescription)",
-                               details: nil))
+        bookmarkWorkQueue.async { [self] in
+            do {
+                let resolvedPath = try self.startAccessingBookmark(bookmarkData)
+                self.replyOnMain(result, value: resolvedPath)
+            } catch {
+                self.logError("Failed to start accessing bookmark: \(error)")
+                self.replyOnMain(
+                    result,
+                    value: FlutterError(
+                        code: "START_ACCESS_FAILED",
+                        message: "Failed to start accessing bookmark: \(error.localizedDescription)",
+                        details: nil
+                    )
+                )
+            }
         }
     }
 
     private func handleStopAccessingBookmark(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
-        guard let args = call.arguments as? [String: Any],
-              let bookmarkDataString = args["bookmarkData"] as? String else {
-            logError("Invalid arguments for stopAccessingBookmark")
-            result(FlutterError(code: "INVALID_ARGUMENTS",
-                               message: "Bookmark data is required",
-                               details: nil))
+        guard let bookmarkData = bookmarkData(from: call, method: "stopAccessingBookmark", result: result) else {
             return
         }
 
-        guard let bookmarkData = Data(base64Encoded: bookmarkDataString) else {
-            logError("Invalid base64 bookmark data")
-            result(FlutterError(code: "INVALID_BOOKMARK_DATA",
-                               message: "Bookmark data is not valid base64",
-                               details: nil))
-            return
-        }
-
-        do {
-            try stopAccessingBookmark(bookmarkData)
-            logInfo("Successfully stopped accessing bookmark")
-            result(nil)
-        } catch {
-            logError("Failed to stop accessing bookmark: \(error)")
-            result(FlutterError(code: "STOP_ACCESS_FAILED",
-                               message: "Failed to stop accessing bookmark: \(error.localizedDescription)",
-                               details: nil))
+        bookmarkWorkQueue.async { [self] in
+            do {
+                try self.stopAccessingBookmark(bookmarkData)
+                self.replyOnMain(result, value: nil)
+            } catch {
+                self.logError("Failed to stop accessing bookmark: \(error)")
+                self.replyOnMain(
+                    result,
+                    value: FlutterError(
+                        code: "STOP_ACCESS_FAILED",
+                        message: "Failed to stop accessing bookmark: \(error.localizedDescription)",
+                        details: nil
+                    )
+                )
+            }
         }
     }
 
     private func handleIsBookmarkValid(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+        guard let bookmarkData = bookmarkData(from: call, method: "isBookmarkValid", result: result) else {
+            return
+        }
+
+        bookmarkWorkQueue.async { [self] in
+            do {
+                let resolution = try self.bookmarkResolver(bookmarkData)
+                self.logStaleBookmarkIfNeeded(resolution, operation: "validate")
+                self.replyOnMain(result, value: !resolution.isStale)
+            } catch {
+                self.logError("Error checking bookmark validity: \(error)")
+                self.replyOnMain(result, value: false)
+            }
+        }
+    }
+
+    private func bookmarkData(
+        from call: FlutterMethodCall,
+        method: String,
+        result: @escaping FlutterResult
+    ) -> Data? {
         guard let args = call.arguments as? [String: Any],
               let bookmarkDataString = args["bookmarkData"] as? String else {
-            logError("Invalid arguments for isBookmarkValid")
-            result(FlutterError(code: "INVALID_ARGUMENTS",
-                              message: "Bookmark data is required",
-                              details: nil))
-            return
+            logError("Invalid arguments for \(method)")
+            result(FlutterError(
+                code: "INVALID_ARGUMENTS",
+                message: "Bookmark data is required",
+                details: nil
+            ))
+            return nil
         }
 
         guard let bookmarkData = Data(base64Encoded: bookmarkDataString) else {
             logError("Invalid base64 bookmark data")
-            result(false)
-            return
+            if method == "isBookmarkValid" {
+                result(false)
+            } else {
+                result(FlutterError(
+                    code: "INVALID_BOOKMARK_DATA",
+                    message: "Bookmark data is not valid base64",
+                    details: nil
+                ))
+            }
+            return nil
         }
-
-        do {
-            let isValid = try isBookmarkValid(bookmarkData)
-            logInfo("Bookmark validation result: \(isValid)")
-            result(isValid)
-        } catch {
-            logError("Error checking bookmark validity: \(error)")
-            result(false)
-        }
+        return bookmarkData
     }
 
     private func createBookmark(for directoryPath: String) throws -> Data {
@@ -623,31 +830,13 @@ class BookmarkHandler: NSObject {
         ]
     }
 
-    private func resolveBookmark(from bookmarkData: Data) throws -> String {
+    static func resolveBookmarkData(_ bookmarkData: Data) throws -> BookmarkResolution {
         var isStale = false
         let url = try URL(resolvingBookmarkData: bookmarkData,
                            options: .withSecurityScope,
                            relativeTo: nil,
                            bookmarkDataIsStale: &isStale)
-
-        if isStale {
-            logError("CRITICAL: Resolved bookmark is stale - this indicates bookmark expiration")
-        }
-
-        return url.path
-    }
-
-    private func isBookmarkValid(_ bookmarkData: Data) throws -> Bool {
-        var isStale = false
-        do {
-            _ = try URL(resolvingBookmarkData: bookmarkData,
-                        options: .withSecurityScope,
-                        relativeTo: nil,
-                        bookmarkDataIsStale: &isStale)
-            return !isStale
-        } catch {
-            return false
-        }
+        return BookmarkResolution(resolvedPath: url.path, isStale: isStale)
     }
 
     private func startAccessingBookmark(_ bookmarkData: Data) throws -> String {
@@ -656,6 +845,18 @@ class BookmarkHandler: NSObject {
 
     private func stopAccessingBookmark(_ bookmarkData: Data) throws {
         accessRegistry.release(bookmarkData.base64EncodedString())
+    }
+
+    private func logStaleBookmarkIfNeeded(_ resolution: BookmarkResolution, operation: String) {
+        if resolution.isStale {
+            logWarning("Bookmark was stale during \(operation)")
+        }
+    }
+
+    private func replyOnMain(_ result: @escaping FlutterResult, value: Any?) {
+        DispatchQueue.main.async {
+            result(value)
+        }
     }
 
     private func logInfo(_ message: String) {

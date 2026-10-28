@@ -1,0 +1,18 @@
+targets:
+  $default:
+    builders:
+      freezed:
+        generate_for:
+          - lib/**.dart
+      json_serializable:
+        generate_for:
+          - lib/**.dart
+      isar_generator:
+        generate_for:
+          - lib/**.dart
+      mockito:mockBuilder:
+        generate_for:
+          exclude:
+            # This unannotated test uses digit separators unsupported by the
+            # analyzer pinned by Isar 3. It has no generated mocks.
+            - test/features/duplicates/data/image_lookup_link_importer_test.dart

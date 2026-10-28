@@ -12,6 +12,7 @@ import '../../../media_library/presentation/models/directory_navigation_target.d
 import '../../../tagging/domain/entities/tag_entity.dart';
 import '../../../tagging/presentation/view_models/tags_view_model.dart';
 import '../../domain/entities/viewer_state_entity.dart';
+import '../../domain/paged_media_viewer_source.dart';
 import '../models/full_screen_exit_result.dart';
 import '../view_models/full_screen_view_model.dart';
 import '../widgets/full_screen_image_viewer.dart';
@@ -38,6 +39,8 @@ import '../../../../shared/widgets/video_bottom_controls.dart';
 import '../../../../shared/utils/tag_mutation_service.dart';
 import '../../../../shared/utils/playback_speed_policy.dart';
 import '../../../tagging/presentation/widgets/tag_creation_dialog.dart';
+import 'package:media_fast_view/shared/providers/active_profile_provider.dart';
+import 'package:media_fast_view/shared/providers/collections_providers.dart';
 
 /// Full-screen media viewer screen
 class FullScreenViewerScreen extends ConsumerStatefulWidget {
@@ -50,7 +53,25 @@ class FullScreenViewerScreen extends ConsumerStatefulWidget {
     this.mediaList,
     this.siblingDirectories,
     this.currentDirectoryIndex,
-  });
+  }) : pagedSource = null,
+       initialAssetId = null;
+
+  const FullScreenViewerScreen.collection({
+    super.key,
+    required PagedMediaViewerSource source,
+    required String assetId,
+  }) : pagedSource = source,
+       initialAssetId = assetId,
+       directoryPath = '',
+       directoryName = null,
+       initialMediaId = null,
+       bookmarkData = null,
+       mediaList = null,
+       siblingDirectories = null,
+       currentDirectoryIndex = null;
+
+  final PagedMediaViewerSource? pagedSource;
+  final String? initialAssetId;
 
   final String directoryPath;
   final String? directoryName;
@@ -68,6 +89,7 @@ class FullScreenViewerScreen extends ConsumerStatefulWidget {
 class _FullScreenViewerScreenState
     extends ConsumerState<FullScreenViewerScreen> {
   bool _showControls = true;
+  bool _removingMembership = false;
   late final FullScreenViewModel _viewModel;
   Timer? _hideControlsTimer;
   final GlobalKey<FullScreenVideoPlayerState> _videoPlayerKey =
@@ -87,6 +109,10 @@ class _FullScreenViewerScreenState
   }
 
   Future<void> _initializeViewer() async {
+    if (widget.pagedSource case final source?) {
+      await _viewModel.initializePaged(source, widget.initialAssetId!);
+      return;
+    }
     await _viewModel.initialize(
       widget.directoryPath,
       directoryName: widget.directoryName,
@@ -108,6 +134,19 @@ class _FullScreenViewerScreenState
 
   @override
   Widget build(BuildContext context) {
+    if (widget.pagedSource
+        case final OrganizationalPagedMediaViewerSource source) {
+      if (ref.watch(activeProfileIdProvider) != source.profileId) {
+        return Scaffold(
+          body: Center(
+            child: TextButton(
+              onPressed: _popWithResult,
+              child: const Text('Profile changed. Close collection viewer.'),
+            ),
+          ),
+        );
+      }
+    }
     final state = ref.watch(fullScreenViewModelProvider);
     final colorScheme = Theme.of(context).colorScheme;
 
@@ -132,7 +171,19 @@ class _FullScreenViewerScreenState
                     color: colorScheme.onSurface,
                   ),
                 ),
-                FullScreenLoaded() => _buildMediaContent(state),
+                FullScreenLoaded() =>
+                  _viewModel.currentAssetAvailable
+                      ? _buildMediaContent(state)
+                      : Center(
+                          child: Padding(
+                            padding: const EdgeInsets.all(24),
+                            child: Text(
+                              'This collection member is unavailable.\n${state.currentMedia.path}',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(color: colorScheme.onSurface),
+                            ),
+                          ),
+                        ),
                 FullScreenPermissionRevoked() => _buildPermissionRevoked(),
                 FullScreenError(message: final message) => Center(
                   child: Text(
@@ -149,8 +200,12 @@ class _FullScreenViewerScreenState
               BaseMediaViewerOverlay.fullScreen(
                 media: state.currentMedia,
                 tags: state.allTags,
-                selectedTagIds: state.currentMedia.tagIds.toSet(),
-                onTagTapped: _handleTagChipTapped,
+                selectedTagIds: _viewModel.currentAssetAvailable
+                    ? state.currentMedia.tagIds.toSet()
+                    : const <String>{},
+                onTagTapped: _viewModel.currentAssetAvailable
+                    ? _handleTagChipTapped
+                    : null,
                 closeButton: IconButton(
                   onPressed: _popWithResult,
                   icon: Platform.isMacOS
@@ -162,23 +217,35 @@ class _FullScreenViewerScreenState
                   icon: Icon(Icons.help_outline, color: colorScheme.onSurface),
                   tooltip: 'Keyboard shortcuts (?)',
                 ),
-                favoriteButton: FavoriteToggleButton(
-                  isFavorite: state.isFavorite,
-                  onToggle: () => _toggleFavoriteAndRefreshTags(),
-                  iconSize: 28,
-                  favoriteColor: colorScheme.error,
-                  idleColor: colorScheme.onSurface,
-                ),
-                tagEditorButton: IconButton.filledTonal(
-                  onPressed: () => _openTagEditor(state.currentMedia),
-                  icon: const Icon(Icons.add),
-                  tooltip: 'Add or edit tags',
-                  style: IconButton.styleFrom(
-                    foregroundColor: colorScheme.onSurface,
-                    backgroundColor: colorScheme.primary.withOpacity(0.2),
-                  ),
-                ),
-                moveButton: Platform.isMacOS
+                favoriteButton: _viewModel.currentAssetAvailable
+                    ? FavoriteToggleButton(
+                        isFavorite: state.isFavorite,
+                        onToggle: () => _toggleFavoriteAndRefreshTags(),
+                        iconSize: 28,
+                        favoriteColor: colorScheme.error,
+                        idleColor: colorScheme.onSurface,
+                      )
+                    : null,
+                tagEditorButton: _viewModel.currentAssetAvailable
+                    ? IconButton.filledTonal(
+                        onPressed: () => _openTagEditor(state.currentMedia),
+                        icon: const Icon(Icons.add),
+                        tooltip: 'Add or edit tags',
+                        style: IconButton.styleFrom(
+                          foregroundColor: colorScheme.onSurface,
+                          backgroundColor: colorScheme.primary.withOpacity(0.2),
+                        ),
+                      )
+                    : null,
+                moveButton: _viewModel.canRemoveCurrentMembership
+                    ? IconButton(
+                        onPressed: _removingMembership
+                            ? null
+                            : _removeCurrentCollectionMember,
+                        icon: const Icon(Icons.remove_circle_outline),
+                        tooltip: 'Remove from collection (original stays)',
+                      )
+                    : Platform.isMacOS && _viewModel.currentAssetAvailable
                     ? PopupMenuButton<TransferMode>(
                         icon: Icon(
                           Icons.drive_file_move_outline,
@@ -200,7 +267,8 @@ class _FullScreenViewerScreenState
                         ],
                       )
                     : null,
-                deleteButton: Platform.isMacOS
+                deleteButton:
+                    Platform.isMacOS && _viewModel.currentAssetAvailable
                     ? IconButton(
                         onPressed: () =>
                             _handleDeleteCurrentMedia(state.currentMedia),
@@ -208,7 +276,7 @@ class _FullScreenViewerScreenState
                           Icons.delete_outline,
                           color: colorScheme.error,
                         ),
-                        tooltip: 'Delete (Del)',
+                        tooltip: 'Move to Trash (Del)',
                       )
                     : null,
                 progress: MediaProgressData(
@@ -386,6 +454,24 @@ class _FullScreenViewerScreenState
   }
 
   void _showContextMenu(MediaEntity media) {
+    if (!_viewModel.currentAssetAvailable) {
+      showMenu<void>(
+        context: context,
+        position: UiPosition.contextMenu,
+        items: <PopupMenuEntry<void>>[
+          if (_viewModel.canRemoveCurrentMembership)
+            PopupMenuItem<void>(
+              onTap: _removeCurrentCollectionMember,
+              child: const Text('Remove from collection'),
+            ),
+          PopupMenuItem<void>(
+            onTap: () => copyMediaPath(context, media),
+            child: const Text('Copy path'),
+          ),
+        ],
+      );
+      return;
+    }
     final viewerState = ref.read(fullScreenViewModelProvider);
     final framePosition = viewerState is FullScreenLoaded
         ? viewerState.currentPosition
@@ -394,6 +480,11 @@ class _FullScreenViewerScreenState
       context: context,
       position: UiPosition.contextMenu,
       items: [
+        if (_viewModel.canRemoveCurrentMembership)
+          PopupMenuItem(
+            onTap: _removeCurrentCollectionMember,
+            child: const Text('Remove from collection'),
+          ),
         PopupMenuItem(
           child: const Text('Info'),
           onTap: () => _showMediaInfo(media),
@@ -450,12 +541,43 @@ class _FullScreenViewerScreenState
           ),
           PopupMenuItem(
             onTap: () => _handleDeleteCurrentMedia(media),
-            child: const Text('Delete'),
+            child: const Text('Move to Trash'),
           ),
         ],
       ],
     );
   }
+
+  Future<void> _removeCurrentCollectionMember() async {
+    if (_removingMembership || !_collectionScopeIsCurrent) {
+      return;
+    }
+    setState(() => _removingMembership = true);
+    try {
+      _videoPlayerKey.currentState?.stopPlayback();
+      final hasMore = await _viewModel.removeCurrentMembership();
+      if (!mounted || !_collectionScopeIsCurrent) {
+        return;
+      }
+      ref.read(collectionsRevisionProvider.notifier).state++;
+      if (!hasMore) {
+        _popWithResult();
+      }
+    } catch (error) {
+      if (mounted) {
+        _showTagFeedback('Could not remove membership: $error', isError: true);
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _removingMembership = false);
+      }
+    }
+  }
+
+  bool get _collectionScopeIsCurrent =>
+      widget.pagedSource is! OrganizationalPagedMediaViewerSource ||
+      (widget.pagedSource as OrganizationalPagedMediaViewerSource).profileId ==
+          ref.read(activeProfileIdProvider);
 
   Future<void> _searchSimilarMedia(
     MediaEntity media, {
@@ -813,6 +935,9 @@ class _FullScreenViewerScreenState
   }
 
   Future<void> _handleNextNavigation() async {
+    if (_removingMembership || !_collectionScopeIsCurrent) {
+      return;
+    }
     final navigationResult = await _viewModel.nextMedia();
     if (!navigationResult.mediaAdvanced &&
         navigationResult.hasDirectoryOption &&
@@ -825,6 +950,9 @@ class _FullScreenViewerScreenState
   }
 
   Future<void> _handlePreviousNavigation() async {
+    if (_removingMembership || !_collectionScopeIsCurrent) {
+      return;
+    }
     final navigationResult = await _viewModel.previousMedia();
     if (!navigationResult.mediaAdvanced &&
         navigationResult.hasDirectoryOption &&
@@ -944,6 +1072,12 @@ class _FullScreenViewerScreenState
 
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    if (!_collectionScopeIsCurrent || _removingMembership) {
+      if (event.logicalKey == LogicalKeyboardKey.escape) {
+        _popWithResult();
+      }
+      return KeyEventResult.handled;
+    }
 
     if (_isQuestionMark(event)) {
       unawaited(_showShortcutHelp());
@@ -954,6 +1088,12 @@ class _FullScreenViewerScreenState
     if (state is! FullScreenLoaded) return KeyEventResult.ignored;
 
     final pressedKeys = HardwareKeyboard.instance.logicalKeysPressed;
+    if (!_viewModel.currentAssetAvailable &&
+        event.logicalKey != LogicalKeyboardKey.escape &&
+        event.logicalKey != LogicalKeyboardKey.arrowLeft &&
+        event.logicalKey != LogicalKeyboardKey.arrowRight) {
+      return KeyEventResult.handled;
+    }
     if (_isPrimaryModifierPressed(pressedKeys) && _isAltPressed(pressedKeys)) {
       final shortcutIndex = _digitLogicalKeyToIndex(event.logicalKey);
       if (shortcutIndex != null && shortcutIndex < state.shortcutTags.length) {

@@ -75,6 +75,13 @@ class MainFlutterWindow: NSWindow {
     let similarMediaHandler = SimilarMediaHandler(accessRegistry: accessRegistry)
     similarMediaChannel.setMethodCallHandler(similarMediaHandler.handle)
 
+    let peopleAnalysisChannel = FlutterMethodChannel(
+      name: "media_fast_view/people_analysis",
+      binaryMessenger: flutterViewController.engine.binaryMessenger
+    )
+    let peopleAnalysisHandler = PeopleAnalysisHandler(accessRegistry: accessRegistry)
+    peopleAnalysisChannel.setMethodCallHandler(peopleAnalysisHandler.handle)
+
     super.awakeFromNib()
   }
 }

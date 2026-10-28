@@ -13,13 +13,13 @@ import '../../../tagging/data/isar/tag_collection.dart';
 import '../models/media_model.dart';
 import 'isar_directory_data_source.dart';
 import 'media_collection.dart';
+import 'package:media_fast_view/shared/utils/directory_id_utils.dart';
 
 /// Signature for building a [MediaCollectionStore] bound to the shared
 /// [IsarDatabase] instance. Tests inject in-memory implementations via this
 /// hook to avoid touching disk.
-typedef MediaCollectionStoreBuilder = MediaCollectionStore Function(
-  IsarDatabase database,
-);
+typedef MediaCollectionStoreBuilder =
+    MediaCollectionStore Function(IsarDatabase database);
 
 /// Data source that persists media records using Isar.
 ///
@@ -34,10 +34,10 @@ class IsarMediaDataSource {
     MediaCollectionStoreBuilder? mediaStoreBuilder,
     DirectoryCollectionStoreBuilder? directoryStoreBuilder,
     TagCollectionStoreBuilder? tagStoreBuilder,
-  })  : _mediaStoreBuilder = mediaStoreBuilder ?? _defaultMediaStoreBuilder,
-        _directoryStoreBuilder =
-            directoryStoreBuilder ?? _defaultDirectoryStoreBuilder,
-        _tagStoreBuilder = tagStoreBuilder ?? _defaultTagStoreBuilder;
+  }) : _mediaStoreBuilder = mediaStoreBuilder ?? _defaultMediaStoreBuilder,
+       _directoryStoreBuilder =
+           directoryStoreBuilder ?? _defaultDirectoryStoreBuilder,
+       _tagStoreBuilder = tagStoreBuilder ?? _defaultTagStoreBuilder;
 
   final IsarDatabase _database;
 
@@ -54,8 +54,9 @@ class IsarMediaDataSource {
   final TagCollectionStoreBuilder _tagStoreBuilder;
 
   late final MediaCollectionStore _mediaStore = _mediaStoreBuilder(_database);
-  late final DirectoryCollectionStore _directoryStore =
-      _directoryStoreBuilder(_database);
+  late final DirectoryCollectionStore _directoryStore = _directoryStoreBuilder(
+    _database,
+  );
   late final TagCollectionStore _tagStore = _tagStoreBuilder(_database);
 
   /// Loads the media under this profile's directories.
@@ -77,8 +78,9 @@ class IsarMediaDataSource {
       // is meant to be its library root, but the transfer paths set it to the
       // destination folder, which can be a subdirectory of one — so an id
       // comparison would hide media that is plainly inside this profile.
-      final roots =
-          directories.map((directory) => directory.path).toList(growable: false);
+      final roots = directories
+          .map((directory) => directory.path)
+          .toList(growable: false);
       final collections = await _mediaStore.getAll();
       final scoped = collections
           .where(
@@ -269,8 +271,7 @@ class IsarMediaDataSource {
         return;
       }
       await _mediaStore.writeTxn(() async {
-        final ids =
-            collections.map<Id>((collection) => collection.id).toList();
+        final ids = collections.map<Id>((collection) => collection.id).toList();
         await _mediaStore.deleteByIds(ids);
       });
     }, 'Failed to remove media for directory');
@@ -287,14 +288,54 @@ class IsarMediaDataSource {
     }
 
     await _executeSafely(() async {
-      final legacyCollections =
-          await _mediaStore.getByDirectoryId(legacyDirectoryId);
+      if (_mediaStore is IsarMediaCollectionStore) {
+        final records = _database.instance.collection<MediaCollection>();
+        final stableDirectory = await _directoryStore.getByDirectoryId(
+          stableDirectoryId,
+        );
+        int? cursor;
+        while (true) {
+          final page = cursor == null
+              ? await records
+                    .where()
+                    .anyId()
+                    .filter()
+                    .directoryIdEqualTo(legacyDirectoryId)
+                    .limit(256)
+                    .findAll()
+              : await records
+                    .where()
+                    .idGreaterThan(cursor)
+                    .filter()
+                    .directoryIdEqualTo(legacyDirectoryId)
+                    .limit(256)
+                    .findAll();
+          if (page.isEmpty) {
+            return;
+          }
+          cursor = page.last.id;
+          await _mediaStore.writeTxn(() async {
+            for (final collection in page) {
+              collection.directoryId = stableDirectoryId;
+              collection.directory.value = stableDirectory;
+              await _mediaStore.put(collection);
+            }
+          });
+          if (page.length < 256) {
+            return;
+          }
+        }
+      }
+      final legacyCollections = await _mediaStore.getByDirectoryId(
+        legacyDirectoryId,
+      );
       if (legacyCollections.isEmpty) {
         return;
       }
 
-      final stableDirectory =
-          await _directoryStore.getByDirectoryId(stableDirectoryId);
+      final stableDirectory = await _directoryStore.getByDirectoryId(
+        stableDirectoryId,
+      );
 
       await _mediaStore.writeTxn(() async {
         for (final collection in legacyCollections) {
@@ -355,9 +396,7 @@ class IsarMediaDataSource {
     required String oldMediaId,
     required MediaModel newMedia,
   }) async {
-    await replaceMediaBatch([
-      (oldMediaId: oldMediaId, newMedia: newMedia),
-    ]);
+    await replaceMediaBatch([(oldMediaId: oldMediaId, newMedia: newMedia)]);
   }
 
   /// Batch form of [replaceMedia], for re-keying a moved directory's subtree.
@@ -379,6 +418,15 @@ class IsarMediaDataSource {
         );
 
         final collection = entry.newMedia.toCollection();
+        final existing =
+            await _mediaStore.getByMediaId(entry.oldMediaId) ??
+            await _mediaStore.getByMediaId(entry.newMedia.id);
+        if (existing != null) {
+          collection.tagIds = await _mergeTagIds(
+            persisted: existing.tagIds,
+            incoming: entry.newMedia.tagIds,
+          );
+        }
         collection.directory.value = await _directoryStore.getByDirectoryId(
           entry.newMedia.directoryId,
         );
@@ -421,11 +469,77 @@ class IsarMediaDataSource {
     }
   }
 
+  /// Streams physical subtree rows in bounded primary-key order for a move.
+  ///
+  /// Every profile's tags are preserved by [replaceMediaBatch]. New destination
+  /// rows cannot enter later pages when their metadata identities change.
+  Stream<List<MediaModel>> streamMediaUnderPath(String directoryPath) async* {
+    await _ensureReady();
+    final prefix = '${p.normalize(directoryPath)}${p.separator}';
+    int? cursor;
+    while (true) {
+      final collection = _database.instance.collection<MediaCollection>();
+      final rows = cursor == null
+          ? await collection
+                .where()
+                .anyId()
+                .filter()
+                .pathStartsWith(prefix)
+                .limit(256)
+                .findAll()
+          : await collection
+                .where()
+                .idGreaterThan(cursor)
+                .filter()
+                .pathStartsWith(prefix)
+                .limit(256)
+                .findAll();
+      if (rows.isEmpty) {
+        return;
+      }
+      cursor = rows.last.id;
+      yield rows.map((row) => row.toModel()).toList(growable: false);
+      if (rows.length < 256) {
+        return;
+      }
+    }
+  }
+
+  /// Resolves directory identities for one moved page, never the whole library.
+  Future<Map<String, String>> movedDirectoryIds(
+    Iterable<String> directoryIds, {
+    required String oldRoot,
+    required String newRoot,
+  }) async {
+    await _ensureReady();
+    final result = <String, String>{};
+    final ids = directoryIds.toSet();
+    if (ids.length > 256) {
+      throw ArgumentError(
+        'Directory identity resolution is bounded to 256 ids',
+      );
+    }
+    for (final id in ids) {
+      final record = await _directoryStore.getByDirectoryId(id);
+      if (record != null &&
+          (p.equals(record.path, oldRoot) ||
+              p.isWithin(oldRoot, record.path))) {
+        result[id] = generateDirectoryId(
+          p.normalize(p.join(newRoot, p.relative(record.path, from: oldRoot))),
+        );
+      }
+    }
+    return result;
+  }
+
   /// `path` is a unique index with `replace: true`, so writing a row whose path
   /// already belongs to a *different* record silently deletes that record. A
   /// miscomputed destination path would therefore destroy data instead of
   /// failing, which is worth a loud log.
-  Future<void> _warnIfPathTaken(String path, {required String byMediaId}) async {
+  Future<void> _warnIfPathTaken(
+    String path, {
+    required String byMediaId,
+  }) async {
     final occupant = await _mediaStore.getByPath(path);
     if (occupant != null && occupant.mediaId != byMediaId) {
       LoggingService.instance.warning(
@@ -504,7 +618,9 @@ class IsarMediaDataSource {
           incoming: model.tagIds,
         );
       }
-      final directory = await _directoryStore.getByDirectoryId(model.directoryId);
+      final directory = await _directoryStore.getByDirectoryId(
+        model.directoryId,
+      );
       collection.directory.value = directory;
       collections.add(collection);
     }
@@ -583,10 +699,10 @@ class IsarMediaDataSource {
     return collections
         .map(
           (collection) => collection.toModel().copyWith(
-                tagIds: collection.tagIds
-                    .where((tagId) => !foreign.contains(tagId))
-                    .toList(growable: false),
-              ),
+            tagIds: collection.tagIds
+                .where((tagId) => !foreign.contains(tagId))
+                .toList(growable: false),
+          ),
         )
         .toList(growable: false);
   }
@@ -601,9 +717,7 @@ class IsarMediaDataSource {
     return IsarTagCollectionStore(database);
   }
 
-  static MediaCollectionStore _defaultMediaStoreBuilder(
-    IsarDatabase database,
-  ) {
+  static MediaCollectionStore _defaultMediaStoreBuilder(IsarDatabase database) {
     return IsarMediaCollectionStore(database);
   }
 }
@@ -683,10 +797,7 @@ class IsarMediaCollectionStore implements MediaCollectionStore {
 
   @override
   Future<List<MediaCollection>> getByDirectoryId(String directoryId) {
-    return _collection
-        .filter()
-        .directoryIdEqualTo(directoryId)
-        .findAll();
+    return _collection.filter().directoryIdEqualTo(directoryId).findAll();
   }
 
   @override

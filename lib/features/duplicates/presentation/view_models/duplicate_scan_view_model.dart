@@ -53,6 +53,7 @@ class DuplicateResults extends DuplicateScanState {
     required this.selection,
     required this.sensitivity,
     required this.keeperStrategy,
+    this.partialResults = false,
   });
 
   final List<DuplicateGroup> groups;
@@ -63,17 +64,22 @@ class DuplicateResults extends DuplicateScanState {
   final DuplicateSensitivity sensitivity;
   final KeeperStrategy keeperStrategy;
 
+  /// Whether the last scan was incomplete or omitted failed files.
+  final bool partialResults;
+
   DuplicateResults copyWith({
     List<DuplicateGroup>? groups,
     Map<String, Set<String>>? selection,
     DuplicateSensitivity? sensitivity,
     KeeperStrategy? keeperStrategy,
+    bool? partialResults,
   }) {
     return DuplicateResults(
       groups: groups ?? this.groups,
       selection: selection ?? this.selection,
       sensitivity: sensitivity ?? this.sensitivity,
       keeperStrategy: keeperStrategy ?? this.keeperStrategy,
+      partialResults: partialResults ?? this.partialResults,
     );
   }
 }
@@ -113,6 +119,9 @@ class DuplicateScanViewModel extends StateNotifier<DuplicateScanState> {
   DuplicateSensitivity _sensitivity = DuplicateSensitivity.balanced;
   KeeperStrategy _keeperStrategy = KeeperStrategy.highestResolution;
   bool _hasScanned = false;
+  // Persisted duplicate groups do not record scan coverage. Do not imply that
+  // an unknown cached snapshot represents a complete library scan.
+  bool _partialResults = true;
   DuplicateScanCancellation? _cancellation;
   Timer? _groupLoadTimer;
   Future<void>? _groupLoadTask;
@@ -133,6 +142,7 @@ class DuplicateScanViewModel extends StateNotifier<DuplicateScanState> {
     _cancellation?.cancel();
     _cancellation = DuplicateScanCancellation();
     _scanActive = true;
+    _partialResults = true;
     _snapshotWarning = null;
     final current = state;
     if (current is DuplicateResults) {
@@ -165,6 +175,8 @@ class DuplicateScanViewModel extends StateNotifier<DuplicateScanState> {
         incremental: true,
       )) {
         if (!mounted || generation != _operationGeneration) return;
+        _partialResults =
+            !progress.isComplete || progress.isCancelled || progress.failed > 0;
         state = DuplicateScanning(
           progress,
           groups: _provisionalGroups,
@@ -190,6 +202,9 @@ class DuplicateScanViewModel extends StateNotifier<DuplicateScanState> {
     _groupLoadTimer = null;
     _groupLoadRequested = false;
     // Cluster whatever was hashed — a cancelled run still banks partial work.
+    if (_cancellation?.isCancelled ?? false) {
+      _partialResults = true;
+    }
     final runningLoad = _groupLoadTask;
     if (runningLoad != null) {
       await runningLoad;
@@ -280,6 +295,7 @@ class DuplicateScanViewModel extends StateNotifier<DuplicateScanState> {
         selection: _defaultSelection(groups),
         sensitivity: _sensitivity,
         keeperStrategy: _keeperStrategy,
+        partialResults: _partialResults,
       );
     } catch (error) {
       if (!mounted || requestedGeneration != _operationGeneration) return;

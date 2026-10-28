@@ -68,6 +68,37 @@ DuplicateGroup _group(String prefix) {
 }
 
 void main() {
+  test('only a complete error-free scan clears partial provenance', () async {
+    final group = _group('complete');
+    final scan = _ControlledScanUseCase(<Stream<DuplicateScanProgress>>[
+      Stream<DuplicateScanProgress>.value(
+        const DuplicateScanProgress(processed: 2, total: 2, isComplete: true),
+      ),
+      Stream<DuplicateScanProgress>.value(
+        const DuplicateScanProgress(
+          processed: 2,
+          total: 2,
+          failed: 1,
+          isComplete: true,
+        ),
+      ),
+    ]);
+    final viewModel = DuplicateScanViewModel(
+      scanUseCase: scan,
+      loadUseCase: _ControlledLoadUseCase(() async => <DuplicateGroup>[group]),
+      dismissUseCase: DismissDuplicateGroupUseCase(_NoopRepository()),
+    );
+    addTearDown(viewModel.dispose);
+    await Future<void>.delayed(Duration.zero);
+    expect((viewModel.state as DuplicateResults).partialResults, isTrue);
+    await viewModel.scan();
+    expect((viewModel.state as DuplicateResults).partialResults, isFalse);
+    await viewModel.setKeeperStrategy(KeeperStrategy.largestFile);
+    expect((viewModel.state as DuplicateResults).partialResults, isFalse);
+    await viewModel.scan();
+    expect((viewModel.state as DuplicateResults).partialResults, isTrue);
+  });
+
   test('shows provisional groups before the scan stream completes', () async {
     final scanController = StreamController<DuplicateScanProgress>();
     final group = _group('live');
@@ -128,6 +159,7 @@ void main() {
       await scan;
 
       expect(viewModel.state, isA<DuplicateResults>());
+      expect((viewModel.state as DuplicateResults).partialResults, isTrue);
       expect(
         (viewModel.state as DuplicateResults).groups.single.signature,
         group.signature,

@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:media_fast_view/features/collections/presentation/save_to_collection.dart';
+import 'package:media_fast_view/features/media_library/domain/entities/media_entity.dart';
 
 import '../../../../core/utils/file_size_formatter.dart';
 import '../../../../shared/providers/media_mutation_bus.dart';
@@ -23,6 +25,19 @@ class DuplicateManagementScreen extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final state = ref.watch(duplicateScanViewModelProvider);
     final viewModel = ref.read(duplicateScanViewModelProvider.notifier);
+    final groups = switch (state) {
+      DuplicateResults(:final groups) ||
+      DuplicateScanning(:final groups) => groups,
+      _ => const <DuplicateGroup>[],
+    };
+    final selected = state is DuplicateResults
+        ? viewModel.selectedMedia()
+        : const <MediaEntity>[];
+    final displayed = <String, MediaEntity>{
+      for (final group in groups)
+        for (final candidate in group.candidates)
+          candidate.media.id: candidate.media,
+    }.values.toList(growable: false);
 
     // A delete or move on any screen prunes the affected copies from the groups,
     // so the list self-heals without a rescan.
@@ -35,6 +50,38 @@ class DuplicateManagementScreen extends ConsumerWidget {
       appBar: CustomAppBar(
         title: 'Duplicates',
         actions: [
+          PopupMenuButton<bool>(
+            icon: const Icon(Icons.create_new_folder_outlined),
+            tooltip: 'Save to collection',
+            enabled: displayed.isNotEmpty,
+            itemBuilder: (_) => [
+              PopupMenuItem(
+                value: true,
+                child: Text(
+                  'Save displayed results (${displayed.length} files)',
+                ),
+              ),
+              if (selected.isNotEmpty)
+                PopupMenuItem(
+                  value: false,
+                  child: Text('Save marked copies (${selected.length} files)'),
+                ),
+            ],
+            onSelected: (saveDisplayed) => unawaited(
+              saveToCollection(
+                context,
+                ref,
+                items: (saveDisplayed ? displayed : selected).map(
+                  CollectionSelectionItem.new,
+                ),
+                source: 'Duplicates',
+                displayedResults: saveDisplayed,
+                partialResults:
+                    state is DuplicateScanning ||
+                    (state is DuplicateResults && state.partialResults),
+              ),
+            ),
+          ),
           if (state is DuplicateResults)
             PopupMenuButton<KeeperStrategy>(
               icon: const Icon(Icons.star_outline),

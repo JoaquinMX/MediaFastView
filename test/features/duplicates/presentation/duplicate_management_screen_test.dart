@@ -136,6 +136,10 @@ void main() {
     expect(find.text('Match sensitivity'), findsOneWidget);
     expect(find.byTooltip('Which copy to keep'), findsOneWidget);
     expect(find.text('Move 5 to Trash'), findsOneWidget);
+    await tester.tap(find.byTooltip('Save to collection'));
+    await tester.pumpAndSettle();
+    expect(find.text('Save displayed results (6 files)'), findsOneWidget);
+    expect(find.text('Save marked copies (5 files)'), findsOneWidget);
   });
 
   testWidgets('snapshot warning keeps Cancel available during a scan', (

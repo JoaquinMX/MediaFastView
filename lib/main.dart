@@ -8,6 +8,7 @@ import 'shared/providers/active_profile_provider.dart';
 import 'shared/providers/repository_providers.dart';
 import 'shared/providers/settings_providers.dart';
 import 'shared/widgets/main_navigation.dart';
+import 'shared/widgets/collection_analysis_lifecycle_host.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -60,7 +61,7 @@ class MyApp extends ConsumerWidget {
         useMaterial3: true,
       ),
       themeMode: themeMode,
-      home: const MainNavigation(),
+      home: const CollectionAnalysisLifecycleHost(child: MainNavigation()),
     );
   }
 }

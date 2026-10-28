@@ -83,9 +83,20 @@ class _FakeBatchUpdateResult_3 extends _i1.SmartFake
         );
 }
 
-class _FakeFileTransferResult_4 extends _i1.SmartFake
+class _FakeBookmarkInspection_4 extends _i1.SmartFake
+    implements _i2.BookmarkInspection {
+  _FakeBookmarkInspection_4(
+    Object parent,
+    Invocation parentInvocation,
+  ) : super(
+          parent,
+          parentInvocation,
+        );
+}
+
+class _FakeFileTransferResult_5 extends _i1.SmartFake
     implements _i6.FileTransferResult {
-  _FakeFileTransferResult_4(
+  _FakeFileTransferResult_5(
     Object parent,
     Invocation parentInvocation,
   ) : super(
@@ -94,9 +105,9 @@ class _FakeFileTransferResult_4 extends _i1.SmartFake
         );
 }
 
-class _FakeBookmarkValidationResult_5 extends _i1.SmartFake
+class _FakeBookmarkValidationResult_6 extends _i1.SmartFake
     implements _i7.BookmarkValidationResult {
-  _FakeBookmarkValidationResult_5(
+  _FakeBookmarkValidationResult_6(
     Object parent,
     Invocation parentInvocation,
   ) : super(
@@ -105,9 +116,9 @@ class _FakeBookmarkValidationResult_5 extends _i1.SmartFake
         );
 }
 
-class _FakePermissionMonitorResult_6 extends _i1.SmartFake
+class _FakePermissionMonitorResult_7 extends _i1.SmartFake
     implements _i7.PermissionMonitorResult {
-  _FakePermissionMonitorResult_6(
+  _FakePermissionMonitorResult_7(
     Object parent,
     Invocation parentInvocation,
   ) : super(
@@ -642,6 +653,35 @@ class MockIsarMediaDataSource extends _i1.Mock
       ) as _i8.Future<List<_i10.MediaModel>>);
 
   @override
+  _i8.Stream<List<_i10.MediaModel>> streamMediaUnderPath(
+          String? directoryPath) =>
+      (super.noSuchMethod(
+        Invocation.method(
+          #streamMediaUnderPath,
+          [directoryPath],
+        ),
+        returnValue: _i8.Stream<List<_i10.MediaModel>>.empty(),
+      ) as _i8.Stream<List<_i10.MediaModel>>);
+
+  @override
+  _i8.Future<Map<String, String>> movedDirectoryIds(
+    Iterable<String>? directoryIds, {
+    required String? oldRoot,
+    required String? newRoot,
+  }) =>
+      (super.noSuchMethod(
+        Invocation.method(
+          #movedDirectoryIds,
+          [directoryIds],
+          {
+            #oldRoot: oldRoot,
+            #newRoot: newRoot,
+          },
+        ),
+        returnValue: _i8.Future<Map<String, String>>.value(<String, String>{}),
+      ) as _i8.Future<Map<String, String>>);
+
+  @override
   _i8.Future<void> clearMedia() => (super.noSuchMethod(
         Invocation.method(
           #clearMedia,
@@ -670,6 +710,27 @@ class MockBookmarkService extends _i1.Mock implements _i2.BookmarkService {
   MockBookmarkService() {
     _i1.throwOnMissingStub(this);
   }
+
+  @override
+  _i8.Future<bool> verifyFileSystemIdentity({
+    required String? path,
+    required int? device,
+    required int? inode,
+    String? bookmarkData,
+  }) =>
+      (super.noSuchMethod(
+        Invocation.method(
+          #verifyFileSystemIdentity,
+          [],
+          {
+            #path: path,
+            #device: device,
+            #inode: inode,
+            #bookmarkData: bookmarkData,
+          },
+        ),
+        returnValue: _i8.Future<bool>.value(false),
+      ) as _i8.Future<bool>);
 
   @override
   _i8.Future<String> createBookmark(String? directoryPath) =>
@@ -731,6 +792,23 @@ class MockBookmarkService extends _i1.Mock implements _i2.BookmarkService {
           ),
         )),
       ) as _i8.Future<String>);
+
+  @override
+  _i8.Future<_i2.BookmarkInspection> inspectBookmark(String? bookmarkData) =>
+      (super.noSuchMethod(
+        Invocation.method(
+          #inspectBookmark,
+          [bookmarkData],
+        ),
+        returnValue:
+            _i8.Future<_i2.BookmarkInspection>.value(_FakeBookmarkInspection_4(
+          this,
+          Invocation.method(
+            #inspectBookmark,
+            [bookmarkData],
+          ),
+        )),
+      ) as _i8.Future<_i2.BookmarkInspection>);
 
   @override
   _i8.Future<void> stopAccessingBookmark(String? bookmarkData) =>
@@ -818,7 +896,7 @@ class MockBookmarkService extends _i1.Mock implements _i2.BookmarkService {
           },
         ),
         returnValue:
-            _i8.Future<_i6.FileTransferResult>.value(_FakeFileTransferResult_4(
+            _i8.Future<_i6.FileTransferResult>.value(_FakeFileTransferResult_5(
           this,
           Invocation.method(
             #moveItem,
@@ -855,7 +933,7 @@ class MockBookmarkService extends _i1.Mock implements _i2.BookmarkService {
           },
         ),
         returnValue:
-            _i8.Future<_i6.FileTransferResult>.value(_FakeFileTransferResult_4(
+            _i8.Future<_i6.FileTransferResult>.value(_FakeFileTransferResult_5(
           this,
           Invocation.method(
             #copyItem,
@@ -922,7 +1000,7 @@ class MockPermissionService extends _i1.Mock implements _i7.PermissionService {
           [bookmarkData],
         ),
         returnValue: _i8.Future<_i7.BookmarkValidationResult>.value(
-            _FakeBookmarkValidationResult_5(
+            _FakeBookmarkValidationResult_6(
           this,
           Invocation.method(
             #validateBookmark,
@@ -972,7 +1050,7 @@ class MockPermissionService extends _i1.Mock implements _i7.PermissionService {
           ],
         ),
         returnValue: _i8.Future<_i7.BookmarkValidationResult>.value(
-            _FakeBookmarkValidationResult_5(
+            _FakeBookmarkValidationResult_6(
           this,
           Invocation.method(
             #validateAndRenewBookmark,
@@ -1068,7 +1146,7 @@ class MockPermissionService extends _i1.Mock implements _i7.PermissionService {
           },
         ),
         returnValue: _i8.Future<_i7.PermissionMonitorResult>.value(
-            _FakePermissionMonitorResult_6(
+            _FakePermissionMonitorResult_7(
           this,
           Invocation.method(
             #monitorDirectoryPermissions,

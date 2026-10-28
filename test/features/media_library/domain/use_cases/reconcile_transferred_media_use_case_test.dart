@@ -343,38 +343,74 @@ void main() {
       expect(copy.tagIds, isEmpty);
     });
 
-    test(
-      'refuses to persist a copy that kept its source id, rather than '
-      'overwriting the original',
-      () async {
-        final media = buildFile(name: 'beach.jpg');
-        await seed(media);
+    test('refuses to persist a copy that kept its source id, rather than '
+        'overwriting the original', () async {
+      final media = buildFile(name: 'beach.jpg');
+      await seed(media);
 
-        // Simulates the native modification-time stamp failing: the copy hashes
-        // to its source's id, and the cache is keyed by that id — persisting it
-        // would silently overwrite the original's record.
-        final result = await reconcile(
-          source: media,
-          transfer: movedTo('$destinationDir/beach.jpg'),
-          destinationDirectoryPath: destinationDir,
-          mode: TransferMode.copy,
-        );
+      // Simulates the native modification-time stamp failing: the copy hashes
+      // to its source's id, and the cache is keyed by that id — persisting it
+      // would silently overwrite the original's record.
+      final result = await reconcile(
+        source: media,
+        transfer: movedTo('$destinationDir/beach.jpg'),
+        destinationDirectoryPath: destinationDir,
+        mode: TransferMode.copy,
+      );
 
-        expect(result.identityChanged, isFalse);
+      expect(result.identityChanged, isFalse);
 
-        final rows = await mediaDataSource.getMedia();
-        expect(rows, hasLength(1));
-        expect(
-          rows.single.path,
-          '$sourceDir/beach.jpg',
-          reason: 'the original must still point at its own location',
-        );
-        expect(rows.single.tagIds, ['holiday']);
-      },
-    );
+      final rows = await mediaDataSource.getMedia();
+      expect(rows, hasLength(1));
+      expect(
+        rows.single.path,
+        '$sourceDir/beach.jpg',
+        reason: 'the original must still point at its own location',
+      );
+      expect(rows.single.tagIds, ['holiday']);
+    });
   });
 
   group('moving a directory', () {
+    test('copy leaves original subtree and tracked roots unchanged', () async {
+      final folder = MediaEntity(
+        id: generateMediaIdFromPath('$sourceDir/Album'),
+        path: '$sourceDir/Album',
+        name: 'Album',
+        type: MediaType.directory,
+        size: 0,
+        lastModified: modified,
+        tagIds: const <String>[],
+        directoryId: generateDirectoryId(sourceDir),
+      );
+      await seed(folder);
+      final child = buildFile(
+        name: 'child.jpg',
+      ).copyWith(path: '${folder.path}/child.jpg');
+      await seed(child);
+      final copiedPath = '$destinationDir/Album';
+      await reconcile(
+        source: folder,
+        transfer: FileTransferResult(
+          sourcePath: folder.path,
+          destinationPath: copiedPath,
+          renamed: false,
+          sameVolume: true,
+          size: 0,
+          lastModified: modified,
+          isDirectory: true,
+        ),
+        destinationDirectoryPath: destinationDir,
+        mode: TransferMode.copy,
+      );
+      final rows = await mediaStore.getAll();
+      expect(
+        rows.map((row) => row.path),
+        containsAll(<String>[folder.path, child.path, copiedPath]),
+      );
+      expect(directories.metadataUpdates, isEmpty);
+      expect(favorites.favorites, isEmpty);
+    });
     test('re-keys the folder and every row beneath it', () async {
       const folder = '$sourceDir/Summer';
       final folderMedia = MediaEntity(
@@ -436,50 +472,53 @@ void main() {
       expect(movedChild.tagIds, ['sunset']);
     });
 
-    test('re-keys a tracked library root through the directory record', () async {
-      const root = '/library/Photos';
-      final rootId = generateDirectoryId(root);
-      directories.directories[rootId] = DirectoryEntity(
-        id: rootId,
-        path: root,
-        name: 'Photos',
-        thumbnailPath: null,
-        tagIds: const [],
-        lastModified: modified,
-      );
+    test(
+      're-keys a tracked library root through the directory record',
+      () async {
+        const root = '/library/Photos';
+        final rootId = generateDirectoryId(root);
+        directories.directories[rootId] = DirectoryEntity(
+          id: rootId,
+          path: root,
+          name: 'Photos',
+          thumbnailPath: null,
+          tagIds: const [],
+          lastModified: modified,
+        );
 
-      final rootMedia = MediaEntity(
-        id: rootId,
-        path: root,
-        name: 'Photos',
-        type: MediaType.directory,
-        size: 0,
-        lastModified: modified,
-        tagIds: const [],
-        directoryId: generateDirectoryId('/library'),
-      );
-
-      await reconcile(
-        source: rootMedia,
-        transfer: FileTransferResult(
-          sourcePath: root,
-          destinationPath: '/archive/Photos',
-          renamed: false,
-          sameVolume: true,
+        final rootMedia = MediaEntity(
+          id: rootId,
+          path: root,
+          name: 'Photos',
+          type: MediaType.directory,
           size: 0,
           lastModified: modified,
-          isDirectory: true,
-        ),
-        destinationDirectoryPath: '/archive',
-        mode: TransferMode.move,
-      );
+          tagIds: const [],
+          directoryId: generateDirectoryId('/library'),
+        );
 
-      // Re-keying the record is delegated, so the scan fingerprints, tags and
-      // bookmark on it survive.
-      expect(directories.metadataUpdates, hasLength(1));
-      expect(directories.metadataUpdates.single.id, rootId);
-      expect(directories.metadataUpdates.single.path, '/archive/Photos');
-    });
+        await reconcile(
+          source: rootMedia,
+          transfer: FileTransferResult(
+            sourcePath: root,
+            destinationPath: '/archive/Photos',
+            renamed: false,
+            sameVolume: true,
+            size: 0,
+            lastModified: modified,
+            isDirectory: true,
+          ),
+          destinationDirectoryPath: '/archive',
+          mode: TransferMode.move,
+        );
+
+        // Re-keying the record is delegated, so the scan fingerprints, tags and
+        // bookmark on it survive.
+        expect(directories.metadataUpdates, hasLength(1));
+        expect(directories.metadataUpdates.single.id, rootId);
+        expect(directories.metadataUpdates.single.path, '/archive/Photos');
+      },
+    );
   });
 
   group('regression', () {

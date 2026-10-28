@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_fast_view/features/media_library/data/isar/directory_collection.dart';
 import 'package:media_fast_view/features/media_library/data/isar/isar_media_data_source.dart';
+import 'package:media_fast_view/features/media_library/data/isar/media_collection.dart';
 import 'package:media_fast_view/features/media_library/data/models/directory_model.dart';
 import 'package:media_fast_view/features/media_library/data/models/media_model.dart';
 import 'package:media_fast_view/features/media_library/data/models/tag_model.dart';
@@ -112,6 +113,36 @@ void main() {
       expect(media, containsAll(<MediaModel>[updated, newItem]));
     });
 
+    test('physical rekey preserves another profile tags', () async {
+      await _seedDirectories(<DirectoryModel>[_buildDirectory('dir-1')]);
+      await tagStore.put(
+        TagModel(
+          id: 'foreign-tag',
+          profileId: 'profile-2',
+          name: 'Other profile tag',
+          color: 0xFF000000,
+          createdAt: DateTime.utc(2024),
+        ).toCollection(),
+      );
+      final original = _buildMedia(
+        id: 'before',
+        directoryId: 'dir-1',
+        tagIds: <String>['tag-1', 'foreign-tag'],
+      );
+      await mediaStore.put(original.toCollection());
+      await dataSource.replaceMedia(
+        oldMediaId: original.id,
+        newMedia: original.copyWith(
+          id: 'after',
+          path: '/path/dir-1/after',
+          tagIds: <String>['tag-2'],
+        ),
+      );
+      final saved = await mediaStore.getByMediaId('after');
+      expect(saved!.tagIds, containsAll(<String>['tag-2', 'foreign-tag']));
+      expect(saved.tagIds, isNot(contains('tag-1')));
+    });
+
     test('getMediaForDirectory filters by directory', () async {
       await _seedDirectories(<DirectoryModel>[
         _buildDirectory('dir-1'),
@@ -123,7 +154,10 @@ void main() {
       ]);
 
       final media = await dataSource.getMediaForDirectory('dir-1');
-      expect(media, equals(<MediaModel>[_buildMedia(id: 'media-1', directoryId: 'dir-1')]));
+      expect(
+        media,
+        equals(<MediaModel>[_buildMedia(id: 'media-1', directoryId: 'dir-1')]),
+      );
     });
 
     test('addMedia appends new entries', () async {
@@ -174,10 +208,12 @@ void main() {
       ];
       await dataSource.saveMedia(mediaModels);
 
-      final result = await dataSource.updateMediaTagsBatch(<String, List<String>>{
-        'media-1': <String>['new'],
-        'missing-media': const <String>['ignored'],
-      });
+      final result = await dataSource.updateMediaTagsBatch(
+        <String, List<String>>{
+          'media-1': <String>['new'],
+          'missing-media': const <String>['ignored'],
+        },
+      );
 
       final media = await dataSource.getMedia();
       final updated = media.firstWhere((m) => m.id == 'media-1');
@@ -202,7 +238,10 @@ void main() {
       await dataSource.removeMediaForDirectory('dir-1');
 
       final media = await dataSource.getMedia();
-      expect(media, equals(<MediaModel>[_buildMedia(id: 'media-2', directoryId: 'dir-2')]));
+      expect(
+        media,
+        equals(<MediaModel>[_buildMedia(id: 'media-2', directoryId: 'dir-2')]),
+      );
     });
 
     test('migrateDirectoryId updates legacy references', () async {

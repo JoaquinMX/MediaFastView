@@ -23,6 +23,14 @@ final class FakeApplePlatformService extends PlatformService {
   bool get isMacOS => !ios;
 }
 
+final class FakeUnsupportedPlatformService extends PlatformService {
+  @override
+  bool get isIOS => false;
+
+  @override
+  bool get isMacOS => false;
+}
+
 final class FakeDirectoryPicker implements DirectoryPicker {
   FakeDirectoryPicker(this.selection);
 
@@ -153,5 +161,115 @@ void main() {
     expect(result?.directoryPath, directory.path);
     expect(result?.bookmarkData, 'fresh');
     verify(bookmarkService.stopAccessingBookmark('fresh')).called(1);
+  });
+
+  test('macOS validation inspects the bookmark once', () async {
+    when(bookmarkService.inspectBookmark('bookmark')).thenAnswer(
+      (_) async => const BookmarkInspection(
+        resolvedPath: '/resolved/directory',
+        isStale: false,
+      ),
+    );
+    final service = PermissionService(
+      bookmarkService,
+      FakeDirectoryPicker(null),
+      FakeApplePlatformService(ios: false),
+    );
+
+    final result = await service.validateBookmark('bookmark');
+
+    expect(result.isValid, isTrue);
+    expect(result.resolvedPath, '/resolved/directory');
+    expect(result.isStale, isFalse);
+    verify(bookmarkService.inspectBookmark('bookmark')).called(1);
+    verifyNever(bookmarkService.isBookmarkValid(any));
+    verifyNever(bookmarkService.resolveBookmark(any));
+  });
+
+  test('macOS validation preserves stale state and resolved path', () async {
+    when(bookmarkService.inspectBookmark('stale-bookmark')).thenAnswer(
+      (_) async => const BookmarkInspection(
+        resolvedPath: '/resolved/directory',
+        isStale: true,
+      ),
+    );
+    final service = PermissionService(
+      bookmarkService,
+      FakeDirectoryPicker(null),
+      FakeApplePlatformService(ios: false),
+    );
+
+    final result = await service.validateBookmark('stale-bookmark');
+
+    expect(result.isValid, isFalse);
+    expect(result.isStale, isTrue);
+    expect(result.resolvedPath, '/resolved/directory');
+    expect(result.reason, contains('stale'));
+    verify(bookmarkService.inspectBookmark('stale-bookmark')).called(1);
+    verifyNever(bookmarkService.isBookmarkValid(any));
+    verifyNever(bookmarkService.resolveBookmark(any));
+  });
+
+  test(
+    'macOS inspection errors remain visible as validation failures',
+    () async {
+      when(
+        bookmarkService.inspectBookmark('broken-bookmark'),
+      ).thenThrow(StateError('bookmark resolution unavailable'));
+      final service = PermissionService(
+        bookmarkService,
+        FakeDirectoryPicker(null),
+        FakeApplePlatformService(ios: false),
+      );
+
+      final result = await service.validateBookmark('broken-bookmark');
+
+      expect(result.isValid, isFalse);
+      expect(result.reason, contains('bookmark resolution unavailable'));
+      verify(bookmarkService.inspectBookmark('broken-bookmark')).called(1);
+      verifyNever(bookmarkService.isBookmarkValid(any));
+      verifyNever(bookmarkService.resolveBookmark(any));
+    },
+  );
+
+  test(
+    'iOS validation keeps the legacy validity and resolution calls',
+    () async {
+      when(
+        bookmarkService.isBookmarkValid('ios-bookmark'),
+      ).thenAnswer((_) async => true);
+      when(
+        bookmarkService.resolveBookmark('ios-bookmark'),
+      ).thenAnswer((_) async => '/ios/resolved/directory');
+      final service = PermissionService(
+        bookmarkService,
+        FakeDirectoryPicker(null),
+        FakeApplePlatformService(ios: true),
+      );
+
+      final result = await service.validateBookmark('ios-bookmark');
+
+      expect(result.isValid, isTrue);
+      expect(result.resolvedPath, '/ios/resolved/directory');
+      verify(bookmarkService.isBookmarkValid('ios-bookmark')).called(1);
+      verify(bookmarkService.resolveBookmark('ios-bookmark')).called(1);
+      verifyNever(bookmarkService.inspectBookmark(any));
+    },
+  );
+
+  test('unsupported platforms do not invoke bookmark operations', () async {
+    final service = PermissionService(
+      bookmarkService,
+      FakeDirectoryPicker(null),
+      FakeUnsupportedPlatformService(),
+    );
+
+    final result = await service.validateBookmark('bookmark');
+
+    expect(result.isValid, isFalse);
+    expect(result.reason, contains('only supported on Apple platforms'));
+    verifyNever(bookmarkService.inspectBookmark(any));
+    verifyNever(bookmarkService.isBookmarkValid(any));
+    verifyNever(bookmarkService.resolveBookmark(any));
   });
 }

@@ -39,8 +39,10 @@ class DeleteProfileUseCase {
     this._sourcesFor, {
     Future<void> Function(String profileId)? cleanupLookup,
     Future<void> Function(String profileId)? cleanupPreparationFailures,
+    Future<void> Function(String profileId)? cleanupCollections,
   }) : _cleanupLookup = cleanupLookup,
-       _cleanupPreparationFailures = cleanupPreparationFailures;
+       _cleanupPreparationFailures = cleanupPreparationFailures,
+       _cleanupCollections = cleanupCollections;
 
   final ProfileRepository _profiles;
 
@@ -57,6 +59,9 @@ class DeleteProfileUseCase {
   /// Removes diagnostics stored outside Isar for the deleted profile.
   final Future<void> Function(String profileId)? _cleanupPreparationFailures;
 
+  /// Cancels native subscribers before deleting only this profile's organization.
+  final Future<void> Function(String profileId)? _cleanupCollections;
+
   Future<DeleteProfileReport> call(String profileId) async {
     final profiles = await _profiles.getProfiles();
 
@@ -70,6 +75,8 @@ class DeleteProfileUseCase {
     if (!profiles.any((profile) => profile.id == profileId)) {
       throw ProfileValidationException('No profile with id $profileId');
     }
+
+    await _cleanupCollections?.call(profileId);
 
     final sources = _sourcesFor(profileId);
 

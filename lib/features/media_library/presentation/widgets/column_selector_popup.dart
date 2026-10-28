@@ -14,6 +14,7 @@ class ColumnSelectorPopup extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
+      scrollable: true,
       title: const Text('Select Columns'),
       content: Column(
         mainAxisSize: MainAxisSize.min,

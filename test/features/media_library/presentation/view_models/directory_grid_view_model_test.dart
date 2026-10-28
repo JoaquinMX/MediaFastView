@@ -15,7 +15,9 @@ import 'package:media_fast_view/features/media_library/domain/repositories/direc
 import 'package:media_fast_view/features/media_library/domain/repositories/media_repository.dart';
 import 'package:media_fast_view/features/media_library/presentation/view_models/directory_grid_view_model.dart';
 import 'package:media_fast_view/shared/providers/repository_providers.dart';
+import 'package:media_fast_view/shared/providers/active_profile_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../../../../helpers/in_memory_isar_stores.dart';
 
 class InMemoryDirectoryRepository implements DirectoryRepository {
   InMemoryDirectoryRepository(
@@ -383,6 +385,10 @@ Future<ProviderContainer> _createDirectoryTestContainer({
 }) async {
   final container = ProviderContainer(
     overrides: [
+      isarDatabaseProvider.overrideWithValue(FakeIsarDatabase()),
+      activeProfileIdProvider.overrideWith(
+        () => ActiveProfileIdNotifier('profile-1'),
+      ),
       localDirectoryDataSourceProvider.overrideWithValue(
         FakeLocalDirectoryDataSource(),
       ),

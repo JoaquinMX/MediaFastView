@@ -15,6 +15,9 @@ import 'repository_providers.dart';
 import 'duplicate_providers.dart';
 import 'image_lookup_link_providers.dart';
 import 'similar_media_providers.dart';
+import 'library_catalog_events.dart';
+import 'collection_analysis_providers.dart';
+import 'collections_providers.dart';
 
 /// Kept out of `repository_providers.dart`, which is already the biggest file in
 /// the app. Nothing here is profile-scoped: this is the layer that hands profiles
@@ -54,9 +57,17 @@ final profileScopedSourcesBuilderProvider =
 final deleteProfileUseCaseProvider = Provider<DeleteProfileUseCase>((ref) {
   final history = ref.watch(imageLookupHistoryRepositoryProvider);
   final assets = ref.watch(imageLookupAssetStoreProvider.future);
+  final collections = ref.watch(isarCollectionsRepositoryProvider);
+  final collectionAnalysis = ref.watch(collectionAnalysisCoordinatorProvider);
+  final moveEvidence = ref.watch(collectionMoveEvidenceStoreProvider);
   return DeleteProfileUseCase(
     ref.watch(profileRepositoryProvider),
     ref.watch(profileScopedSourcesBuilderProvider),
+    cleanupCollections: (profileId) async {
+      await collectionAnalysis.deleteProfile(profileId: profileId);
+      await collections.deleteProfile(profileId: profileId);
+      await moveEvidence.deleteProfile(profileId);
+    },
     cleanupLookup: (profileId) async {
       if (history is ImageLookupProfileHistoryCleanup) {
         await (history as ImageLookupProfileHistoryCleanup).deleteProfile(
@@ -82,6 +93,7 @@ final setDirectoryProfilesUseCaseProvider =
     Provider<SetDirectoryProfilesUseCase>(
       (ref) => SetDirectoryProfilesUseCase(
         ref.watch(profileScopedSourcesBuilderProvider),
+        onScopeChanged: ref.watch(libraryCatalogEventBusProvider).scopeChanged,
       ),
     );
 

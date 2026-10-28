@@ -2,6 +2,7 @@ import AVFoundation
 import Cocoa
 import CoreImage
 import CoreVideo
+import CryptoKit
 import FlutterMacOS
 import ImageIO
 import XCTest
@@ -10,22 +11,37 @@ import Vision
 @testable import media_fast_view
 
 private final class FakeSecurityScopedResource: SecurityScopedResource {
-  init(path: String, canStart: Bool = true) {
+  init(
+    path: String,
+    canStart: Bool = true,
+    startDelay: TimeInterval = 0,
+    stopDelay: TimeInterval = 0
+  ) {
     self.path = path
     self.canStart = canStart
+    self.startDelay = startDelay
+    self.stopDelay = stopDelay
   }
 
   let path: String
   private let canStart: Bool
+  private let startDelay: TimeInterval
+  private let stopDelay: TimeInterval
   private(set) var startCount = 0
   private(set) var stopCount = 0
 
   func startAccessingSecurityScopedResource() -> Bool {
+    if startDelay > 0 {
+      Thread.sleep(forTimeInterval: startDelay)
+    }
     startCount += 1
     return canStart
   }
 
   func stopAccessingSecurityScopedResource() {
+    if stopDelay > 0 {
+      Thread.sleep(forTimeInterval: stopDelay)
+    }
     stopCount += 1
   }
 }
@@ -71,6 +87,427 @@ final class RunnerTests: XCTestCase {
 
     XCTAssertEqual(first.stopCount, 1)
     XCTAssertEqual(second.stopCount, 1)
+  }
+
+  func testBookmarkInspectionRunsSlowResolverOffMainAndRepliesExactlyOnce() {
+    let resolverFinished = expectation(description: "slow bookmark resolver finished")
+    var resolverRanOnMainThread: Bool?
+    let handler = BookmarkHandler(
+      accessRegistry: SecurityScopedAccessRegistry(logWarning: { _ in }),
+      bookmarkResolver: { _ in
+        resolverRanOnMainThread = Thread.isMainThread
+        Thread.sleep(forTimeInterval: 0.15)
+        resolverFinished.fulfill()
+        return BookmarkResolution(resolvedPath: "/Library", isStale: true)
+      }
+    )
+    let bookmark = Data([17]).base64EncodedString()
+    let responseReceived = expectation(description: "inspect reply received")
+    var response: Any?
+    var callbackCount = 0
+    var callbackRanOnMainThread = false
+    let callStarted = Date()
+
+    handler.handle(
+      FlutterMethodCall(methodName: "inspectBookmark", arguments: ["bookmarkData": bookmark])
+    ) { value in
+      callbackCount += 1
+      callbackRanOnMainThread = Thread.isMainThread
+      response = value
+      responseReceived.fulfill()
+    }
+
+    XCTAssertLessThan(Date().timeIntervalSince(callStarted), 0.05)
+    XCTAssertEqual(callbackCount, 0)
+    wait(for: [resolverFinished, responseReceived], timeout: 2)
+
+    XCTAssertEqual(resolverRanOnMainThread, false)
+    XCTAssertTrue(callbackRanOnMainThread)
+    XCTAssertEqual(callbackCount, 1)
+    let payload = response as? [String: Any]
+    XCTAssertEqual(payload?["resolvedPath"] as? String, "/Library")
+    XCTAssertEqual(payload?["isStale"] as? Bool, true)
+  }
+
+  func testLegacyBookmarkStartAndStopRunOffMainAndBalanceSequentially() {
+    let resource = FakeSecurityScopedResource(
+      path: "/Library",
+      startDelay: 0.1,
+      stopDelay: 0.1
+    )
+    var resolveCount = 0
+    let registry = SecurityScopedAccessRegistry(
+      resolver: { _ in
+        resolveCount += 1
+        Thread.sleep(forTimeInterval: 0.1)
+        return resource
+      },
+      logWarning: { _ in }
+    )
+    let handler = BookmarkHandler(accessRegistry: registry)
+    let bookmark = Data([18]).base64EncodedString()
+    let completed = expectation(description: "legacy access cycle completed")
+    var startCallbackCount = 0
+    var stopCallbackCount = 0
+    var callbacksRanOnMainThread = true
+    let callStarted = Date()
+
+    handler.handle(
+      FlutterMethodCall(
+        methodName: "startAccessingBookmark",
+        arguments: ["bookmarkData": bookmark]
+      )
+    ) { startResponse in
+      startCallbackCount += 1
+      callbacksRanOnMainThread = callbacksRanOnMainThread && Thread.isMainThread
+      XCTAssertEqual(startResponse as? String, "/Library")
+      handler.handle(
+        FlutterMethodCall(
+          methodName: "stopAccessingBookmark",
+          arguments: ["bookmarkData": bookmark]
+        )
+      ) { stopResponse in
+        stopCallbackCount += 1
+        callbacksRanOnMainThread = callbacksRanOnMainThread && Thread.isMainThread
+        XCTAssertNil(stopResponse)
+        completed.fulfill()
+      }
+    }
+
+    XCTAssertLessThan(Date().timeIntervalSince(callStarted), 0.05)
+    wait(for: [completed], timeout: 3)
+
+    XCTAssertEqual(startCallbackCount, 1)
+    XCTAssertEqual(stopCallbackCount, 1)
+    XCTAssertTrue(callbacksRanOnMainThread)
+    XCTAssertEqual(resolveCount, 1)
+    XCTAssertEqual(resource.startCount, 1)
+    XCTAssertEqual(resource.stopCount, 1)
+  }
+
+  func testConcurrentRegistryClientsShareResourceUntilFinalRelease() throws {
+    let clientCount = 12
+    let resource = FakeSecurityScopedResource(path: "/Concurrent Library")
+    var resolveCount = 0
+    let registry = SecurityScopedAccessRegistry(
+      resolver: { _ in
+        resolveCount += 1
+        return resource
+      },
+      logWarning: { _ in }
+    )
+    let bookmark = Data([19]).base64EncodedString()
+    let acquired = DispatchSemaphore(value: 0)
+    let releaseClients = DispatchSemaphore(value: 0)
+    let group = DispatchGroup()
+    let errorsLock = NSLock()
+    var errors = [Error]()
+
+    for _ in 0..<clientCount {
+      group.enter()
+      DispatchQueue.global(qos: .utility).async {
+        do {
+          let resolvedPath = try registry.acquire(bookmark)
+          if resolvedPath != "/Concurrent Library" {
+            errorsLock.lock()
+            errors.append(NSError(domain: "RegistryTests", code: 1))
+            errorsLock.unlock()
+          }
+          acquired.signal()
+          releaseClients.wait()
+          registry.release(bookmark)
+        } catch {
+          errorsLock.lock()
+          errors.append(error)
+          errorsLock.unlock()
+        }
+        group.leave()
+      }
+    }
+
+    for _ in 0..<clientCount {
+      XCTAssertEqual(acquired.wait(timeout: .now() + 2), .success)
+    }
+    XCTAssertEqual(resource.startCount, 1)
+    XCTAssertEqual(resource.stopCount, 0)
+    for _ in 0..<clientCount {
+      releaseClients.signal()
+    }
+    XCTAssertEqual(group.wait(timeout: .now() + 2), .success)
+
+    XCTAssertTrue(errors.isEmpty)
+    XCTAssertEqual(resolveCount, 1)
+    XCTAssertEqual(resource.startCount, 1)
+    XCTAssertEqual(resource.stopCount, 1)
+  }
+
+  func testBookmarkInspectionUsesOneResolutionAndReturnsMalformedAndResolverErrors() {
+    var resolveCount = 0
+    let handler = BookmarkHandler(
+      accessRegistry: SecurityScopedAccessRegistry(logWarning: { _ in }),
+      bookmarkResolver: { _ in
+        resolveCount += 1
+        return BookmarkResolution(resolvedPath: "/Stale Library", isStale: true)
+      }
+    )
+    let bookmark = Data([20]).base64EncodedString()
+    let inspected = expectation(description: "bookmark inspected once")
+    var response: Any?
+    handler.handle(
+      FlutterMethodCall(methodName: "inspectBookmark", arguments: ["bookmarkData": bookmark])
+    ) { value in
+      response = value
+      inspected.fulfill()
+    }
+    wait(for: [inspected], timeout: 2)
+
+    XCTAssertEqual(resolveCount, 1)
+    XCTAssertEqual((response as? [String: Any])?["resolvedPath"] as? String, "/Stale Library")
+    XCTAssertEqual((response as? [String: Any])?["isStale"] as? Bool, true)
+
+    let malformed = expectation(description: "malformed bookmark rejected")
+    var malformedResponse: Any?
+    handler.handle(
+      FlutterMethodCall(methodName: "inspectBookmark", arguments: ["bookmarkData": "not base64"])
+    ) { value in
+      malformedResponse = value
+      malformed.fulfill()
+    }
+    wait(for: [malformed], timeout: 2)
+    XCTAssertEqual((malformedResponse as? FlutterError)?.code, "INVALID_BOOKMARK_DATA")
+
+    let failingHandler = BookmarkHandler(
+      accessRegistry: SecurityScopedAccessRegistry(logWarning: { _ in }),
+      bookmarkResolver: { _ in
+        throw NSError(
+          domain: "BookmarkHandlerTests",
+          code: 1,
+          userInfo: [NSLocalizedDescriptionKey: "resolver failed"]
+        )
+      }
+    )
+    let failed = expectation(description: "resolver failure returned")
+    var failureResponse: Any?
+    failingHandler.handle(
+      FlutterMethodCall(methodName: "inspectBookmark", arguments: ["bookmarkData": bookmark])
+    ) { value in
+      failureResponse = value
+      failed.fulfill()
+    }
+    wait(for: [failed], timeout: 2)
+    XCTAssertEqual((failureResponse as? FlutterError)?.code, "BOOKMARK_RESOLUTION_FAILED")
+  }
+
+  func testMoveKeepBothReceiptsPreservePreparedAndCompletedDestinations() throws {
+    let root = try makeTransferTestDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let sourceDirectory = root.appendingPathComponent("source", isDirectory: true)
+    let destinationDirectory = root.appendingPathComponent("destination", isDirectory: true)
+    try FileManager.default.createDirectory(
+      at: sourceDirectory,
+      withIntermediateDirectories: true
+    )
+    try FileManager.default.createDirectory(
+      at: destinationDirectory,
+      withIntermediateDirectories: true
+    )
+
+    let source = sourceDirectory.appendingPathComponent("photo.jpg")
+    let requestedDestination = destinationDirectory.appendingPathComponent("photo.jpg")
+    let existingDestination = Data("existing collision".utf8)
+    let sourceBytes = Data("source bytes stay identifiable".utf8)
+    try sourceBytes.write(to: source)
+    try existingDestination.write(to: requestedDestination)
+    let sourceDate = Date(timeIntervalSince1970: 1_672_531_200.125)
+    try FileManager.default.setAttributes(
+      [.modificationDate: sourceDate],
+      ofItemAtPath: source.path
+    )
+    let sourceBefore = try fileMetadata(at: source)
+    let receipt = root.appendingPathComponent("prepared-receipt.json")
+
+    try FileManager.default.setAttributes(
+      [.posixPermissions: NSNumber(value: 0o555)],
+      ofItemAtPath: destinationDirectory.path
+    )
+    defer {
+      try? FileManager.default.setAttributes(
+        [.posixPermissions: NSNumber(value: 0o755)],
+        ofItemAtPath: destinationDirectory.path
+      )
+    }
+    let blockedResult = waitForTransfer(
+      method: "moveItem",
+      arguments: [
+        "sourcePath": source.path,
+        "destinationPath": requestedDestination.path,
+        "conflictStrategy": "keepBoth",
+        "journalReceiptPath": receipt.path,
+      ]
+    )
+    try FileManager.default.setAttributes(
+      [.posixPermissions: NSNumber(value: 0o755)],
+      ofItemAtPath: destinationDirectory.path
+    )
+
+    XCTAssertTrue(blockedResult is FlutterError)
+    let prepared = try readTransferReceipt(at: receipt)
+    let resolvedDestination = destinationDirectory.appendingPathComponent("photo 2.jpg")
+    XCTAssertEqual(prepared["phase"] as? String, "prepared")
+    XCTAssertEqual(prepared["sourcePath"] as? String, source.path)
+    XCTAssertEqual(prepared["requestedSourcePath"] as? String, source.path)
+    XCTAssertNotNil(prepared["sourceDevice"] as? NSNumber)
+    XCTAssertNotNil(prepared["sourceInode"] as? NSNumber)
+    XCTAssertEqual(prepared["destinationPath"] as? String, resolvedDestination.path)
+    XCTAssertEqual(prepared["renamed"] as? Bool, true)
+    XCTAssertEqual(prepared["sourceSize"] as? Int, sourceBefore.size)
+    XCTAssertEqual(
+      prepared["sourceModifiedEpochMs"] as? Int,
+      sourceBefore.modifiedEpochMs
+    )
+    XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
+    XCTAssertEqual(try Data(contentsOf: source), sourceBytes)
+    XCTAssertEqual(try fileMetadata(at: source).modifiedEpochMs, sourceBefore.modifiedEpochMs)
+
+    let completedReceipt = root.appendingPathComponent("completed-receipt.json")
+    let moved = waitForTransfer(
+      method: "moveItem",
+      arguments: [
+        "sourcePath": source.path,
+        "destinationPath": requestedDestination.path,
+        "conflictStrategy": "keepBoth",
+        "journalReceiptPath": completedReceipt.path,
+      ]
+    )
+    let payload = try XCTUnwrap(moved as? [String: Any])
+    let completed = try readTransferReceipt(at: completedReceipt)
+    XCTAssertEqual(payload["destinationPath"] as? String, resolvedDestination.path)
+    XCTAssertEqual(completed["phase"] as? String, "completed")
+    XCTAssertEqual(completed["requestedSourcePath"] as? String, source.path)
+    XCTAssertEqual(completed["sourceDevice"] as? NSNumber, prepared["sourceDevice"] as? NSNumber)
+    XCTAssertEqual(completed["sourceInode"] as? NSNumber, prepared["sourceInode"] as? NSNumber)
+    XCTAssertEqual(completed["destinationPath"] as? String, resolvedDestination.path)
+    XCTAssertEqual(completed["renamed"] as? Bool, true)
+    XCTAssertEqual(completed["sourceSize"] as? Int, sourceBefore.size)
+    XCTAssertEqual(
+      completed["sourceModifiedEpochMs"] as? Int,
+      sourceBefore.modifiedEpochMs
+    )
+    XCTAssertEqual(try Data(contentsOf: resolvedDestination), sourceBytes)
+    XCTAssertEqual(try Data(contentsOf: requestedDestination), existingDestination)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: source.path))
+  }
+
+  func testDirectoryMoveReceiptVerifiesOriginalPhysicalIdentity() throws {
+    let root = try makeTransferTestDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let source = root.appendingPathComponent("source-tree", isDirectory: true)
+    let destination = root.appendingPathComponent("moved-tree", isDirectory: true)
+    let other = root.appendingPathComponent("unrelated-tree", isDirectory: true)
+    try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+    try Data("nested fixture".utf8).write(to: source.appendingPathComponent("photo.jpg"))
+    let receipt = root.appendingPathComponent("directory-receipt.json")
+    let moved = waitForTransfer(method: "moveItem", arguments: [
+      "sourcePath": source.path,
+      "destinationPath": destination.path,
+      "journalReceiptPath": receipt.path,
+    ])
+    XCTAssertNotNil(moved as? [String: Any])
+    let payload = try readTransferReceipt(at: receipt)
+    let device = try XCTUnwrap(payload["sourceDevice"] as? NSNumber)
+    let inode = try XCTUnwrap(payload["sourceInode"] as? NSNumber)
+    XCTAssertEqual(payload["sameVolume"] as? Bool, true)
+    XCTAssertEqual(waitForTransfer(method: "verifyFileSystemIdentity", arguments: [
+      "path": destination.path, "device": device, "inode": inode,
+    ]) as? Bool, true)
+    XCTAssertEqual(waitForTransfer(method: "verifyFileSystemIdentity", arguments: [
+      "path": other.path, "device": device, "inode": inode,
+    ]) as? Bool, false)
+    XCTAssertTrue(waitForTransfer(method: "verifyFileSystemIdentity", arguments: [
+      "path": source.path, "device": device, "inode": inode,
+    ]) is FlutterError)
+  }
+
+  func testCopyItemStampsNestedMediaWithoutChangingSourceIdentity() throws {
+    let root = try makeTransferTestDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let source = root.appendingPathComponent("source/Album", isDirectory: true)
+    let nested = source.appendingPathComponent("Nested", isDirectory: true)
+    let destinationParent = root.appendingPathComponent("destination", isDirectory: true)
+    try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(
+      at: destinationParent,
+      withIntermediateDirectories: true
+    )
+
+    let firstFile = source.appendingPathComponent("first.jpg")
+    let secondFile = nested.appendingPathComponent("second.jpg")
+    let firstBytes = Data(repeating: 0x31, count: 4096)
+    let secondBytes = Data(repeating: 0x72, count: 8192)
+    try firstBytes.write(to: firstFile)
+    try secondBytes.write(to: secondFile)
+    let firstSourceDate = Date(timeIntervalSince1970: 1_577_836_800.125)
+    let secondSourceDate = Date(timeIntervalSince1970: 1_672_531_200.375)
+    try FileManager.default.setAttributes(
+      [.modificationDate: firstSourceDate],
+      ofItemAtPath: firstFile.path
+    )
+    try FileManager.default.setAttributes(
+      [.modificationDate: secondSourceDate],
+      ofItemAtPath: secondFile.path
+    )
+    let firstBefore = try fileMetadata(at: firstFile)
+    let secondBefore = try fileMetadata(at: secondFile)
+    let sourceBefore = try fileMetadata(at: source)
+    let receipt = root.appendingPathComponent("copy-receipt.json")
+    let destination = destinationParent.appendingPathComponent("Album", isDirectory: true)
+
+    let copied = waitForTransfer(
+      method: "copyItem",
+      arguments: [
+        "sourcePath": source.path,
+        "destinationPath": destination.path,
+        "conflictStrategy": "fail",
+        "journalReceiptPath": receipt.path,
+      ]
+    )
+    let payload = try XCTUnwrap(copied as? [String: Any])
+    let completed = try readTransferReceipt(at: receipt)
+    XCTAssertEqual(payload["destinationPath"] as? String, destination.path)
+    XCTAssertEqual(completed["phase"] as? String, "completed")
+    XCTAssertEqual(completed["destinationPath"] as? String, destination.path)
+    XCTAssertEqual(
+      completed["sourceModifiedEpochMs"] as? Int,
+      try fileMetadata(at: source).modifiedEpochMs
+    )
+    XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
+    let sourceAfter = try fileMetadata(at: source)
+    XCTAssertEqual(sourceAfter.modifiedEpochMs, sourceBefore.modifiedEpochMs)
+    XCTAssertEqual(sourceAfter.mediaId, sourceBefore.mediaId)
+    XCTAssertEqual(try Data(contentsOf: firstFile), firstBytes)
+    XCTAssertEqual(try Data(contentsOf: secondFile), secondBytes)
+
+    let firstAfter = try fileMetadata(at: destination.appendingPathComponent("first.jpg"))
+    let secondAfter = try fileMetadata(at: destination.appendingPathComponent("Nested/second.jpg"))
+    XCTAssertEqual(
+      try Data(contentsOf: destination.appendingPathComponent("first.jpg")), firstBytes)
+    XCTAssertEqual(
+      try Data(contentsOf: destination.appendingPathComponent("Nested/second.jpg")), secondBytes)
+    XCTAssertEqual(try fileMetadata(at: firstFile).modifiedEpochMs, firstBefore.modifiedEpochMs)
+    XCTAssertEqual(try fileMetadata(at: secondFile).modifiedEpochMs, secondBefore.modifiedEpochMs)
+    XCTAssertEqual(try fileMetadata(at: firstFile).mediaId, firstBefore.mediaId)
+    XCTAssertEqual(try fileMetadata(at: secondFile).mediaId, secondBefore.mediaId)
+    XCTAssertGreaterThanOrEqual(
+      firstAfter.modifiedEpochMs - firstBefore.modifiedEpochMs,
+      2
+    )
+    XCTAssertGreaterThanOrEqual(
+      secondAfter.modifiedEpochMs - secondBefore.modifiedEpochMs,
+      2
+    )
+    XCTAssertNotEqual(firstAfter.mediaId, firstBefore.mediaId)
+    XCTAssertNotEqual(secondAfter.mediaId, secondBefore.mediaId)
   }
 
   func testMaximumReaderInspectsEveryGeneratedPresentationFrame() throws {
@@ -772,6 +1209,65 @@ final class RunnerTests: XCTestCase {
 
   private struct VideoFixture {
     let url: URL
+  }
+
+  private struct TransferFileMetadata {
+    let size: Int
+    let modifiedEpochMs: Int
+    let mediaId: String
+  }
+
+  private func makeTransferTestDirectory() throws -> URL {
+    let directory = FileManager.default.temporaryDirectory
+      .appendingPathComponent("people-transfer-test-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(
+      at: directory,
+      withIntermediateDirectories: true
+    )
+    return directory
+  }
+
+  private func waitForTransfer(
+    method: String,
+    arguments: [String: Any],
+    timeout: TimeInterval = 20
+  ) -> Any? {
+    let completed = expectation(description: "\(method) completed")
+    let handler = BookmarkHandler(
+      accessRegistry: SecurityScopedAccessRegistry(logWarning: { _ in })
+    )
+    var response: Any?
+    handler.handle(
+      FlutterMethodCall(methodName: method, arguments: arguments)
+    ) { value in
+      response = value
+      completed.fulfill()
+    }
+    wait(for: [completed], timeout: timeout)
+    return response
+  }
+
+  private func readTransferReceipt(at url: URL) throws -> [String: Any] {
+    let data = try Data(contentsOf: url)
+    return try XCTUnwrap(
+      try JSONSerialization.jsonObject(with: data) as? [String: Any]
+    )
+  }
+
+  private func fileMetadata(at url: URL) throws -> TransferFileMetadata {
+    let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+    let modified = try XCTUnwrap(attributes[.modificationDate] as? Date)
+    let size = (attributes[.size] as? NSNumber)?.intValue ?? 0
+    let modifiedEpochMs = Int(modified.timeIntervalSince1970 * 1000)
+    let identity = "\(size)_\(modifiedEpochMs)_\(url.lastPathComponent)"
+    let mediaId = SHA256.hash(data: Data(identity.utf8))
+      .map { String(format: "%02x", $0) }
+      .joined()
+    return TransferFileMetadata(
+      size: size,
+      modifiedEpochMs: modifiedEpochMs,
+      mediaId: mediaId
+    )
   }
 
   private func makeVideoFixture(

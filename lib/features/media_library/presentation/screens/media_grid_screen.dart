@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:media_fast_view/features/collections/presentation/save_to_collection.dart';
 
 import '../../../../core/constants/ui_constants.dart';
 import '../../../../core/utils/file_utils.dart';
@@ -483,6 +484,24 @@ class _MediaGridScreenState extends ConsumerState<MediaGridScreen> {
       title: Text(widget.directoryName),
       actions: [
         IconButton(
+          icon: const Icon(Icons.create_new_folder_outlined),
+          tooltip: 'Save displayed results',
+          onPressed: () {
+            final current = ref.read(mediaViewModelProvider(_params!));
+            if (current is MediaLoaded) {
+              unawaited(
+                saveToCollection(
+                  context,
+                  ref,
+                  items: current.media.map(CollectionSelectionItem.new),
+                  source: 'Library',
+                  displayedResults: true,
+                ),
+              );
+            }
+          },
+        ),
+        IconButton(
           icon: const Icon(Icons.tag),
           tooltip: 'Manage Tags',
           onPressed: () => TagManagementDialog.show(context),
@@ -717,6 +736,20 @@ class _MediaGridScreenState extends ConsumerState<MediaGridScreen> {
         ),
       ),
       actions: [
+        IconButton(
+          icon: const Icon(Icons.create_new_folder_outlined),
+          tooltip: 'Save to collection',
+          onPressed: () => unawaited(
+            saveToCollection(
+              context,
+              ref,
+              items: state.media
+                  .where((media) => selectedMediaIds.contains(media.id))
+                  .map(CollectionSelectionItem.new),
+              source: 'Library',
+            ),
+          ),
+        ),
         if (selectedCoverImages.isNotEmpty) ...[
           DirectoryCoverSelectionAction(
             directoryPath: widget.directoryPath,

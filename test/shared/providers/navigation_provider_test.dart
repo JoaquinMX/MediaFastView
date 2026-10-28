@@ -31,10 +31,16 @@ void main() {
       // MainNavigation indexes the stack with `tab.index` and maps taps back
       // with `AppTab.values[index]`, so this order is load-bearing: reordering
       // the enum would silently send the user to the wrong screen.
-      expect(AppTab.values, [AppTab.library, AppTab.tags, AppTab.settings]);
+      expect(AppTab.values, [
+        AppTab.library,
+        AppTab.tags,
+        AppTab.collections,
+        AppTab.settings,
+      ]);
       expect(AppTab.library.index, 0);
       expect(AppTab.tags.index, 1);
-      expect(AppTab.settings.index, 2);
+      expect(AppTab.collections.index, 2);
+      expect(AppTab.settings.index, 3);
     });
   });
 }

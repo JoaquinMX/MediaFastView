@@ -5,8 +5,8 @@
 // ignore_for_file: no_leading_underscores_for_library_prefixes
 import 'dart:async' as _i4;
 
-import 'package:media_fast_view/core/services/bookmark_service.dart' as _i3;
-import 'package:media_fast_view/core/services/file_transfer_result.dart' as _i2;
+import 'package:media_fast_view/core/services/bookmark_service.dart' as _i2;
+import 'package:media_fast_view/core/services/file_transfer_result.dart' as _i3;
 import 'package:mockito/mockito.dart' as _i1;
 import 'package:mockito/src/dummies.dart' as _i5;
 
@@ -23,9 +23,20 @@ import 'package:mockito/src/dummies.dart' as _i5;
 // ignore_for_file: camel_case_types
 // ignore_for_file: subtype_of_sealed_class
 
-class _FakeFileTransferResult_0 extends _i1.SmartFake
-    implements _i2.FileTransferResult {
-  _FakeFileTransferResult_0(
+class _FakeBookmarkInspection_0 extends _i1.SmartFake
+    implements _i2.BookmarkInspection {
+  _FakeBookmarkInspection_0(
+    Object parent,
+    Invocation parentInvocation,
+  ) : super(
+          parent,
+          parentInvocation,
+        );
+}
+
+class _FakeFileTransferResult_1 extends _i1.SmartFake
+    implements _i3.FileTransferResult {
+  _FakeFileTransferResult_1(
     Object parent,
     Invocation parentInvocation,
   ) : super(
@@ -37,10 +48,31 @@ class _FakeFileTransferResult_0 extends _i1.SmartFake
 /// A class which mocks [BookmarkService].
 ///
 /// See the documentation for Mockito's code generation for more information.
-class MockBookmarkService extends _i1.Mock implements _i3.BookmarkService {
+class MockBookmarkService extends _i1.Mock implements _i2.BookmarkService {
   MockBookmarkService() {
     _i1.throwOnMissingStub(this);
   }
+
+  @override
+  _i4.Future<bool> verifyFileSystemIdentity({
+    required String? path,
+    required int? device,
+    required int? inode,
+    String? bookmarkData,
+  }) =>
+      (super.noSuchMethod(
+        Invocation.method(
+          #verifyFileSystemIdentity,
+          [],
+          {
+            #path: path,
+            #device: device,
+            #inode: inode,
+            #bookmarkData: bookmarkData,
+          },
+        ),
+        returnValue: _i4.Future<bool>.value(false),
+      ) as _i4.Future<bool>);
 
   @override
   _i4.Future<String> createBookmark(String? directoryPath) =>
@@ -102,6 +134,23 @@ class MockBookmarkService extends _i1.Mock implements _i3.BookmarkService {
           ),
         )),
       ) as _i4.Future<String>);
+
+  @override
+  _i4.Future<_i2.BookmarkInspection> inspectBookmark(String? bookmarkData) =>
+      (super.noSuchMethod(
+        Invocation.method(
+          #inspectBookmark,
+          [bookmarkData],
+        ),
+        returnValue:
+            _i4.Future<_i2.BookmarkInspection>.value(_FakeBookmarkInspection_0(
+          this,
+          Invocation.method(
+            #inspectBookmark,
+            [bookmarkData],
+          ),
+        )),
+      ) as _i4.Future<_i2.BookmarkInspection>);
 
   @override
   _i4.Future<void> stopAccessingBookmark(String? bookmarkData) =>
@@ -169,12 +218,12 @@ class MockBookmarkService extends _i1.Mock implements _i3.BookmarkService {
       ) as _i4.Future<void>);
 
   @override
-  _i4.Future<_i2.FileTransferResult> moveItem({
+  _i4.Future<_i3.FileTransferResult> moveItem({
     required String? sourcePath,
     required String? destinationPath,
     String? sourceBookmarkData,
     String? destinationBookmarkData,
-    _i2.ConflictStrategy? conflictStrategy = _i2.ConflictStrategy.fail,
+    _i3.ConflictStrategy? conflictStrategy = _i3.ConflictStrategy.fail,
   }) =>
       (super.noSuchMethod(
         Invocation.method(
@@ -189,7 +238,7 @@ class MockBookmarkService extends _i1.Mock implements _i3.BookmarkService {
           },
         ),
         returnValue:
-            _i4.Future<_i2.FileTransferResult>.value(_FakeFileTransferResult_0(
+            _i4.Future<_i3.FileTransferResult>.value(_FakeFileTransferResult_1(
           this,
           Invocation.method(
             #moveItem,
@@ -203,15 +252,15 @@ class MockBookmarkService extends _i1.Mock implements _i3.BookmarkService {
             },
           ),
         )),
-      ) as _i4.Future<_i2.FileTransferResult>);
+      ) as _i4.Future<_i3.FileTransferResult>);
 
   @override
-  _i4.Future<_i2.FileTransferResult> copyItem({
+  _i4.Future<_i3.FileTransferResult> copyItem({
     required String? sourcePath,
     required String? destinationPath,
     String? sourceBookmarkData,
     String? destinationBookmarkData,
-    _i2.ConflictStrategy? conflictStrategy = _i2.ConflictStrategy.fail,
+    _i3.ConflictStrategy? conflictStrategy = _i3.ConflictStrategy.fail,
   }) =>
       (super.noSuchMethod(
         Invocation.method(
@@ -226,7 +275,7 @@ class MockBookmarkService extends _i1.Mock implements _i3.BookmarkService {
           },
         ),
         returnValue:
-            _i4.Future<_i2.FileTransferResult>.value(_FakeFileTransferResult_0(
+            _i4.Future<_i3.FileTransferResult>.value(_FakeFileTransferResult_1(
           this,
           Invocation.method(
             #copyItem,
@@ -240,5 +289,5 @@ class MockBookmarkService extends _i1.Mock implements _i3.BookmarkService {
             },
           ),
         )),
-      ) as _i4.Future<_i2.FileTransferResult>);
+      ) as _i4.Future<_i3.FileTransferResult>);
 }

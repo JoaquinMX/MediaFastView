@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
+import 'package:media_fast_view/features/collections/presentation/save_to_collection.dart';
 
 import '../../../../shared/providers/duplicate_providers.dart';
 import '../../../../shared/providers/similar_media_providers.dart';
@@ -37,6 +38,8 @@ class SimilarMediaScreen extends ConsumerStatefulWidget {
 class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
   bool _isDragging = false;
   bool _didStartInitialSource = false;
+  final Set<String> _collectionSelection = <String>{};
+  String? _selectionQueryKey;
 
   SimilarMediaViewModel get _viewModel =>
       ref.read(similarMediaViewModelProvider.notifier);
@@ -295,6 +298,18 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
     final state = ref.watch(similarMediaViewModelProvider);
     final modeState = state.modeState(state.selectedMode);
     final source = state.source?.media;
+    final selectionKey =
+        '${modeState.query?.source.path}|${state.selectedMode.name}|${modeState.runId}';
+    if (_selectionQueryKey != selectionKey) {
+      _selectionQueryKey = selectionKey;
+      _collectionSelection.clear();
+    }
+    final displayed = _displayMatches(modeState, state.displayFilter);
+    final saveMatches = _collectionSelection.isEmpty
+        ? displayed
+        : modeState.matches
+              .where((match) => _collectionSelection.contains(match.media.id))
+              .toList();
     return Scaffold(
       appBar: AppBar(
         leading: _viewModel.canGoBack
@@ -306,6 +321,32 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
             : null,
         title: const Text('Search for Similar Media'),
         actions: [
+          IconButton(
+            tooltip: _collectionSelection.isEmpty
+                ? 'Save displayed results (${saveMatches.length})'
+                : 'Save to collection (${saveMatches.length} selected)',
+            icon: const Icon(Icons.create_new_folder_outlined),
+            onPressed: saveMatches.isEmpty
+                ? null
+                : () => unawaited(
+                    saveToCollection(
+                      context,
+                      ref,
+                      items: saveMatches.map(
+                        (match) => CollectionSelectionItem(
+                          match.media,
+                          timestampMs: match.candidateTimestampMs,
+                        ),
+                      ),
+                      source: 'Similar Media',
+                      displayedResults: _collectionSelection.isEmpty,
+                      partialResults:
+                          !modeState.progress.isComplete ||
+                          modeState.issues.isNotEmpty,
+                      resultLimit: modeState.query?.resultLimit ?? 100,
+                    ),
+                  ),
+          ),
           IconButton(
             tooltip: 'Similarity history',
             onPressed: _showHistory,
@@ -544,6 +585,10 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
             if (query != null) ...[
               const SizedBox(height: 4),
               Text(
+                'Current result limit: ${query.resultLimit}',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              Text(
                 'Source: ${query.source.path}',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
@@ -597,10 +642,37 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
       padding: EdgeInsets.fromLTRB(padding, 14, padding, 0),
       sliver: SliverGrid(
         delegate: SliverChildBuilderDelegate(
-          (context, index) => SimilarMediaResultCard(
-            match: matches[index],
-            onCompare: () => unawaited(_showCompare(matches[index], source)),
-            onSearchSimilar: () => unawaited(_searchSimilarTo(matches[index])),
+          (context, index) => Stack(
+            children: <Widget>[
+              SimilarMediaResultCard(
+                match: matches[index],
+                onCompare: () =>
+                    unawaited(_showCompare(matches[index], source)),
+                onSearchSimilar: () =>
+                    unawaited(_searchSimilarTo(matches[index])),
+              ),
+              Positioned(
+                top: 4,
+                right: 4,
+                child: Tooltip(
+                  message: 'Select for collection',
+                  child: Checkbox(
+                    semanticLabel:
+                        'Select ${matches[index].media.name} for collection',
+                    value: _collectionSelection.contains(
+                      matches[index].media.id,
+                    ),
+                    onChanged: (selected) => setState(() {
+                      if (selected == true) {
+                        _collectionSelection.add(matches[index].media.id);
+                      } else {
+                        _collectionSelection.remove(matches[index].media.id);
+                      }
+                    }),
+                  ),
+                ),
+              ),
+            ],
           ),
           childCount: matches.length,
         ),

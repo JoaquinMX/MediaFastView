@@ -4,9 +4,11 @@ import '../repositories/directory_repository.dart';
 
 /// Use case for adding a new directory.
 class AddDirectoryUseCase {
-  const AddDirectoryUseCase(this._repository);
+  const AddDirectoryUseCase(this._repository, {void Function()? onScopeChanged})
+    : _onScopeChanged = onScopeChanged;
 
   final DirectoryRepository _repository;
+  final void Function()? _onScopeChanged;
 
   /// Executes the use case to add a directory by path.
   /// Creates a DirectoryEntity and delegates validation to the repository.
@@ -35,5 +37,6 @@ class AddDirectoryUseCase {
     );
 
     await _repository.addDirectory(directoryEntity, silent: silent);
+    _onScopeChanged?.call();
   }
 }

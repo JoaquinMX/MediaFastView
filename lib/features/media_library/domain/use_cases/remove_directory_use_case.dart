@@ -12,12 +12,16 @@ class RemoveDirectoryUseCase {
     this._mediaRepository,
     this._favoritesRepository, [
     this._directoryCoverRepository,
+    this._onScopeChanged,
+    this._hasRemainingScope,
   ]);
 
   final DirectoryRepository _directoryRepository;
   final MediaRepository _mediaRepository;
   final FavoritesRepository _favoritesRepository;
   final DirectoryCoverRepository? _directoryCoverRepository;
+  final void Function()? _onScopeChanged;
+  final Future<bool> Function(String path)? _hasRemainingScope;
 
   /// Executes the use case to remove a directory by ID.
   /// Cascades deletion by removing associated media from favorites and clearing tags.
@@ -85,7 +89,13 @@ class RemoveDirectoryUseCase {
 
       // Finally, remove the directory itself
       await _directoryRepository.removeDirectory(id);
-      await _mediaRepository.removeMediaForDirectory(directory.id);
+      _onScopeChanged?.call();
+      final scopeRemains =
+          await _hasRemainingScope?.call(directory.path) ??
+          directory.profileIds.length > 1;
+      if (!scopeRemains) {
+        await _mediaRepository.removeMediaForDirectory(directory.id);
+      }
       await _directoryCoverRepository?.removeCoversUnder(directory.path);
       LoggingService.instance.info(
         'Successfully removed directory: ${directory.path}',

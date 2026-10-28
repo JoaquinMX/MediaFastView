@@ -21,6 +21,7 @@ import '../../../../shared/utils/tag_usage_ranker.dart';
 import '../../../../shared/utils/playback_speed_policy.dart';
 import '../../domain/use_cases/load_media_for_viewing_use_case.dart';
 import '../../domain/entities/viewer_state_entity.dart';
+import '../../domain/paged_media_viewer_source.dart';
 import '../../../../core/services/logging_service.dart';
 
 /// ViewModel for full-screen media viewing
@@ -60,6 +61,176 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
   DirectoryNavigationTarget? _currentDirectory;
   List<DirectoryNavigationTarget> _siblingDirectories = const [];
   int _currentDirectoryIndex = 0;
+  PagedMediaViewerSource? _pagedSource;
+  PagedMediaViewerWindow? _pagedWindow;
+  int _pagedGeneration = 0;
+  bool _pagedNavigationPending = false;
+
+  bool get canRemoveCurrentMembership =>
+      _pagedSource is OrganizationalPagedMediaViewerSource;
+
+  /// Removes organization only, leaving originals and other collections intact.
+  Future<bool> removeCurrentMembership() async {
+    final source = _pagedSource;
+    final current = state;
+    final window = _pagedWindow;
+    if (source is! OrganizationalPagedMediaViewerSource ||
+        current is! FullScreenLoaded ||
+        window == null) {
+      return false;
+    }
+    final generation = _pagedGeneration;
+    final assetId = window.items[current.currentIndex].assetId;
+    await source.removeMember(assetId);
+    if (!mounted || generation != _pagedGeneration) {
+      return false;
+    }
+    final latest = state;
+    final latestWindow = _pagedWindow;
+    if (latest is FullScreenLoaded &&
+        latestWindow != null &&
+        latestWindow.items[latest.currentIndex].assetId != assetId) {
+      await _installPagedWindow(
+        await source.loadWindow(
+          latestWindow.items[latest.currentIndex].assetId,
+        ),
+        generation,
+      );
+      return true;
+    }
+    return removeCurrentMedia();
+  }
+
+  bool get currentAssetAvailable {
+    final current = state;
+    final window = _pagedWindow;
+    if (window == null || current is! FullScreenLoaded) {
+      return true;
+    }
+    return window.items[current.currentIndex].available;
+  }
+
+  /// Opens a collection source without creating a filesystem navigation target.
+  Future<void> initializePaged(
+    PagedMediaViewerSource source,
+    String anchorAssetId,
+  ) async {
+    final generation = ++_pagedGeneration;
+    _pagedSource = source;
+    _pagedWindow = null;
+    _currentDirectory = null;
+    _siblingDirectories = const <DirectoryNavigationTarget>[];
+    await Future<void>(() {
+      if (mounted && generation == _pagedGeneration) {
+        state = const FullScreenLoading();
+      }
+    });
+    try {
+      final window = await source.loadWindow(anchorAssetId);
+      await _installPagedWindow(window, generation);
+    } catch (error) {
+      if (mounted && generation == _pagedGeneration) {
+        state = FullScreenError('Could not load collection: $error');
+      }
+    }
+  }
+
+  Future<void> _installPagedWindow(
+    PagedMediaViewerWindow window,
+    int generation,
+  ) async {
+    if (!mounted || generation != _pagedGeneration) {
+      return;
+    }
+    if (window.items.isEmpty) {
+      _pagedWindow = window;
+      state = const FullScreenError(
+        'This collection has no remaining members.',
+      );
+      return;
+    }
+    final index = window.currentIndex.clamp(0, window.items.length - 1);
+    final media = window.items[index].media;
+    final mediaList = window.items
+        .map((item) => item.media)
+        .toList(growable: false);
+    final isFavorite = await _favoritesRepository.isFavorite(media.id);
+    final tags = await _tagLookup.getTagsByIds(media.tagIds);
+    final allTags = await _tagLookup.getAllTags();
+    final shortcutTags = await _buildShortcutTags(mediaList);
+    if (!mounted || generation != _pagedGeneration) {
+      return;
+    }
+    _pagedWindow = window;
+    _loopOverridden = false;
+    state = FullScreenLoaded(
+      mediaList: mediaList,
+      currentIndex: index,
+      isPlaying:
+          window.items[index].available &&
+          media.type.isTimeBased &&
+          _playbackSettings.autoplayVideos,
+      isMuted: media.type.isTimeBased && _playbackSettings.startMuted,
+      isLooping: media.type.isTimeBased && _playbackSettings.loopVideos,
+      playbackSpeed: 1,
+      currentPosition: Duration.zero,
+      totalDuration: Duration.zero,
+      isFavorite: isFavorite,
+      currentMediaTags: tags,
+      allTags: allTags,
+      shortcutTags: shortcutTags,
+    );
+  }
+
+  Future<NavigationAttemptResult> _navigatePaged(int direction) async {
+    final source = _pagedSource;
+    final current = state;
+    final window = _pagedWindow;
+    if (source == null ||
+        window == null ||
+        current is! FullScreenLoaded ||
+        _pagedNavigationPending) {
+      return const NavigationAttemptResult(mediaAdvanced: false);
+    }
+    _pagedNavigationPending = true;
+    final generation = _pagedGeneration;
+    try {
+      var activeWindow = window;
+      var index = current.currentIndex;
+      final nearBoundary = direction > 0
+          ? window.hasLater && window.items.length - index <= 20
+          : window.hasEarlier && index < 20;
+      if (nearBoundary) {
+        final anchor = window.items[index].assetId;
+        activeWindow = await source.loadWindow(anchor);
+        index = activeWindow.items.indexWhere((item) => item.assetId == anchor);
+        if (index < 0) {
+          await _installPagedWindow(activeWindow, generation);
+          return NavigationAttemptResult(
+            mediaAdvanced: activeWindow.items.isNotEmpty,
+          );
+        }
+      }
+      final nextIndex = index + direction;
+      if (nextIndex < 0 || nextIndex >= activeWindow.items.length) {
+        return const NavigationAttemptResult(mediaAdvanced: false);
+      }
+      await _installPagedWindow(
+        PagedMediaViewerWindow(
+          items: activeWindow.items,
+          currentIndex: nextIndex,
+          hasEarlier: activeWindow.hasEarlier,
+          hasLater: activeWindow.hasLater,
+        ),
+        generation,
+      );
+      return NavigationAttemptResult(
+        mediaAdvanced: mounted && generation == _pagedGeneration,
+      );
+    } finally {
+      _pagedNavigationPending = false;
+    }
+  }
 
   DirectoryNavigationTarget? get currentDirectory => _currentDirectory;
   int get currentDirectoryIndex => _currentDirectoryIndex;
@@ -154,6 +325,9 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
     int? initialIndex,
     bool startAtEnd = false,
   }) async {
+    _pagedGeneration++;
+    _pagedSource = null;
+    _pagedWindow = null;
     LoggingService.instance.info(
       'Initializing with directoryPath: $directoryPath, initialMediaId: $initialMediaId, mediaList provided: ${mediaList != null}',
     );
@@ -296,6 +470,9 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
 
   /// Navigate to next media
   Future<NavigationAttemptResult> nextMedia() async {
+    if (_pagedSource != null) {
+      return _navigatePaged(1);
+    }
     final currentState = state;
     if (currentState is! FullScreenLoaded) {
       return const NavigationAttemptResult(mediaAdvanced: false);
@@ -332,6 +509,9 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
 
   /// Navigate to previous media
   Future<NavigationAttemptResult> previousMedia() async {
+    if (_pagedSource != null) {
+      return _navigatePaged(-1);
+    }
     final currentState = state;
     if (currentState is! FullScreenLoaded) {
       return const NavigationAttemptResult(mediaAdvanced: false);
@@ -637,6 +817,23 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
   Future<bool> removeCurrentMedia() async {
     final currentState = state;
     if (currentState is! FullScreenLoaded) return false;
+
+    if (_pagedWindow case final window?) {
+      final items = [...window.items]..removeAt(currentState.currentIndex);
+      if (items.isEmpty) {
+        return false;
+      }
+      await _installPagedWindow(
+        PagedMediaViewerWindow(
+          items: items,
+          currentIndex: currentState.currentIndex.clamp(0, items.length - 1),
+          hasEarlier: window.hasEarlier,
+          hasLater: window.hasLater,
+        ),
+        _pagedGeneration,
+      );
+      return true;
+    }
 
     final updatedList = [...currentState.mediaList]
       ..removeAt(currentState.currentIndex);

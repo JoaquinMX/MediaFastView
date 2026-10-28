@@ -7,59 +7,19 @@ import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../../../media_analysis/domain/entities/media_analysis_cache_entry.dart';
+import '../../../media_analysis/domain/repositories/media_analysis_cache.dart';
 import '../../domain/entities/similar_media_descriptor.dart';
 
-/// A cached native description, keyed by profile, file fingerprint, recipe,
-/// and optional requested video frame.
-class SimilarMediaCachedDescription {
-  const SimilarMediaCachedDescription({
-    required this.path,
-    required this.fingerprint,
-    required this.recipe,
-    required this.descriptor,
-    this.timestampMs,
-  });
-
-  final String path;
-  final String fingerprint;
-  final String recipe;
-  final int? timestampMs;
-  final SimilarMediaDescriptor descriptor;
-}
-
-/// A cached native failure. A failed entry is retried only when explicitly
-/// requested, so an unreadable file does not repeatedly delay a whole search.
-class SimilarMediaCachedFailure {
-  const SimilarMediaCachedFailure({
-    required this.path,
-    required this.fingerprint,
-    required this.message,
-    required this.attemptedAt,
-    this.recipe,
-    this.timestampMs,
-    this.stage,
-    this.nativeErrorDomain,
-    this.nativeErrorCode,
-    this.diagnosticDetails,
-  });
-
-  final String path;
-  final String fingerprint;
-  final String? recipe;
-  final int? timestampMs;
-  final String message;
-  final DateTime attemptedAt;
-  final String? stage;
-  final String? nativeErrorDomain;
-  final int? nativeErrorCode;
-  final String? diagnosticDetails;
-}
+/// Similar Media's compatibility names for shared cache entries.
+typedef SimilarMediaCachedDescription = MediaAnalysisCachedDescription;
+typedef SimilarMediaCachedFailure = MediaAnalysisCachedFailure;
 
 /// Keeps one latest completed outcome per file selection on disk.
 ///
 /// Only the in-memory working set is bounded. Eviction must not make a large
 /// library repeat native analysis or forget an unchanged preparation failure.
-class SimilarMediaCacheStore {
+class SimilarMediaCacheStore implements MediaAnalysisCache {
   SimilarMediaCacheStore({
     Directory? rootDirectory,
     Future<Directory> Function()? directoryResolver,
@@ -79,10 +39,12 @@ class SimilarMediaCacheStore {
   final Set<String> _deletedProfiles = {};
   final Map<String, String> _warnings = {};
 
+  @override
   String? get storageWarning => _warnings.values.firstOrNull;
   String? warningFor(String profileId) => _warnings[profileId];
   int generationFor(String profileId) => _generations[profileId] ?? 0;
 
+  @override
   Future<SimilarMediaCachedDescription?> readDescription({
     required String profileId,
     required String path,
@@ -97,6 +59,7 @@ class SimilarMediaCacheStore {
     return _descriptionFromJson(row);
   });
 
+  @override
   Future<SimilarMediaCachedFailure?> readFailure({
     required String profileId,
     required String path,
@@ -111,6 +74,7 @@ class SimilarMediaCacheStore {
     return _failureFromJson(row);
   });
 
+  @override
   Future<void> writeDescription({
     required String profileId,
     required SimilarMediaCachedDescription description,
@@ -130,6 +94,7 @@ class SimilarMediaCacheStore {
     });
   }
 
+  @override
   Future<void> writeFailure({
     required String profileId,
     required SimilarMediaCachedFailure failure,

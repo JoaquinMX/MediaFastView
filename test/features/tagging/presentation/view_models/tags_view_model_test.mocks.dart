@@ -801,6 +801,35 @@ class MockIsarMediaDataSource extends _i1.Mock
       ) as _i4.Future<List<_i16.MediaModel>>);
 
   @override
+  _i4.Stream<List<_i16.MediaModel>> streamMediaUnderPath(
+          String? directoryPath) =>
+      (super.noSuchMethod(
+        Invocation.method(
+          #streamMediaUnderPath,
+          [directoryPath],
+        ),
+        returnValue: _i4.Stream<List<_i16.MediaModel>>.empty(),
+      ) as _i4.Stream<List<_i16.MediaModel>>);
+
+  @override
+  _i4.Future<Map<String, String>> movedDirectoryIds(
+    Iterable<String>? directoryIds, {
+    required String? oldRoot,
+    required String? newRoot,
+  }) =>
+      (super.noSuchMethod(
+        Invocation.method(
+          #movedDirectoryIds,
+          [directoryIds],
+          {
+            #oldRoot: oldRoot,
+            #newRoot: newRoot,
+          },
+        ),
+        returnValue: _i4.Future<Map<String, String>>.value(<String, String>{}),
+      ) as _i4.Future<Map<String, String>>);
+
+  @override
   _i4.Future<void> clearMedia() => (super.noSuchMethod(
         Invocation.method(
           #clearMedia,

@@ -18,12 +18,14 @@ class BookmarkValidationResult {
     this.resolvedPath,
     this.reason,
     this.renewedBookmarkData,
+    this.isStale = false,
   });
 
   final bool isValid;
   final String? resolvedPath;
   final String? reason;
   final String? renewedBookmarkData;
+  final bool isStale;
 }
 
 /// Result of directory access recovery
@@ -135,45 +137,58 @@ class PermissionService {
 
   /// Validates bookmark data for Apple security-scoped access.
   Future<BookmarkValidationResult> validateBookmark(String bookmarkData) async {
-    try {
-      if (!_supportsBookmarks) {
-        return const BookmarkValidationResult(
+    if (!_supportsBookmarks) {
+      return const BookmarkValidationResult(
+        isValid: false,
+        reason: 'Bookmarks are only supported on Apple platforms',
+      );
+    }
+
+    if (_platformService.isMacOS) {
+      try {
+        final inspection = await _bookmarkService.inspectBookmark(bookmarkData);
+        if (inspection.isStale) {
+          LoggingService.instance.warning(
+            'Bookmark resolves successfully but is stale and needs renewal',
+          );
+          return BookmarkValidationResult(
+            isValid: false,
+            resolvedPath: inspection.resolvedPath,
+            reason: 'Bookmark is stale and needs renewal',
+            isStale: true,
+          );
+        }
+
+        return BookmarkValidationResult(
+          isValid: true,
+          resolvedPath: inspection.resolvedPath,
+        );
+      } catch (error) {
+        LoggingService.instance.error('Bookmark inspection failed: $error');
+        return BookmarkValidationResult(
           isValid: false,
-          reason: 'Bookmarks are only supported on Apple platforms',
+          reason: 'Bookmark inspection failed: $error',
         );
       }
+    }
 
-      logPermissionEvent(
-        'bookmark_validation_start',
-        details: 'validating bookmark',
-      );
-
-      // Check if bookmark is valid
+    try {
+      // iOS keeps the legacy handler, which does not implement inspection.
       final isValid = await _bookmarkService.isBookmarkValid(bookmarkData);
 
       if (!isValid) {
-        logPermissionEvent(
-          'bookmark_validation_failed',
-          error:
-              'CRITICAL: bookmark invalid or expired - this is the root cause of access denied errors',
-        );
         LoggingService.instance.error(
-          'CRITICAL: Bookmark validation failed in PermissionService - bookmark has expired or become invalid',
+          'Bookmark validation failed; the bookmark is invalid or unavailable',
         );
         return const BookmarkValidationResult(
           isValid: false,
-          reason: 'Bookmark is invalid or expired',
+          reason: 'Bookmark is invalid or unavailable',
         );
       }
 
-      // Try to resolve the bookmark to get the current path
       try {
         final resolvedPath = await _bookmarkService.resolveBookmark(
           bookmarkData,
-        );
-        logPermissionEvent(
-          'bookmark_validation_success',
-          details: 'resolved path: $resolvedPath',
         );
         return BookmarkValidationResult(
           isValid: true,
@@ -190,7 +205,7 @@ class PermissionService {
         );
       }
     } catch (e) {
-      logPermissionEvent('bookmark_validation_error', error: e.toString());
+      LoggingService.instance.error('Bookmark validation failed: $e');
       return BookmarkValidationResult(
         isValid: false,
         reason: 'Validation failed: $e',

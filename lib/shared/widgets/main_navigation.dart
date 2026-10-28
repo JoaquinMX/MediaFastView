@@ -5,6 +5,7 @@ import '../../features/media_library/presentation/screens/directory_grid_screen.
 import '../../features/settings/presentation/screens/settings_screen.dart';
 import '../../features/tagging/presentation/screens/tags_screen.dart';
 import '../../features/tagging/presentation/view_models/tags_view_model.dart';
+import 'package:media_fast_view/features/collections/presentation/screens/collections_screen.dart';
 import '../providers/active_profile_provider.dart';
 import '../providers/navigation_provider.dart';
 
@@ -43,18 +44,17 @@ class MainNavigation extends ConsumerWidget {
         children: const <Widget>[
           DirectoryGridScreen(),
           TagsScreen(),
+          CollectionsScreen(peopleAnalysisAvailable: true),
           SettingsScreen(),
         ],
       ),
       bottomNavigationBar: BottomNavigationBar(
         items: const <BottomNavigationBarItem>[
+          BottomNavigationBarItem(icon: Icon(Icons.folder), label: 'Library'),
+          BottomNavigationBarItem(icon: Icon(Icons.label), label: 'Tags'),
           BottomNavigationBarItem(
-            icon: Icon(Icons.folder),
-            label: 'Library',
-          ),
-          BottomNavigationBarItem(
-            icon: Icon(Icons.label),
-            label: 'Tags',
+            icon: Icon(Icons.collections_bookmark),
+            label: 'Collections',
           ),
           BottomNavigationBarItem(
             icon: Icon(Icons.settings),
@@ -62,6 +62,7 @@ class MainNavigation extends ConsumerWidget {
           ),
         ],
         currentIndex: selectedTab.index,
+        type: BottomNavigationBarType.fixed,
         onTap: (index) =>
             ref.read(selectedTabProvider.notifier).state = AppTab.values[index],
       ),

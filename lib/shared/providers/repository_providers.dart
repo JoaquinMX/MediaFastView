@@ -2,7 +2,9 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:media_fast_view/features/collections/data/identity/collection_directory_identity_reconciler.dart';
 import 'package:isar/isar.dart';
+import 'package:path/path.dart' as p;
 
 import '../../features/favorites/data/repositories/favorites_repository_impl.dart';
 import '../../features/favorites/domain/repositories/favorites_repository.dart';
@@ -17,6 +19,9 @@ import '../../core/services/isar_key_migration.dart';
 import '../../core/services/isar_profile_migration.dart';
 import '../../core/services/isar_schemas.dart';
 import 'active_profile_provider.dart';
+import 'collections_providers.dart';
+import 'library_catalog_events.dart';
+import 'collection_analysis_providers.dart';
 import '../../features/media_library/data/data_sources/filesystem_media_data_source.dart';
 import '../../features/media_library/data/data_sources/local_directory_data_source.dart';
 import '../../features/media_library/data/isar/isar_directory_cover_data_source.dart';
@@ -26,6 +31,7 @@ import '../../features/media_library/data/repositories/file_operations_repositor
 import '../../features/media_library/data/repositories/filesystem_media_repository_impl.dart';
 import '../../features/media_library/data/isar/isar_directory_data_source.dart';
 import '../../features/media_library/data/isar/isar_media_data_source.dart';
+import '../../features/media_library/data/isar/directory_collection.dart';
 import '../../features/media_library/domain/entities/directory_media_counts.dart';
 import '../../features/media_library/domain/entities/directory_cover_entity.dart';
 import '../../features/media_library/domain/repositories/directory_repository.dart';
@@ -487,17 +493,57 @@ final searchDirectoriesUseCaseProvider = Provider<SearchDirectoriesUseCase>((
 });
 
 final addDirectoryUseCaseProvider = Provider<AddDirectoryUseCase>((ref) {
-  return AddDirectoryUseCase(ref.watch(directoryRepositoryProvider));
+  final profileId = ref.watch(activeProfileIdProvider);
+  final events = ref.watch(libraryCatalogEventBusProvider);
+  return AddDirectoryUseCase(
+    ref.watch(directoryRepositoryProvider),
+    onScopeChanged: () => events.scopeChanged(<String>[profileId]),
+  );
 });
 
 final removeDirectoryUseCaseProvider = Provider<RemoveDirectoryUseCase>((ref) {
+  final profileId = ref.watch(activeProfileIdProvider);
+  final events = ref.watch(libraryCatalogEventBusProvider);
+  final database = ref.watch(isarDatabaseProvider);
   return RemoveDirectoryUseCase(
     ref.watch(directoryRepositoryProvider),
     ref.watch(mediaRepositoryProvider),
     ref.watch(favoritesRepositoryProvider),
     ref.watch(directoryCoverRepositoryProvider),
+    () => events.scopeChanged(<String>[profileId]),
+    (path) => _hasRemainingDirectoryScope(database, path),
   );
 });
+
+Future<bool> _hasRemainingDirectoryScope(
+  IsarDatabase database,
+  String path,
+) async {
+  await database.open();
+  final normalized = p.normalize(path);
+  final ancestors = <String>[normalized];
+  var parent = p.dirname(normalized);
+  while (true) {
+    ancestors.add(parent);
+    final next = p.dirname(parent);
+    if (next == parent) {
+      break;
+    }
+    parent = next;
+  }
+  return await database.instance
+          .collection<DirectoryCollection>()
+          .filter()
+          .profileIdsIsNotEmpty()
+          .group(
+            (query) => query
+                .anyOf(ancestors, (query, path) => query.pathEqualTo(path))
+                .or()
+                .pathStartsWith('$normalized/'),
+          )
+          .findFirst() !=
+      null;
+}
 
 final updateDirectoryAccessUseCaseProvider =
     Provider<UpdateDirectoryAccessUseCase>((ref) {
@@ -509,9 +555,12 @@ final updateDirectoryAccessUseCaseProvider =
 final clearDirectoriesUseCaseProvider = Provider<ClearDirectoriesUseCase>((
   ref,
 ) {
+  final profileId = ref.watch(activeProfileIdProvider);
+  final events = ref.watch(libraryCatalogEventBusProvider);
   return ClearDirectoriesUseCase(
     ref.watch(directoryRepositoryProvider),
     ref.watch(directoryCoverRepositoryProvider),
+    () => events.scopeChanged(<String>[profileId]),
   );
 });
 
@@ -551,12 +600,27 @@ final copyMediaUseCaseProvider = Provider<CopyMediaUseCase>((ref) {
 
 final reconcileTransferredMediaUseCaseProvider =
     Provider<ReconcileTransferredMediaUseCase>((ref) {
+      final catalog = ref.watch(libraryMediaCatalogProvider);
       return ReconcileTransferredMediaUseCase(
         ref.watch(isarMediaDataSourceProvider),
         ref.watch(favoritesRepositoryProvider),
         ref.watch(directoryRepositoryProvider),
         ref.watch(bookmarkServiceProvider),
+        resolveDestinationDirectory: (path, bookmarkData) async =>
+            (await catalog.resolveDestinationDirectory(
+              path: path,
+              bookmarkData: bookmarkData,
+            ))?.path,
         directoryCoverRepository: ref.watch(directoryCoverRepositoryProvider),
+        subtreePages: ref
+            .watch(isarMediaDataSourceProvider)
+            .streamMediaUnderPath,
+        directoryTreeReconciler: CollectionDirectoryIdentityReconciler(
+          ref.watch(isarDatabaseProvider),
+          remapAnalysisScopes: ref
+              .watch(collectionAnalysisCoordinatorProvider)
+              .remapDirectoryScopeIds,
+        ).reconcileTree,
       );
     });
 

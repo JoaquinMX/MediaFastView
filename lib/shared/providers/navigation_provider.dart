@@ -2,7 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 /// The tabs of [MainNavigation], in the order they appear in its `IndexedStack`
 /// and `BottomNavigationBar`.
-enum AppTab { library, tags, settings }
+enum AppTab { library, tags, collections, settings }
 
 /// The currently selected tab.
 ///

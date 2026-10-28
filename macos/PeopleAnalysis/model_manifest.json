@@ -1,0 +1,61 @@
+{
+  "recipe": "opencv-4.13.0+yunet-2023mar+sface-2021dec+oriented-imageio-2048-v1",
+  "runtimePackage": {
+    "platform": "macOS",
+    "deploymentTarget": "10.15",
+    "opencvArchitectures": ["arm64", "x86_64"],
+    "opencvStaticArchive": {
+      "file": "vendor/opencv/lib/libpeople_opencv.a",
+      "sha256": "353ceacb677526ae8e7d204682aba5e94a87e03d2fc1d27886cbf671d7963a97"
+    },
+    "opencvSource": {
+      "version": "4.13.0",
+      "url": "https://github.com/opencv/opencv/archive/refs/tags/4.13.0.tar.gz",
+      "sha256": "1d40ca017ea51c533cf9fd5cbde5b5fe7ae248291ddf2af99d4c17cf8e13017d",
+      "modules": ["core", "imgproc", "dnn", "objdetect"]
+    },
+    "hnswlibSource": {
+      "version": "0.8.0",
+      "url": "https://github.com/nmslib/hnswlib/archive/refs/tags/v0.8.0.tar.gz",
+      "sha256": "cf61d7dd8dc9bfba7f4abe0ed26698e90ac9f49a0badb2e1b0f3ba89b72cf3bb"
+    },
+    "cmakeBuilder": {
+      "version": "3.31.12",
+      "url": "https://github.com/Kitware/CMake/releases/download/v3.31.12/cmake-3.31.12-macos-universal.tar.gz",
+      "sha256": "799af7fd545db9bf1b9cfe72f8095880e727a2d4e0df0e3dffc3bc7b95c2d3b0"
+    }
+  },
+  "models": {
+    "yunet": {
+      "file": "face_detection_yunet_2023mar.onnx",
+      "version": "2023mar",
+      "sha256": "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
+      "source": "https://github.com/opencv/opencv_zoo/blob/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
+      "license": "MIT"
+    },
+    "sface": {
+      "file": "face_recognition_sface_2021dec.onnx",
+      "version": "2021dec",
+      "sha256": "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79",
+      "source": "https://github.com/opencv/opencv_zoo/blob/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx",
+      "license": "Apache-2.0"
+    }
+  },
+  "detector": {
+    "scoreThreshold": 0.9,
+    "nmsThreshold": 0.3,
+    "minimumGroupingFacePixels": 40,
+    "maximumWorkingDimension": 2048
+  },
+  "index": {
+    "library": "hnswlib",
+    "version": "0.8.0",
+    "maximumEntriesPerShard": 50000,
+    "queryBatchSize": 128,
+    "globalNeighbors": 50,
+    "m": 16,
+    "efConstruction": 200,
+    "efSearch": 100,
+    "randomSeed": 271828
+  }
+}

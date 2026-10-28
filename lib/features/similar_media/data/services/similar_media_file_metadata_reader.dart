@@ -1,30 +1,18 @@
 import 'dart:io';
 
 import '../../../../core/services/bookmark_service.dart';
+import '../../../media_analysis/domain/entities/media_analysis_preparation.dart';
+import '../../../media_analysis/domain/repositories/media_analysis_file_metadata_reader.dart';
 
 /// The current filesystem identity of one media file.
-class SimilarMediaFileMetadata {
-  const SimilarMediaFileMetadata({
-    required this.size,
-    required this.lastModified,
-  });
-
-  final int size;
-  final DateTime lastModified;
-}
+typedef SimilarMediaFileMetadata = MediaAnalysisFileMetadata;
 
 /// Reads current media metadata while holding any required security scope.
-abstract interface class SimilarMediaFileMetadataReader {
-  /// Returns null when [path] no longer exists.
-  Future<SimilarMediaFileMetadata?> read({
-    required String path,
-    String? bookmarkData,
-  });
-}
+typedef SimilarMediaFileMetadataReader = MediaAnalysisFileMetadataReader;
 
 /// Production metadata reader for local and security-scoped files.
 class LocalSimilarMediaFileMetadataReader
-    implements SimilarMediaFileMetadataReader {
+    implements MediaAnalysisFileMetadataReader {
   const LocalSimilarMediaFileMetadataReader({BookmarkService? bookmarkService})
     : _bookmarkService = bookmarkService;
 

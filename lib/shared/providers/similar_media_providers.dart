@@ -12,6 +12,7 @@ import 'active_profile_provider.dart';
 import 'duplicate_providers.dart';
 import 'repository_providers.dart';
 import 'settings_providers.dart';
+import 'media_analysis_providers.dart';
 
 /// Persistent native descriptions and suppression diagnostics.
 final similarMediaCacheStoreProvider = Provider<SimilarMediaCacheStore>(
@@ -48,6 +49,7 @@ final similarMediaRepositoryProvider = Provider<SimilarMediaRepository>((ref) {
     cacheStore: ref.watch(similarMediaCacheStoreProvider),
     historyStore: ref.watch(similarMediaHistoryStoreProvider),
     metadataReader: ref.watch(similarMediaFileMetadataReaderProvider),
+    mediaAnalysisRepository: ref.watch(mediaAnalysisRepositoryProvider),
   );
 });
 

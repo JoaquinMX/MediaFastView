@@ -5,6 +5,7 @@ import 'package:desktop_drop/desktop_drop.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:media_fast_view/features/collections/presentation/save_to_collection.dart';
 import 'package:path/path.dart' as p;
 import 'package:video_player/video_player.dart';
 
@@ -50,6 +51,8 @@ class ImageLookupScreen extends ConsumerStatefulWidget {
 class _ImageLookupScreenState extends ConsumerState<ImageLookupScreen> {
   bool _isDragging = false;
   final Set<String> _expandedQueries = <String>{};
+  final Map<String, CollectionSelectionItem> _collectionSelection =
+      <String, CollectionSelectionItem>{};
 
   @override
   void initState() {
@@ -66,11 +69,59 @@ class _ImageLookupScreenState extends ConsumerState<ImageLookupScreen> {
     final state = ref.watch(imageLookupViewModelProvider);
     final viewModel = ref.read(imageLookupViewModelProvider.notifier);
     final phase = state.phase;
+    final results = switch (phase) {
+      ImageLookupSearching(:final results) => results,
+      ImageLookupResults(:final session) => session.results,
+      _ => const <ImageLookupResult>[],
+    };
+    final currentIds = <String>{
+      for (final result in results)
+        for (final match in result.matches) match.candidate.media.id,
+    };
+    _collectionSelection.removeWhere((id, _) => !currentIds.contains(id));
+    final saveItems = _collectionSelection.isNotEmpty
+        ? _collectionSelection.values.toList(growable: false)
+        : <CollectionSelectionItem>[
+            for (final result in results)
+              for (final match
+                  in _expandedQueries.contains(result.source.path)
+                      ? result.matches
+                      : result.matches.take(
+                          _LookupResultRow._initialMatchCount,
+                        ))
+                CollectionSelectionItem(
+                  match.candidate.media,
+                  timestampMs:
+                      match.matchedVideoFrame?.timestamp.inMilliseconds,
+                ),
+          ];
 
-    return Scaffold(
+    final scaffold = Scaffold(
       appBar: CustomAppBar(
         title: 'Find Media Matches',
         actions: <Widget>[
+          IconButton(
+            icon: const Icon(Icons.create_new_folder_outlined),
+            tooltip: _collectionSelection.isEmpty
+                ? 'Save displayed results'
+                : 'Save to collection',
+            onPressed: saveItems.isEmpty
+                ? null
+                : () => unawaited(
+                    saveToCollection(
+                      context,
+                      ref,
+                      items: saveItems,
+                      source: state.lookupMode.label,
+                      displayedResults: _collectionSelection.isEmpty,
+                      partialResults:
+                          phase is ImageLookupSearching ||
+                          (phase is ImageLookupResults &&
+                              (phase.session.hasPartialCoverage ||
+                                  phase.session.hasStoppedVerification)),
+                    ),
+                  ),
+          ),
           IconButton(
             tooltip: 'Lookup history',
             onPressed: () => _showHistory(context, state, viewModel),
@@ -238,6 +289,17 @@ class _ImageLookupScreenState extends ConsumerState<ImageLookupScreen> {
           ),
         ],
       ),
+    );
+    return CollectionResultSelectionScope(
+      selectedMediaIds: _collectionSelection.keys.toSet(),
+      onChanged: (item, selected) => setState(() {
+        if (selected) {
+          _collectionSelection[item.media.id] = item;
+        } else {
+          _collectionSelection.remove(item.media.id);
+        }
+      }),
+      child: scaffold,
     );
   }
 
@@ -1728,6 +1790,7 @@ class _MatchCard extends StatelessWidget {
     final candidate = match.candidate;
     final media = candidate.media;
     final theme = Theme.of(context);
+    final collectionSelection = CollectionResultSelectionScope.maybeOf(context);
     return DecoratedBox(
       decoration: BoxDecoration(
         border: Border.all(color: theme.colorScheme.outlineVariant),
@@ -1758,6 +1821,31 @@ class _MatchCard extends StatelessWidget {
                     ),
                     if (media.type == MediaType.video)
                       const _VideoThumbnailBadge(),
+                    if (collectionSelection != null)
+                      Positioned(
+                        top: 4,
+                        right: 4,
+                        child: Tooltip(
+                          message: 'Select for collection',
+                          child: Checkbox(
+                            semanticLabel:
+                                'Select ${media.name} for collection',
+                            value: collectionSelection.selectedMediaIds
+                                .contains(media.id),
+                            onChanged: (selected) =>
+                                collectionSelection.onChanged(
+                                  CollectionSelectionItem(
+                                    media,
+                                    timestampMs: match
+                                        .matchedVideoFrame
+                                        ?.timestamp
+                                        .inMilliseconds,
+                                  ),
+                                  selected == true,
+                                ),
+                          ),
+                        ),
+                      ),
                   ],
                 ),
               ),

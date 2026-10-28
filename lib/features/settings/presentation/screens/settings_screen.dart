@@ -16,6 +16,7 @@ import '../../../../core/utils/file_size_formatter.dart';
 import '../../../../core/models/video_frame_lookup_precision.dart';
 import '../../domain/entities/app_settings.dart';
 import '../view_models/settings_view_model.dart';
+import '../widgets/collection_analysis_settings.dart';
 
 /// Screen for displaying application settings.
 class SettingsScreen extends ConsumerWidget {
@@ -100,6 +101,7 @@ class SettingsScreen extends ConsumerWidget {
           ),
           const Divider(),
           _buildSectionHeader('Data Management'),
+          const CollectionAnalysisSettings(),
           _buildThumbnailDiskCacheSetting(
             settings.thumbnailDiskCacheEnabled,
             viewModel,

@@ -154,6 +154,35 @@ void main() {
       verifyNever(directoryRepository.removeDirectory(any));
       verifyNever(mediaRepository.removeMediaForDirectory(any));
     });
+
+    test(
+      'unsharing keeps the indexed rows needed by another profile',
+      () async {
+        when(directoryRepository.getDirectoryById(directoryId)).thenAnswer(
+          (_) async => DirectoryEntity(
+            id: directoryId,
+            path: directoryPath,
+            name: 'shared',
+            thumbnailPath: null,
+            tagIds: const <String>[],
+            profileIds: const <String>['a', 'b'],
+            lastModified: DateTime.utc(2026),
+          ),
+        );
+        when(
+          mediaRepository.getMediaForDirectoryPath(
+            any,
+            bookmarkData: anyNamed('bookmarkData'),
+          ),
+        ).thenAnswer((_) async => const <MediaEntity>[]);
+        when(
+          directoryRepository.removeDirectory(directoryId),
+        ).thenAnswer((_) async {});
+        await useCase(directoryId);
+        verify(directoryRepository.removeDirectory(directoryId)).called(1);
+        verifyNever(mediaRepository.removeMediaForDirectory(any));
+      },
+    );
   });
 
   group('ClearMediaCacheUseCase', () {

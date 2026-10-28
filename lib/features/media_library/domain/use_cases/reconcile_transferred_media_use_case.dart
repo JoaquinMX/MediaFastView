@@ -49,13 +49,26 @@ class ReconcileTransferredMediaUseCase {
     this._directoryRepository,
     this._bookmarkService, {
     DirectoryCoverRepository? directoryCoverRepository,
-  }) : _directoryCoverRepository = directoryCoverRepository;
+    Stream<List<MediaModel>> Function(String path)? subtreePages,
+    Future<void> Function(String oldPath, String newPath)?
+    directoryTreeReconciler,
+    Future<String?> Function(String path, String? bookmarkData)?
+    resolveDestinationDirectory,
+  }) : _directoryCoverRepository = directoryCoverRepository,
+       _subtreePages = subtreePages,
+       _directoryTreeReconciler = directoryTreeReconciler,
+       _resolveDestinationDirectory = resolveDestinationDirectory;
 
   final IsarMediaDataSource _mediaDataSource;
   final FavoritesRepository _favoritesRepository;
   final DirectoryRepository _directoryRepository;
   final BookmarkService _bookmarkService;
   final DirectoryCoverRepository? _directoryCoverRepository;
+  final Stream<List<MediaModel>> Function(String path)? _subtreePages;
+  final Future<void> Function(String oldPath, String newPath)?
+  _directoryTreeReconciler;
+  final Future<String?> Function(String path, String? bookmarkData)?
+  _resolveDestinationDirectory;
 
   Future<ReconciledTransfer> call({
     required MediaEntity source,
@@ -69,29 +82,81 @@ class ReconcileTransferredMediaUseCase {
     // subtree pass below.
     final scopedPath = await _beginAccess(destinationBookmarkData);
     try {
+      final resolveDirectory = _resolveDestinationDirectory;
+      final resolvedDirectoryPath = await resolveDirectory?.call(
+        destinationDirectoryPath,
+        destinationBookmarkData,
+      );
+      final resolvedReceiptParent = await resolveDirectory?.call(
+        p.dirname(transfer.destinationPath),
+        destinationBookmarkData,
+      );
+      final effectiveDirectoryPath = resolvedDirectoryPath == null
+          ? destinationDirectoryPath
+          : p.normalize(resolvedDirectoryPath);
+      final effectiveTransfer =
+          resolvedDirectoryPath != null &&
+              resolvedReceiptParent != null &&
+              p.normalize(resolvedReceiptParent) == effectiveDirectoryPath
+          ? FileTransferResult(
+              sourcePath: transfer.sourcePath,
+              destinationPath: p.normalize(
+                p.join(
+                  resolvedReceiptParent,
+                  p.basename(transfer.destinationPath),
+                ),
+              ),
+              renamed: transfer.renamed,
+              sameVolume: transfer.sameVolume,
+              size: transfer.size,
+              lastModified: transfer.lastModified,
+              isDirectory: transfer.isDirectory,
+            )
+          : transfer;
       if (source.type == MediaType.directory) {
+        if (mode == TransferMode.copy) {
+          final copied = MediaModel(
+            id: generateMediaIdFromPath(effectiveTransfer.destinationPath),
+            path: effectiveTransfer.destinationPath,
+            name: p.basename(effectiveTransfer.destinationPath),
+            type: MediaType.directory,
+            size: 0,
+            lastModified: effectiveTransfer.lastModified,
+            tagIds: copyInheritsTags
+                ? List<String>.from(source.tagIds)
+                : const <String>[],
+            directoryId: generateDirectoryId(effectiveDirectoryPath),
+          );
+          // Copies are distinct files. Never rebase originals, their shared
+          // roots, favorites, covers, or collection organization onto a copy.
+          await _mediaDataSource.upsertMedia(<MediaModel>[copied]);
+          return ReconciledTransfer(
+            media: _toEntity(copied),
+            identityChanged: false,
+          );
+        }
         final reconciled = await _reconcileDirectory(
           source: source,
-          transfer: transfer,
-          destinationDirectoryPath: destinationDirectoryPath,
+          transfer: effectiveTransfer,
+          destinationDirectoryPath: effectiveDirectoryPath,
         );
         await _directoryCoverRepository?.rebaseDirectoryTree(
           oldRootPath: source.path,
-          newRootPath: transfer.destinationPath,
+          newRootPath: effectiveTransfer.destinationPath,
         );
         return reconciled;
       }
       final reconciled = await _reconcileFile(
         source: source,
-        transfer: transfer,
-        destinationDirectoryPath: destinationDirectoryPath,
+        transfer: effectiveTransfer,
+        destinationDirectoryPath: effectiveDirectoryPath,
         mode: mode,
         copyInheritsTags: copyInheritsTags,
       );
       if (mode == TransferMode.move) {
         await _directoryCoverRepository?.reconcileMediaMove(
           oldPath: source.path,
-          newPath: transfer.destinationPath,
+          newPath: effectiveTransfer.destinationPath,
         );
       }
       return reconciled;
@@ -218,18 +283,25 @@ class ReconcileTransferredMediaUseCase {
 
     // Snapshot the subtree before anything is rewritten: these rows still carry
     // the tags and the old paths the remapping is built from.
-    final descendants = await _mediaDataSource.getMediaUnderPath(oldPath);
+    final descendants = _subtreePages == null
+        ? await _mediaDataSource.getMediaUnderPath(oldPath)
+        : const <MediaModel>[];
 
     final trackedRoot = await _directoryRepository.getDirectoryById(source.id);
+    if (_directoryTreeReconciler case final reconcileTree?) {
+      await reconcileTree(oldPath, newPath);
+    }
     if (trackedRoot != null) {
       // Re-keys the directory record onto its new path and migrates the media
       // rows that referenced the old directory id, preserving the tags,
       // bookmark and scan fingerprints on the record.
-      await _directoryRepository.updateDirectoryMetadata(
-        source.id,
-        path: newPath,
-        name: newName,
-      );
+      if (_directoryTreeReconciler == null) {
+        await _directoryRepository.updateDirectoryMetadata(
+          source.id,
+          path: newPath,
+          name: newName,
+        );
+      }
       await _remapFavorite(
         oldId: source.id,
         newId: generateDirectoryId(newPath),
@@ -258,11 +330,28 @@ class ReconcileTransferredMediaUseCase {
       type: FavoriteItemType.media,
     );
 
-    await _reconcileSubtree(
-      descendants: descendants,
-      oldPath: oldPath,
-      newPath: newPath,
-    );
+    final pager = _subtreePages;
+    if (pager == null) {
+      await _reconcileSubtree(
+        descendants: descendants,
+        oldPath: oldPath,
+        newPath: newPath,
+      );
+    } else {
+      await for (final page in pager(oldPath)) {
+        final directoryIds = await _mediaDataSource.movedDirectoryIds(
+          page.map((row) => row.directoryId),
+          oldRoot: oldPath,
+          newRoot: newPath,
+        );
+        await _reconcileSubtree(
+          descendants: page,
+          oldPath: oldPath,
+          newPath: newPath,
+          directoryIds: directoryIds,
+        );
+      }
+    }
 
     return ReconciledTransfer(
       media: _toEntity(movedRow),
@@ -280,6 +369,7 @@ class ReconcileTransferredMediaUseCase {
     required List<MediaModel> descendants,
     required String oldPath,
     required String newPath,
+    Map<String, String> directoryIds = const <String, String>{},
   }) async {
     if (descendants.isEmpty) {
       return;
@@ -291,6 +381,7 @@ class ReconcileTransferredMediaUseCase {
     // association entirely and is re-attributed to the moved directory, which is
     // the nearest scanned ancestor that travelled with it.
     final directoryIdRemap = <String, String>{
+      ...directoryIds,
       generateDirectoryId(oldPath): generateDirectoryId(newPath),
     };
     for (final row in descendants) {

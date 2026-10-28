@@ -1009,11 +1009,81 @@ class _NavigationButton extends StatelessWidget {
   }
 }
 
+/// Lays out up to four tiles inside the bounds supplied by its parent.
+///
+/// A single tile fills the area. Two divide it evenly, three reserve a larger
+/// left tile, and four form quadrants.
+class FourTileCollageLayout extends StatelessWidget {
+  const FourTileCollageLayout({
+    super.key,
+    required this.children,
+    this.gutter = 2,
+  });
+
+  final List<Widget> children;
+  final double gutter;
+
+  @override
+  Widget build(BuildContext context) {
+    final tiles = children.take(4).toList(growable: false);
+    if (tiles.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    return switch (tiles.length) {
+      1 => tiles[0],
+      2 => Row(
+        children: [
+          Expanded(child: tiles[0]),
+          SizedBox(width: gutter),
+          Expanded(child: tiles[1]),
+        ],
+      ),
+      3 => Row(
+        children: [
+          Expanded(flex: 2, child: tiles[0]),
+          SizedBox(width: gutter),
+          Expanded(
+            child: Column(
+              children: [
+                Expanded(child: tiles[1]),
+                SizedBox(height: gutter),
+                Expanded(child: tiles[2]),
+              ],
+            ),
+          ),
+        ],
+      ),
+      _ => Column(
+        children: [
+          Expanded(
+            child: Row(
+              children: [
+                Expanded(child: tiles[0]),
+                SizedBox(width: gutter),
+                Expanded(child: tiles[1]),
+              ],
+            ),
+          ),
+          SizedBox(height: gutter),
+          Expanded(
+            child: Row(
+              children: [
+                Expanded(child: tiles[2]),
+                SizedBox(width: gutter),
+                Expanded(child: tiles[3]),
+              ],
+            ),
+          ),
+        ],
+      ),
+    };
+  }
+}
+
 /// Displays up to four automatic previews without creating a composite image.
 ///
-/// A single preview fills the card. Two divide it evenly, three reserve a
-/// larger left tile, and four form quadrants. Each cell owns its failure state
-/// so one damaged image never replaces a healthy directory collage.
+/// Each cell owns its failure state so one damaged image never replaces a
+/// healthy directory collage.
 class DirectoryPreviewCollage extends StatelessWidget {
   const DirectoryPreviewCollage({
     super.key,
@@ -1040,54 +1110,13 @@ class DirectoryPreviewCollage extends StatelessWidget {
     return ColoredBox(
       key: collageKey,
       color: theme.colorScheme.surface,
-      child: switch (visiblePreviews.length) {
-        1 => _tile(context, visiblePreviews[0], 0),
-        2 => Row(
-          children: [
-            Expanded(child: _tile(context, visiblePreviews[0], 0)),
-            const SizedBox(width: _gutter),
-            Expanded(child: _tile(context, visiblePreviews[1], 1)),
-          ],
-        ),
-        3 => Row(
-          children: [
-            Expanded(flex: 2, child: _tile(context, visiblePreviews[0], 0)),
-            const SizedBox(width: _gutter),
-            Expanded(
-              child: Column(
-                children: [
-                  Expanded(child: _tile(context, visiblePreviews[1], 1)),
-                  const SizedBox(height: _gutter),
-                  Expanded(child: _tile(context, visiblePreviews[2], 2)),
-                ],
-              ),
-            ),
-          ],
-        ),
-        _ => Column(
-          children: [
-            Expanded(
-              child: Row(
-                children: [
-                  Expanded(child: _tile(context, visiblePreviews[0], 0)),
-                  const SizedBox(width: _gutter),
-                  Expanded(child: _tile(context, visiblePreviews[1], 1)),
-                ],
-              ),
-            ),
-            const SizedBox(height: _gutter),
-            Expanded(
-              child: Row(
-                children: [
-                  Expanded(child: _tile(context, visiblePreviews[2], 2)),
-                  const SizedBox(width: _gutter),
-                  Expanded(child: _tile(context, visiblePreviews[3], 3)),
-                ],
-              ),
-            ),
-          ],
-        ),
-      },
+      child: FourTileCollageLayout(
+        gutter: _gutter,
+        children: <Widget>[
+          for (var index = 0; index < visiblePreviews.length; index++)
+            _tile(context, visiblePreviews[index], index),
+        ],
+      ),
     );
   }
 

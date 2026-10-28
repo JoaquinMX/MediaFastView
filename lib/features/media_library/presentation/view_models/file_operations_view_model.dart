@@ -8,6 +8,9 @@ import '../../../../core/services/file_transfer_result.dart';
 import '../../../../core/services/logging_service.dart';
 import '../../../../core/utils/batch_update_result.dart';
 import '../../../../shared/providers/repository_providers.dart';
+import '../../../../shared/providers/active_profile_provider.dart';
+import '../../../../shared/providers/collections_providers.dart';
+import '../../../collections/application/collection_identity_coordinator.dart';
 import '../../../../shared/utils/bookmark_resolver.dart';
 import '../../../../shared/utils/directory_id_utils.dart';
 import '../../../favorites/domain/repositories/favorites_repository.dart';
@@ -86,8 +89,12 @@ class FileOperationsViewModel extends StateNotifier<FileOperationsState> {
     this._moveMediaUseCase,
     this._copyMediaUseCase,
     this._reconcileUseCase,
-    this._mediaDataSource,
-  ) : super(const FileOperationsInitial());
+    this._mediaDataSource, {
+    CollectionIdentityCoordinator? collectionsIdentity,
+    String? profileId,
+  }) : _collectionsIdentity = collectionsIdentity,
+       _profileId = profileId,
+       super(const FileOperationsInitial());
 
   final DeleteFileUseCase _deleteFileUseCase;
   final DeleteDirectoryUseCase _deleteDirectoryUseCase;
@@ -98,6 +105,8 @@ class FileOperationsViewModel extends StateNotifier<FileOperationsState> {
   final CopyMediaUseCase _copyMediaUseCase;
   final ReconcileTransferredMediaUseCase _reconcileUseCase;
   final IsarMediaDataSource _mediaDataSource;
+  final CollectionIdentityCoordinator? _collectionsIdentity;
+  final String? _profileId;
 
   static const String _unsupportedMessage =
       'Deleting files from the device is only supported on macOS.';
@@ -139,7 +148,17 @@ class FileOperationsViewModel extends StateNotifier<FileOperationsState> {
       }
 
       final isMove = mode == TransferMode.move;
-      final transfer = isMove
+      final intent =
+          isMove && _collectionsIdentity != null && _profileId != null
+          ? await _collectionsIdentity.prepareMove(
+              profileId: _profileId,
+              source: media,
+              destinationDirectoryPath: destinationDirectoryPath,
+              sourceBookmarkData: sourceBookmark,
+              destinationBookmarkData: destinationBookmark,
+            )
+          : null;
+      Future<FileTransferResult> transferOperation() async => isMove
           ? await _moveMediaUseCase(
               media.path,
               destinationDirectoryPath: destinationDirectoryPath,
@@ -154,6 +173,9 @@ class FileOperationsViewModel extends StateNotifier<FileOperationsState> {
               destinationBookmarkData: destinationBookmark,
               conflictStrategy: conflictStrategy,
             );
+      final transfer = intent == null
+          ? await transferOperation()
+          : await _collectionsIdentity!.executeMove(intent, transferOperation);
 
       final reconciled = await _reconcileUseCase(
         source: media,
@@ -162,6 +184,10 @@ class FileOperationsViewModel extends StateNotifier<FileOperationsState> {
         mode: mode,
         destinationBookmarkData: destinationBookmark,
       );
+
+      if (intent != null) {
+        await _collectionsIdentity!.settleMove(intent, transfer);
+      }
 
       final destinationName = p.basename(destinationDirectoryPath);
       state = FileOperationsTransferSuccess(
@@ -226,9 +252,7 @@ class FileOperationsViewModel extends StateNotifier<FileOperationsState> {
     if (blockedReason != null) {
       state = FileOperationsError(blockedReason);
       return BatchUpdateResult(
-        failureReasons: {
-          for (final item in items) item.id: blockedReason,
-        },
+        failureReasons: {for (final item in items) item.id: blockedReason},
       );
     }
 
@@ -422,6 +446,7 @@ class FileOperationsViewModel extends StateNotifier<FileOperationsState> {
   /// Removes state that would otherwise be orphaned once the underlying file is
   /// gone: the cached row itself, and the favorite keyed by its id.
   Future<void> _cleanupAfterDelete(MediaEntity media) async {
+    await _collectionsIdentity?.markDeleted(media);
     await _purgeCachedMedia(media);
 
     try {
@@ -449,7 +474,9 @@ class FileOperationsViewModel extends StateNotifier<FileOperationsState> {
       if (media.type == MediaType.directory) {
         // A directory's rows are reachable by path, not by the folder's own id:
         // its children were indexed under whichever directory last scanned them.
-        final descendants = await _mediaDataSource.getMediaUnderPath(media.path);
+        final descendants = await _mediaDataSource.getMediaUnderPath(
+          media.path,
+        );
         ids.addAll(descendants.map((descendant) => descendant.id));
       }
 
@@ -499,5 +526,7 @@ final fileOperationsViewModelProvider =
         ref.watch(copyMediaUseCaseProvider),
         ref.watch(reconcileTransferredMediaUseCaseProvider),
         ref.watch(isarMediaDataSourceProvider),
+        collectionsIdentity: ref.watch(collectionIdentityCoordinatorProvider),
+        profileId: ref.watch(activeProfileIdProvider),
       ),
     );

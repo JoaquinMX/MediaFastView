@@ -23,6 +23,20 @@
 /* Begin PBXBuildFile section */
 		331C80D8294CF71000263BE5 /* RunnerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 331C80D7294CF71000263BE5 /* RunnerTests.swift */; };
 		A5F000062F00000000000001 /* mpeg_transport_stream.mp4 in Resources */ = {isa = PBXBuildFile; fileRef = A5F000072F00000000000001 /* mpeg_transport_stream.mp4 */; };
+		A5F000112F00000000000001 /* PeopleAnalysisEngine.mm in Sources */ = {isa = PBXBuildFile; fileRef = A5F000122F00000000000002 /* PeopleAnalysisEngine.mm */; };
+		A5F000112F00000000000002 /* PeopleAnalysisHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = A5F000122F00000000000003 /* PeopleAnalysisHandler.swift */; };
+		A5F000112F00000000000003 /* libpeople_opencv.a in Frameworks */ = {isa = PBXBuildFile; fileRef = A5F000122F00000000000005 /* libpeople_opencv.a */; };
+		A5F000112F00000000000004 /* models in Resources */ = {isa = PBXBuildFile; fileRef = A5F000122F00000000000006 /* models */; };
+		A5F000112F00000000000005 /* NOTICE.md in Resources */ = {isa = PBXBuildFile; fileRef = A5F000122F00000000000007 /* NOTICE.md */; };
+		A5F000112F00000000000006 /* OPENCV-LICENSE.txt in Resources */ = {isa = PBXBuildFile; fileRef = A5F000122F00000000000008 /* OPENCV-LICENSE.txt */; };
+		A5F000112F00000000000007 /* THIRD_PARTY_NOTICES.md in Resources */ = {isa = PBXBuildFile; fileRef = A5F000122F00000000000009 /* THIRD_PARTY_NOTICES.md */; };
+		A5F000112F00000000000008 /* HNSWLIB-LICENSE.txt in Resources */ = {isa = PBXBuildFile; fileRef = A5F000122F0000000000000A /* HNSWLIB-LICENSE.txt */; };
+		A5F000112F00000000000009 /* PeopleAnalysisNativeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A5F000122F0000000000000B /* PeopleAnalysisNativeTests.swift */; };
+		A5F000112F0000000000000A /* largest_selfie.jpg in Resources */ = {isa = PBXBuildFile; fileRef = A5F000122F0000000000000C /* largest_selfie.jpg */; };
+		D35B00000000000000000001 /* eileen_collins_s99-00858.jpg in Resources */ = {isa = PBXBuildFile; fileRef = D35A00000000000000000001 /* eileen_collins_s99-00858.jpg */; };
+		D35B00000000000000000002 /* eileen_collins_ksc-97pc793.jpg in Resources */ = {isa = PBXBuildFile; fileRef = D35A00000000000000000002 /* eileen_collins_ksc-97pc793.jpg */; };
+		D35B00000000000000000003 /* catherine_coleman_s99-03805.jpg in Resources */ = {isa = PBXBuildFile; fileRef = D35A00000000000000000003 /* catherine_coleman_s99-03805.jpg */; };
+		D35B00000000000000000004 /* sts063_crew_9414225.jpg in Resources */ = {isa = PBXBuildFile; fileRef = D35A00000000000000000004 /* sts063_crew_9414225.jpg */; };
 		335BBD1B22A9A15E00E9071D /* GeneratedPluginRegistrant.swift in Sources */ = {isa = PBXBuildFile; fileRef = 335BBD1A22A9A15E00E9071D /* GeneratedPluginRegistrant.swift */; };
 		33CC10F12044A3C60003C045 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 33CC10F02044A3C60003C045 /* AppDelegate.swift */; };
 		33CC10F32044A3C60003C045 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 33CC10F22044A3C60003C045 /* Assets.xcassets */; };
@@ -35,6 +49,7 @@
 		A5F0000C2F00000000000001 /* SimilarMediaHandlerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A5F0000D2F00000000000001 /* SimilarMediaHandlerTests.swift */; };
 		C0FA34536CDBF71D0511D294 /* Pods_RunnerTests.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A1AC1EBB566906A3F4581005 /* Pods_RunnerTests.framework */; };
 		DAD2070F0BF0060341778CCC /* Pods_Runner.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F8F2E32922CC2CB5C6538647 /* Pods_Runner.framework */; };
+		78A318202AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage in Frameworks */ = {isa = PBXBuildFile; productRef = 78A3181F2AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -72,6 +87,22 @@
 		331C80D5294CF71000263BE5 /* RunnerTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = RunnerTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		331C80D7294CF71000263BE5 /* RunnerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunnerTests.swift; sourceTree = "<group>"; };
 		A5F000072F00000000000001 /* mpeg_transport_stream.mp4 */ = {isa = PBXFileReference; lastKnownFileType = file; path = Fixtures/mpeg_transport_stream.mp4; sourceTree = "<group>"; };
+		A5F000122F00000000000001 /* PeopleAnalysisEngine.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PeopleAnalysisEngine.h; sourceTree = "<group>"; };
+		A5F000122F00000000000002 /* PeopleAnalysisEngine.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = PeopleAnalysisEngine.mm; sourceTree = "<group>"; };
+		A5F000122F00000000000003 /* PeopleAnalysisHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PeopleAnalysisHandler.swift; sourceTree = "<group>"; };
+		A5F000122F00000000000004 /* Runner-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Runner-Bridging-Header.h; sourceTree = "<group>"; };
+		A5F000122F00000000000005 /* libpeople_opencv.a */ = {isa = PBXFileReference; lastKnownFileType = archive.ar; path = vendor/opencv/lib/libpeople_opencv.a; sourceTree = "<group>"; };
+		A5F000122F00000000000006 /* models */ = {isa = PBXFileReference; lastKnownFileType = folder; path = models; sourceTree = "<group>"; };
+		A5F000122F00000000000007 /* NOTICE.md */ = {isa = PBXFileReference; lastKnownFileType = text; path = NOTICE.md; sourceTree = "<group>"; };
+		A5F000122F00000000000008 /* OPENCV-LICENSE.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = vendor/opencv/OPENCV-LICENSE.txt; sourceTree = "<group>"; };
+		A5F000122F00000000000009 /* THIRD_PARTY_NOTICES.md */ = {isa = PBXFileReference; lastKnownFileType = text; path = vendor/opencv/THIRD_PARTY_NOTICES.md; sourceTree = "<group>"; };
+		A5F000122F0000000000000A /* HNSWLIB-LICENSE.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = vendor/hnswlib/HNSWLIB-LICENSE.txt; sourceTree = "<group>"; };
+		A5F000122F0000000000000B /* PeopleAnalysisNativeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PeopleAnalysisNativeTests.swift; sourceTree = "<group>"; };
+		A5F000122F0000000000000C /* largest_selfie.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = ../../test/features/collections/data/people/largest_selfie.jpg; sourceTree = "<group>"; };
+		D35A00000000000000000001 /* eileen_collins_s99-00858.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = ../../test/features/collections/data/people/evaluation/eileen_collins_s99-00858.jpg; sourceTree = "<group>"; };
+		D35A00000000000000000002 /* eileen_collins_ksc-97pc793.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = ../../test/features/collections/data/people/evaluation/eileen_collins_ksc-97pc793.jpg; sourceTree = "<group>"; };
+		D35A00000000000000000003 /* catherine_coleman_s99-03805.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = ../../test/features/collections/data/people/evaluation/catherine_coleman_s99-03805.jpg; sourceTree = "<group>"; };
+		D35A00000000000000000004 /* sts063_crew_9414225.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = ../../test/features/collections/data/people/evaluation/sts063_crew_9414225.jpg; sourceTree = "<group>"; };
 		333000ED22D3DE5D00554162 /* Warnings.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Warnings.xcconfig; sourceTree = "<group>"; };
 		335BBD1A22A9A15E00E9071D /* GeneratedPluginRegistrant.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = GeneratedPluginRegistrant.swift; sourceTree = "<group>"; };
 		33CC10ED2044A3C60003C045 /* media_fast_view.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = media_fast_view.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -100,6 +131,7 @@
 		C594920E00C18380D6A41B0D /* Pods-Runner.profile.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-Runner.profile.xcconfig"; path = "Target Support Files/Pods-Runner/Pods-Runner.profile.xcconfig"; sourceTree = "<group>"; };
 		D75E116A60A6B6EF236E8489 /* Pods-RunnerTests.release.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-RunnerTests.release.xcconfig"; path = "Target Support Files/Pods-RunnerTests/Pods-RunnerTests.release.xcconfig"; sourceTree = "<group>"; };
 		F8F2E32922CC2CB5C6538647 /* Pods_Runner.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = Pods_Runner.framework; sourceTree = BUILT_PRODUCTS_DIR; };
+		78E0A7A72DC9AD7400C4905E /* FlutterGeneratedPluginSwiftPackage */ = {isa = PBXFileReference; lastKnownFileType = wrapper; name = FlutterGeneratedPluginSwiftPackage; path = ephemeral/Packages/FlutterGeneratedPluginSwiftPackage; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -115,7 +147,9 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				78A318202AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage in Frameworks */,
 				DAD2070F0BF0060341778CCC /* Pods_Runner.framework in Frameworks */,
+				A5F000112F00000000000003 /* libpeople_opencv.a in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -127,7 +161,13 @@
 			children = (
 				331C80D7294CF71000263BE5 /* RunnerTests.swift */,
 				A5F0000D2F00000000000001 /* SimilarMediaHandlerTests.swift */,
+				A5F000122F0000000000000B /* PeopleAnalysisNativeTests.swift */,
 				A5F000072F00000000000001 /* mpeg_transport_stream.mp4 */,
+				A5F000122F0000000000000C /* largest_selfie.jpg */,
+				D35A00000000000000000001 /* eileen_collins_s99-00858.jpg */,
+				D35A00000000000000000002 /* eileen_collins_ksc-97pc793.jpg */,
+				D35A00000000000000000003 /* catherine_coleman_s99-03805.jpg */,
+				D35A00000000000000000004 /* sts063_crew_9414225.jpg */,
 			);
 			path = RunnerTests;
 			sourceTree = "<group>";
@@ -146,6 +186,7 @@
 		33CC10E42044A3C60003C045 = {
 			isa = PBXGroup;
 			children = (
+				A5F000132F00000000000001 /* People Analysis Vendor */,
 				33FAB671232836740065AC1E /* Runner */,
 				33CEB47122A05771004F2AC0 /* Flutter */,
 				331C80D6294CF71000263BE5 /* RunnerTests */,
@@ -178,6 +219,7 @@
 		33CEB47122A05771004F2AC0 /* Flutter */ = {
 			isa = PBXGroup;
 			children = (
+				78E0A7A72DC9AD7400C4905E /* FlutterGeneratedPluginSwiftPackage */,
 				335BBD1A22A9A15E00E9071D /* GeneratedPluginRegistrant.swift */,
 				33CEB47222A05771004F2AC0 /* Flutter-Debug.xcconfig */,
 				33CEB47422A05771004F2AC0 /* Flutter-Release.xcconfig */,
@@ -191,6 +233,10 @@
 			children = (
 				33CC10F02044A3C60003C045 /* AppDelegate.swift */,
 				33D4F789294CF78900263BE5 /* BookmarkHandler.swift */,
+				A5F000122F00000000000001 /* PeopleAnalysisEngine.h */,
+				A5F000122F00000000000002 /* PeopleAnalysisEngine.mm */,
+				A5F000122F00000000000003 /* PeopleAnalysisHandler.swift */,
+				A5F000122F00000000000004 /* Runner-Bridging-Header.h */,
 				A5F000022F00000000000001 /* SecurityScopedAccessRegistry.swift */,
 				A5F000042F00000000000001 /* ThumbnailHandler.swift */,
 				A5F0000B2F00000000000001 /* SimilarMediaHandler.swift */,
@@ -201,6 +247,19 @@
 				33BA886A226E78AF003329D5 /* Configs */,
 			);
 			path = Runner;
+			sourceTree = "<group>";
+		};
+		A5F000132F00000000000001 /* People Analysis Vendor */ = {
+			isa = PBXGroup;
+			children = (
+				A5F000122F00000000000005 /* libpeople_opencv.a */,
+				A5F000122F00000000000006 /* models */,
+				A5F000122F00000000000007 /* NOTICE.md */,
+				A5F000122F00000000000008 /* OPENCV-LICENSE.txt */,
+				A5F000122F00000000000009 /* THIRD_PARTY_NOTICES.md */,
+				A5F000122F0000000000000A /* HNSWLIB-LICENSE.txt */,
+			);
+			path = PeopleAnalysis;
 			sourceTree = "<group>";
 		};
 		B6D9DD6AC78000CD238802ED /* Pods */ = {
@@ -249,6 +308,9 @@
 			productType = "com.apple.product-type.bundle.unit-test";
 		};
 		33CC10EC2044A3C60003C045 /* Runner */ = {
+			packageProductDependencies = (
+				78A3181F2AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage */,
+			);
 			isa = PBXNativeTarget;
 			buildConfigurationList = 33CC10FB2044A3C60003C045 /* Build configuration list for PBXNativeTarget "Runner" */;
 			buildPhases = (
@@ -274,6 +336,9 @@
 
 /* Begin PBXProject section */
 		33CC10E52044A3C60003C045 /* Project object */ = {
+			packageReferences = (
+				781AD8BC2B33823900A9FFBB /* XCLocalSwiftPackageReference "Flutter/ephemeral/Packages/FlutterGeneratedPluginSwiftPackage" */,
+			);
 			isa = PBXProject;
 			attributes = {
 				BuildIndependentTargetsInParallel = YES;
@@ -327,6 +392,11 @@
 			buildActionMask = 2147483647;
 			files = (
 				A5F000062F00000000000001 /* mpeg_transport_stream.mp4 in Resources */,
+				A5F000112F0000000000000A /* largest_selfie.jpg in Resources */,
+				D35B00000000000000000001 /* eileen_collins_s99-00858.jpg in Resources */,
+				D35B00000000000000000002 /* eileen_collins_ksc-97pc793.jpg in Resources */,
+				D35B00000000000000000003 /* catherine_coleman_s99-03805.jpg in Resources */,
+				D35B00000000000000000004 /* sts063_crew_9414225.jpg in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -336,6 +406,11 @@
 			files = (
 				33CC10F32044A3C60003C045 /* Assets.xcassets in Resources */,
 				33CC10F62044A3C60003C045 /* MainMenu.xib in Resources */,
+				A5F000112F00000000000004 /* models in Resources */,
+				A5F000112F00000000000005 /* NOTICE.md in Resources */,
+				A5F000112F00000000000006 /* OPENCV-LICENSE.txt in Resources */,
+				A5F000112F00000000000007 /* THIRD_PARTY_NOTICES.md in Resources */,
+				A5F000112F00000000000008 /* HNSWLIB-LICENSE.txt in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -450,6 +525,7 @@
 			files = (
 				331C80D8294CF71000263BE5 /* RunnerTests.swift in Sources */,
 				A5F0000C2F00000000000001 /* SimilarMediaHandlerTests.swift in Sources */,
+				A5F000112F00000000000009 /* PeopleAnalysisNativeTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -463,6 +539,8 @@
 				A5F000012F00000000000001 /* SecurityScopedAccessRegistry.swift in Sources */,
 				A5F000032F00000000000001 /* ThumbnailHandler.swift in Sources */,
 				A5F0000A2F00000000000001 /* SimilarMediaHandler.swift in Sources */,
+				A5F000112F00000000000001 /* PeopleAnalysisEngine.mm in Sources */,
+				A5F000112F00000000000002 /* PeopleAnalysisHandler.swift in Sources */,
 				335BBD1B22A9A15E00E9071D /* GeneratedPluginRegistrant.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -581,7 +659,7 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
-				MACOSX_DEPLOYMENT_TARGET = 10.15;
+				MACOSX_DEPLOYMENT_TARGET = 12.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				SDKROOT = macosx;
 				SWIFT_COMPILATION_MODE = wholemodule;
@@ -599,11 +677,31 @@
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				INFOPLIST_FILE = Runner/Info.plist;
+				SYSTEM_HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/PeopleAnalysis/vendor/opencv/include",
+					"$(PROJECT_DIR)/PeopleAnalysis/vendor/hnswlib",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/PeopleAnalysis/vendor/opencv/lib",
+				);
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
 				PROVISIONING_PROFILE_SPECIFIER = "";
+				SWIFT_OBJC_BRIDGING_HEADER = "Runner/Runner-Bridging-Header.h";
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-framework",
+					CoreGraphics,
+					"-framework",
+					ImageIO,
+					"-framework",
+					Accelerate,
+					"-lz",
+				);
 				SWIFT_VERSION = 5.0;
 			};
 			name = Profile;
@@ -663,7 +761,7 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
-				MACOSX_DEPLOYMENT_TARGET = 10.15;
+				MACOSX_DEPLOYMENT_TARGET = 12.0;
 				MTL_ENABLE_DEBUG_INFO = YES;
 				ONLY_ACTIVE_ARCH = YES;
 				SDKROOT = macosx;
@@ -713,7 +811,7 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
-				MACOSX_DEPLOYMENT_TARGET = 10.15;
+				MACOSX_DEPLOYMENT_TARGET = 12.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				SDKROOT = macosx;
 				SWIFT_COMPILATION_MODE = wholemodule;
@@ -731,12 +829,32 @@
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				INFOPLIST_FILE = Runner/Info.plist;
+				SYSTEM_HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/PeopleAnalysis/vendor/opencv/include",
+					"$(PROJECT_DIR)/PeopleAnalysis/vendor/hnswlib",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/PeopleAnalysis/vendor/opencv/lib",
+				);
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
 				PROVISIONING_PROFILE_SPECIFIER = "";
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_OBJC_BRIDGING_HEADER = "Runner/Runner-Bridging-Header.h";
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-framework",
+					CoreGraphics,
+					"-framework",
+					ImageIO,
+					"-framework",
+					Accelerate,
+					"-lz",
+				);
 				SWIFT_VERSION = 5.0;
 			};
 			name = Debug;
@@ -751,11 +869,31 @@
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				INFOPLIST_FILE = Runner/Info.plist;
+				SYSTEM_HEADER_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/PeopleAnalysis/vendor/opencv/include",
+					"$(PROJECT_DIR)/PeopleAnalysis/vendor/hnswlib",
+				);
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/PeopleAnalysis/vendor/opencv/lib",
+				);
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
 				PROVISIONING_PROFILE_SPECIFIER = "";
+				SWIFT_OBJC_BRIDGING_HEADER = "Runner/Runner-Bridging-Header.h";
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-framework",
+					CoreGraphics,
+					"-framework",
+					ImageIO,
+					"-framework",
+					Accelerate,
+					"-lz",
+				);
 				SWIFT_VERSION = 5.0;
 			};
 			name = Release;
@@ -820,6 +958,18 @@
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
+/* Begin XCLocalSwiftPackageReference section */
+		781AD8BC2B33823900A9FFBB /* XCLocalSwiftPackageReference "Flutter/ephemeral/Packages/FlutterGeneratedPluginSwiftPackage" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Flutter/ephemeral/Packages/FlutterGeneratedPluginSwiftPackage;
+		};
+/* End XCLocalSwiftPackageReference section */
+/* Begin XCSwiftPackageProductDependency section */
+		78A3181F2AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = FlutterGeneratedPluginSwiftPackage;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = 33CC10E52044A3C60003C045 /* Project object */;
 }

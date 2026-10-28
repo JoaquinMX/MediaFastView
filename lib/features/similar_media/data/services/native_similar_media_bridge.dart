@@ -2,6 +2,8 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 
 import '../../../media_library/domain/entities/media_entity.dart';
+import '../../../media_analysis/domain/entities/media_analysis_preparation.dart';
+import '../../../media_analysis/domain/repositories/media_analysis_native_bridge.dart';
 import '../../domain/entities/similar_media_descriptor.dart';
 import '../../domain/entities/similar_media_mode.dart';
 
@@ -21,7 +23,9 @@ class SimilarMediaDescriptorComparison {
 }
 
 /// Boundary for the dedicated similar-media native channel.
-abstract interface class SimilarMediaNativeBridge {
+abstract interface class SimilarMediaNativeBridge
+    implements MediaAnalysisNativeBridge {
+  @override
   Future<SimilarMediaDescriptor> describeMedia({
     required String requestId,
     required String path,
@@ -36,12 +40,14 @@ abstract interface class SimilarMediaNativeBridge {
     required List<Uint8List> candidateDescriptors,
   });
 
+  @override
   Future<void> cancel(String requestId);
 }
 
 /// Signals that native work was cancelled before it produced a complete
 /// description. Cancellations are never cached as failures.
-class SimilarMediaNativeCancelledException implements Exception {
+class SimilarMediaNativeCancelledException
+    implements MediaAnalysisNativeCancelled {
   const SimilarMediaNativeCancelledException();
 
   @override
@@ -49,7 +55,7 @@ class SimilarMediaNativeCancelledException implements Exception {
 }
 
 /// Structured native failure retained in cache and shown in diagnostics.
-class SimilarMediaNativeException implements Exception {
+class SimilarMediaNativeException implements MediaAnalysisNativeFailure {
   const SimilarMediaNativeException({
     required this.code,
     this.message,
@@ -64,13 +70,17 @@ class SimilarMediaNativeException implements Exception {
       ? Map<Object?, Object?>.from(details as Map<Object?, Object?>)
       : null;
 
+  @override
   String? get stage => _detailMap?['stage'] as String?;
+  @override
   String? get nativeErrorDomain => _detailMap?['nativeErrorDomain'] as String?;
+  @override
   int? get nativeErrorCode {
     final value = _detailMap?['nativeErrorCode'];
     return value is num ? value.toInt() : null;
   }
 
+  @override
   String? get diagnosticDetails {
     final map = _detailMap;
     if (map == null) {

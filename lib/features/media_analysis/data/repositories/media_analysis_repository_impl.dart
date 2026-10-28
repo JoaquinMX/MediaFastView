@@ -1,0 +1,773 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:crypto/crypto.dart';
+import 'package:path/path.dart' as p;
+import 'package:uuid/uuid.dart';
+
+import '../../domain/entities/media_analysis_cache_entry.dart';
+import '../../domain/entities/media_analysis_description.dart';
+import '../../domain/entities/media_analysis_preparation.dart';
+import '../../domain/entities/media_analysis_request.dart';
+import '../../domain/repositories/media_analysis_cache.dart';
+import '../../domain/repositories/media_analysis_file_metadata_reader.dart';
+import '../../domain/repositories/media_analysis_native_bridge.dart';
+import '../../domain/repositories/media_analysis_repository.dart';
+import '../services/media_analysis_inference_scheduler.dart';
+
+/// Coordinates cache reuse, Vision preparation, cancellation, and projections.
+class MediaAnalysisRepositoryImpl implements MediaAnalysisRepository {
+  static const int _requiredProjectionDeliveryAttempts = 3;
+  static const Duration _projectionRetryDelay = Duration(milliseconds: 20);
+
+  MediaAnalysisRepositoryImpl({
+    required MediaAnalysisNativeBridge nativeBridge,
+    required MediaAnalysisCache cache,
+    required MediaAnalysisFileMetadataReader metadataReader,
+    MediaAnalysisProjectionSink? projectionSink,
+    MediaAnalysisProjectionIdentityResolver? projectionIdentityResolver,
+    MediaAnalysisInferenceScheduler? scheduler,
+    Uuid uuid = const Uuid(),
+  }) : _nativeBridge = nativeBridge,
+       _cache = cache,
+       _metadataReader = metadataReader,
+       _projectionSink = projectionSink,
+       _projectionIdentityResolver = projectionIdentityResolver,
+       _scheduler = scheduler ?? MediaAnalysisInferenceScheduler.shared,
+       _uuid = uuid;
+
+  final MediaAnalysisNativeBridge _nativeBridge;
+  final MediaAnalysisCache _cache;
+  final MediaAnalysisFileMetadataReader _metadataReader;
+  final MediaAnalysisProjectionSink? _projectionSink;
+  final MediaAnalysisProjectionIdentityResolver? _projectionIdentityResolver;
+  final MediaAnalysisInferenceScheduler _scheduler;
+  final Uuid _uuid;
+  final Map<String, _SharedPreparation> _inFlight = {};
+  final Map<String, _PendingProjection> _pendingProjections = {};
+
+  @override
+  String? get storageWarning => _cache.storageWarning;
+
+  @override
+  Future<MediaAnalysisPreparation> prepare(
+    MediaAnalysisRequest request, {
+    MediaAnalysisCancellation? cancellation,
+    MediaAnalysisPriority priority = MediaAnalysisPriority.foreground,
+  }) async {
+    if (request.requireProjectionPersistence && request.timestampMs != null) {
+      throw ArgumentError.value(
+        request.timestampMs,
+        'timestampMs',
+        'Required subject projection persistence only supports full-asset '
+            'analysis.',
+      );
+    }
+    if ((cancellation?.isCancelled ?? false) ||
+        !_isCurrent(request.isStillCurrent)) {
+      throw const MediaAnalysisCancelledException();
+    }
+    final key = _inFlightKey(request);
+    final task = _inFlight.putIfAbsent(
+      key,
+      () => _SharedPreparation(key: key, priority: priority),
+    );
+    final subscriberId = task.addSubscriber(request.isStillCurrent);
+    if (priority == MediaAnalysisPriority.foreground) {
+      task.priority = MediaAnalysisPriority.foreground;
+    }
+    if (!task.isStarted) {
+      task.isStarted = true;
+      final future = _prepareUnshared(
+        request,
+        cancellation: task.cancellation,
+        priority: () => task.priority,
+        isStillCurrent: task.hasCurrentSubscriber,
+      );
+      task.future = future;
+      unawaited(
+        future.then<void>(
+          (_) {
+            task.isCompleted = true;
+            _removeCompletedTask(key, task);
+          },
+          onError: (Object _, StackTrace __) {
+            task.isCompleted = true;
+            _removeCompletedTask(key, task);
+          },
+        ),
+      );
+    }
+
+    final cancelled = Completer<void>();
+    var isDetached = false;
+    var waitForTaskAfterCancellation = false;
+    bool detachSubscriber() {
+      if (isDetached) {
+        return false;
+      }
+      isDetached = true;
+      final isLastSubscriber = task.removeSubscriber(subscriberId);
+      if (isLastSubscriber && !task.isCompleted) {
+        task.cancellation.cancel();
+        _removeCompletedTask(key, task);
+      }
+      return isLastSubscriber;
+    }
+
+    void cancelSubscriber() {
+      waitForTaskAfterCancellation = detachSubscriber() && !task.isCompleted;
+      if (!cancelled.isCompleted) {
+        cancelled.complete();
+      }
+    }
+
+    final removeCancellationListener = cancellation?.addListener(
+      cancelSubscriber,
+    );
+    if (cancellation?.isCancelled ?? false) {
+      cancelSubscriber();
+    }
+    try {
+      final sharedFuture = task.future!;
+      final result = cancellation == null
+          ? await sharedFuture
+          : await Future.any(<Future<MediaAnalysisPreparation>>[
+              sharedFuture,
+              cancelled.future.then<MediaAnalysisPreparation>((_) async {
+                if (waitForTaskAfterCancellation) {
+                  try {
+                    await task.future;
+                  } catch (_) {
+                    // Cancellation remains the outcome for this subscriber.
+                  }
+                }
+                throw const MediaAnalysisCancelledException();
+              }),
+            ]);
+      if ((cancellation?.isCancelled ?? false) ||
+          !_isCurrent(request.isStillCurrent)) {
+        throw const MediaAnalysisCancelledException();
+      }
+      final preparation = MediaAnalysisPreparation(
+        request: request,
+        description: result.description,
+        metadata: result.metadata,
+        fingerprint: result.fingerprint,
+        wasCached: result.wasCached,
+      );
+      bool isSubscriberCurrent() =>
+          !(cancellation?.isCancelled ?? false) &&
+          _isCurrent(request.isStillCurrent);
+      final projectionRequest = request.copyWith(
+        isStillCurrent: isSubscriberCurrent,
+      );
+      await _deliverProjection(
+        MediaAnalysisPreparation(
+          request: projectionRequest,
+          description: preparation.description,
+          metadata: preparation.metadata,
+          fingerprint: preparation.fingerprint,
+          wasCached: preparation.wasCached,
+        ),
+      );
+      if (!isSubscriberCurrent()) {
+        throw const MediaAnalysisCancelledException();
+      }
+      return preparation;
+    } catch (error, stackTrace) {
+      if ((cancellation?.isCancelled ?? false) ||
+          !_isCurrent(request.isStillCurrent)) {
+        throw const MediaAnalysisCancelledException();
+      }
+      Error.throwWithStackTrace(error, stackTrace);
+    } finally {
+      removeCancellationListener?.call();
+      detachSubscriber();
+    }
+  }
+
+  @override
+  Future<MediaAnalysisReconciliationResult> reconcilePage(
+    Iterable<MediaAnalysisRequest> requests, {
+    MediaAnalysisCancellation? cancellation,
+  }) async {
+    var processed = 0;
+    var cancelled = false;
+    final failures = <Object>[];
+    for (final request in requests) {
+      if (cancellation?.isCancelled ?? false) {
+        cancelled = true;
+        break;
+      }
+      try {
+        await prepare(
+          request,
+          cancellation: cancellation,
+          priority: MediaAnalysisPriority.background,
+        );
+      } on MediaAnalysisCancelledException {
+        cancelled = true;
+        break;
+      } on MediaAnalysisNativeCancelled {
+        cancelled = true;
+        break;
+      } catch (error) {
+        failures.add(error);
+      }
+      processed++;
+    }
+    return MediaAnalysisReconciliationResult(
+      processed: processed,
+      failures: List<Object>.unmodifiable(failures),
+      isCancelled: cancelled,
+    );
+  }
+
+  @override
+  Future<void> retryPendingProjections() async {
+    final sink = _projectionSink;
+    if (sink == null || _pendingProjections.isEmpty) {
+      return;
+    }
+    for (final entry in _pendingProjections.entries.toList()) {
+      try {
+        if (!_isCurrent(entry.value.isStillCurrent)) {
+          _pendingProjections.remove(entry.key);
+          continue;
+        }
+        await sink.upsert(entry.value.projection);
+        _pendingProjections.remove(entry.key);
+      } catch (_) {
+        // The cache remains the restart source for the next catalog page.
+      }
+    }
+  }
+
+  Future<MediaAnalysisPreparation> _prepareUnshared(
+    MediaAnalysisRequest request, {
+    required _AnalysisCancellation cancellation,
+    required MediaAnalysisPriority Function() priority,
+    required bool Function() isStillCurrent,
+  }) async {
+    _checkPreparationCurrent(cancellation, isStillCurrent);
+    final normalizedPath = p.normalize(p.absolute(request.path));
+    MediaAnalysisFileMetadata? metadata;
+    try {
+      metadata = await _metadataReader.read(
+        path: normalizedPath,
+        bookmarkData: request.bookmarkData,
+      );
+    } catch (error) {
+      _checkPreparationCurrent(cancellation, isStillCurrent);
+      throw MediaAnalysisFileUnavailableException(
+        request.path,
+        'Could not access "${request.path}" to verify its current contents: $error',
+      );
+    }
+    _checkPreparationCurrent(cancellation, isStillCurrent);
+    if (metadata == null) {
+      throw MediaAnalysisFileUnavailableException(
+        request.path,
+        'The media file is no longer available at "${request.path}". Choose the file again.',
+      );
+    }
+    final fingerprint = mediaAnalysisFingerprint(
+      size: metadata.size,
+      lastModified: metadata.lastModified,
+      timestampMs: request.timestampMs,
+    );
+    final cached = await _cache.readDescription(
+      profileId: request.profileId,
+      path: normalizedPath,
+      fingerprint: fingerprint,
+      timestampMs: request.timestampMs,
+      recipe: request.recipe,
+    );
+    _checkPreparationCurrent(cancellation, isStillCurrent);
+    if (cached != null) {
+      return MediaAnalysisPreparation(
+        request: request,
+        description: cached.descriptor,
+        metadata: metadata,
+        fingerprint: fingerprint,
+        wasCached: true,
+      );
+    }
+    final previousFailure = await _cache.readFailure(
+      profileId: request.profileId,
+      path: normalizedPath,
+      fingerprint: fingerprint,
+      timestampMs: request.timestampMs,
+      recipe: request.recipe,
+    );
+    _checkPreparationCurrent(cancellation, isStillCurrent);
+    if (previousFailure != null && !request.retryFailed) {
+      throw MediaAnalysisSuppressedFailureException(previousFailure);
+    }
+
+    final requestId = 'analysis-${_uuid.v4()}';
+    try {
+      final description = await _scheduler.run<MediaAnalysisDescription>(
+        priority: priority,
+        cancellation: cancellation,
+        action: () => _describe(
+          requestId: requestId,
+          request: request,
+          path: normalizedPath,
+          cancellation: cancellation,
+        ),
+      );
+      _checkPreparationCurrent(cancellation, isStillCurrent);
+      _validateDescription(description);
+      await _ensureCurrentSource(
+        request: request,
+        metadata: metadata,
+        fingerprint: fingerprint,
+        cancellation: cancellation,
+        isStillCurrent: isStillCurrent,
+      );
+      await _cache.writeDescription(
+        profileId: request.profileId,
+        description: MediaAnalysisCachedDescription(
+          path: normalizedPath,
+          fingerprint: fingerprint,
+          recipe: request.recipe,
+          timestampMs: request.timestampMs,
+          descriptor: description,
+        ),
+        expectedGeneration: request.cacheGeneration,
+        isStillValid: () => !cancellation.isCancelled && isStillCurrent(),
+      );
+      _checkPreparationCurrent(cancellation, isStillCurrent);
+      return MediaAnalysisPreparation(
+        request: request,
+        description: description,
+        metadata: metadata,
+        fingerprint: fingerprint,
+        wasCached: false,
+      );
+    } catch (error) {
+      if (error is MediaAnalysisNativeCancelled ||
+          error is MediaAnalysisCancelledException ||
+          cancellation.isCancelled) {
+        unawaited(_cancelNative(requestId));
+        throw const MediaAnalysisCancelledException();
+      }
+      if (error is MediaAnalysisFileUnavailableException) {
+        rethrow;
+      }
+      final native = error is MediaAnalysisNativeFailure ? error : null;
+      try {
+        await _cache.writeFailure(
+          profileId: request.profileId,
+          failure: MediaAnalysisCachedFailure(
+            path: normalizedPath,
+            fingerprint: fingerprint,
+            message: error.toString(),
+            attemptedAt: DateTime.now(),
+            recipe: request.recipe,
+            timestampMs: request.timestampMs,
+            stage: native?.stage,
+            nativeErrorDomain: native?.nativeErrorDomain,
+            nativeErrorCode: native?.nativeErrorCode,
+            diagnosticDetails: native?.diagnosticDetails,
+          ),
+          expectedGeneration: request.cacheGeneration,
+          isStillValid: () => !cancellation.isCancelled && isStillCurrent(),
+        );
+      } catch (_) {
+        // Preserve the native error even when the disk cache cannot write.
+      }
+      _checkPreparationCurrent(cancellation, isStillCurrent);
+      rethrow;
+    }
+  }
+
+  Future<MediaAnalysisDescription> _describe({
+    required String requestId,
+    required MediaAnalysisRequest request,
+    required String path,
+    required _AnalysisCancellation cancellation,
+  }) async {
+    _checkCancelled(cancellation);
+    final removeCancellationListener = cancellation.addListener(
+      () => unawaited(_cancelNative(requestId)),
+    );
+    try {
+      final description = await _nativeBridge.describeMedia(
+        requestId: requestId,
+        path: path,
+        bookmarkData: request.bookmarkData,
+        mediaType: request.mediaType,
+        timestampMs: request.timestampMs,
+      );
+      _checkCancelled(cancellation);
+      if (description.recipe != request.recipe) {
+        throw FormatException(
+          'Native recipe ${description.recipe} does not match the requested '
+          'recipe ${request.recipe}.',
+        );
+      }
+      return description;
+    } finally {
+      removeCancellationListener();
+    }
+  }
+
+  Future<void> _deliverProjection(MediaAnalysisPreparation preparation) async {
+    final request = preparation.request;
+    if (request.timestampMs != null) {
+      return;
+    }
+    final requiresPersistence =
+        request.requireProjectionPersistence &&
+        _hasStableProjectionIdentity(request);
+    final sink = _projectionSink;
+    if (sink == null) {
+      if (requiresPersistence) {
+        throw const MediaAnalysisProjectionPersistenceException(
+          'No subject projection store is available.',
+        );
+      }
+      return;
+    }
+    final resolver = _projectionIdentityResolver;
+    MediaAnalysisProjectionIdentity? identity;
+    Object? identityError;
+    final identityAttempts = requiresPersistence
+        ? _requiredProjectionDeliveryAttempts
+        : 1;
+    for (var attempt = 0; attempt < identityAttempts; attempt++) {
+      if (!_isCurrent(request.isStillCurrent)) {
+        return;
+      }
+      try {
+        identity = resolver == null
+            ? _identityFromRequest(request)
+            : await resolver(request, preparation);
+        identityError = null;
+        break;
+      } catch (error) {
+        identityError = error;
+        if (!_isCurrent(request.isStillCurrent)) {
+          break;
+        }
+        if (attempt + 1 < identityAttempts) {
+          await Future<void>.delayed(_projectionRetryDelay);
+        }
+      }
+    }
+    if (identityError != null) {
+      if (requiresPersistence && _isCurrent(request.isStillCurrent)) {
+        throw MediaAnalysisProjectionPersistenceException(
+          'Could not resolve the indexed subject projection identity: '
+          '$identityError',
+        );
+      }
+      // Catalog lookup can recover on a later page without Vision inference.
+      return;
+    }
+    if (identity == null ||
+        identity.assetId.isEmpty ||
+        identity.mediaId.isEmpty ||
+        identity.revision.isEmpty ||
+        p.normalize(p.absolute(identity.path)) !=
+            p.normalize(p.absolute(request.path)) ||
+        (request.revision != null && request.revision != identity.revision)) {
+      return;
+    }
+    bool isStillCurrent() =>
+        _isCurrent(request.isStillCurrent) &&
+        _isCurrent(identity!.isStillCurrent);
+    if (!isStillCurrent() ||
+        !await _sourceStillMatches(preparation, isStillCurrent)) {
+      return;
+    }
+    final projection = MediaAnalysisProjection(
+      profileId: request.profileId,
+      assetId: identity.assetId,
+      mediaId: identity.mediaId,
+      revision: identity.revision,
+      path: request.path,
+      fingerprint: preparation.fingerprint,
+      recipe: request.recipe,
+      description: preparation.description,
+    );
+    final key = projection.idempotencyKey;
+    Object? persistenceError;
+    final persistenceAttempts = requiresPersistence
+        ? _requiredProjectionDeliveryAttempts
+        : 1;
+    for (var attempt = 0; attempt < persistenceAttempts; attempt++) {
+      if (!isStillCurrent() ||
+          !await _sourceStillMatches(preparation, isStillCurrent)) {
+        return;
+      }
+      try {
+        await sink.upsert(projection);
+        _pendingProjections.remove(key);
+        return;
+      } catch (error) {
+        persistenceError = error;
+        if (attempt + 1 < persistenceAttempts && isStillCurrent()) {
+          await Future<void>.delayed(_projectionRetryDelay);
+        }
+      }
+    }
+    if (requiresPersistence) {
+      if (isStillCurrent()) {
+        throw MediaAnalysisProjectionPersistenceException(
+          'Could not persist the indexed subject projection after '
+          '$persistenceAttempts attempts: $persistenceError',
+        );
+      }
+      return;
+    }
+    _pendingProjections[key] = _PendingProjection(
+      projection: projection,
+      isStillCurrent: isStillCurrent,
+    );
+  }
+
+  bool _hasStableProjectionIdentity(MediaAnalysisRequest request) =>
+      request.assetId?.isNotEmpty == true &&
+      request.mediaId?.isNotEmpty == true &&
+      request.revision?.isNotEmpty == true;
+
+  MediaAnalysisProjectionIdentity? _identityFromRequest(
+    MediaAnalysisRequest request,
+  ) {
+    final assetId = request.assetId;
+    final mediaId = request.mediaId;
+    final revision = request.revision;
+    if (assetId == null || mediaId == null || revision == null) {
+      return null;
+    }
+    return MediaAnalysisProjectionIdentity(
+      assetId: assetId,
+      mediaId: mediaId,
+      revision: revision,
+      path: request.path,
+      isStillCurrent: request.isStillCurrent,
+    );
+  }
+
+  Future<void> _ensureCurrentSource({
+    required MediaAnalysisRequest request,
+    required MediaAnalysisFileMetadata metadata,
+    required String fingerprint,
+    required _AnalysisCancellation cancellation,
+    required bool Function() isStillCurrent,
+  }) async {
+    _checkPreparationCurrent(cancellation, isStillCurrent);
+    final current = await _metadataReader.read(
+      path: p.normalize(p.absolute(request.path)),
+      bookmarkData: request.bookmarkData,
+    );
+    _checkPreparationCurrent(cancellation, isStillCurrent);
+    if (current == null ||
+        current.size != metadata.size ||
+        current.lastModified != metadata.lastModified ||
+        mediaAnalysisFingerprint(
+              size: current.size,
+              lastModified: current.lastModified,
+              timestampMs: request.timestampMs,
+            ) !=
+            fingerprint) {
+      throw MediaAnalysisFileUnavailableException(
+        request.path,
+        'The media file changed during analysis. Retry the preparation.',
+      );
+    }
+  }
+
+  Future<bool> _sourceStillMatches(
+    MediaAnalysisPreparation preparation,
+    bool Function() isStillCurrent,
+  ) async {
+    final request = preparation.request;
+    if (!isStillCurrent()) {
+      return false;
+    }
+    try {
+      final current = await _metadataReader.read(
+        path: p.normalize(p.absolute(request.path)),
+        bookmarkData: request.bookmarkData,
+      );
+      return current != null &&
+          current.size == preparation.metadata.size &&
+          current.lastModified == preparation.metadata.lastModified &&
+          mediaAnalysisFingerprint(
+                size: current.size,
+                lastModified: current.lastModified,
+                timestampMs: request.timestampMs,
+              ) ==
+              preparation.fingerprint &&
+          isStillCurrent();
+    } catch (_) {
+      return false;
+    }
+  }
+
+  void _validateDescription(MediaAnalysisDescription description) {
+    if (description.visualDescriptors.isEmpty ||
+        description.visualDescriptors.length > 12 ||
+        description.frameTimestampsMs.length !=
+            description.visualDescriptors.length ||
+        description.frameSubjects.length !=
+            description.visualDescriptors.length ||
+        description.visualDescriptors.any((descriptor) => descriptor.isEmpty)) {
+      throw const FormatException('Native media description was incomplete.');
+    }
+    bool validSubjects(Map<String, double> subjects) => subjects.entries.every(
+      (entry) =>
+          entry.key.isNotEmpty &&
+          entry.value.isFinite &&
+          entry.value >= 0 &&
+          entry.value <= 1,
+    );
+
+    if (!validSubjects(description.subjects) ||
+        description.frameSubjects.any((subjects) => !validSubjects(subjects)) ||
+        description.frameTimestampsMs.any(
+          (timestamp) => timestamp != null && timestamp < 0,
+        )) {
+      throw const FormatException('Native media description was invalid.');
+    }
+  }
+
+  Future<void> _cancelNative(String requestId) async {
+    try {
+      await _nativeBridge.cancel(requestId);
+    } catch (_) {
+      // Native cancellation is best effort after the request has started.
+    }
+  }
+
+  void _checkPreparationCurrent(
+    _AnalysisCancellation cancellation,
+    bool Function() isStillCurrent,
+  ) {
+    if (cancellation.isCancelled || !isStillCurrent()) {
+      throw const MediaAnalysisCancelledException();
+    }
+  }
+
+  void _checkCancelled(_AnalysisCancellation cancellation) {
+    if (cancellation.isCancelled) {
+      throw const MediaAnalysisCancelledException();
+    }
+  }
+
+  String _inFlightKey(MediaAnalysisRequest request) {
+    final path = p.normalize(p.absolute(request.path));
+    final bookmarkIdentity = request.bookmarkData == null
+        ? 'none'
+        : sha256.convert(utf8.encode(request.bookmarkData!)).toString();
+    return '${request.profileId}\u0000${request.revision ?? path}'
+        '\u0000$path\u0000${request.mediaType.name}'
+        '\u0000bookmark:$bookmarkIdentity\u0000${request.recipe}'
+        '\u0000${request.timestampMs ?? 'all'}'
+        '\u0000generation:${request.cacheGeneration ?? 'dynamic'}'
+        '\u0000retry:${request.retryFailed}';
+  }
+
+  bool _isCurrent(bool Function()? isStillCurrent) {
+    try {
+      return isStillCurrent?.call() ?? true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  void _removeCompletedTask(String key, _SharedPreparation task) {
+    if (identical(_inFlight[key], task)) {
+      _inFlight.remove(key);
+    }
+  }
+}
+
+/// Builds the persistent file fingerprint used by the cache identity.
+String mediaAnalysisFingerprint({
+  required int size,
+  required DateTime lastModified,
+  int? timestampMs,
+}) => '$size:${lastModified.microsecondsSinceEpoch}:${timestampMs ?? 'all'}';
+
+class _SharedPreparation {
+  _SharedPreparation({required this.key, required this.priority});
+
+  final String key;
+  final _AnalysisCancellation cancellation = _AnalysisCancellation();
+  MediaAnalysisPriority priority;
+  Future<MediaAnalysisPreparation>? future;
+  bool isStarted = false;
+  bool isCompleted = false;
+  int _nextSubscriberId = 0;
+  final Map<int, bool Function()?> _subscribers = {};
+
+  int addSubscriber(bool Function()? isStillCurrent) {
+    final subscriberId = _nextSubscriberId++;
+    _subscribers[subscriberId] = isStillCurrent;
+    return subscriberId;
+  }
+
+  bool removeSubscriber(int subscriberId) {
+    _subscribers.remove(subscriberId);
+    return _subscribers.isEmpty;
+  }
+
+  bool hasCurrentSubscriber() {
+    for (final isStillCurrent in _subscribers.values) {
+      try {
+        if (isStillCurrent?.call() ?? true) {
+          return true;
+        }
+      } catch (_) {
+        // A failed caller-specific guard must not invalidate other callers.
+      }
+    }
+    return false;
+  }
+}
+
+class _PendingProjection {
+  const _PendingProjection({
+    required this.projection,
+    required this.isStillCurrent,
+  });
+
+  final MediaAnalysisProjection projection;
+  final bool Function()? isStillCurrent;
+}
+
+class _AnalysisCancellation implements MediaAnalysisCancellation {
+  bool _isCancelled = false;
+  final Set<void Function()> _listeners = <void Function()>{};
+
+  @override
+  bool get isCancelled => _isCancelled;
+
+  @override
+  void Function() addListener(void Function() listener) {
+    if (_isCancelled) {
+      listener();
+      return () {};
+    }
+    _listeners.add(listener);
+    return () => _listeners.remove(listener);
+  }
+
+  void cancel() {
+    if (_isCancelled) {
+      return;
+    }
+    _isCancelled = true;
+    final listeners = List<void Function()>.from(_listeners);
+    _listeners.clear();
+    for (final listener in listeners) {
+      listener();
+    }
+  }
+}

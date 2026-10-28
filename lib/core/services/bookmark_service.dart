@@ -5,8 +5,30 @@ import '../error/app_error.dart';
 import 'file_transfer_result.dart';
 import 'logging_service.dart';
 
+/// Describes the path and freshness of a resolved security-scoped bookmark.
+class BookmarkInspection {
+  const BookmarkInspection({required this.resolvedPath, required this.isStale});
+
+  final String resolvedPath;
+  final bool isStale;
+}
+
 /// Service for handling macOS security-scoped bookmark operations
 class BookmarkService {
+  static const Symbol _transferReceiptKey = #mediaFastViewTransferReceipt;
+
+  /// Gives one transfer a durable receipt without changing legacy callers.
+  ///
+  /// The native worker records its exact collision-resolved destination before
+  /// touching the source. A zone keeps concurrent operations' receipts separate.
+  static Future<T> withTransferReceipt<T>(
+    String receiptPath,
+    Future<T> Function() operation,
+  ) => runZoned(
+    operation,
+    zoneValues: <Object, Object>{_transferReceiptKey: receiptPath},
+  );
+
   static const MethodChannel _channel = MethodChannel(
     'com.joaquinmx.media_fast_view/bookmarks',
   );
@@ -15,6 +37,7 @@ class BookmarkService {
       'selectDirectoryAndCreateBookmark';
   static const String _resolveBookmark = 'resolveBookmark';
   static const String _isBookmarkValid = 'isBookmarkValid';
+  static const String _inspectBookmark = 'inspectBookmark';
   static const String _startAccessingBookmark = 'startAccessingBookmark';
   static const String _stopAccessingBookmark = 'stopAccessingBookmark';
   static const String _moveToTrash = 'moveToTrash';
@@ -28,6 +51,28 @@ class BookmarkService {
   BookmarkService._();
 
   bool get _supportsBookmarks => Platform.isMacOS || Platform.isIOS;
+
+  /// Verifies that a same-volume destination is the original physical item.
+  ///
+  /// Used only to recover an interrupted move, never to identify copied files.
+  Future<bool> verifyFileSystemIdentity({
+    required String path,
+    required int device,
+    required int inode,
+    String? bookmarkData,
+  }) async {
+    if (!Platform.isMacOS) {
+      return false;
+    }
+    return await _channel
+            .invokeMethod<bool>('verifyFileSystemIdentity', <String, Object?>{
+              'path': path,
+              'device': device,
+              'inode': inode,
+              if (bookmarkData != null) 'bookmarkData': bookmarkData,
+            }) ??
+        false;
+  }
 
   /// Creates a security-scoped bookmark from a directory URL
   /// Returns base64 encoded bookmark data on success
@@ -151,6 +196,49 @@ class BookmarkService {
     } catch (e) {
       _logError('Unexpected error resolving bookmark', e);
       throw Exception('Unexpected error resolving bookmark: $e');
+    }
+  }
+
+  /// Resolves a bookmark once and reports whether its stored data is stale.
+  ///
+  /// This inspection does not begin security-scoped access. The caller remains
+  /// responsible for acquiring access before reading the resolved resource.
+  Future<BookmarkInspection> inspectBookmark(String bookmarkData) async {
+    if (!Platform.isMacOS) {
+      throw UnsupportedError('Bookmark inspection is only supported on macOS');
+    }
+
+    try {
+      final result = await _channel.invokeMethod<Object?>(
+        _inspectBookmark,
+        <String, Object?>{'bookmarkData': bookmarkData},
+      );
+      if (result is! Map<Object?, Object?>) {
+        throw const FormatException(
+          'Bookmark inspection returned an invalid result',
+        );
+      }
+
+      final resolvedPath = result['resolvedPath'];
+      final isStale = result['isStale'];
+      if (resolvedPath is! String || resolvedPath.isEmpty || isStale is! bool) {
+        throw const FormatException(
+          'Bookmark inspection returned an invalid path or stale flag',
+        );
+      }
+
+      return BookmarkInspection(resolvedPath: resolvedPath, isStale: isStale);
+    } on PlatformException catch (error) {
+      _logError('Failed to inspect bookmark', error);
+      throw Exception(
+        'Failed to inspect bookmark: ${error.message ?? error.code}',
+      );
+    } on FormatException catch (error) {
+      _logError('Invalid bookmark inspection result', error);
+      rethrow;
+    } catch (error) {
+      _logError('Unexpected error inspecting bookmark', error);
+      rethrow;
     }
   }
 
@@ -347,6 +435,8 @@ class BookmarkService {
             if (destinationBookmarkData != null)
               'destinationBookmarkData': destinationBookmarkData,
             'conflictStrategy': conflictStrategy.name,
+            if (Zone.current[_transferReceiptKey] case final String receiptPath)
+              'journalReceiptPath': receiptPath,
           });
 
       if (result == null) {

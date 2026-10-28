@@ -10,9 +10,13 @@ import '../profile_validation.dart';
 ///
 /// Files on disk are never touched.
 class SetDirectoryProfilesUseCase {
-  const SetDirectoryProfilesUseCase(this._sourcesFor);
+  const SetDirectoryProfilesUseCase(
+    this._sourcesFor, {
+    void Function(Set<String> profileIds)? onScopeChanged,
+  }) : _onScopeChanged = onScopeChanged;
 
   final ProfileScopedSourcesBuilder _sourcesFor;
+  final void Function(Set<String> profileIds)? _onScopeChanged;
 
   Future<void> call(String directoryPath, Set<String> profileIds) async {
     if (profileIds.isEmpty) {
@@ -25,8 +29,9 @@ class SetDirectoryProfilesUseCase {
     // Any profile will do to read the row: the lookup is unscoped, and the
     // membership list it carries is the same whoever asks.
     final reader = _sourcesFor(profileIds.first);
-    final existing =
-        await reader.directories.getDirectoryByPathUnscoped(directoryPath);
+    final existing = await reader.directories.getDirectoryByPathUnscoped(
+      directoryPath,
+    );
     if (existing == null) {
       throw ProfileValidationException(
         'No directory in the library at $directoryPath',
@@ -39,15 +44,19 @@ class SetDirectoryProfilesUseCase {
       existing.copyWith(profileIds: profileIds.toList(growable: false)),
     );
 
+    // Visibility is already committed. Notify even if ancillary tag cleanup
+    // later fails, so revoked analysis cannot commit a late suggestion.
+    _onScopeChanged?.call(<String>{...existing.profileIds, ...profileIds});
+
     // A profile that loses the directory loses its tag assignments on it too.
     // Otherwise re-adding the folder later would resurrect tags the user last
     // saw when they took it out.
     for (final profileId in removed) {
       final scoped = _sourcesFor(profileId);
 
-      await scoped.directories.updateDirectoryTagsBatch(
-        <String, List<String>>{existing.id: const <String>[]},
-      );
+      await scoped.directories.updateDirectoryTagsBatch(<String, List<String>>{
+        existing.id: const <String>[],
+      });
 
       final cached = await scoped.media.getMediaForDirectory(existing.id);
       if (cached.isEmpty) {

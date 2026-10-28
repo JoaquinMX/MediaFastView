@@ -4,6 +4,10 @@ import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
 
 import '../../../duplicates/domain/entities/duplicate_scan_progress.dart';
+import '../../../media_analysis/data/repositories/media_analysis_repository_impl.dart';
+import '../../../media_analysis/domain/entities/media_analysis_preparation.dart';
+import '../../../media_analysis/domain/entities/media_analysis_request.dart';
+import '../../../media_analysis/domain/repositories/media_analysis_repository.dart';
 import '../../../../shared/utils/bookmark_resolver.dart';
 import '../../../media_library/domain/entities/media_entity.dart';
 import '../../../media_library/domain/entities/directory_entity.dart';
@@ -36,6 +40,7 @@ class SimilarMediaRepositoryImpl implements SimilarMediaRepository {
     required SimilarMediaCacheStore cacheStore,
     required SimilarMediaHistoryStore historyStore,
     SimilarMediaFileMetadataReader? metadataReader,
+    MediaAnalysisRepository? mediaAnalysisRepository,
     SimilarMediaScorer scorer = const SimilarMediaScorer(),
     Uuid uuid = const Uuid(),
   }) : _mediaRepository = mediaRepository,
@@ -43,8 +48,14 @@ class SimilarMediaRepositoryImpl implements SimilarMediaRepository {
        _nativeBridge = nativeBridge,
        _cacheStore = cacheStore,
        _historyStore = historyStore,
-       _metadataReader =
-           metadataReader ?? const LocalSimilarMediaFileMetadataReader(),
+       _mediaAnalysisRepository =
+           mediaAnalysisRepository ??
+           MediaAnalysisRepositoryImpl(
+             nativeBridge: nativeBridge,
+             cache: cacheStore,
+             metadataReader:
+                 metadataReader ?? const LocalSimilarMediaFileMetadataReader(),
+           ),
        _scorer = scorer,
        _uuid = uuid;
 
@@ -54,7 +65,7 @@ class SimilarMediaRepositoryImpl implements SimilarMediaRepository {
   final SimilarMediaNativeBridge _nativeBridge;
   final SimilarMediaCacheStore _cacheStore;
   final SimilarMediaHistoryStore _historyStore;
-  final SimilarMediaFileMetadataReader _metadataReader;
+  final MediaAnalysisRepository _mediaAnalysisRepository;
   final SimilarMediaScorer _scorer;
   final Uuid _uuid;
 
@@ -429,159 +440,40 @@ class SimilarMediaRepositoryImpl implements SimilarMediaRepository {
     required bool retryFailed,
     required DuplicateScanCancellation? cancellation,
   }) async {
-    if (cancellation?.isCancelled ?? false) {
-      throw const SimilarMediaNativeCancelledException();
-    }
-    SimilarMediaFileMetadata? metadata;
     try {
-      metadata = await _metadataReader.read(
-        path: path,
-        bookmarkData: bookmarkData,
-      );
-    } catch (error) {
-      if (cancellation?.isCancelled ?? false) {
-        throw const SimilarMediaNativeCancelledException();
-      }
-      throw _SimilarMediaFileUnavailable(
-        path,
-        'Could not access "$path" to verify its current contents: $error',
-      );
-    }
-    if (cancellation?.isCancelled ?? false) {
-      throw const SimilarMediaNativeCancelledException();
-    }
-    if (metadata == null) {
-      if (cancellation?.isCancelled ?? false) {
-        throw const SimilarMediaNativeCancelledException();
-      }
-      throw _SimilarMediaFileUnavailable(
-        path,
-        'The media file is no longer available at "$path". Choose the file again.',
-      );
-    }
-    final fingerprint = similarMediaFingerprint(
-      size: metadata.size,
-      lastModified: metadata.lastModified,
-      timestampMs: timestampMs,
-    );
-    final cached = await _cacheStore.readDescription(
-      profileId: profileId,
-      path: path,
-      fingerprint: fingerprint,
-      timestampMs: timestampMs,
-      recipe: recipe,
-    );
-    if (cancellation?.isCancelled ?? false) {
-      throw const SimilarMediaNativeCancelledException();
-    }
-    if (cached != null) {
-      return _PreparedDescription(cached.descriptor, metadata);
-    }
-    final previousFailure = await _cacheStore.readFailure(
-      profileId: profileId,
-      path: path,
-      fingerprint: fingerprint,
-      timestampMs: timestampMs,
-      recipe: recipe,
-    );
-    if (cancellation?.isCancelled ?? false) {
-      throw const SimilarMediaNativeCancelledException();
-    }
-    if (previousFailure != null && !retryFailed) {
-      throw _SuppressedFailure(previousFailure);
-    }
-    if (cancellation?.isCancelled ?? false) {
-      throw const SimilarMediaNativeCancelledException();
-    }
-    final requestId = 'similar-${_uuid.v4()}';
-    final removeCancellationListener = cancellation?.addListener(
-      () => _cancelNative(requestId),
-    );
-    try {
-      if (cancellation?.isCancelled ?? false) {
-        throw const SimilarMediaNativeCancelledException();
-      }
-      final description = await _nativeBridge.describeMedia(
-        requestId: requestId,
-        path: path,
-        bookmarkData: bookmarkData,
-        mediaType: mediaType,
-        timestampMs: timestampMs,
-      );
-      if (description.recipe != recipe) {
-        throw FormatException(
-          'Native recipe ${description.recipe} does not match the requested '
-          'recipe $recipe.',
-        );
-      }
-      if (cancellation?.isCancelled ?? false) {
-        throw const SimilarMediaNativeCancelledException();
-      }
-      if (description.visualDescriptors.isEmpty) {
-        throw const FormatException(
-          'Native media description had no visual descriptors.',
-        );
-      }
-      _validateDescription(description);
-      try {
-        await _cacheStore.writeDescription(
+      final preparation = await _mediaAnalysisRepository.prepare(
+        MediaAnalysisRequest(
           profileId: profileId,
-          description: SimilarMediaCachedDescription(
-            path: path,
-            fingerprint: fingerprint,
-            recipe: recipe,
-            timestampMs: timestampMs,
-            descriptor: description,
-          ),
-          expectedGeneration: generation,
-          isStillValid: () => !(cancellation?.isCancelled ?? false),
-        );
-      } catch (_) {
-        // Persistence queues must not discard a valid in-session result.
-      }
-      if (cancellation?.isCancelled ?? false) {
-        throw const SimilarMediaNativeCancelledException();
-      }
-      return _PreparedDescription(description, metadata);
+          path: path,
+          mediaType: mediaType,
+          bookmarkData: bookmarkData,
+          recipe: recipe,
+          timestampMs: timestampMs,
+          retryFailed: retryFailed,
+          cacheGeneration: generation,
+        ),
+        cancellation: cancellation == null
+            ? null
+            : _SimilarMediaCancellationAdapter(cancellation),
+      );
+      return _PreparedDescription(
+        preparation.description,
+        SimilarMediaFileMetadata(
+          size: preparation.metadata.size,
+          lastModified: preparation.metadata.lastModified,
+        ),
+      );
+    } on MediaAnalysisFileUnavailableException catch (error) {
+      throw _SimilarMediaFileUnavailable(error.path, error.message);
+    } on MediaAnalysisSuppressedFailureException catch (error) {
+      throw _SuppressedFailure(error.failure);
+    } on MediaAnalysisCancelledException {
+      throw const SimilarMediaNativeCancelledException();
     } catch (error) {
-      if (error is SimilarMediaNativeCancelledException ||
-          cancellation?.isCancelled == true) {
-        _cancelNative(requestId);
-        rethrow;
-      }
-      try {
-        await _cacheStore.writeFailure(
-          profileId: profileId,
-          failure: SimilarMediaCachedFailure(
-            path: path,
-            fingerprint: fingerprint,
-            message: error.toString(),
-            attemptedAt: DateTime.now(),
-            recipe: recipe,
-            timestampMs: timestampMs,
-            stage: error is SimilarMediaNativeException ? error.stage : null,
-            nativeErrorDomain: error is SimilarMediaNativeException
-                ? error.nativeErrorDomain
-                : null,
-            nativeErrorCode: error is SimilarMediaNativeException
-                ? error.nativeErrorCode
-                : null,
-            diagnosticDetails: error is SimilarMediaNativeException
-                ? error.diagnosticDetails
-                : null,
-          ),
-          expectedGeneration: generation,
-          isStillValid: () => !(cancellation?.isCancelled ?? false),
-        );
-      } catch (_) {
-        // Keep the native error as the result even when persistence is down.
-      }
       if (cancellation?.isCancelled ?? false) {
         throw const SimilarMediaNativeCancelledException();
       }
       rethrow;
-    } finally {
-      removeCancellationListener?.call();
     }
   }
 
@@ -658,33 +550,6 @@ class SimilarMediaRepositoryImpl implements SimilarMediaRepository {
       return null;
     }
     return descriptor.frameTimestampsMs[index];
-  }
-
-  void _validateDescription(SimilarMediaDescriptor description) {
-    if (description.visualDescriptors.length > 12 ||
-        description.frameTimestampsMs.length !=
-            description.visualDescriptors.length ||
-        description.frameSubjects.length !=
-            description.visualDescriptors.length) {
-      throw const FormatException('Native media description was incomplete.');
-    }
-    bool validSubjects(Map<String, double> subjects) {
-      return subjects.entries.every(
-        (entry) =>
-            entry.key.isNotEmpty &&
-            entry.value.isFinite &&
-            entry.value >= 0 &&
-            entry.value <= 1,
-      );
-    }
-
-    if (!validSubjects(description.subjects) ||
-        description.frameSubjects.any((subjects) => !validSubjects(subjects)) ||
-        description.frameTimestampsMs.any(
-          (timestamp) => timestamp != null && timestamp < 0,
-        )) {
-      throw const FormatException('Native media description was invalid.');
-    }
   }
 
   void _cancelNative(String requestId) {
@@ -817,4 +682,17 @@ class _PreparedDescription {
 
   final SimilarMediaDescriptor descriptor;
   final SimilarMediaFileMetadata metadata;
+}
+
+class _SimilarMediaCancellationAdapter implements MediaAnalysisCancellation {
+  const _SimilarMediaCancellationAdapter(this.cancellation);
+
+  final DuplicateScanCancellation cancellation;
+
+  @override
+  bool get isCancelled => cancellation.isCancelled;
+
+  @override
+  void Function() addListener(void Function() listener) =>
+      cancellation.addListener(listener);
 }

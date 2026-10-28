@@ -1,6 +1,6 @@
 # Media Fast View
 
-Media Fast View is a Flutter application for macOS and iOS designed to make large local media libraries fast to browse. It scans directories on disk, persists lightweight metadata, and provides tagging, favorites, saved filters, profiles, and full-screen playback so you can jump from discovery to viewing without leaving the app.
+Media Fast View is a Flutter application for macOS and iOS designed to make large local media libraries fast to browse. It scans directories on disk, persists lightweight metadata, and provides tagging, collections, favorites, saved filters, profiles, and full-screen playback so you can jump from discovery to viewing without leaving the app.
 
 ## Overview
 
@@ -59,6 +59,18 @@ Media Fast View is a Flutter application for macOS and iOS designed to make larg
 - Toggle favorites for both media and directories, individually or in bulk.
 - Run a full-screen slideshow with overlay controls whose auto-hide delay is configurable in Settings.
 
+### Collections & local suggestions
+
+- The **Collections** tab contains saved collections, People, and suggestions. Collections reference indexed files in their existing locations; they do not create folders or tags.
+- Save selected files or a snapshot of displayed library/search results to a manual collection. The dialog shows the unique indexed-file count; partial results retain their provenance, and saving does not stop a running search.
+- Choose **Enable suggestions** to opt into People in photos, subjects/scenes, and profile-visible directory scope. Analysis runs locally on macOS using bundled models, continues across navigation, and supports pause/resume and issue review. Other platforms report unsupported analysis capabilities.
+- Review proposed subjects, people, and additions explicitly before confirming them. People names are user supplied or left unnamed; unconfirmed faces are not recognition exemplars.
+- Browse suggested categories, possible People groups, and named people as 4:5 cards using the shared grid-column setting. Category collages open a paged media preview before naming or creating a collection; People collages show face crops and open explicit face review.
+- Filter Suggestions and People by one or more library folders, including subfolders. Cards, counts, previews, and face review show matching files; clearing the shared filter restores other entries without deleting them. Categories created while filtered retain that folder restriction for later review. People identities remain global, while filtered face actions apply only to the selected folders.
+- Browse members with a paged viewer, remove membership independently of file deletion, and correct People associations with rejection, merge, and split actions. Collections and corrections survive clearing analysis or search history.
+- Implementation and measured performance notes are in [the verification ledger](docs/collections_implementation.md), [100k catalog benchmark](docs/collections_catalog_benchmark.md), and [200k face-index benchmark](docs/collections_people_benchmark.md).
+- Read-only investigations cover [apparent scan pauses](docs/collections_scan_pause_diagnosis.md) and [bookmark validation performance recommendations](docs/collections_bookmark_performance.md).
+
 ### Duplicate management
 
 - Find visually-similar images across the whole profile library with perceptual (difference-hash) matching (`lib/features/duplicates`), launched from a macOS-gated Library app-bar action.
@@ -68,7 +80,7 @@ Media Fast View is a Flutter application for macOS and iOS designed to make larg
 
 ### Profiles
 
-- Named, switchable scopes over the whole library (`lib/features/profiles`). Each profile owns its own directories, tags, favorites, saved filters, and custom directory covers; switching re-scopes the entire app.
+- Named, switchable scopes over the whole library (`lib/features/profiles`). Each profile owns its own directories, tags, collections, favorites, saved filters, and custom directory covers; switching re-scopes the entire app.
 - App-wide preferences (theme, playback, grid columns) deliberately live outside profiles.
 - A profile switcher lives in the Library and Tags app bars; create, rename, reorder, and delete profiles from the management dialog.
 
@@ -120,6 +132,8 @@ lib/
 │   ├── favorites/
 │   ├── full_screen/
 │   ├── profiles/
+│   ├── collections/   # Durable organization, review, paged catalog, local People
+│   ├── media_analysis/ # Shared Vision preparation and classification projections
 │   ├── duplicates/
 │   ├── thumbnails/    # Native generation adapter, queue, cache, batch flow, UI
 │   └── settings/

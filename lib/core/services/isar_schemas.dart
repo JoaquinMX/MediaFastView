@@ -1,5 +1,12 @@
 import 'package:isar/isar.dart';
 
+import '../../features/collections/data/identity/collection_move_evidence_record.dart';
+import '../../features/collections/data/analysis/collection_analysis_preferences_record.dart';
+import '../../features/collections/data/analysis/collection_analysis_issue_record.dart';
+import '../../features/collections/data/analysis/subject_evidence_record.dart';
+import '../../features/collections/data/grouping/people_face_analysis_record.dart';
+import '../../features/collections/data/grouping/people_group_review_decision_record.dart';
+import '../../features/collections/data/isar/collection_records.dart';
 import '../../features/duplicates/data/isar/dismissed_duplicate_group_collection.dart';
 import '../../features/duplicates/data/isar/image_lookup_history_collection.dart';
 import '../../features/duplicates/data/isar/perceptual_hash_collection.dart';
@@ -34,4 +41,21 @@ const List<CollectionSchema<dynamic>> isarCollectionSchemas =
       VideoMaximumFrameIndexChunkCollectionSchema,
       DismissedDuplicateGroupCollectionSchema,
       ImageLookupHistoryCollectionSchema,
+      CollectionRecordSchema,
+      SubjectCandidateBootstrapRecordSchema,
+      CollectionAssetRecordSchema,
+      CollectionContributionRecordSchema,
+      CollectionMemberRecordSchema,
+      FaceAnchorRecordSchema,
+      FaceAssignmentRecordSchema,
+      CollectionDecisionRecordSchema,
+      CollectionProjectionRecordSchema,
+      CollectionAnalysisJobRecordSchema,
+      CollectionTransferJournalRecordSchema,
+      SubjectEvidenceRecordSchema,
+      CollectionAnalysisIssueRecordSchema,
+      PeopleFaceAnalysisRecordSchema,
+      PeopleGroupReviewDecisionRecordSchema,
+      CollectionMoveEvidenceRecordSchema,
+      CollectionAnalysisPreferencesRecordSchema,
     ];

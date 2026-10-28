@@ -1,0 +1,754 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:media_fast_view/features/media_analysis/data/repositories/media_analysis_repository_impl.dart';
+import 'package:media_fast_view/features/media_analysis/data/services/media_analysis_inference_scheduler.dart';
+import 'package:media_fast_view/features/media_analysis/domain/entities/media_analysis_description.dart';
+import 'package:media_fast_view/features/media_analysis/domain/entities/media_analysis_preparation.dart';
+import 'package:media_fast_view/features/media_analysis/domain/entities/media_analysis_request.dart';
+import 'package:media_fast_view/features/media_analysis/domain/repositories/media_analysis_file_metadata_reader.dart';
+import 'package:media_fast_view/features/media_analysis/domain/repositories/media_analysis_native_bridge.dart';
+import 'package:media_fast_view/features/media_analysis/domain/repositories/media_analysis_repository.dart';
+import 'package:media_fast_view/features/media_library/domain/entities/media_entity.dart';
+import 'package:media_fast_view/features/similar_media/data/services/similar_media_cache_store.dart';
+import 'package:media_fast_view/features/similar_media/data/services/similar_media_file_metadata_reader.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  test(
+    'fresh preparation is cached and reused without another Vision call',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'media-analysis-cache-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final file = File('${root.path}/image.jpg');
+      await file.writeAsBytes(<int>[1, 2, 3]);
+      final native = _FakeNativeBridge();
+      final repository = _repository(root, native);
+      final request = _request(file.path);
+
+      final fresh = await repository.prepare(request);
+      final reused = await repository.prepare(request);
+
+      expect(fresh.wasCached, isFalse);
+      expect(reused.wasCached, isTrue);
+      expect(reused.description.frameSubjects.single['cat'], .9);
+      expect(native.describeCount, 1);
+    },
+  );
+
+  test(
+    'failed projection is recovered from disk cache after restart',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'media-analysis-projection-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final file = File('${root.path}/image.jpg');
+      await file.writeAsBytes(<int>[1, 2, 3]);
+      final native = _FakeNativeBridge();
+      final failedSink = _FakeProjectionSink()..fail = true;
+      final firstRepository = _repository(
+        root,
+        native,
+        projectionSink: failedSink,
+      );
+      final request = _request(file.path);
+
+      final fresh = await firstRepository.prepare(request);
+      expect(failedSink.upsertAttempts, 1);
+      final recoveredSink = _FakeProjectionSink();
+      final restartedRepository = _repository(
+        root,
+        native,
+        projectionSink: recoveredSink,
+      );
+      final reconciliation = await restartedRepository.reconcilePage(
+        <MediaAnalysisRequest>[request],
+      );
+
+      expect(fresh.wasCached, isFalse);
+      expect(reconciliation.processed, 1);
+      expect(reconciliation.failures, isEmpty);
+      expect(recoveredSink.projections, hasLength(1));
+      expect(recoveredSink.projections.single.description.subjects['cat'], .9);
+      expect(
+        recoveredSink.projections.single.description.frameTimestampsMs,
+        <int?>[1200],
+      );
+      expect(native.describeCount, 1);
+    },
+  );
+
+  test(
+    'cached preparation retries a transient projection write failure',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'media-analysis-projection-retry-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final file = File('${root.path}/image.jpg');
+      await file.writeAsBytes(<int>[1, 2, 3]);
+      final native = _FakeNativeBridge();
+      final request = _request(file.path);
+
+      await _repository(root, native).prepare(request);
+      final sink = _FakeProjectionSink()..failuresRemaining = 1;
+      final repository = _repository(root, native, projectionSink: sink);
+
+      final preparation = await repository.prepare(
+        _request(file.path, requireProjectionPersistence: true),
+      );
+      final copiedRequest = _request(
+        file.path,
+        requireProjectionPersistence: true,
+      ).copyWith(retryFailed: true);
+
+      expect(preparation.wasCached, isTrue);
+      expect(copiedRequest.requireProjectionPersistence, isTrue);
+      expect(sink.upsertAttempts, 2);
+      expect(sink.projections, hasLength(1));
+      expect(native.describeCount, 1);
+    },
+  );
+
+  test(
+    'required projections reject timestamped frame requests before inference',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'media-analysis-projection-frame-query-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final file = File('${root.path}/image.jpg');
+      await file.writeAsBytes(<int>[1, 2, 3]);
+      final native = _FakeNativeBridge();
+      final sink = _FakeProjectionSink();
+      final repository = _repository(root, native, projectionSink: sink);
+
+      await expectLater(
+        repository.prepare(
+          _request(
+            file.path,
+            timestampMs: 1200,
+            requireProjectionPersistence: true,
+          ),
+        ),
+        throwsArgumentError,
+      );
+
+      expect(native.describeCount, 0);
+      expect(sink.upsertAttempts, 0);
+
+      final frameQuery = await repository.prepare(
+        _request(file.path, timestampMs: 1200),
+      );
+      expect(frameQuery.wasCached, isFalse);
+      expect(native.describeCount, 1);
+      expect(sink.upsertAttempts, 0);
+    },
+  );
+
+  test('required indexed projection reports identity lookup failure', () async {
+    final root = await Directory.systemTemp.createTemp(
+      'media-analysis-projection-identity-failure-',
+    );
+    addTearDown(() => root.delete(recursive: true));
+    final file = File('${root.path}/image.jpg');
+    await file.writeAsBytes(<int>[1, 2, 3]);
+    final native = _FakeNativeBridge();
+    await _repository(root, native).prepare(_request(file.path));
+    final sink = _FakeProjectionSink();
+    final repository = _repository(
+      root,
+      native,
+      projectionSink: sink,
+      projectionIdentityResolver: (request, preparation) async {
+        throw StateError('Temporary catalog read failure');
+      },
+    );
+
+    await expectLater(
+      repository.prepare(
+        _request(file.path, requireProjectionPersistence: true),
+      ),
+      throwsA(isA<MediaAnalysisProjectionPersistenceException>()),
+    );
+    final matchingResult = await repository.prepare(_request(file.path));
+
+    expect(matchingResult.wasCached, isTrue);
+    expect(sink.upsertAttempts, 0);
+    expect(native.describeCount, 1);
+  });
+
+  test(
+    'required indexed projection fails after bounded persistence attempts',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'media-analysis-projection-persistence-failure-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final file = File('${root.path}/image.jpg');
+      await file.writeAsBytes(<int>[1, 2, 3]);
+      final native = _FakeNativeBridge();
+      await _repository(root, native).prepare(_request(file.path));
+      final sink = _FakeProjectionSink()..fail = true;
+      final repository = _repository(root, native, projectionSink: sink);
+
+      await expectLater(
+        repository.prepare(
+          _request(file.path, requireProjectionPersistence: true),
+        ),
+        throwsA(isA<MediaAnalysisProjectionPersistenceException>()),
+      );
+      final matchingResult = await repository.prepare(_request(file.path));
+      final recoveredSink = _FakeProjectionSink();
+      final recoveredRepository = _repository(
+        root,
+        native,
+        projectionSink: recoveredSink,
+      );
+      final recoveredPreparation = await recoveredRepository.prepare(
+        _request(file.path, requireProjectionPersistence: true),
+      );
+
+      expect(sink.upsertAttempts, 4);
+      expect(matchingResult.wasCached, isTrue);
+      expect(recoveredPreparation.wasCached, isTrue);
+      expect(recoveredSink.upsertAttempts, 1);
+      expect(recoveredSink.projections, hasLength(1));
+      expect(native.describeCount, 1);
+    },
+  );
+
+  test(
+    'required projection retry stops when the request scope changes',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'media-analysis-projection-scope-change-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final file = File('${root.path}/image.jpg');
+      await file.writeAsBytes(<int>[1, 2, 3]);
+      final native = _FakeNativeBridge();
+      await _repository(root, native).prepare(_request(file.path));
+      var isCurrent = true;
+      final sink = _FakeProjectionSink()
+        ..failuresRemaining = 3
+        ..afterFailure = () => isCurrent = false;
+      final repository = _repository(root, native, projectionSink: sink);
+
+      await expectLater(
+        repository.prepare(
+          _request(
+            file.path,
+            requireProjectionPersistence: true,
+            isStillCurrent: () => isCurrent,
+          ),
+        ),
+        throwsA(isA<MediaAnalysisCancelledException>()),
+      );
+
+      expect(sink.upsertAttempts, 1);
+      expect(sink.projections, isEmpty);
+      expect(native.describeCount, 1);
+    },
+  );
+
+  test(
+    'required projection retry stops when its subscriber is cancelled',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'media-analysis-projection-cancel-retry-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final file = File('${root.path}/image.jpg');
+      await file.writeAsBytes(<int>[1, 2, 3]);
+      final native = _FakeNativeBridge();
+      await _repository(root, native).prepare(_request(file.path));
+      final cancellation = _TestCancellation();
+      final sink = _FakeProjectionSink()
+        ..failuresRemaining = 3
+        ..afterFailure = cancellation.cancel;
+      final repository = _repository(root, native, projectionSink: sink);
+
+      await expectLater(
+        repository.prepare(
+          _request(file.path, requireProjectionPersistence: true),
+          cancellation: cancellation,
+        ),
+        throwsA(isA<MediaAnalysisCancelledException>()),
+      );
+
+      expect(sink.upsertAttempts, 1);
+      expect(sink.projections, isEmpty);
+      expect(native.describeCount, 1);
+    },
+  );
+
+  test(
+    'changed files bypass suppressed failures and explicit retry recovers',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'media-analysis-retry-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final file = File('${root.path}/image.jpg');
+      await file.writeAsBytes(<int>[1]);
+      final native = _FakeNativeBridge()..fail = true;
+      final repository = _repository(root, native);
+      final request = _request(file.path);
+
+      await expectLater(
+        repository.prepare(request),
+        throwsA(isA<StateError>()),
+      );
+      await expectLater(repository.prepare(request), throwsA(isA<Exception>()));
+      expect(native.describeCount, 1);
+
+      native.fail = false;
+      final retry = await repository.prepare(
+        request.copyWith(retryFailed: true),
+      );
+      expect(retry.wasCached, isFalse);
+      expect(native.describeCount, 2);
+
+      await file.writeAsBytes(<int>[1, 2, 3, 4]);
+      final changed = await repository.prepare(request);
+      expect(changed.wasCached, isFalse);
+      expect(native.describeCount, 3);
+    },
+  );
+
+  test(
+    'explicit retry does not join ordinary work that saw a suppressed failure',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'media-analysis-retry-join-ordinary-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final file = File('${root.path}/image.jpg');
+      await file.writeAsBytes(<int>[1, 2, 3]);
+      final native = _FakeNativeBridge()..fail = true;
+      final repository = _repository(root, native);
+      final request = _request(file.path);
+
+      await expectLater(
+        repository.prepare(request),
+        throwsA(isA<StateError>()),
+      );
+      native.fail = false;
+
+      final ordinary = repository.prepare(request);
+      final retry = repository.prepare(request.copyWith(retryFailed: true));
+
+      await expectLater(
+        ordinary,
+        throwsA(isA<MediaAnalysisSuppressedFailureException>()),
+      );
+      final result = await retry;
+
+      expect(result.wasCached, isFalse);
+      expect(native.describeCount, 2);
+    },
+  );
+
+  test(
+    'ordinary request cannot suppress an explicit retry already in flight',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'media-analysis-retry-join-explicit-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final file = File('${root.path}/image.jpg');
+      await file.writeAsBytes(<int>[1, 2, 3]);
+      final native = _FakeNativeBridge()..fail = true;
+      final repository = _repository(root, native);
+      final request = _request(file.path);
+
+      await expectLater(
+        repository.prepare(request),
+        throwsA(isA<StateError>()),
+      );
+      native
+        ..fail = false
+        ..holdDescription = true;
+
+      final retry = repository.prepare(request.copyWith(retryFailed: true));
+      await native.started.future;
+      final ordinary = repository.prepare(request);
+
+      await expectLater(
+        ordinary,
+        throwsA(isA<MediaAnalysisSuppressedFailureException>()),
+      );
+      native.completeDescription();
+      final result = await retry;
+
+      expect(result.wasCached, isFalse);
+      expect(native.describeCount, 2);
+    },
+  );
+
+  test(
+    'resolves a current catalog identity for an untagged Similar Media request',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'media-analysis-identity-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final file = File('${root.path}/indexed.jpg');
+      await file.writeAsBytes(<int>[1, 2, 3]);
+      final native = _FakeNativeBridge();
+      final sink = _FakeProjectionSink();
+      final repository = _repository(
+        root,
+        native,
+        projectionSink: sink,
+        projectionIdentityResolver: (request, preparation) async =>
+            request.path.endsWith('indexed.jpg')
+            ? MediaAnalysisProjectionIdentity(
+                assetId: 'stable-collection-uuid',
+                mediaId: 'current-media-id',
+                revision: 'catalog-revision',
+                path: request.path,
+                isStillCurrent: () => true,
+              )
+            : null,
+      );
+      final request = MediaAnalysisRequest(
+        profileId: 'profile-1',
+        path: file.path,
+        mediaType: MediaType.image,
+        recipe: 'recipe-1',
+      );
+
+      await repository.prepare(request);
+
+      expect(sink.projections, hasLength(1));
+      expect(sink.projections.single.assetId, 'stable-collection-uuid');
+      expect(sink.projections.single.mediaId, 'current-media-id');
+      expect(sink.projections.single.revision, 'catalog-revision');
+
+      final temporaryFile = File('${root.path}/temporary.jpg');
+      await temporaryFile.writeAsBytes(<int>[4, 5, 6]);
+      await repository.prepare(
+        MediaAnalysisRequest(
+          profileId: 'profile-1',
+          path: temporaryFile.path,
+          mediaType: MediaType.image,
+          recipe: 'recipe-1',
+        ),
+      );
+      expect(sink.projections, hasLength(1));
+    },
+  );
+
+  test(
+    'canceling background subscriber leaves foreground subscriber alive',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'media-analysis-subscriber-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final file = File('${root.path}/image.jpg');
+      await file.writeAsBytes(<int>[1, 2, 3]);
+      final native = _FakeNativeBridge()..holdDescription = true;
+      final repository = _repository(root, native);
+      final request = _request(file.path);
+      final backgroundCancellation = _TestCancellation();
+      final background = repository.prepare(
+        request,
+        cancellation: backgroundCancellation,
+        priority: MediaAnalysisPriority.background,
+      );
+      await native.started.future;
+      final foreground = repository.prepare(request);
+
+      backgroundCancellation.cancel();
+      await expectLater(background, throwsA(isA<Exception>()));
+      expect(native.cancelCount, 0);
+      native.completeDescription();
+
+      final result = await foreground;
+      expect(result.wasCached, isFalse);
+      expect(native.describeCount, 1);
+      expect(native.cancelCount, 0);
+    },
+  );
+
+  test(
+    'background scope becoming stale does not invalidate foreground subscriber',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'media-analysis-subscriber-scope-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final file = File('${root.path}/image.jpg');
+      await file.writeAsBytes(<int>[1, 2, 3]);
+      final native = _FakeNativeBridge()..holdDescription = true;
+      final repository = _repository(root, native);
+      var backgroundScopeIsCurrent = true;
+      final backgroundCancellation = _TestCancellation();
+      final background = repository.prepare(
+        _request(file.path, isStillCurrent: () => backgroundScopeIsCurrent),
+        cancellation: backgroundCancellation,
+        priority: MediaAnalysisPriority.background,
+      );
+      await native.started.future;
+      final foreground = repository.prepare(_request(file.path));
+
+      backgroundScopeIsCurrent = false;
+      backgroundCancellation.cancel();
+      await expectLater(background, throwsA(isA<Exception>()));
+      native.completeDescription();
+
+      final result = await foreground;
+      expect(result.wasCached, isFalse);
+      expect(native.describeCount, 1);
+      expect(native.cancelCount, 0);
+    },
+  );
+
+  test(
+    'in-flight work separates media type bookmark grant and cache generation',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'media-analysis-incompatible-requests-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final file = File('${root.path}/image.jpg');
+      await file.writeAsBytes(<int>[1, 2, 3]);
+      final native = _FakeNativeBridge()..holdDescription = true;
+      final scheduler = _TrackingScheduler(expectedScheduledCount: 4);
+      final repository = _repository(
+        root,
+        native,
+        scheduler: scheduler,
+        metadataReader: const _BookmarkIgnoringMetadataReader(),
+      );
+      final requests = <MediaAnalysisRequest>[
+        _request(file.path, bookmarkData: 'grant-one', cacheGeneration: 0),
+        _request(
+          file.path,
+          mediaType: MediaType.video,
+          bookmarkData: 'grant-one',
+          cacheGeneration: 0,
+        ),
+        _request(file.path, bookmarkData: 'grant-two', cacheGeneration: 0),
+        _request(file.path, bookmarkData: 'grant-one', cacheGeneration: 1),
+      ];
+      final preparations = <Future<MediaAnalysisPreparation>>[
+        repository.prepare(requests[0]),
+      ];
+      await native.started.future;
+      preparations.addAll(requests.skip(1).map(repository.prepare));
+
+      try {
+        await scheduler.expectedTasksScheduled.future.timeout(
+          const Duration(seconds: 2),
+        );
+      } finally {
+        native.completeDescription();
+      }
+      await Future.wait(preparations);
+
+      expect(native.describeCount, 4);
+      expect(
+        native.requests,
+        containsAll(<({MediaType mediaType, String? bookmarkData})>[
+          (mediaType: MediaType.image, bookmarkData: 'grant-one'),
+          (mediaType: MediaType.video, bookmarkData: 'grant-one'),
+          (mediaType: MediaType.image, bookmarkData: 'grant-two'),
+        ]),
+      );
+    },
+  );
+}
+
+MediaAnalysisRepositoryImpl _repository(
+  Directory root,
+  _FakeNativeBridge native, {
+  MediaAnalysisProjectionSink? projectionSink,
+  MediaAnalysisProjectionIdentityResolver? projectionIdentityResolver,
+  MediaAnalysisInferenceScheduler? scheduler,
+  MediaAnalysisFileMetadataReader? metadataReader,
+}) => MediaAnalysisRepositoryImpl(
+  nativeBridge: native,
+  cache: SimilarMediaCacheStore(rootDirectory: root),
+  metadataReader: metadataReader ?? const LocalSimilarMediaFileMetadataReader(),
+  projectionSink: projectionSink,
+  projectionIdentityResolver: projectionIdentityResolver,
+  scheduler: scheduler ?? MediaAnalysisInferenceScheduler(),
+);
+
+MediaAnalysisRequest _request(
+  String path, {
+  bool retryFailed = false,
+  bool requireProjectionPersistence = false,
+  MediaType mediaType = MediaType.image,
+  String? bookmarkData,
+  int? timestampMs,
+  int? cacheGeneration,
+  bool Function()? isStillCurrent,
+}) => MediaAnalysisRequest(
+  profileId: 'profile-1',
+  path: path,
+  mediaType: mediaType,
+  recipe: 'recipe-1',
+  bookmarkData: bookmarkData,
+  timestampMs: timestampMs,
+  assetId: 'asset-1',
+  mediaId: 'media-1',
+  revision: 'revision-1',
+  retryFailed: retryFailed,
+  requireProjectionPersistence: requireProjectionPersistence,
+  cacheGeneration: cacheGeneration,
+  isStillCurrent: isStillCurrent,
+);
+
+class _FakeNativeBridge implements MediaAnalysisNativeBridge {
+  int describeCount = 0;
+  int cancelCount = 0;
+  bool fail = false;
+  bool holdDescription = false;
+  final List<({MediaType mediaType, String? bookmarkData})> requests = [];
+  final Completer<void> started = Completer<void>();
+  final Completer<MediaAnalysisDescription> _description =
+      Completer<MediaAnalysisDescription>();
+
+  @override
+  Future<MediaAnalysisDescription> describeMedia({
+    required String requestId,
+    required String path,
+    required MediaType mediaType,
+    String? bookmarkData,
+    int? timestampMs,
+  }) async {
+    describeCount++;
+    requests.add((mediaType: mediaType, bookmarkData: bookmarkData));
+    if (holdDescription) {
+      if (!started.isCompleted) {
+        started.complete();
+      }
+      return _description.future;
+    }
+    if (fail) {
+      throw StateError('Vision unavailable');
+    }
+    return _descriptionValue();
+  }
+
+  @override
+  Future<void> cancel(String requestId) async {
+    cancelCount++;
+  }
+
+  void completeDescription() {
+    _description.complete(_descriptionValue());
+  }
+}
+
+class _TrackingScheduler extends MediaAnalysisInferenceScheduler {
+  _TrackingScheduler({required this.expectedScheduledCount});
+
+  final int expectedScheduledCount;
+  final Completer<void> expectedTasksScheduled = Completer<void>();
+  int scheduledCount = 0;
+
+  @override
+  Future<T> run<T>({
+    required MediaAnalysisPriority Function() priority,
+    required MediaAnalysisCancellation cancellation,
+    required Future<T> Function() action,
+  }) {
+    scheduledCount++;
+    if (scheduledCount >= expectedScheduledCount &&
+        !expectedTasksScheduled.isCompleted) {
+      expectedTasksScheduled.complete();
+    }
+    return super.run<T>(
+      priority: priority,
+      cancellation: cancellation,
+      action: action,
+    );
+  }
+}
+
+class _BookmarkIgnoringMetadataReader
+    implements MediaAnalysisFileMetadataReader {
+  const _BookmarkIgnoringMetadataReader();
+
+  @override
+  Future<MediaAnalysisFileMetadata?> read({
+    required String path,
+    String? bookmarkData,
+  }) => const LocalSimilarMediaFileMetadataReader().read(path: path);
+}
+
+class _FakeProjectionSink implements MediaAnalysisProjectionSink {
+  final List<MediaAnalysisProjection> projections = <MediaAnalysisProjection>[];
+  bool fail = false;
+  int failuresRemaining = 0;
+  int upsertAttempts = 0;
+  void Function()? afterFailure;
+
+  @override
+  Future<void> upsert(MediaAnalysisProjection projection) async {
+    upsertAttempts++;
+    if (failuresRemaining > 0) {
+      failuresRemaining--;
+      afterFailure?.call();
+      throw StateError('Projection persistence temporarily unavailable');
+    }
+    if (fail) {
+      throw StateError('Projection persistence unavailable');
+    }
+    projections.add(projection);
+  }
+}
+
+class _TestCancellation implements MediaAnalysisCancellation {
+  bool _isCancelled = false;
+  final Set<void Function()> _listeners = <void Function()>{};
+
+  @override
+  bool get isCancelled => _isCancelled;
+
+  @override
+  void Function() addListener(void Function() listener) {
+    if (_isCancelled) {
+      listener();
+      return () {};
+    }
+    _listeners.add(listener);
+    return () => _listeners.remove(listener);
+  }
+
+  void cancel() {
+    if (_isCancelled) {
+      return;
+    }
+    _isCancelled = true;
+    final listeners = List<void Function()>.from(_listeners);
+    _listeners.clear();
+    for (final listener in listeners) {
+      listener();
+    }
+  }
+}
+
+MediaAnalysisDescription _descriptionValue() => MediaAnalysisDescription(
+  recipe: 'recipe-1',
+  visualDescriptors: <Uint8List>[
+    Uint8List.fromList(<int>[1, 2, 3]),
+  ],
+  subjects: const <String, double>{'cat': .9},
+  frameTimestampsMs: const <int?>[1200],
+  frameSubjects: const <Map<String, double>>[
+    <String, double>{'cat': .9},
+  ],
+);
