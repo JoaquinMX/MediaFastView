@@ -10,6 +10,7 @@ import 'package:media_fast_view/core/services/isar_schemas.dart';
 import 'package:media_fast_view/features/collections/data/isar/collection_records.dart';
 import 'package:media_fast_view/features/collections/domain/entities/collection_types.dart';
 import 'package:media_fast_view/features/collections/presentation/widgets/subject_suggestion_generation.dart';
+import 'package:media_fast_view/features/collections/presentation/screens/people_review_screen.dart';
 import 'package:media_fast_view/shared/providers/repository_providers.dart';
 
 const String _isarCorePath =
@@ -86,6 +87,101 @@ void main() {
       });
       await subjectArrival.future.timeout(const Duration(seconds: 5));
       expect(generations, <int>[0, 1]);
+    },
+    skip: !canRun,
+  );
+
+  test(
+    'People review generations track face groups and named matches only',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'people-review-generation-',
+      );
+      final database = IsarDatabase(
+        schemas: isarCollectionSchemas,
+        name: 'people_generation_${DateTime.now().microsecondsSinceEpoch}',
+        directoryResolver: () async => directory,
+      );
+      await database.open();
+      final container = ProviderContainer(
+        overrides: <Override>[isarDatabaseProvider.overrideWithValue(database)],
+      );
+      final groupGenerations = <int>[];
+      final namedGenerations = <int>[];
+      final groupArrival = Completer<void>();
+      final namedArrival = Completer<void>();
+      final groupSubscription = container.listen<AsyncValue<int>>(
+        peopleSuggestionGenerationProvider(_profileId),
+        (previous, next) {
+          final generation = next.valueOrNull;
+          if (generation == null) {
+            return;
+          }
+          groupGenerations.add(generation);
+          if (generation == 1 && !groupArrival.isCompleted) {
+            groupArrival.complete();
+          }
+        },
+      );
+      final namedSubscription = container.listen<AsyncValue<int>>(
+        peopleNamedSuggestionGenerationProvider(_profileId),
+        (previous, next) {
+          final generation = next.valueOrNull;
+          if (generation == null) {
+            return;
+          }
+          namedGenerations.add(generation);
+          if (generation == 1 && !namedArrival.isCompleted) {
+            namedArrival.complete();
+          }
+        },
+      );
+      addTearDown(() async {
+        groupSubscription.close();
+        namedSubscription.close();
+        container.dispose();
+        await database.close();
+        await directory.delete(recursive: true);
+      });
+
+      await Future.wait<int>(<Future<int>>[
+        container.read(peopleSuggestionGenerationProvider(_profileId).future),
+        container.read(
+          peopleNamedSuggestionGenerationProvider(_profileId).future,
+        ),
+      ]);
+      await database.instance.writeTxn(() async {
+        await database.instance
+            .collection<CollectionProjectionRecord>()
+            .putAll(<CollectionProjectionRecord>[
+              _projection(CollectionProjectionKind.peopleIndexMetadata),
+              _projection(CollectionProjectionKind.subjectSuggestion),
+              _projection(CollectionProjectionKind.collectionCandidate),
+            ]);
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+      expect(groupGenerations, <int>[0]);
+      expect(namedGenerations, <int>[0]);
+
+      await database.instance.writeTxn(() async {
+        await database.instance.collection<CollectionProjectionRecord>().put(
+          _projection(CollectionProjectionKind.personSuggestion),
+        );
+      });
+      await namedArrival.future.timeout(const Duration(seconds: 5));
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+      expect(groupGenerations, <int>[0]);
+      expect(namedGenerations, <int>[0, 1]);
+
+      await database.instance.writeTxn(() async {
+        await database.instance.collection<CollectionProjectionRecord>().put(
+          _projection(CollectionProjectionKind.faceGroupSummary),
+        );
+      });
+      await groupArrival.future.timeout(const Duration(seconds: 5));
+      await Future<void>.delayed(const Duration(milliseconds: 25));
+      expect(groupGenerations, <int>[0, 1]);
+      expect(namedGenerations, <int>[0, 1]);
     },
     skip: !canRun,
   );

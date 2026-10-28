@@ -12,6 +12,8 @@ import 'package:media_fast_view/features/collections/domain/analysis/collection_
 import 'package:media_fast_view/features/collections/domain/analysis/collection_analysis_issue.dart';
 import 'package:media_fast_view/features/collections/domain/analysis/people_grouping_service.dart';
 import 'package:media_fast_view/features/collections/domain/analysis/subject_directory_filter.dart';
+import 'package:media_fast_view/features/collections/domain/analysis/subject_evidence.dart';
+import 'package:media_fast_view/features/collections/domain/analysis/subject_suggestion_engine.dart';
 import 'package:media_fast_view/features/collections/domain/entities/collection_analysis_records.dart';
 import 'package:media_fast_view/features/collections/domain/entities/collection_asset.dart';
 import 'package:media_fast_view/features/collections/domain/entities/collection_entity.dart';
@@ -23,6 +25,7 @@ import 'package:media_fast_view/features/collections/presentation/screens/collec
 import 'package:media_fast_view/features/collections/presentation/screens/people_review_screen.dart';
 import 'package:media_fast_view/features/collections/presentation/widgets/collection_cover_preview.dart';
 import 'package:media_fast_view/features/collections/presentation/widgets/collection_summary_card.dart';
+import 'package:media_fast_view/features/collections/presentation/widgets/people_face_preview.dart';
 import 'package:media_fast_view/features/media_library/domain/entities/media_entity.dart';
 import 'package:media_fast_view/shared/providers/active_profile_provider.dart';
 import 'package:media_fast_view/shared/providers/collection_analysis_providers.dart';
@@ -125,6 +128,239 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets(
+    'unrelated collection notifications leave loaded People suggestions visible',
+    (tester) async {
+      tester.view.physicalSize = const Size(1200, 1000);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final grouping = _PeopleGrouping()
+        ..suggestions = const <PeopleGroupSuggestion>[
+          PeopleGroupSuggestion(
+            projectionId: 'stable-proposal',
+            recipe: 'test-recipe',
+            confidence: PeopleGroupSuggestionConfidence.strong,
+            faces: <PeopleGroupSuggestionFace>[
+              PeopleGroupSuggestionFace(
+                anchorId: 'stable-anchor',
+                assetId: 'stable-asset',
+                mediaId: 'stable-media',
+                path: '/private/profile-one/photo.jpg',
+                revision: 'revision-1',
+                sourceWidth: 1000,
+                sourceHeight: 800,
+                left: 0.2,
+                top: 0.2,
+                width: 0.3,
+                height: 0.3,
+                similarity: 0.92,
+              ),
+            ],
+          ),
+        ];
+      final repository = _Collections(<CollectionSummary>[]);
+      addTearDown(repository.dispose);
+      await _pumpCollections(
+        tester,
+        const <CollectionSummary>[],
+        collectionsRepository: repository,
+        peopleAnalysisAvailable: true,
+        peopleGrouping: grouping,
+        analysisCoordinator: _PeopleCoordinator(),
+        progress: Stream<CollectionAnalysisProgress>.value(
+          const CollectionAnalysisProgress(
+            profileId: 'profile-1',
+            jobs: <CollectionAnalysisJobProgress>[
+              CollectionAnalysisJobProgress(
+                jobId: 'people-paused',
+                profileId: 'profile-1',
+                kind: CollectionAnalysisJobKind.people,
+                status: CollectionAnalysisJobStatus.paused,
+                rootDirectoryIds: <String>[],
+                counters: CollectionAnalysisCounters(),
+              ),
+            ],
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('People').first);
+      await tester.pumpAndSettle();
+      expect(grouping.suggestionPageRequests, 1);
+      expect(
+        find.byKey(const ValueKey<String>('stable-proposal')),
+        findsOneWidget,
+      );
+
+      for (var index = 0; index < 4; index += 1) {
+        repository.notifyChange();
+      }
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pumpAndSettle();
+
+      expect(grouping.suggestionPageRequests, 1);
+      expect(
+        find.byKey(const ValueKey<String>('stable-proposal')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('Strong match'), findsOneWidget);
+
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(CollectionsScreen)),
+      );
+      container.read(collectionsRevisionProvider.notifier).state++;
+      await tester.pumpAndSettle();
+
+      expect(grouping.suggestionPageRequests, 2);
+      expect(
+        find.byKey(const ValueKey<String>('stable-proposal')),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'unrelated collection notifications do not reload subject suggestions',
+    (tester) async {
+      final repository = _Collections(<CollectionSummary>[]);
+      final analysisRepository = _EmptyAnalysisRepository(
+        projections: <CollectionProjection>[
+          CollectionProjection(
+            id: 'subject-proposal',
+            profileId: 'profile-1',
+            kind: CollectionProjectionKind.subjectSuggestion,
+            key: 'mountain',
+            recipe: 'vision-v1',
+            payload:
+                '{"visionLabel":"mountain","rootScopeKey":"all",'
+                '"strongFileCount":1,"possibleFileCount":0}',
+            updatedAt: DateTime.utc(2026),
+          ),
+        ],
+      );
+      addTearDown(repository.dispose);
+      await _pumpCollections(
+        tester,
+        const <CollectionSummary>[],
+        collectionsRepository: repository,
+        analysisRepository: analysisRepository,
+        subjectSuggestionEngine: _EmptySubjectSuggestionEngine(),
+      );
+
+      await tester.tap(find.text('Suggestions'));
+      await tester.pumpAndSettle();
+      expect(analysisRepository.readCount, 1);
+      expect(
+        find.byKey(
+          const ValueKey<String>('subject-suggestion-card-subject-proposal'),
+        ),
+        findsOneWidget,
+      );
+
+      for (var index = 0; index < 4; index += 1) {
+        repository.notifyChange();
+      }
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pumpAndSettle();
+
+      expect(analysisRepository.readCount, 1);
+      expect(find.text('mountain'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'named summaries refresh after repository changes without clearing cards',
+    (tester) async {
+      tester.view.physicalSize = const Size(1200, 1000);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final grouping = _PeopleGrouping();
+      final person = CollectionEntity(
+        id: 'named-person',
+        profileId: 'profile-1',
+        kind: CollectionKind.person,
+        name: 'Jordan',
+        createdAt: DateTime.utc(2026),
+        updatedAt: DateTime.utc(2026),
+      );
+      final repository = _Collections(<CollectionSummary>[])
+        ..peopleSummaries = <CollectionSummary>[
+          CollectionSummary(
+            collection: person,
+            memberCount: 2,
+            availableCount: 2,
+            pendingCount: 1,
+          ),
+        ];
+      addTearDown(repository.dispose);
+      await _pumpCollections(
+        tester,
+        const <CollectionSummary>[],
+        collectionsRepository: repository,
+        peopleAnalysisAvailable: true,
+        peopleGrouping: grouping,
+        analysisCoordinator: _PeopleCoordinator(),
+      );
+
+      await tester.tap(find.text('People').first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Named people'));
+      await tester.pumpAndSettle();
+      expect(grouping.suggestionPageRequests, 1);
+      expect(repository.peopleCollectionsRequests, 1);
+      expect(
+        find.byKey(const ValueKey<String>('collection-named-person')),
+        findsOneWidget,
+      );
+      expect(find.text('1 pending'), findsOneWidget);
+
+      final updatedPage = Completer<CollectionSummaryPage>();
+      repository.nextPeopleCollectionsPage = updatedPage;
+      repository.peopleSummaries = <CollectionSummary>[
+        CollectionSummary(
+          collection: person,
+          memberCount: 3,
+          availableCount: 2,
+          pendingCount: 2,
+        ),
+      ];
+      repository.notifyChange();
+      await tester.pump(const Duration(milliseconds: 500));
+
+      expect(repository.peopleCollectionsRequests, 2);
+      expect(grouping.suggestionPageRequests, 1);
+      expect(
+        find.byKey(const ValueKey<String>('collection-named-person')),
+        findsOneWidget,
+      );
+      expect(find.text('1 pending'), findsOneWidget);
+      expect(find.text('2 pending'), findsNothing);
+
+      updatedPage.complete(
+        CollectionSummaryPage(
+          collections: repository.peopleSummaries,
+          nextCursor: null,
+          hasMore: false,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(repository.peopleCollectionsRequests, 2);
+      expect(grouping.suggestionPageRequests, 1);
+      expect(
+        find.byKey(const ValueKey<String>('collection-named-person')),
+        findsOneWidget,
+      );
+      expect(find.text('1 pending'), findsNothing);
+      expect(find.text('2 pending'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets('320 px collection grid safely lays out long names and counts', (
     tester,
   ) async {
@@ -201,6 +437,190 @@ void main() {
 
       expect(find.text('36 items'), findsOneWidget);
       expect(find.text('1 unavailable'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'saved summary refresh keeps loaded cards visible until the page resolves',
+    (tester) async {
+      final collection = _collection('Shared album');
+      final repository = _Collections(<CollectionSummary>[
+        CollectionSummary(
+          collection: collection,
+          memberCount: 36,
+          availableCount: 36,
+        ),
+      ]);
+      addTearDown(repository.dispose);
+      await _pumpCollections(
+        tester,
+        repository.summaries,
+        collectionsRepository: repository,
+      );
+      expect(find.text('36 items'), findsOneWidget);
+
+      final updatedPage = Completer<CollectionSummaryPage>();
+      repository.nextCollectionsPage = updatedPage;
+      repository.replaceSummaryWithoutNotify(
+        CollectionSummary(
+          collection: collection,
+          memberCount: 37,
+          availableCount: 37,
+        ),
+      );
+      repository.notifyChange();
+      await tester.pump(const Duration(milliseconds: 500));
+
+      expect(find.text('36 items'), findsOneWidget);
+      expect(find.text('37 items'), findsNothing);
+
+      updatedPage.complete(
+        CollectionSummaryPage(
+          collections: repository.summaries,
+          nextCursor: null,
+          hasMore: false,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('36 items'), findsNothing);
+      expect(find.text('37 items'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'background summary notifications coalesce around a slow page request',
+    (tester) async {
+      final collection = _collection('Shared album');
+      final repository = _Collections(<CollectionSummary>[
+        CollectionSummary(
+          collection: collection,
+          memberCount: 36,
+          availableCount: 36,
+        ),
+      ]);
+      addTearDown(repository.dispose);
+      await _pumpCollections(
+        tester,
+        repository.summaries,
+        collectionsRepository: repository,
+      );
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pumpAndSettle();
+      final requestsBeforeBackgroundRefresh =
+          repository.pageCollectionsRequests;
+
+      final delayedPage = Completer<CollectionSummaryPage>();
+      repository.nextCollectionsPage = delayedPage;
+      repository.replaceSummaryWithoutNotify(
+        CollectionSummary(
+          collection: collection,
+          memberCount: 37,
+          availableCount: 37,
+        ),
+      );
+      repository.notifyChange();
+      await tester.pump(const Duration(milliseconds: 130));
+      expect(
+        repository.pageCollectionsRequests,
+        requestsBeforeBackgroundRefresh + 1,
+      );
+
+      for (var memberCount = 38; memberCount <= 40; memberCount += 1) {
+        repository.replaceSummaryWithoutNotify(
+          CollectionSummary(
+            collection: collection,
+            memberCount: memberCount,
+            availableCount: memberCount,
+          ),
+        );
+        repository.notifyChange();
+        await tester.pump(const Duration(milliseconds: 130));
+        expect(
+          repository.pageCollectionsRequests,
+          requestsBeforeBackgroundRefresh + 1,
+        );
+      }
+      expect(find.text('36 items'), findsOneWidget);
+
+      delayedPage.complete(
+        CollectionSummaryPage(
+          collections: <CollectionSummary>[
+            CollectionSummary(
+              collection: collection,
+              memberCount: 37,
+              availableCount: 37,
+            ),
+          ],
+          nextCursor: null,
+          hasMore: false,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        repository.pageCollectionsRequests,
+        requestsBeforeBackgroundRefresh + 2,
+      );
+      expect(find.text('40 items'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'empty refreshed later page keeps Previous navigation available',
+    (tester) async {
+      final summaries = List<CollectionSummary>.generate(101, (index) {
+        final id = 'collection-${index.toString().padLeft(3, '0')}';
+        return CollectionSummary(
+          collection: CollectionEntity(
+            id: id,
+            profileId: 'profile-1',
+            kind: CollectionKind.manual,
+            name: 'Collection $index',
+            createdAt: DateTime.utc(2026),
+            updatedAt: DateTime.utc(2026),
+          ),
+          memberCount: 1,
+          availableCount: 1,
+        );
+      });
+      final repository = _Collections(summaries);
+      addTearDown(repository.dispose);
+      await _pumpCollections(
+        tester,
+        repository.summaries,
+        collectionsRepository: repository,
+      );
+      await tester.tap(find.byKey(const Key('collections-next-page')));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Page 2'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey<String>('collection-collection-100')),
+        findsOneWidget,
+      );
+
+      repository.removeSummaryWithoutNotify('collection-100');
+      repository.notifyChange();
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pumpAndSettle();
+
+      expect(find.text('No collections on this page.'), findsOneWidget);
+      expect(find.text('Page 2'), findsOneWidget);
+      expect(
+        find.byKey(const Key('collections-previous-page')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const Key('collections-previous-page')));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey<String>('collection-collection-000')),
+        findsOneWidget,
+      );
       expect(tester.takeException(), isNull);
     },
   );
@@ -543,6 +963,8 @@ Future<void> _pumpCollections(
   CollectionAnalysisIssueRepository? analysisIssues,
   bool peopleAnalysisAvailable = false,
   PeopleGroupingService? peopleGrouping,
+  IsarCollectionsRepository? analysisRepository,
+  SubjectSuggestionEngine? subjectSuggestionEngine,
   List<DirectoryEntity> trackedDirectories = const <DirectoryEntity>[],
 }) async {
   await tester.pumpWidget(
@@ -555,7 +977,7 @@ Future<void> _pumpCollections(
           collectionsRepository ?? _Collections(summaries),
         ),
         isarCollectionsRepositoryProvider.overrideWithValue(
-          _EmptyAnalysisRepository(),
+          analysisRepository ?? _EmptyAnalysisRepository(),
         ),
         collectionLifecycleStatusProvider.overrideWith(
           (ref) => Stream<CollectionLifecycleState>.value(
@@ -585,6 +1007,16 @@ Future<void> _pumpCollections(
           ),
         if (peopleGrouping != null)
           peopleGroupingServiceProvider.overrideWithValue(peopleGrouping),
+        if (subjectSuggestionEngine != null)
+          subjectSuggestionEngineProvider.overrideWithValue(
+            subjectSuggestionEngine,
+          ),
+        if (peopleGrouping != null)
+          libraryMediaCatalogProvider.overrideWithValue(_UnavailableCatalog()),
+        if (peopleGrouping != null)
+          peopleFaceCatalogGenerationProvider.overrideWith(
+            (ref) => Stream<int>.value(0),
+          ),
         trackedDirectoriesProvider.overrideWith(
           (ref) async => trackedDirectories,
         ),
@@ -597,6 +1029,9 @@ Future<void> _pumpCollections(
             ),
           ),
         peopleSuggestionGenerationProvider(
+          'profile-1',
+        ).overrideWith((ref) => Stream<int>.value(0)),
+        peopleNamedSuggestionGenerationProvider(
           'profile-1',
         ).overrideWith((ref) => Stream<int>.value(0)),
         subjectSuggestionGenerationProvider(
@@ -653,6 +1088,8 @@ final class _PeopleCoordinator extends Fake
 
 final class _PeopleGrouping extends Fake implements PeopleGroupingService {
   List<String> requestedDirectoryPaths = <String>[];
+  List<PeopleGroupSuggestion> suggestions = const <PeopleGroupSuggestion>[];
+  int suggestionPageRequests = 0;
 
   @override
   Future<PeopleGroupSuggestionPage> pageSuggestions({
@@ -663,9 +1100,10 @@ final class _PeopleGrouping extends Fake implements PeopleGroupingService {
     bool strongOnly = false,
     List<String> directoryPaths = const <String>[],
   }) async {
+    suggestionPageRequests++;
     requestedDirectoryPaths = List<String>.of(directoryPaths);
-    return const PeopleGroupSuggestionPage(
-      items: <PeopleGroupSuggestion>[],
+    return PeopleGroupSuggestionPage(
+      items: suggestions,
       nextCursor: null,
       hasMore: false,
     );
@@ -703,14 +1141,29 @@ final class _Collections extends Fake implements CollectionsRepository {
   final StreamController<void> _changes = StreamController<void>.broadcast();
   final List<String> bootstrapRetryProfiles = <String>[];
   List<String> requestedPeopleDirectoryPaths = <String>[];
+  Completer<CollectionSummaryPage>? nextCollectionsPage;
+  Completer<CollectionSummaryPage>? nextPeopleCollectionsPage;
+  List<CollectionSummary> peopleSummaries = <CollectionSummary>[];
+  int pageCollectionsRequests = 0;
+  int peopleCollectionsRequests = 0;
 
   List<CollectionSummary> get summaries => _summaries;
 
   Future<void> dispose() => _changes.close();
 
+  void notifyChange() => _changes.add(null);
+
   void replaceSummary(CollectionSummary summary) {
     _summaries[0] = summary;
     _changes.add(null);
+  }
+
+  void replaceSummaryWithoutNotify(CollectionSummary summary) {
+    _summaries[0] = summary;
+  }
+
+  void removeSummaryWithoutNotify(String collectionId) {
+    _summaries.removeWhere((summary) => summary.collection.id == collectionId);
   }
 
   @override
@@ -783,7 +1236,15 @@ final class _Collections extends Fake implements CollectionsRepository {
     String? nameQuery,
     int limit = 100,
   }) async {
-    var result = _summaries;
+    pageCollectionsRequests++;
+    final deferredPage = nextCollectionsPage;
+    if (deferredPage != null) {
+      nextCollectionsPage = null;
+      return deferredPage.future;
+    }
+    var result = List<CollectionSummary>.of(
+      _summaries,
+    )..sort((left, right) => left.collection.id.compareTo(right.collection.id));
     if (kind != null) {
       result = result
           .where((summary) => summary.collection.kind == kind)
@@ -798,11 +1259,18 @@ final class _Collections extends Fake implements CollectionsRepository {
           )
           .toList(growable: false);
     }
+    if (afterCollectionId != null) {
+      result = result
+          .where(
+            (summary) => summary.collection.id.compareTo(afterCollectionId) > 0,
+          )
+          .toList(growable: false);
+    }
     final page = result.take(limit).toList(growable: false);
     return CollectionSummaryPage(
       collections: page,
-      nextCursor: null,
-      hasMore: false,
+      nextCursor: result.length > limit ? page.last.collection.id : null,
+      hasMore: result.length > limit,
     );
   }
 
@@ -814,11 +1282,37 @@ final class _Collections extends Fake implements CollectionsRepository {
     int limit = 100,
     List<String> directoryPaths = const <String>[],
   }) async {
+    peopleCollectionsRequests++;
     requestedPeopleDirectoryPaths = List<String>.of(directoryPaths);
-    return const CollectionSummaryPage(
-      collections: <CollectionSummary>[],
-      nextCursor: null,
-      hasMore: false,
+    final deferredPage = nextPeopleCollectionsPage;
+    if (deferredPage != null) {
+      nextPeopleCollectionsPage = null;
+      return deferredPage.future;
+    }
+    var result = List<CollectionSummary>.of(
+      peopleSummaries,
+    )..sort((left, right) => left.collection.id.compareTo(right.collection.id));
+    if (nameQuery case final query? when query.isNotEmpty) {
+      result = result
+          .where(
+            (summary) => summary.collection.name.toLowerCase().contains(
+              query.toLowerCase(),
+            ),
+          )
+          .toList(growable: false);
+    }
+    if (afterCollectionId != null) {
+      result = result
+          .where(
+            (summary) => summary.collection.id.compareTo(afterCollectionId) > 0,
+          )
+          .toList(growable: false);
+    }
+    final page = result.take(limit).toList(growable: false);
+    return CollectionSummaryPage(
+      collections: page,
+      nextCursor: result.length > limit ? page.last.collection.id : null,
+      hasMore: result.length > limit,
     );
   }
 
@@ -831,13 +1325,50 @@ final class _Collections extends Fake implements CollectionsRepository {
 
 final class _EmptyAnalysisRepository extends Fake
     implements IsarCollectionsRepository {
+  _EmptyAnalysisRepository({this.projections = const <CollectionProjection>[]});
+
+  final List<CollectionProjection> projections;
+  int readCount = 0;
+
   @override
   Future<List<CollectionProjection>> getProjectionPage({
     required String profileId,
     required CollectionProjectionKind kind,
     String? afterProjectionId,
     int limit = 256,
-  }) async => const <CollectionProjection>[];
+  }) async {
+    readCount++;
+    return projections
+        .where(
+          (projection) =>
+              projection.profileId == profileId && projection.kind == kind,
+        )
+        .where(
+          (projection) =>
+              afterProjectionId == null ||
+              projection.id.compareTo(afterProjectionId) > 0,
+        )
+        .take(limit)
+        .toList(growable: false);
+  }
+}
+
+final class _EmptySubjectSuggestionEngine extends Fake
+    implements SubjectSuggestionEngine {
+  @override
+  Future<SubjectCollectionCandidatePage> pageSuggestionCandidates({
+    required String profileId,
+    required String visionLabel,
+    required String recipe,
+    required String rootScopeKey,
+    String? afterAssetId,
+    int limit = 50,
+    List<String> directoryPaths = const <String>[],
+  }) async => const SubjectCollectionCandidatePage(
+    items: <SubjectCollectionCandidate>[],
+    nextCursor: null,
+    hasMore: false,
+  );
 }
 
 final class _UnavailableCatalog extends Fake implements LibraryMediaCatalog {

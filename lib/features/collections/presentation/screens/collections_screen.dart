@@ -68,6 +68,8 @@ class _CollectionsScreenState extends ConsumerState<CollectionsScreen> {
   final List<String?> _suggestionPageStarts = <String?>[null];
   Timer? _searchDebounce;
   Timer? _collectionChangeDebounce;
+  bool _collectionSummaryRefreshInFlight = false;
+  bool _collectionSummaryRefreshPending = false;
   StreamSubscription<void>? _collectionChangesSubscription;
   String? _collectionChangesProfileId;
   _CollectionsSection _section = _CollectionsSection.all;
@@ -99,6 +101,7 @@ class _CollectionsScreenState extends ConsumerState<CollectionsScreen> {
   void dispose() {
     _searchDebounce?.cancel();
     _collectionChangeDebounce?.cancel();
+    _collectionSummaryRefreshPending = false;
     final changesSubscription = _collectionChangesSubscription;
     if (changesSubscription != null) {
       unawaited(changesSubscription.cancel());
@@ -443,6 +446,16 @@ class _CollectionsScreenState extends ConsumerState<CollectionsScreen> {
       return _ErrorState(message: error, onRetry: _reloadCurrentSection);
     }
     if (_collections.isEmpty) {
+      if (_collectionPageStarts.length > 1) {
+        return Column(
+          children: <Widget>[
+            _buildCollectionPageControls(),
+            const Expanded(
+              child: Center(child: Text('No collections on this page.')),
+            ),
+          ],
+        );
+      }
       final hasQuery = _searchController.text.trim().isNotEmpty || kind != null;
       final selection = savedSelection.valueOrNull;
       final configured = selection?.hasEnabledCapability ?? false;
@@ -480,41 +493,7 @@ class _CollectionsScreenState extends ConsumerState<CollectionsScreen> {
         if (_collectionPageStarts.length > 1 ||
             _collectionHasMore ||
             _loadingMore)
-          SliverToBoxAdapter(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
-              child: Wrap(
-                alignment: WrapAlignment.spaceBetween,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                spacing: 8,
-                runSpacing: 4,
-                children: <Widget>[
-                  TextButton.icon(
-                    key: const Key('collections-previous-page'),
-                    onPressed: _collectionPageStarts.length > 1 && !_loadingMore
-                        ? _loadPreviousCollectionsPage
-                        : null,
-                    icon: const Icon(Icons.chevron_left),
-                    label: const Text('Previous'),
-                  ),
-                  Text('Page ${_collectionPageStarts.length}'),
-                  TextButton.icon(
-                    key: const Key('collections-next-page'),
-                    onPressed: _collectionHasMore && !_loadingMore
-                        ? _loadNextCollectionsPage
-                        : null,
-                    icon: const Icon(Icons.chevron_right),
-                    label: const Text('Next'),
-                  ),
-                  if (_loadingMore)
-                    const SizedBox.square(
-                      dimension: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    ),
-                ],
-              ),
-            ),
-          ),
+          SliverToBoxAdapter(child: _buildCollectionPageControls()),
         SliverPadding(
           padding: const EdgeInsets.fromLTRB(12, 8, 12, 16),
           sliver: SliverGrid.builder(
@@ -545,6 +524,40 @@ class _CollectionsScreenState extends ConsumerState<CollectionsScreen> {
       ],
     );
   }
+
+  Widget _buildCollectionPageControls() => Padding(
+    padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+    child: Wrap(
+      alignment: WrapAlignment.spaceBetween,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      spacing: 8,
+      runSpacing: 4,
+      children: <Widget>[
+        TextButton.icon(
+          key: const Key('collections-previous-page'),
+          onPressed: _collectionPageStarts.length > 1 && !_loadingMore
+              ? _loadPreviousCollectionsPage
+              : null,
+          icon: const Icon(Icons.chevron_left),
+          label: const Text('Previous'),
+        ),
+        Text('Page ${_collectionPageStarts.length}'),
+        TextButton.icon(
+          key: const Key('collections-next-page'),
+          onPressed: _collectionHasMore && !_loadingMore
+              ? _loadNextCollectionsPage
+              : null,
+          icon: const Icon(Icons.chevron_right),
+          label: const Text('Next'),
+        ),
+        if (_loadingMore)
+          const SizedBox.square(
+            dimension: 18,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          ),
+      ],
+    ),
+  );
 
   Widget _buildSuggestions(
     BuildContext context,
@@ -920,13 +933,116 @@ class _CollectionsScreenState extends ConsumerState<CollectionsScreen> {
   }
 
   void _scheduleSavedSummaryRefresh() {
+    // The repository stream also observes analysis projections and other
+    // derived writes. Review groups use projection generations; named-person
+    // summaries use a coalesced refresh that preserves their current page.
     if (_section == _CollectionsSection.suggestions) {
       return;
     }
     _collectionChangeDebounce?.cancel();
     _collectionChangeDebounce = Timer(const Duration(milliseconds: 120), () {
-      if (mounted && _section != _CollectionsSection.suggestions) {
-        _reloadCurrentSection();
+      if (!mounted) {
+        return;
+      }
+      if (_section == _CollectionsSection.all) {
+        unawaited(_refreshVisibleCollectionsPage());
+      } else if (_section == _CollectionsSection.people &&
+          widget.peopleAnalysisAvailable) {
+        ref.read(peopleNamedSummaryRefreshProvider.notifier).state++;
+      }
+    });
+  }
+
+  Future<void> _refreshVisibleCollectionsPage() async {
+    if (!mounted || _section != _CollectionsSection.all) {
+      _collectionSummaryRefreshPending = false;
+      return;
+    }
+    if (_collectionSummaryRefreshInFlight ||
+        _loading ||
+        _loadingMore ||
+        _searchDebounce?.isActive == true) {
+      _collectionSummaryRefreshPending = true;
+      return;
+    }
+
+    _collectionSummaryRefreshInFlight = true;
+    final requestGeneration = _requestGeneration;
+    final profileId = ref.read(activeProfileIdProvider);
+    final pageStarts = List<String?>.of(_collectionPageStarts);
+    final kind = _kindFilter;
+    final query = _searchController.text.trim();
+    try {
+      final page = await ref
+          .read(collectionsRepositoryProvider)
+          .pageCollections(
+            profileId: profileId,
+            afterCollectionId: pageStarts.last,
+            kind: kind,
+            nameQuery: query.isEmpty ? null : query,
+            limit: _pageSize,
+          );
+      if (!_isCurrentBackgroundSummaryRefresh(
+        requestGeneration: requestGeneration,
+        profileId: profileId,
+        kind: kind,
+        query: query,
+        pageStarts: pageStarts,
+      )) {
+        return;
+      }
+      setState(() {
+        _error = null;
+        _collections
+          ..clear()
+          ..addAll(page.collections);
+        _collectionPageStarts
+          ..clear()
+          ..addAll(pageStarts);
+        _collectionCursor = page.nextCursor;
+        _collectionHasMore = page.hasMore;
+      });
+    } on Object {
+      // Keep the settled page visible if a best-effort refresh fails.
+    } finally {
+      _collectionSummaryRefreshInFlight = false;
+      _resumePendingCollectionSummaryRefresh();
+    }
+  }
+
+  bool _isCurrentBackgroundSummaryRefresh({
+    required int requestGeneration,
+    required String profileId,
+    required CollectionKind? kind,
+    required String query,
+    required List<String?> pageStarts,
+  }) =>
+      mounted &&
+      _section == _CollectionsSection.all &&
+      requestGeneration == _requestGeneration &&
+      _kindFilter == kind &&
+      _searchController.text.trim() == query &&
+      listEquals(_collectionPageStarts, pageStarts) &&
+      ref.read(activeProfileIdProvider) == profileId;
+
+  void _resumePendingCollectionSummaryRefresh() {
+    if (!_collectionSummaryRefreshPending) {
+      return;
+    }
+    if (!mounted || _section != _CollectionsSection.all) {
+      _collectionSummaryRefreshPending = false;
+      return;
+    }
+    if (_collectionSummaryRefreshInFlight ||
+        _loading ||
+        _loadingMore ||
+        _searchDebounce?.isActive == true) {
+      return;
+    }
+    _collectionSummaryRefreshPending = false;
+    scheduleMicrotask(() {
+      if (mounted && _section == _CollectionsSection.all) {
+        unawaited(_refreshVisibleCollectionsPage());
       }
     });
   }
@@ -1062,6 +1178,7 @@ class _CollectionsScreenState extends ConsumerState<CollectionsScreen> {
           _loading = false;
           _loadingMore = false;
         });
+        _resumePendingCollectionSummaryRefresh();
       }
     }
   }

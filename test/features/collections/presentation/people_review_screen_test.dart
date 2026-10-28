@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -18,6 +20,41 @@ import 'package:media_fast_view/shared/providers/collection_lifecycle_providers.
 import 'package:media_fast_view/shared/providers/collections_providers.dart';
 
 void main() {
+  testWidgets(
+    'new face groups offer explicit refresh without replacing loaded cards',
+    (tester) async {
+      final grouping = _Grouping();
+      final generations = StreamController<int>();
+      addTearDown(generations.close);
+      await _pumpPeopleReview(
+        tester,
+        grouping: grouping,
+        suggestionGenerations: generations.stream,
+      );
+
+      generations.add(0);
+      await tester.pumpAndSettle();
+      expect(grouping.suggestionPageRequests, 1);
+      expect(find.text('New suggestions available · Refresh'), findsNothing);
+
+      generations.add(1);
+      await tester.pumpAndSettle();
+      expect(grouping.suggestionPageRequests, 1);
+      expect(
+        find.byKey(const Key('new-people-suggestions-refresh')),
+        findsOneWidget,
+      );
+      expect(find.text('Strong match · 4 faces'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('new-people-suggestions-refresh')));
+      await tester.pumpAndSettle();
+      expect(grouping.suggestionPageRequests, 2);
+      expect(find.text('New suggestions available · Refresh'), findsNothing);
+      expect(find.text('Strong match · 4 faces'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets('suggestion review starts with no face selected', (tester) async {
     final grouping = _Grouping();
     await _pumpPeopleReview(tester, grouping: grouping);
@@ -424,6 +461,8 @@ Future<void> _pumpPeopleReview(
   WidgetTester tester, {
   _Grouping? grouping,
   _Collections? collections,
+  Stream<int>? suggestionGenerations,
+  Stream<int>? namedSuggestionGenerations,
   List<String> directoryPaths = const <String>[],
   int preferredColumns = 1,
   double textScale = 1,
@@ -460,7 +499,10 @@ Future<void> _pumpPeopleReview(
         ),
         peopleSuggestionGenerationProvider(
           'profile-1',
-        ).overrideWith((ref) => Stream<int>.value(0)),
+        ).overrideWith((ref) => suggestionGenerations ?? Stream<int>.value(0)),
+        peopleNamedSuggestionGenerationProvider('profile-1').overrideWith(
+          (ref) => namedSuggestionGenerations ?? Stream<int>.value(0),
+        ),
       ],
       child: MaterialApp(
         home: MediaQuery(
@@ -503,6 +545,7 @@ final class _Grouping extends Fake implements PeopleGroupingService {
   List<String> dismissedDirectoryPaths = <String>[];
   List<String> restoredDirectoryPaths = <String>[];
   String? confirmedName;
+  int suggestionPageRequests = 0;
 
   @override
   Future<PeopleGroupSuggestionPage> pageSuggestions({
@@ -513,6 +556,7 @@ final class _Grouping extends Fake implements PeopleGroupingService {
     bool strongOnly = false,
     List<String> directoryPaths = const <String>[],
   }) async {
+    suggestionPageRequests++;
     requestedDirectoryPaths = List<String>.of(directoryPaths);
     return PeopleGroupSuggestionPage(
       items: <PeopleGroupSuggestion>[

@@ -59,11 +59,16 @@ class _PeopleReviewScreenState extends ConsumerState<PeopleReviewScreen> {
   bool _peopleHasMore = false;
   bool _loading = true;
   bool _loadingMore = false;
+  bool _namedSummaryRefreshInFlight = false;
+  bool _namedSummaryRefreshPending = false;
   String? _error;
   int _requestGeneration = 0;
   String? _projectionProfileId;
   int? _lastProjectionGeneration;
+  String? _namedProjectionProfileId;
+  int? _lastNamedProjectionGeneration;
   bool _newSuggestionsAvailable = false;
+  bool _newNamedMatchesAvailable = false;
 
   @override
   void didUpdateWidget(covariant PeopleReviewScreen oldWidget) {
@@ -98,18 +103,17 @@ class _PeopleReviewScreenState extends ConsumerState<PeopleReviewScreen> {
       if (generation == null) {
         return;
       }
-      if (_projectionProfileId != profileId ||
-          _lastProjectionGeneration == null) {
-        _projectionProfileId = profileId;
-        _lastProjectionGeneration = generation;
+      _recordGroupSuggestionGeneration(profileId, generation);
+    });
+    final namedGenerationProvider = peopleNamedSuggestionGenerationProvider(
+      profileId,
+    );
+    ref.listen<AsyncValue<int>>(namedGenerationProvider, (previous, next) {
+      final generation = next.valueOrNull;
+      if (generation == null) {
         return;
       }
-      if (generation > _lastProjectionGeneration!) {
-        setState(() {
-          _lastProjectionGeneration = generation;
-          _newSuggestionsAvailable = true;
-        });
-      }
+      _recordNamedSuggestionGeneration(profileId, generation);
     });
     ref.listen<String>(activeProfileIdProvider, (previous, next) {
       if (previous != next) {
@@ -119,6 +123,11 @@ class _PeopleReviewScreenState extends ConsumerState<PeopleReviewScreen> {
     ref.listen<int>(peopleReviewRefreshProvider, (previous, next) {
       if (previous != next) {
         _invalidateAndReload();
+      }
+    });
+    ref.listen<int>(peopleNamedSummaryRefreshProvider, (previous, next) {
+      if (previous != next && _section == _PeopleSection.named) {
+        unawaited(_refreshVisibleNamedPeoplePage());
       }
     });
 
@@ -165,20 +174,18 @@ class _PeopleReviewScreenState extends ConsumerState<PeopleReviewScreen> {
           if (widget.directoryPaths.isNotEmpty) _buildDirectoryFilterNotice(),
           _buildConfidenceFilter(),
           if (_newSuggestionsAvailable)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: OutlinedButton.icon(
-                  key: const Key('new-people-suggestions-refresh'),
-                  onPressed: _refreshSuggestions,
-                  icon: const Icon(Icons.new_releases_outlined),
-                  label: const Text('New suggestions available · Refresh'),
-                ),
-              ),
+            _buildNewDataRefreshButton(
+              key: const Key('new-people-suggestions-refresh'),
+              label: 'New suggestions available · Refresh',
             ),
-        ] else if (widget.directoryPaths.isNotEmpty)
-          _buildDirectoryFilterNotice(),
+        ] else ...<Widget>[
+          if (widget.directoryPaths.isNotEmpty) _buildDirectoryFilterNotice(),
+          if (_newNamedMatchesAvailable)
+            _buildNewDataRefreshButton(
+              key: const Key('new-named-person-matches-refresh'),
+              label: 'New person matches available · Refresh',
+            ),
+        ],
         Expanded(
           child: _error != null
               ? _PeopleError(message: _error!, onRetry: _reloadCurrent)
@@ -194,6 +201,22 @@ class _PeopleReviewScreenState extends ConsumerState<PeopleReviewScreen> {
       ],
     );
   }
+
+  Widget _buildNewDataRefreshButton({
+    required Key key,
+    required String label,
+  }) => Padding(
+    padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
+    child: Align(
+      alignment: Alignment.centerLeft,
+      child: OutlinedButton.icon(
+        key: key,
+        onPressed: _reloadCurrent,
+        icon: const Icon(Icons.new_releases_outlined),
+        label: Text(label),
+      ),
+    ),
+  );
 
   Widget _buildSectionPicker() => Padding(
     padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
@@ -509,8 +532,39 @@ class _PeopleReviewScreenState extends ConsumerState<PeopleReviewScreen> {
     }
   }
 
+  void _recordGroupSuggestionGeneration(String profileId, int generation) {
+    if (_projectionProfileId != profileId ||
+        _lastProjectionGeneration == null) {
+      _projectionProfileId = profileId;
+      _lastProjectionGeneration = generation;
+      return;
+    }
+    if (generation > _lastProjectionGeneration!) {
+      setState(() {
+        _lastProjectionGeneration = generation;
+        _newSuggestionsAvailable = true;
+      });
+    }
+  }
+
+  void _recordNamedSuggestionGeneration(String profileId, int generation) {
+    if (_namedProjectionProfileId != profileId ||
+        _lastNamedProjectionGeneration == null) {
+      _namedProjectionProfileId = profileId;
+      _lastNamedProjectionGeneration = generation;
+      return;
+    }
+    if (generation > _lastNamedProjectionGeneration!) {
+      setState(() {
+        _lastNamedProjectionGeneration = generation;
+        _newNamedMatchesAvailable = true;
+      });
+    }
+  }
+
   void _invalidateAndReload() {
     _requestGeneration++;
+    _namedSummaryRefreshPending = false;
     _searchDebounce?.cancel();
     setState(() {
       _suggestions.clear();
@@ -529,6 +583,7 @@ class _PeopleReviewScreenState extends ConsumerState<PeopleReviewScreen> {
       _loadingMore = false;
       _error = null;
       _newSuggestionsAvailable = false;
+      _newNamedMatchesAvailable = false;
     });
     unawaited(_reloadCurrent());
   }
@@ -611,6 +666,9 @@ class _PeopleReviewScreenState extends ConsumerState<PeopleReviewScreen> {
   }) async {
     final generation = ++_requestGeneration;
     final profileId = ref.read(activeProfileIdProvider);
+    final namedGenerationAtStart = ref
+        .read(peopleNamedSuggestionGenerationProvider(profileId))
+        .valueOrNull;
     setState(() {
       _loading = true;
       _loadingMore = afterCollectionId != null;
@@ -636,6 +694,9 @@ class _PeopleReviewScreenState extends ConsumerState<PeopleReviewScreen> {
             limit: _pageSize,
             directoryPaths: widget.directoryPaths,
           );
+      final namedGenerationAfterRead = ref
+          .read(peopleNamedSuggestionGenerationProvider(profileId))
+          .valueOrNull;
       if (!mounted ||
           generation != _requestGeneration ||
           ref.read(activeProfileIdProvider) != profileId) {
@@ -650,6 +711,13 @@ class _PeopleReviewScreenState extends ConsumerState<PeopleReviewScreen> {
           ..addAll(starts);
         _peopleCursor = page.nextCursor;
         _peopleHasMore = page.hasMore;
+        if (afterCollectionId == null && namedGenerationAfterRead != null) {
+          _namedProjectionProfileId = profileId;
+          _lastNamedProjectionGeneration = namedGenerationAfterRead;
+          _newNamedMatchesAvailable =
+              namedGenerationAtStart != null &&
+              namedGenerationAfterRead > namedGenerationAtStart;
+        }
       });
     } catch (error) {
       if (mounted && generation == _requestGeneration) {
@@ -661,8 +729,102 @@ class _PeopleReviewScreenState extends ConsumerState<PeopleReviewScreen> {
           _loading = false;
           _loadingMore = false;
         });
+        _resumePendingNamedSummaryRefresh();
       }
     }
+  }
+
+  Future<void> _refreshVisibleNamedPeoplePage() async {
+    if (!mounted || _section != _PeopleSection.named) {
+      _namedSummaryRefreshPending = false;
+      return;
+    }
+    if (_namedSummaryRefreshInFlight ||
+        _loading ||
+        _loadingMore ||
+        _searchDebounce?.isActive == true) {
+      _namedSummaryRefreshPending = true;
+      return;
+    }
+
+    _namedSummaryRefreshInFlight = true;
+    final requestGeneration = _requestGeneration;
+    final profileId = ref.read(activeProfileIdProvider);
+    final pageStarts = List<String?>.of(_peoplePageStarts);
+    final query = _searchController.text.trim();
+    final directoryPaths = List<String>.unmodifiable(widget.directoryPaths);
+    try {
+      final page = await ref
+          .read(collectionsRepositoryProvider)
+          .pagePeopleCollections(
+            profileId: profileId,
+            afterCollectionId: pageStarts.last,
+            nameQuery: query.isEmpty ? null : query,
+            limit: _pageSize,
+            directoryPaths: directoryPaths,
+          );
+      if (!_isCurrentNamedSummaryRefresh(
+        requestGeneration: requestGeneration,
+        profileId: profileId,
+        pageStarts: pageStarts,
+        query: query,
+        directoryPaths: directoryPaths,
+      )) {
+        return;
+      }
+      setState(() {
+        _people
+          ..clear()
+          ..addAll(page.collections);
+        _peoplePageStarts
+          ..clear()
+          ..addAll(pageStarts);
+        _peopleCursor = page.nextCursor;
+        _peopleHasMore = page.hasMore;
+      });
+    } on Object {
+      // Keep the settled named-people page visible if the refresh fails.
+    } finally {
+      _namedSummaryRefreshInFlight = false;
+      _resumePendingNamedSummaryRefresh();
+    }
+  }
+
+  bool _isCurrentNamedSummaryRefresh({
+    required int requestGeneration,
+    required String profileId,
+    required List<String?> pageStarts,
+    required String query,
+    required List<String> directoryPaths,
+  }) =>
+      mounted &&
+      _section == _PeopleSection.named &&
+      requestGeneration == _requestGeneration &&
+      ref.read(activeProfileIdProvider) == profileId &&
+      listEquals(_peoplePageStarts, pageStarts) &&
+      _searchController.text.trim() == query &&
+      listEquals(widget.directoryPaths, directoryPaths);
+
+  void _resumePendingNamedSummaryRefresh() {
+    if (!_namedSummaryRefreshPending) {
+      return;
+    }
+    if (!mounted || _section != _PeopleSection.named) {
+      _namedSummaryRefreshPending = false;
+      return;
+    }
+    if (_namedSummaryRefreshInFlight ||
+        _loading ||
+        _loadingMore ||
+        _searchDebounce?.isActive == true) {
+      return;
+    }
+    _namedSummaryRefreshPending = false;
+    scheduleMicrotask(() {
+      if (mounted && _section == _PeopleSection.named) {
+        unawaited(_refreshVisibleNamedPeoplePage());
+      }
+    });
   }
 
   Future<void> _loadNextSuggestions() async {
@@ -1439,23 +1601,58 @@ class _PeopleError extends StatelessWidget {
 }
 
 final peopleSuggestionGenerationProvider = StreamProvider.autoDispose
-    .family<int, String>((ref, profileId) {
-      final database = ref.watch(isarDatabaseProvider);
-      var generation = 0;
-      return database
-          .open()
-          .asStream()
-          .asyncExpand(
-            (isar) => isar
-                .collection<CollectionProjectionRecord>()
-                .filter()
-                .profileIdEqualTo(profileId)
-                .and()
-                .kindEqualTo(CollectionProjectionKind.personSuggestion)
-                .watchLazy(fireImmediately: true),
-          )
-          .map((_) => generation++);
-    });
+    .family<int, String>(
+      (ref, profileId) => _watchPeopleProjectionGeneration(
+        ref,
+        profileId: profileId,
+        kind: CollectionProjectionKind.faceGroupSummary,
+      ),
+    );
+
+/// Emits changes that can update the pending count of named people.
+final peopleNamedSuggestionGenerationProvider = StreamProvider.autoDispose
+    .family<int, String>(
+      (ref, profileId) => _watchPeopleProjectionGeneration(
+        ref,
+        profileId: profileId,
+        kind: CollectionProjectionKind.personSuggestion,
+      ),
+    );
+
+Stream<int> _watchPeopleProjectionGeneration(
+  Ref ref, {
+  required String profileId,
+  required CollectionProjectionKind kind,
+}) async* {
+  final isar = await ref.watch(isarDatabaseProvider).open();
+  final changes = StreamController<void>();
+  final subscriptions = <StreamSubscription<void>>[];
+  try {
+    subscriptions.add(
+      isar
+          .collection<CollectionProjectionRecord>()
+          .filter()
+          .profileIdEqualTo(profileId)
+          .and()
+          .kindEqualTo(kind)
+          .watchLazy()
+          .listen((_) => changes.add(null)),
+    );
+    var generation = 0;
+    yield generation;
+    await for (final _ in changes.stream) {
+      yield ++generation;
+    }
+  } finally {
+    for (final subscription in subscriptions) {
+      await subscription.cancel();
+    }
+    await changes.close();
+  }
+}
 
 /// Lets the enclosing Collections route request an explicit People refresh.
 final peopleReviewRefreshProvider = StateProvider<int>((ref) => 0);
+
+/// Requests a settled named-people summary refresh after repository changes.
+final peopleNamedSummaryRefreshProvider = StateProvider<int>((ref) => 0);
