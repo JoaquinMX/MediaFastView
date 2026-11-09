@@ -812,4 +812,94 @@ void main() {
       }
     });
   });
+
+  group('chunked delete cleanup (P5)', () {
+    test(
+      'purges hundreds of descendants in bounded chunks',
+      () async {
+        final viewModel = buildViewModel();
+        final folder = _directoryMedia('vacation', '/library/vacation');
+        final children = <MediaEntity>[
+          for (var i = 0; i < 300; i++)
+            _file('nested_$i.jpg', path: '/library/vacation/nested_$i.jpg'),
+        ];
+        final bystander = _file('keep.jpg', path: '/library/keep.jpg');
+        await seed([folder, ...children, bystander]);
+        favoritesRepo.favoriteIds = {'vacation'};
+        final generationBefore = mediaDataSource.generation;
+
+        await viewModel.deleteMedia(folder, deleteFromSource: true);
+
+        final remaining = await mediaDataSource.getMedia();
+        expect(
+          remaining.map((m) => m.id),
+          ['keep.jpg'],
+          reason: 'every descendant row is purged, nothing else',
+        );
+        // The cache mutation is published through the generation marker.
+        expect(mediaDataSource.generation, greaterThan(generationBefore));
+        // A single directory delete cleans its own favorite; covered children
+        // are cleaned through the batch path (see below).
+        expect(favoritesRepo.removedIds, ['vacation']);
+        expect(viewModel.state, isA<FileOperationsSuccess>());
+      },
+      skip: macOnly,
+    );
+
+    test(
+      'a failed folder delete leaves every descendant cached',
+      () async {
+        final folder = _directoryMedia('vacation', '/library/vacation');
+        final child = _file('nested.jpg', path: '/library/vacation/nested.jpg');
+        await seed([folder, child]);
+        favoritesRepo.favoriteIds = {'vacation', 'nested.jpg'};
+        repo.failures['/library/vacation'] = 'permission denied';
+
+        final result = await buildViewModel().deleteMediaBatch(
+          [folder, child],
+          deleteFromSource: true,
+        );
+
+        // The parent covers the child, and the parent failed: both fail and
+        // neither is cleaned up.
+        expect(result.hasSuccesses, isFalse);
+        expect(
+          result.failureReasons.keys,
+          containsAll(['vacation', 'nested.jpg']),
+        );
+        final remaining = await mediaDataSource.getMedia();
+        expect(remaining, hasLength(2));
+        expect(favoritesRepo.removedIds, isEmpty);
+      },
+      skip: macOnly,
+    );
+
+    test(
+      'a batch cleans only what was actually trashed',
+      () async {
+        final folder = _directoryMedia('gone', '/library/gone');
+        final nested = _file('inner.jpg', path: '/library/gone/inner.jpg');
+        final stays = _file('stays.jpg', path: '/library/stays.jpg');
+        await seed([folder, nested, stays]);
+        favoritesRepo.favoriteIds = {'gone', 'inner.jpg', 'stays.jpg'};
+        repo.failures['/library/stays.jpg'] = 'permission denied';
+
+        final result = await buildViewModel().deleteMediaBatch(
+          [folder, nested, stays],
+          deleteFromSource: true,
+        );
+
+        expect(
+          result.successfulIds,
+          containsAll(['gone', 'inner.jpg']),
+        );
+        expect(result.failureReasons.keys, ['stays.jpg']);
+        final remaining = await mediaDataSource.getMedia();
+        expect(remaining.map((m) => m.id), ['stays.jpg']);
+        expect(favoritesRepo.removedIds, containsAll(['gone', 'inner.jpg']));
+        expect(favoritesRepo.removedIds, isNot(contains('stays.jpg')));
+      },
+      skip: macOnly,
+    );
+  });
 }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
@@ -54,10 +55,12 @@ class ReconcileTransferredMediaUseCase {
     directoryTreeReconciler,
     Future<String?> Function(String path, String? bookmarkData)?
     resolveDestinationDirectory,
+    Future<FileStat?> Function(String path)? statFile,
   }) : _directoryCoverRepository = directoryCoverRepository,
        _subtreePages = subtreePages,
        _directoryTreeReconciler = directoryTreeReconciler,
-       _resolveDestinationDirectory = resolveDestinationDirectory;
+       _resolveDestinationDirectory = resolveDestinationDirectory,
+       _statFile = statFile;
 
   final IsarMediaDataSource _mediaDataSource;
   final FavoritesRepository _favoritesRepository;
@@ -69,6 +72,19 @@ class ReconcileTransferredMediaUseCase {
   _directoryTreeReconciler;
   final Future<String?> Function(String path, String? bookmarkData)?
   _resolveDestinationDirectory;
+  final Future<FileStat?> Function(String path)? _statFile;
+
+  /// Small fixed parallelism for preparing per-page stats.
+  ///
+  /// Keeps one page's filesystem probes bounded while still overlapping the
+  /// latency of cold stats. Replacements stay deterministic: results are
+  /// re-associated by index and a single [IsarMediaDataSource.replaceMediaBatch]
+  /// is issued per page in input order.
+  static const int statConcurrency = 8;
+
+  /// Bounds one descendant page when the injected pager is absent and the
+  /// store falls back to a chunked in-memory read.
+  static const int descendantPageSize = 256;
 
   Future<ReconciledTransfer> call({
     required MediaEntity source,
@@ -259,7 +275,9 @@ class ReconcileTransferredMediaUseCase {
       directoryId: newDirectoryId,
     );
     await _mediaDataSource.replaceMedia(oldMediaId: source.id, newMedia: moved);
-    await _remapFavorite(
+    final favorites = await _loadFavoriteSnapshot();
+    await _remapFavoriteWithSnapshot(
+      favorites,
       oldId: source.id,
       newId: newId,
       type: FavoriteItemType.media,
@@ -281,11 +299,10 @@ class ReconcileTransferredMediaUseCase {
     // A directory's id is its path, so a move always changes it.
     final newId = generateMediaIdFromPath(newPath);
 
-    // Snapshot the subtree before anything is rewritten: these rows still carry
-    // the tags and the old paths the remapping is built from.
-    final descendants = _subtreePages == null
-        ? await _mediaDataSource.getMediaUnderPath(oldPath)
-        : const <MediaModel>[];
+    // One typed snapshot for the whole move: every favorite remap below
+    // reuses it instead of re-reading the full list per row. The map is
+    // updated in place as remaps land so later pages observe earlier ones.
+    final favoriteSnapshot = await _loadFavoriteSnapshot();
 
     final trackedRoot = await _directoryRepository.getDirectoryById(source.id);
     if (_directoryTreeReconciler case final reconcileTree?) {
@@ -302,7 +319,8 @@ class ReconcileTransferredMediaUseCase {
           name: newName,
         );
       }
-      await _remapFavorite(
+      await _remapFavoriteWithSnapshot(
+        favoriteSnapshot,
         oldId: source.id,
         newId: generateDirectoryId(newPath),
         type: FavoriteItemType.directory,
@@ -324,33 +342,31 @@ class ReconcileTransferredMediaUseCase {
       oldMediaId: source.id,
       newMedia: movedRow,
     );
-    await _remapFavorite(
+    await _remapFavoriteWithSnapshot(
+      favoriteSnapshot,
       oldId: source.id,
       newId: newId,
       type: FavoriteItemType.media,
     );
 
-    final pager = _subtreePages;
-    if (pager == null) {
+    // Bounded descendant reads: the injected pager when tests supply one,
+    // otherwise the production primary-key-ordered subtree stream (with a
+    // chunked in-memory fallback for stores without native Isar). One
+    // replaceMediaBatch per page keeps writes bounded; the security scope
+    // opened in [call] is held until this loop completes.
+    await for (final page in _descendantPages(oldPath)) {
+      final directoryIds = await _mediaDataSource.movedDirectoryIds(
+        page.map((row) => row.directoryId),
+        oldRoot: oldPath,
+        newRoot: newPath,
+      );
       await _reconcileSubtree(
-        descendants: descendants,
+        descendants: page,
         oldPath: oldPath,
         newPath: newPath,
+        directoryIds: directoryIds,
+        favoriteSnapshot: favoriteSnapshot,
       );
-    } else {
-      await for (final page in pager(oldPath)) {
-        final directoryIds = await _mediaDataSource.movedDirectoryIds(
-          page.map((row) => row.directoryId),
-          oldRoot: oldPath,
-          newRoot: newPath,
-        );
-        await _reconcileSubtree(
-          descendants: page,
-          oldPath: oldPath,
-          newPath: newPath,
-          directoryIds: directoryIds,
-        );
-      }
     }
 
     return ReconciledTransfer(
@@ -365,11 +381,16 @@ class ReconcileTransferredMediaUseCase {
   /// (every file's modification time changed). Each row is re-stat'ed rather
   /// than branching on `sameVolume`, which collapses to a harmless in-place
   /// update when the ids turn out unchanged.
+  ///
+  /// Stats for one page are prepared with small fixed concurrency and then
+  /// re-associated by index, so replacements are deterministic and a single
+  /// [IsarMediaDataSource.replaceMediaBatch] covers the page.
   Future<void> _reconcileSubtree({
     required List<MediaModel> descendants,
     required String oldPath,
     required String newPath,
     Map<String, String> directoryIds = const <String, String>{},
+    required Map<String, FavoriteEntity> favoriteSnapshot,
   }) async {
     if (descendants.isEmpty) {
       return;
@@ -391,11 +412,18 @@ class ReconcileTransferredMediaUseCase {
       );
     }
 
+    // Rebase every path first: stats run against the destination locations.
+    final rebasedPaths = <String>[
+      for (final row in descendants) _rebase(row.path, oldPath, newPath),
+    ];
+    final stats = await _statMany(rebasedPaths, descendants);
+
     final entries = <({String oldMediaId, MediaModel newMedia})>[];
     final favoriteRemaps = <({String oldId, String newId})>[];
 
-    for (final row in descendants) {
-      final rebased = _rebase(row.path, oldPath, newPath);
+    for (var index = 0; index < descendants.length; index++) {
+      final row = descendants[index];
+      final rebased = rebasedPaths[index];
       final name = p.basename(rebased);
       final directoryId =
           directoryIdRemap[row.directoryId] ?? generateDirectoryId(newPath);
@@ -407,7 +435,7 @@ class ReconcileTransferredMediaUseCase {
       if (row.type == MediaType.directory) {
         newId = generateMediaIdFromPath(rebased);
       } else {
-        final stat = await _statOrNull(rebased);
+        final stat = stats[index];
         if (stat != null) {
           size = stat.size;
           lastModified = stat.modified;
@@ -439,11 +467,72 @@ class ReconcileTransferredMediaUseCase {
     await _mediaDataSource.replaceMediaBatch(entries);
 
     for (final remap in favoriteRemaps) {
-      await _remapFavorite(
+      await _remapFavoriteWithSnapshot(
+        favoriteSnapshot,
         oldId: remap.oldId,
         newId: remap.newId,
         type: FavoriteItemType.media,
       );
+    }
+  }
+
+  /// Stats every non-directory destination path with small fixed concurrency.
+  ///
+  /// Returns one slot per input row: the stat for files, null for directories
+  /// and for files that could not be stat'ed (the caller falls back to the
+  /// row's own size/modified). Order matches the input so replacements stay
+  /// deterministic.
+  Future<List<FileStat?>> _statMany(
+    List<String> rebasedPaths,
+    List<MediaModel> rows,
+  ) async {
+    final stats = List<FileStat?>.filled(rebasedPaths.length, null);
+    for (var start = 0; start < rebasedPaths.length; start += statConcurrency) {
+      final end = (start + statConcurrency).clamp(0, rebasedPaths.length);
+      await Future.wait(<Future<void>>[
+        for (var i = start; i < end; i++)
+          if (rows[i].type != MediaType.directory)
+            _statOrNull(rebasedPaths[i]).then((stat) => stats[i] = stat),
+      ]);
+    }
+    return stats;
+  }
+
+  /// Bounded descendant pages for a directory move.
+  ///
+  /// Prefers the injected pager (tests and the injected-store path), then the
+  /// production primary-key-ordered subtree stream. Stores without native Isar
+  /// fall back to a chunked slice of the unbounded read so no caller ever
+  /// materializes more than one page at a time here.
+  Stream<List<MediaModel>> _descendantPages(String oldPath) async* {
+    final pager = _subtreePages;
+    if (pager != null) {
+      yield* pager(oldPath);
+      return;
+    }
+    // NOTE: `yield*` would forward the delegate stream's errors straight to
+    // our listener, bypassing any try/catch here. Iterate manually so a store
+    // without native Isar (in-memory fakes) can fall back to a chunked read.
+    final stream = _mediaDataSource.streamMediaUnderPath(oldPath);
+    final iterator = StreamIterator<List<MediaModel>>(stream);
+    var yieldedAny = false;
+    try {
+      while (await iterator.moveNext()) {
+        yieldedAny = true;
+        yield iterator.current;
+      }
+    } catch (e) {
+      if (yieldedAny) {
+        rethrow;
+      }
+      LoggingService.instance.warning(
+        'Bounded subtree stream unavailable ($e); using chunked read',
+      );
+      final all = await _mediaDataSource.getMediaUnderPath(oldPath);
+      for (var index = 0; index < all.length; index += descendantPageSize) {
+        final end = (index + descendantPageSize).clamp(0, all.length);
+        yield all.sublist(index, end);
+      }
     }
   }
 
@@ -453,9 +542,35 @@ class ReconcileTransferredMediaUseCase {
 
   // MARK: favorites
 
+  /// One typed snapshot for a whole transfer, keyed by type then id.
+  ///
+  /// Every favorite remap below reuses it instead of re-reading the full list
+  /// (plus an `isFavorite` probe) per row. Callers update it in place as
+  /// remaps land.
+  Future<Map<String, FavoriteEntity>> _loadFavoriteSnapshot() async {
+    try {
+      final all = await _favoritesRepository.getFavorites();
+      return <String, FavoriteEntity>{
+        for (final favorite in all)
+          '${favorite.itemType.name}:${favorite.itemId}': favorite,
+      };
+    } catch (e) {
+      // Non-fatal: the transfer itself can still be reconciled, and a
+      // stranded favorite is recoverable by re-favoriting.
+      LoggingService.instance.warning('Failed to snapshot favorites: $e');
+      return <String, FavoriteEntity>{};
+    }
+  }
+
   /// Carries a favorite over to a new id, keeping the original `addedAt` so the
   /// item does not jump to the top of the recently-favorited ordering.
-  Future<void> _remapFavorite({
+  ///
+  /// Reads only from [snapshot]: no per-row `isFavorite` or `getFavorites`
+  /// calls. Each remap is isolated — one failure never aborts the rest — and
+  /// the new entry is added before the old one is removed so a failure never
+  /// strands the favorite. Batches are never removed-then-added as a whole.
+  Future<void> _remapFavoriteWithSnapshot(
+    Map<String, FavoriteEntity> snapshot, {
     required String oldId,
     required String newId,
     required FavoriteItemType type,
@@ -463,26 +578,48 @@ class ReconcileTransferredMediaUseCase {
     if (oldId == newId) {
       return;
     }
-
+    final oldKey = '${type.name}:$oldId';
+    final existing = snapshot[oldKey];
+    if (existing == null) {
+      return;
+    }
+    final newKey = '${type.name}:$newId';
+    if (snapshot.containsKey(newKey)) {
+      // The destination is already favorited on its own: keep its entry
+      // (addedAt/metadata) and drop only the stale mapping.
+      try {
+        await _favoritesRepository.removeFavorite(oldId);
+        snapshot.remove(oldKey);
+      } catch (e) {
+        LoggingService.instance.warning(
+          'Failed to carry favorite $oldId over to $newId: $e',
+        );
+      }
+      return;
+    }
     try {
-      if (!await _favoritesRepository.isFavorite(oldId, type: type)) {
+      // Copy the metadata map so later mutations of one entry cannot leak
+      // into the other through a shared reference.
+      final copy = FavoriteEntity(
+        itemId: newId,
+        itemType: type,
+        addedAt: existing.addedAt,
+        metadata: existing.metadata == null
+            ? null
+            : Map<String, dynamic>.of(existing.metadata!),
+      );
+      await _favoritesRepository.addFavorites([copy]);
+      try {
+        await _favoritesRepository.removeFavorite(oldId);
+      } catch (e) {
+        LoggingService.instance.warning(
+          'Failed to carry favorite $oldId over to $newId: $e',
+        );
+        snapshot[newKey] = copy;
         return;
       }
-
-      final existing = await _favoritesRepository.getFavorites();
-      final favorite = existing
-          .where((f) => f.itemId == oldId && f.itemType == type)
-          .firstOrNull;
-
-      await _favoritesRepository.removeFavorite(oldId);
-      await _favoritesRepository.addFavorites([
-        FavoriteEntity(
-          itemId: newId,
-          itemType: type,
-          addedAt: favorite?.addedAt ?? DateTime.now(),
-          metadata: favorite?.metadata,
-        ),
-      ]);
+      snapshot.remove(oldKey);
+      snapshot[newKey] = copy;
     } catch (e) {
       // Non-fatal: the transfer itself succeeded, and a stranded favorite is
       // recoverable by re-favoriting.
@@ -513,8 +650,11 @@ class ReconcileTransferredMediaUseCase {
 
   Future<FileStat?> _statOrNull(String path) async {
     try {
-      final stat = await FileStat.stat(path);
-      if (stat.type == FileSystemEntityType.notFound) {
+      final statFile = _statFile;
+      final stat = statFile != null
+          ? await statFile(path)
+          : await FileStat.stat(path);
+      if (stat == null || stat.type == FileSystemEntityType.notFound) {
         return null;
       }
       return stat;

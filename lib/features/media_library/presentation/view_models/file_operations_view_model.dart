@@ -18,6 +18,7 @@ import '../../data/isar/isar_media_data_source.dart';
 import '../../domain/entities/directory_entity.dart';
 import '../../domain/entities/media_entity.dart';
 import '../../domain/repositories/directory_repository.dart';
+import '../../domain/repositories/paged_media_repository.dart';
 import '../../domain/use_cases/delete_directory_use_case.dart';
 import '../../domain/use_cases/delete_file_use_case.dart';
 import '../../domain/use_cases/reconcile_transferred_media_use_case.dart';
@@ -467,26 +468,64 @@ class FileOperationsViewModel extends StateNotifier<FileOperationsState> {
   /// thing that removes the row. Left behind, it would keep inflating the
   /// directory count badges, keep matching tag filters, and keep the item listed
   /// on the tags screen.
+  ///
+  /// Descendants are resolved through bounded reads and removed in chunks of
+  /// [PagedMediaRepository.maxResolvedIds] so deleting a large folder never
+  /// materializes or deletes an unbounded id list at once.
   Future<void> _purgeCachedMedia(MediaEntity media) async {
     try {
-      final ids = <String>[media.id];
+      if (media.type != MediaType.directory) {
+        await _mediaDataSource.removeMediaByIds([media.id]);
+        return;
+      }
 
-      if (media.type == MediaType.directory) {
-        // A directory's rows are reachable by path, not by the folder's own id:
-        // its children were indexed under whichever directory last scanned them.
+      final pending = <String>[media.id];
+      Future<void> flush() async {
+        while (pending.isNotEmpty) {
+          final end =
+              pending.length >= PagedMediaRepository.maxResolvedIds
+              ? PagedMediaRepository.maxResolvedIds
+              : pending.length;
+          final chunk = pending.sublist(0, end);
+          pending.removeRange(0, end);
+          await _mediaDataSource.removeMediaByIds(chunk);
+        }
+      }
+
+      var streamed = false;
+      try {
+        await for (final page in _mediaDataSource.streamMediaUnderPath(
+          media.path,
+        )) {
+          for (final row in page) {
+            pending.add(row.id);
+          }
+          if (pending.length >= PagedMediaRepository.maxResolvedIds) {
+            await flush();
+          }
+        }
+        streamed = true;
+      } catch (e) {
+        LoggingService.instance.warning(
+          'Bounded delete scan unavailable for ${media.id} ($e); '
+          'using chunked fallback read',
+        );
+      }
+      if (!streamed) {
+        // In-memory/test stores without native Isar: chunk the unbounded read
+        // into bounded removals.
         final descendants = await _mediaDataSource.getMediaUnderPath(
           media.path,
         );
-        ids.addAll(descendants.map((descendant) => descendant.id));
+        for (final descendant in descendants) {
+          pending.add(descendant.id);
+        }
       }
+      await flush();
 
-      await _mediaDataSource.removeMediaByIds(ids);
-
-      if (media.type == MediaType.directory) {
-        await _mediaDataSource.removeMediaForDirectory(
-          generateDirectoryId(media.path),
-        );
-      }
+      await _mediaDataSource.removeMediaForDirectory(
+        generateDirectoryId(media.path),
+      );
     } catch (e) {
       LoggingService.instance.warning(
         'Failed to purge the cached row for deleted media ${media.id}: $e',
