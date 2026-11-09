@@ -141,26 +141,30 @@ final class _MutatingCatalog extends _CountingCatalog {
 /// simulating an Isar watch event that arrives asynchronously. Later reads
 /// reveal the bump, so only per-row revalidation can catch the victim.
 /// Delegates every read to the real catalog; only mutation timing is staged.
+///
+/// The hiding is keyed on mutation phase, not on a raw generation-read
+/// count: exactly the next generation read after the staged mutation (the
+/// engine's post-bulk check) is hidden, and every later read reveals the
+/// bump. This stays correct regardless of how many generation reads the
+/// engine issues around the second bulk read.
 final class _PostBulkMutatingCatalog extends _CountingCatalog {
   _PostBulkMutatingCatalog(super.inner, this._isar, this._victimMediaId);
 
   final Isar _isar;
   final String _victimMediaId;
   var _mutated = false;
-  var _reads = 0;
+  var _hideNextGenerationRead = false;
   int? _preGeneration;
 
   @override
   int get generation {
-    _reads++;
     if (!_mutated) {
       return super.generation;
     }
-    // Hide the bump through the engine's post-bulk check AND its
-    // bulk-observed refresh (three reads total: pre-bulk, post-bulk check,
-    // observed refresh), simulating a watch event that arrives while the
-    // per-row loop is already running.
-    if (_reads <= 3) {
+    // Hide exactly the engine's post-bulk check following the staged
+    // mutation; every per-row read afterwards observes the bump.
+    if (_hideNextGenerationRead) {
+      _hideNextGenerationRead = false;
       return _preGeneration ?? super.generation;
     }
     return (_preGeneration ?? super.generation) + 1;
@@ -181,6 +185,9 @@ final class _PostBulkMutatingCatalog extends _CountingCatalog {
     if (isBulk && !_mutated) {
       _mutated = true;
       _preGeneration = super.generation;
+      // Hide the engine's immediate post-bulk generation check so the
+      // mutation is only observable once the per-row loop is running.
+      _hideNextGenerationRead = true;
       await _isar.writeTxn(() async {
         final id = mediaCollectionIdFromMediaId(_victimMediaId);
         await _isar.collection<MediaCollection>().delete(id);

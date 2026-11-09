@@ -117,7 +117,13 @@ final class IndexedSubjectSuggestionEngine implements SubjectSuggestionEngine {
           hasMore: projections.length == boundedLimit,
         );
       }
-      if (_catalog.generation != observedGeneration) {
+      // Capture the generation BEFORE the second bulk read and treat that
+      // pre-call instant as observed: a mutation landing between the
+      // second map's snapshot and a post-call generation read must still
+      // trigger per-row revalidation below instead of being absorbed
+      // into observedGeneration.
+      final secondObserved = _catalog.generation;
+      if (secondObserved != observedGeneration) {
         // Visibility moved during the bulk read; re-validate once so we
         // never persist evidence from a torn observation. Physical revision
         // checks below still guard each row even if it moves again.
@@ -141,8 +147,8 @@ final class IndexedSubjectSuggestionEngine implements SubjectSuggestionEngine {
         }
         // Keep the freshest map; per-row generation checks below remain
         // authoritative for mutations that land after this second read.
+        observedGeneration = secondObserved;
       }
-      observedGeneration = _catalog.generation;
     }
     for (final projection in projections) {
       nextProjectionId = _projectionCursor(projection);

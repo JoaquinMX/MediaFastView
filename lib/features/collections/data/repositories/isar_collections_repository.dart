@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
-import 'package:flutter/foundation.dart';
 import 'package:isar/isar.dart';
 import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
@@ -5467,10 +5466,11 @@ class IsarCollectionsRepository
 
   /// Throws if a member page mixes profiles or collections.
   ///
-  /// All hydration callers filter by a single (profileId, collectionId), so
-  /// mixed pages indicate a query bug. Failing loudly beats silently dropping
-  /// the foreign rows' contributions.
-  @visibleForTesting
+  /// Internal invariant check used by [_hydrateMembers]: all hydration
+  /// callers filter by a single (profileId, collectionId), so mixed pages
+  /// indicate a query bug. Failing loudly beats silently dropping the
+  /// foreign rows' contributions. Kept public (rather than private) so
+  /// tests can exercise the invariant directly.
   static void assertUniformMemberPage(
     List<CollectionMemberRecord> rows,
     String profileId,
@@ -5497,6 +5497,11 @@ class IsarCollectionsRepository
     if (rows.isEmpty) {
       return const <CollectionMember>[];
     }
+    // Validate uniformity before any asset read so a mixed page fails
+    // without issuing point reads for foreign rows.
+    final profileId = rows.first.profileId;
+    final collectionId = rows.first.collectionId;
+    assertUniformMemberPage(rows, profileId, collectionId);
     final assetIds = <String>[];
     final seenAssetIds = <String>{};
     for (final row in rows) {
@@ -5514,9 +5519,6 @@ class IsarCollectionsRepository
         assetsById[assetIds[index]] = record;
       }
     }
-    final profileId = rows.first.profileId;
-    final collectionId = rows.first.collectionId;
-    assertUniformMemberPage(rows, profileId, collectionId);
     final contributionRows = await _contributions
         .filter()
         .profileIdEqualTo(profileId)

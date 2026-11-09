@@ -408,6 +408,9 @@ final class _Catalog extends Fake implements LibraryMediaCatalog {
       <String, Map<String, LibraryCatalogAsset>>{};
 
   @override
+  int get generation => 0;
+
+  @override
   Future<Map<String, LibraryCatalogAsset>> resolveMediaIds({
     required String profileId,
     required Iterable<String> mediaIds,
