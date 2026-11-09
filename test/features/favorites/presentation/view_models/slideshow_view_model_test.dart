@@ -63,6 +63,7 @@ void main() {
         tagMutationService: tagMutationService,
         playbackSettings: const PlaybackSettings.initial(),
       );
+      addTearDown(viewModel.dispose);
 
       viewModel.startSlideshow();
       expect(viewModel.state, isA<SlideshowPlaying>());
@@ -91,11 +92,15 @@ void main() {
         viewModel.nextItem();
         expect(viewModel.state, isA<SlideshowFinished>());
 
+        viewModel.dispose();
         async.flushTimers();
       });
     });
 
-    test('updateProgress clamps values and keeps state consistent', () {
+    test('updateProgress stores raw values without clamping (render clamps)', () {
+      // Semantics are deliberately unclamped here: progress bars clamp at
+      // render (e.g. MediaPlaybackControls clamps to 0..1). This test pins
+      // that contract so a future clamping change is explicit, not silent.
       final viewModel = SlideshowViewModel(
         media,
         tagMutationService: tagMutationService,
@@ -107,6 +112,7 @@ void main() {
 
       final state = viewModel.state as SlideshowPlaying;
       expect(state.progress, equals(1.5));
+      addTearDown(viewModel.dispose);
     });
 
     test('setPlaybackSpeed snaps, clamps, and rejects invalid values', () {
@@ -149,11 +155,323 @@ void main() {
         tagMutationService: tagMutationService,
         playbackSettings: const PlaybackSettings.initial(),
       );
+      addTearDown(viewModel.dispose);
 
       final result = await viewModel.toggleTag(tag);
 
       expect(result.outcome, equals(TagMutationOutcome.added));
       expect(viewModel.currentMedia?.tagIds, contains(tag.id));
+    });
+  });
+
+  group('SlideshowViewModel rebuild isolation and coalescing', () {
+    late MockTagMutationService tagMutationService;
+    late List<MediaEntity> media;
+
+    setUp(() {
+      tagMutationService = MockTagMutationService();
+      media = [
+        MediaEntity(
+          id: 'image-1',
+          path: '/image.jpg',
+          name: 'Image',
+          type: MediaType.image,
+          size: 1,
+          lastModified: DateTime(2024, 1, 1),
+          tagIds: const [],
+          directoryId: 'dir',
+          bookmarkData: null,
+        ),
+        MediaEntity(
+          id: 'video-1',
+          path: '/video.mp4',
+          name: 'Video',
+          type: MediaType.video,
+          size: 2,
+          lastModified: DateTime(2024, 1, 1),
+          tagIds: const [],
+          directoryId: 'dir',
+          bookmarkData: null,
+        ),
+      ];
+    });
+
+    SlideshowViewModel createViewModel() {
+      final viewModel = SlideshowViewModel(
+        media,
+        tagMutationService: tagMutationService,
+        playbackSettings: const PlaybackSettings.initial(),
+      );
+      addTearDown(viewModel.dispose);
+      return viewModel;
+    }
+
+    test('image progression advances on the 100ms cadence and auto-advances',
+        () {
+      fakeAsync((async) {
+        final viewModel = createViewModel();
+        final events = <SlideshowState>[];
+        viewModel.addListener(events.add);
+        events.clear();
+
+        viewModel.startSlideshow();
+        expect(events.length, equals(1));
+        events.clear();
+
+        async.elapse(const Duration(milliseconds: 500));
+        final progressed = viewModel.state as SlideshowPlaying;
+        expect(progressed.progress, closeTo(0.1, 1e-9));
+        // One emission per tick, revision preserved (progress-only).
+        expect(events.length, equals(5));
+        expect(
+          (viewModel.state as SlideshowPlaying).structureRevision,
+          equals(progressed.structureRevision),
+        );
+
+        async.elapse(const Duration(seconds: 5));
+        // 5s display duration elapsed: advanced past the image to the video.
+        expect(viewModel.currentIndex, equals(1));
+        expect(viewModel.state, isA<SlideshowPlaying>());
+        async.flushTimers();
+      });
+    });
+
+    test('pause freezes progress and resume continues it', () {
+      fakeAsync((async) {
+        final viewModel = createViewModel();
+        final events = <SlideshowState>[];
+        viewModel.addListener(events.add);
+        events.clear();
+
+        viewModel.startSlideshow();
+        async.elapse(const Duration(milliseconds: 300));
+        final beforePause = (viewModel.state as SlideshowPlaying).progress;
+        expect(beforePause, greaterThan(0));
+
+        viewModel.pauseSlideshow();
+        events.clear();
+        async.elapse(const Duration(seconds: 2));
+        expect(events, isEmpty);
+        expect(viewModel.state, isA<SlideshowPaused>());
+
+        viewModel.resumeSlideshow();
+        async.elapse(const Duration(milliseconds: 200));
+        final resumed = viewModel.state as SlideshowPlaying;
+        expect(resumed.progress, greaterThan(beforePause));
+        // Resume emission plus one per tick.
+        expect(events.length, equals(1 + 2));
+        async.flushTimers();
+      });
+    });
+
+    test('looping wraps navigation instead of finishing', () {
+      fakeAsync((async) {
+        final viewModel = createViewModel();
+        viewModel.startSlideshow();
+        viewModel.toggleLoop();
+        viewModel.goToIndex(1);
+        viewModel.nextItem();
+        expect(viewModel.currentIndex, equals(0));
+        expect(viewModel.state, isA<SlideshowPlaying>());
+
+        viewModel.previousItem();
+        expect(viewModel.currentIndex, equals(1));
+        async.flushTimers();
+      });
+    });
+
+    test('unchanged progress/position/duration samples emit nothing', () {
+      final viewModel = createViewModel();
+      final events = <SlideshowState>[];
+      viewModel.addListener(events.add);
+
+      viewModel.startSlideshow();
+      viewModel.goToIndex(1);
+      events.clear();
+
+      final playing = viewModel.state as SlideshowPlaying;
+      viewModel.updateProgress(playing.progress);
+      viewModel.updateVideoPosition(playing.currentPosition);
+      viewModel.updateVideoDuration(playing.totalDuration);
+      expect(events, isEmpty);
+
+      viewModel.updateVideoPosition(const Duration(seconds: 1));
+      expect(events.length, equals(1));
+      // Identical repeat suppressed (matches committed now).
+      viewModel.updateVideoPosition(const Duration(seconds: 1));
+      expect(events.length, equals(1));
+
+      viewModel.updateVideoDuration(const Duration(seconds: 10));
+      final afterDuration = events.length;
+      viewModel.updateVideoDuration(const Duration(seconds: 10));
+      expect(events.length, equals(afterDuration));
+    });
+
+    test('rapid video samples coalesce with exact trailing values', () {
+      fakeAsync((async) {
+        final viewModel = createViewModel();
+        final events = <SlideshowState>[];
+        viewModel.addListener(events.add);
+        events.clear();
+
+        viewModel.startSlideshow();
+        viewModel.goToIndex(1);
+        events.clear();
+
+        for (var i = 1; i <= 10; i++) {
+          viewModel.updateVideoPosition(
+            Duration(milliseconds: 100 * i),
+          );
+          viewModel.updateVideoDuration(const Duration(seconds: 10));
+          viewModel.updateProgress(0.01 * i);
+        }
+        async.flushTimers();
+
+        // Leading-edge publish plus a single trailing flush, regardless of
+        // the 30 decoder-rate samples above.
+        expect(events.length, equals(2));
+        final last = viewModel.state as SlideshowPlaying;
+        expect(last.currentPosition, equals(const Duration(seconds: 1)));
+        expect(last.totalDuration, equals(const Duration(seconds: 10)));
+        expect(last.progress, closeTo(0.1, 1e-9));
+      });
+    });
+
+    test('terminal progress publishes immediately and exactly once', () {
+      final viewModel = createViewModel();
+      final events = <SlideshowState>[];
+      viewModel.addListener(events.add);
+
+      viewModel.startSlideshow();
+      viewModel.goToIndex(1);
+      events.clear();
+
+      viewModel.updateProgress(1.0);
+      expect(events.length, equals(1));
+      expect(
+        (viewModel.state as SlideshowPlaying).progress,
+        equals(1.0),
+      );
+      // Repeat terminal sample suppressed as unchanged.
+      viewModel.updateProgress(1.0);
+      expect(events.length, equals(1));
+    });
+
+    test('progress ticks preserve structuralKey; structure bumps it', () async {
+      final viewModel = createViewModel();
+      viewModel.startSlideshow();
+      viewModel.goToIndex(1);
+
+      final structuralBefore = viewModel.state.structuralKey;
+      final progressBefore = viewModel.state.progressKey;
+      viewModel.updateVideoPosition(const Duration(seconds: 1));
+      expect(viewModel.state.structuralKey, equals(structuralBefore));
+      expect(viewModel.state.progressKey, isNot(equals(progressBefore)));
+
+      // currentIndex alone is insufficient: a tag revision keeps the index
+      // while changing what is displayed, and must still trip structural
+      // subscribers via the revision.
+      final tag = TagEntity(
+        id: 't1',
+        name: 'Tag',
+        color: 0xFF000000,
+        createdAt: DateTime(2024, 1, 1),
+      );
+      final current = viewModel.currentMedia!;
+      when(tagMutationService.toggleTagForMedia(current, tag)).thenAnswer(
+        (_) async => TagMutationResult(
+          outcome: TagMutationOutcome.added,
+          updatedMedia: current.copyWith(tagIds: const ['t1']),
+        ),
+      );
+      final indexBefore = viewModel.currentIndex;
+      await viewModel.toggleTag(tag);
+      expect(viewModel.currentIndex, equals(indexBefore));
+      expect(viewModel.state.structuralKey, isNot(equals(structuralBefore)));
+
+      final structuralAfterTag = viewModel.state.structuralKey;
+      viewModel.toggleMute();
+      expect(viewModel.state.structuralKey, isNot(equals(structuralAfterTag)));
+
+      final structuralAfterMute = viewModel.state.structuralKey;
+      viewModel.toggleShuffle();
+      expect(viewModel.state.structuralKey, isNot(equals(structuralAfterMute)));
+      expect(viewModel.totalItems, equals(media.length));
+    });
+
+    test('control change discards pending video samples', () {
+      fakeAsync((async) {
+        final viewModel = createViewModel();
+        final events = <SlideshowState>[];
+        viewModel.addListener(events.add);
+        events.clear();
+
+        viewModel.startSlideshow();
+        viewModel.goToIndex(1);
+        events.clear();
+
+        viewModel.updateVideoPosition(const Duration(seconds: 1));
+        viewModel.updateVideoPosition(const Duration(seconds: 2));
+        // Leading publish (1s) plus the pause emission; the buffered 2s
+        // sample must never surface after the structural change.
+        viewModel.pauseSlideshow();
+        expect(events.length, equals(2));
+        async.flushTimers();
+        expect(events.length, equals(2));
+
+        viewModel.resumeSlideshow();
+        final resumed = viewModel.state as SlideshowPlaying;
+        expect(resumed.currentPosition, equals(Duration.zero));
+        async.flushTimers();
+      });
+    });
+
+    test('seekVideo flushes pending samples before requesting seek', () {
+      fakeAsync((async) {
+        final viewModel = createViewModel();
+        final requested = <Duration>[];
+        viewModel.onSeekRequested = requested.add;
+
+        viewModel.startSlideshow();
+        viewModel.goToIndex(1);
+
+        viewModel.updateVideoPosition(const Duration(seconds: 1));
+        viewModel.updateVideoPosition(const Duration(seconds: 2));
+        viewModel.seekVideo(const Duration(seconds: 5));
+
+        // Pre-seek sample published synchronously (immediate control update),
+        // then the seek request forwarded to the player widget.
+        expect(requested, equals([const Duration(seconds: 5)]));
+        expect(
+          (viewModel.state as SlideshowPlaying).currentPosition,
+          equals(const Duration(seconds: 2)),
+        );
+        async.flushTimers();
+      });
+    });
+
+    test('dispose cancels the image timer and pending video work', () {
+      fakeAsync((async) {
+        // Manual construction: this test disposes the notifier itself, so
+        // it must not also register the auto-dispose tearDown.
+        final viewModel = SlideshowViewModel(
+          media,
+          tagMutationService: tagMutationService,
+          playbackSettings: const PlaybackSettings.initial(),
+        );
+        final events = <SlideshowState>[];
+        viewModel.addListener(events.add);
+        events.clear();
+
+        viewModel.startSlideshow();
+        async.elapse(const Duration(milliseconds: 300));
+        expect(events, isNotEmpty);
+
+        viewModel.dispose();
+        events.clear();
+        async.elapse(const Duration(seconds: 10));
+        expect(events, isEmpty);
+      });
     });
   });
 }
