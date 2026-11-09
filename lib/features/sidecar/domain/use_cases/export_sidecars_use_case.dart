@@ -1,5 +1,6 @@
 import 'package:path/path.dart' as p;
 
+import '../../../favorites/domain/entities/favorite_entity.dart';
 import '../../../favorites/domain/entities/favorite_item_type.dart';
 import '../../../favorites/domain/repositories/favorites_repository.dart';
 import '../../../media_library/domain/entities/directory_entity.dart';
@@ -18,6 +19,12 @@ import '../entities/sidecar_result.dart';
 /// The existing per-folder manifest shape remains embedded in the backup, while
 /// library roots and root-relative folder paths make it possible to restore
 /// from a separately selected file.
+///
+/// Read plan: [DirectoryRepository.getDirectories] runs first (it performs
+/// migration) and gates everything else. The media, favorites, and tag reads
+/// then overlap in a single concurrent phase, so the fetch latency is
+/// `T(directories) + max(T(media), T(favorites), T(tags))` instead of the sum
+/// of all four.
 class ExportSidecarsUseCase {
   const ExportSidecarsUseCase({
     required this.mediaRepository,
@@ -42,9 +49,18 @@ class ExportSidecarsUseCase {
       );
     }
 
-    final allMedia = await mediaRepository.getAllMedia();
-    final favorites = await favoritesRepository.getFavorites();
-    final tags = await tagRepository.getTags();
+    // One concurrent phase: all three snapshot reads overlap.
+    final mediaFuture = mediaRepository.getAllMedia();
+    final favoritesFuture = favoritesRepository.getFavorites();
+    final tagsFuture = tagRepository.getTags();
+    final snapshots = await Future.wait([
+      mediaFuture,
+      favoritesFuture,
+      tagsFuture,
+    ]);
+    final allMedia = snapshots[0] as List<MediaEntity>;
+    final favorites = snapshots[1] as List<FavoriteEntity>;
+    final tags = snapshots[2] as List<TagEntity>;
 
     final tagsById = <String, TagEntity>{for (final tag in tags) tag.id: tag};
     final favoriteMediaIds = <String>{
@@ -56,14 +72,24 @@ class ExportSidecarsUseCase {
         if (favorite.itemType == FavoriteItemType.directory) favorite.itemId,
     };
 
-    // File media grouped by the folder they sit directly in. Directory-type
-    // entries are excluded — folder-level tags come from the tracked-root rows.
+    // Group only the K media that can contribute to a manifest (resolvable
+    // tag or favorite) instead of all M non-directory media. The full folder
+    // set is tracked separately so candidate folders and sorted progress
+    // callbacks are unchanged: folders whose manifests end up empty still
+    // advance progress.
     final mediaByFolder = <String, List<MediaEntity>>{};
+    final allMediaFolders = <String>{};
     for (final media in allMedia) {
       if (media.type == MediaType.directory) {
         continue;
       }
       final folder = p.normalize(p.dirname(media.path));
+      allMediaFolders.add(folder);
+      final hasResolvableTag = media.tagIds.any(tagsById.containsKey);
+      final isFavorite = favoriteMediaIds.contains(media.id);
+      if (!hasResolvableTag && !isFavorite) {
+        continue;
+      }
       mediaByFolder.putIfAbsent(folder, () => <MediaEntity>[]).add(media);
     }
 
@@ -72,15 +98,22 @@ class ExportSidecarsUseCase {
         p.normalize(directory.path): directory,
     };
 
-    // Every folder that might carry a manifest: those with media, plus tracked
-    // roots that have folder tags or are favorited.
-    final candidateFolders = <String>{...mediaByFolder.keys};
+    // Every folder that might carry a manifest: every folder seen on disk,
+    // plus tracked roots that have folder tags or are favorited.
+    final candidateFolders = <String>{...allMediaFolders};
     for (final directory in directories) {
       if (directory.tagIds.isNotEmpty ||
           favoriteDirectoryIds.contains(directory.id)) {
         candidateFolders.add(p.normalize(directory.path));
       }
     }
+
+    // Longest-raw-path ownership, computed once: order roots by descending
+    // raw path length with original-order ties, then the first covering root
+    // wins per folder. This preserves the existing p.equals/p.isWithin
+    // semantics and original stored root paths; worst case stays O(F*R), the
+    // win is a demonstrated early-exit comparison reduction, not a new bound.
+    final orderedRoots = _rootsByDescendingRawLength(directories);
 
     final generatedAt = DateTime.now();
     final manifestsByFolder = <String, SidecarManifest>{};
@@ -152,7 +185,7 @@ class ExportSidecarsUseCase {
     final rootsById = <String, DirectoryEntity>{};
     final failures = <String>[];
     for (final entry in manifestsByFolder.entries) {
-      final root = _deepestRootCovering(entry.key, directories);
+      final root = _deepestRootCoveringOrdered(entry.key, orderedRoots);
       if (root == null) {
         failures.add(entry.key);
         continue;
@@ -177,24 +210,24 @@ class ExportSidecarsUseCase {
         ),
     ];
 
-    // Count only manifests that made it into a saved-root record.
-    final embeddedManifests = <SidecarManifest>[
-      for (final root in backupRoots) ...root.manifestsByRelativeFolder.values,
-    ];
-    final filesCovered = embeddedManifests.fold<int>(
-      0,
-      (count, manifest) => count + manifest.files.length,
-    );
-    final favoritesCovered = embeddedManifests.fold<int>(
-      0,
-      (count, manifest) => count + _favoritesIn(manifest),
-    );
+    // Count only manifests that made it into a saved-root record, accumulating
+    // over accepted output instead of a temporary manifest list.
+    var manifestsSaved = 0;
+    var filesCovered = 0;
+    var favoritesCovered = 0;
+    for (final root in backupRoots) {
+      for (final manifest in root.manifestsByRelativeFolder.values) {
+        manifestsSaved++;
+        filesCovered += manifest.files.length;
+        favoritesCovered += _favoritesIn(manifest);
+      }
+    }
 
     return SidecarExportPreparation(
       backup: SidecarBackup(generatedAt: generatedAt, roots: backupRoots),
       result: SidecarExportResult(
         rootsSaved: backupRoots.length,
-        manifestsSaved: embeddedManifests.length,
+        manifestsSaved: manifestsSaved,
         filesCovered: filesCovered,
         favoritesCovered: favoritesCovered,
         failures: failures,
@@ -211,23 +244,38 @@ class ExportSidecarsUseCase {
     return favoriteFiles + (manifest.folderFavorite ? 1 : 0);
   }
 
-  /// The tracked root covering [folder], preferring the deepest nested root.
-  DirectoryEntity? _deepestRootCovering(
-    String folder,
+  /// Roots ordered by descending raw path length, preserving original order
+  /// on ties so the first covering root matches longest-raw-path ownership.
+  List<DirectoryEntity> _rootsByDescendingRawLength(
     List<DirectoryEntity> directories,
   ) {
-    DirectoryEntity? best;
-    for (final directory in directories) {
+    final order = List<int>.generate(directories.length, (index) => index)
+      ..sort((a, b) {
+        final byLength = directories[b].path.length.compareTo(
+          directories[a].path.length,
+        );
+        if (byLength != 0) {
+          return byLength;
+        }
+        return a.compareTo(b);
+      });
+    return <DirectoryEntity>[for (final index in order) directories[index]];
+  }
+
+  /// The tracked root covering [folder]: the first root in longest-raw-path
+  /// order that equals or contains the folder.
+  DirectoryEntity? _deepestRootCoveringOrdered(
+    String folder,
+    List<DirectoryEntity> orderedRoots,
+  ) {
+    for (final directory in orderedRoots) {
       final covers =
           p.equals(directory.path, folder) ||
           p.isWithin(directory.path, folder);
-      if (!covers) {
-        continue;
-      }
-      if (best == null || directory.path.length > best.path.length) {
-        best = directory;
+      if (covers) {
+        return directory;
       }
     }
-    return best;
+    return null;
   }
 }
