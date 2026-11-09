@@ -78,17 +78,67 @@ final class IndexedSubjectSuggestionEngine implements SubjectSuggestionEngine {
     var failed = 0;
     var nextProjectionId = afterProjectionId;
     final changedLabelKeys = <({String recipe, String label})>{};
+    // One bounded bulk read for the whole page; at most 256 distinct IDs.
+    final distinctMediaIds = <String>{
+      for (final projection in projections) projection.mediaId,
+    }.toList(growable: false);
+    Map<String, LibraryCatalogAsset> resolved =
+        const <String, LibraryCatalogAsset>{};
+    if (projections.isNotEmpty) {
+      final observedGeneration = _catalog.generation;
+      try {
+        resolved = await _catalog.resolveMediaIds(
+          profileId: profileId,
+          mediaIds: distinctMediaIds,
+          rootDirectoryIds: rootIds,
+        );
+      } catch (_) {
+        // A failed bulk read must not prune evidence: every row fails
+        // without persisting anything, preserving the per-projection
+        // failure accounting of sequential resolution.
+        for (final projection in projections) {
+          nextProjectionId = _projectionCursor(projection);
+          failed++;
+        }
+        return SubjectReconciliationResult(
+          processed: processed,
+          failed: failed,
+          nextProjectionId: nextProjectionId,
+          hasMore: projections.length == boundedLimit,
+        );
+      }
+      if (_catalog.generation != observedGeneration) {
+        // Visibility moved during the bulk read; re-validate once so we
+        // never persist evidence from a torn observation. Physical revision
+        // checks below still guard each row even if it moves again.
+        try {
+          resolved = await _catalog.resolveMediaIds(
+            profileId: profileId,
+            mediaIds: distinctMediaIds,
+            rootDirectoryIds: rootIds,
+          );
+        } catch (_) {
+          for (final projection in projections) {
+            nextProjectionId = _projectionCursor(projection);
+            failed++;
+          }
+          return SubjectReconciliationResult(
+            processed: processed,
+            failed: failed,
+            nextProjectionId: nextProjectionId,
+            hasMore: projections.length == boundedLimit,
+          );
+        }
+        // If it moved again we keep the freshest map; per-row revision and
+        // physical checks remain authoritative.
+      }
+    }
     for (final projection in projections) {
       nextProjectionId = _projectionCursor(projection);
       try {
         if (projection.profileId != profileId || projection.recipe.isEmpty) {
           throw const FormatException('Projection identity is incomplete.');
         }
-        final resolved = await _catalog.resolveMediaIds(
-          profileId: profileId,
-          mediaIds: <String>[projection.mediaId],
-          rootDirectoryIds: rootIds,
-        );
         final asset = resolved[projection.mediaId];
         final labels = _parseLabels(projection.payload);
         if (asset == null ||
