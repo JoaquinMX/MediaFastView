@@ -378,10 +378,12 @@ class DuplicateScanViewModel extends StateNotifier<DuplicateScanState> {
     applyRemovedSignature(group.signature);
   }
 
-  /// Removes a group by signature (after a dismissal).
+  /// Removes a group by signature (after a dismissal). Dismissing an
+  /// already-absent signature is a no-op: nothing is allocated or emitted.
   void applyRemovedSignature(String signature) {
     final results = state;
     if (results is! DuplicateResults) return;
+    if (!results.groups.any((group) => group.signature == signature)) return;
     final groups = results.groups
         .where((group) => group.signature != signature)
         .toList(growable: false);
@@ -415,13 +417,12 @@ class DuplicateScanViewModel extends StateNotifier<DuplicateScanState> {
         (candidate) => removedIds.contains(candidate.id),
       )) {
         groups.add(group);
+        // Carry over the existing entry only: when the selection has no
+        // entry for this signature, absence stays absent (never synthesize
+        // one from the group's removables here).
         final previous = results.selection[group.signature];
         if (previous != null) {
           selection[group.signature] = previous;
-        } else {
-          selection[group.signature] = group.removable
-              .map((candidate) => candidate.id)
-              .toSet();
         }
         continue;
       }

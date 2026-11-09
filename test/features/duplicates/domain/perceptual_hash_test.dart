@@ -2,6 +2,19 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/perceptual_hash.dart';
 import 'package:media_fast_view/features/media_library/domain/entities/media_entity.dart';
 
+/// Independent oracle: mask the xor down to 64 bits with BigInt and count
+/// '1' characters in the base-2 string. No shifts, no SWAR, no popcount.
+int _referenceHamming(int a, int b) {
+  final x =
+      (BigInt.from(a) ^ BigInt.from(b)) &
+      BigInt.parse('FFFFFFFFFFFFFFFF', radix: 16);
+  return x
+      .toRadixString(2)
+      .split('')
+      .where((char) => char == '1')
+      .length;
+}
+
 void main() {
   group('hammingDistance', () {
     test('is zero for identical hashes', () {
@@ -28,24 +41,34 @@ void main() {
     });
 
     test('is symmetric', () {
-      expect(hammingDistance(42, 99), hammingDistance(99, 42));
+      const pairs = <List<int>>[
+        [42, 99],
+        [0, -1],
+        [0, 1 << 63],
+        [123456789, -987654321],
+        [-1, 0x7FFFFFFFFFFFFFFF],
+      ];
+      for (final pair in pairs) {
+        final forward = hammingDistance(pair[0], pair[1]);
+        final backward = hammingDistance(pair[1], pair[0]);
+        expect(backward, forward, reason: 'a=${pair[0]} b=${pair[1]}');
+        // Both directions must also agree with the independent BigInt
+        // oracle — symmetry alone would pass if both sides shared one bug.
+        expect(
+          forward,
+          _referenceHamming(pair[0], pair[1]),
+          reason: 'forward a=${pair[0]} b=${pair[1]}',
+        );
+        expect(
+          backward,
+          _referenceHamming(pair[1], pair[0]),
+          reason: 'backward a=${pair[1]} b=${pair[0]}',
+        );
+      }
     });
   });
 
   group('hammingDistance matches an independent 64-bit reference', () {
-    // Independent oracle: mask the xor down to 64 bits with BigInt and count
-    // '1' characters in the base-2 string. No shifts, no SWAR, no popcount.
-    int referenceHamming(int a, int b) {
-      final x =
-          (BigInt.from(a) ^ BigInt.from(b)) &
-          BigInt.parse('FFFFFFFFFFFFFFFF', radix: 16);
-      return x
-          .toRadixString(2)
-          .split('')
-          .where((char) => char == '1')
-          .length;
-    }
-
     test('Hamming count matches an independent 64-bit reference', () {
       const fixed = <List<int>>[
         [0, 0],
@@ -70,7 +93,7 @@ void main() {
       for (final pair in fixed) {
         expect(
           hammingDistance(pair[0], pair[1]),
-          referenceHamming(pair[0], pair[1]),
+          _referenceHamming(pair[0], pair[1]),
           reason: 'a=${pair[0]} b=${pair[1]}',
         );
       }
@@ -94,7 +117,7 @@ void main() {
         final b = next();
         expect(
           hammingDistance(a, b),
-          referenceHamming(a, b),
+          _referenceHamming(a, b),
           reason: 'random pair $i: a=$a b=$b',
         );
       }

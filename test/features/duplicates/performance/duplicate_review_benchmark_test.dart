@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/duplicate_candidate.dart';
@@ -15,7 +17,11 @@ import 'package:media_fast_view/features/duplicates/domain/use_cases/scan_for_du
 import 'package:media_fast_view/features/duplicates/presentation/providers/duplicate_review_providers.dart';
 import 'package:media_fast_view/features/duplicates/presentation/view_models/duplicate_scan_view_model.dart';
 import 'package:media_fast_view/features/duplicates/presentation/widgets/duplicate_group_card.dart';
+import 'package:media_fast_view/features/duplicates/presentation/widgets/duplicate_thumbnail.dart';
 import 'package:media_fast_view/features/media_library/domain/entities/media_entity.dart';
+import 'package:media_fast_view/features/thumbnails/domain/thumbnail_result.dart';
+import 'package:media_fast_view/features/thumbnails/presentation/thumbnail_providers.dart';
+import 'package:media_fast_view/shared/providers/settings_providers.dart';
 
 import '../duplicate_test_helpers.dart';
 
@@ -61,25 +67,6 @@ DuplicateGroup _group(int index) {
   final keeper = buildCandidate('bench-$index-keeper', index);
   final copy = buildCandidate('bench-$index-copy', index + 1);
   return DuplicateGroup(candidates: [keeper, copy], keeperId: keeper.id);
-}
-
-/// Pre-optimisation card ordering: copies the whole member list per build.
-List<DuplicateCandidate> _baselineOrdered(DuplicateGroup group) {
-  final keeper = group.keeper;
-  return [keeper, ...group.candidates.where((c) => c.id != keeper.id)];
-}
-
-/// Branch card ordering: keeper + visible prefix only (mirrors prod).
-List<DuplicateCandidate> _branchVisible(DuplicateGroup group, int count) {
-  final keeper = group.keeper;
-  if (count <= 1) return [keeper];
-  final shown = <DuplicateCandidate>[keeper];
-  for (final c in group.candidates) {
-    if (shown.length >= count) break;
-    if (c.id == keeper.id) continue;
-    shown.add(c);
-  }
-  return shown;
 }
 
 double _median(List<double> s) {
@@ -230,7 +217,11 @@ void main() {
     // Selection edits never replace group objects.
     expect(branchCounts.values.fold<int>(0, (a, b) => a + b), 0);
 
-    // Bounded work: 10k-member group builds a 5-thumb prefix.
+    // Bounded work through production code: the full keeper-first ordering
+    // prod still exposes for callers that genuinely need every member, plus
+    // the visible-thumbnail cap the real card builds per frame. Timed UI
+    // builds of the real (bounded-prefix) card against the legacy
+    // full-render layout run with real pumps in the widget test below.
     final bigCandidates = <DuplicateCandidate>[
       for (var i = 0; i < 10000; i++) buildCandidate('scale-$i', i),
     ];
@@ -238,39 +229,101 @@ void main() {
       candidates: bigCandidates,
       keeperId: bigCandidates.first.id,
     );
-    final shown = _branchVisible(big, DuplicateGroupCard.maxVisibleThumbnails);
-    expect(shown, hasLength(DuplicateGroupCard.maxVisibleThumbnails));
-    expect(shown.first.id, big.keeperId);
-    expect(big.copyCount - shown.length, 9995);
+    final full = DuplicateGroupCard(
+      group: big,
+      selectedForDeletion: const <String>{},
+      onTap: null,
+    ).orderedCandidatesForTest();
+    expect(full, hasLength(10000));
+    expect(full.first.id, big.keeperId);
+    expect(
+      big.copyCount - DuplicateGroupCard.maxVisibleThumbnails,
+      10000 - DuplicateGroupCard.maxVisibleThumbnails,
+    );
 
-    // 10 repeated scroll/selection runs: baseline full-copy vs prefix.
+    baseSub.close();
+    for (final s in branchSubs) {
+      s.close();
+    }
+    for (final s in selectionSubs) {
+      s.close();
+    }
+  }, timeout: const Timeout(Duration(minutes: 5)));
+
+  testWidgets('large-group card UI build stays bounded (real prod card)', (
+    tester,
+  ) async {
+    const memberCount = 2000;
+    final candidates = <DuplicateCandidate>[
+      for (var i = 0; i < memberCount; i++) buildCandidate('uibuild-$i', i),
+    ];
+    final big = DuplicateGroup(
+      candidates: candidates,
+      keeperId: candidates.first.id,
+    );
+
+    Future<double> timeCard(Widget card) async {
+      final stopwatch = Stopwatch()..start();
+      await tester.pumpWidget(_cardSubject(card));
+      await tester.pump();
+      await tester.pump();
+      stopwatch.stop();
+      return stopwatch.elapsedMicroseconds.toDouble();
+    }
+
+    const warmups = 2;
+    const reps = 5;
+    for (var i = 0; i < warmups; i++) {
+      await timeCard(_LegacyFullCard(group: big));
+      await timeCard(
+        DuplicateGroupCard(
+          group: big,
+          selectedForDeletion: const <String>{},
+          onTap: () {},
+        ),
+      );
+    }
     final baselineSamples = <double>[];
     final branchSamples = <double>[];
-    for (var i = 0; i < 3; i++) {
-      _baselineOrdered(big);
-      _branchVisible(big, 5);
+    for (var i = 0; i < reps; i++) {
+      baselineSamples.add(await timeCard(_LegacyFullCard(group: big)));
+      branchSamples.add(
+        await timeCard(
+          DuplicateGroupCard(
+            group: big,
+            selectedForDeletion: const <String>{},
+            onTap: () {},
+          ),
+        ),
+      );
     }
-    for (var i = 0; i < 10; i++) {
-      var sw = Stopwatch()..start();
-      final base = _baselineOrdered(big);
-      sw.stop();
-      baselineSamples.add(sw.elapsedMicroseconds.toDouble());
-      expect(base, hasLength(10000));
 
-      sw = Stopwatch()..start();
-      final branch = _branchVisible(big, 5);
-      sw.stop();
-      branchSamples.add(sw.elapsedMicroseconds.toDouble());
-      expect(branch, hasLength(5));
-      expect(branch.first.id, base.first.id);
-    }
+    // The production card really bounds its work: at most the visible
+    // thumbnail cap builds, with the remainder behind the overflow chip.
+    expect(
+      find
+          .descendant(
+            of: find.byType(DuplicateGroupCard),
+            matching: find.byType(DuplicateThumbnail),
+          )
+          .evaluate()
+          .length,
+      lessThanOrEqualTo(DuplicateGroupCard.maxVisibleThumbnails),
+    );
+    expect(
+      find.text(
+        '+${memberCount - DuplicateGroupCard.maxVisibleThumbnails}',
+      ),
+      findsOneWidget,
+    );
+
     final baseMed = _median(baselineSamples);
     final branchMed = _median(branchSamples);
     final baseP95 = _p95(baselineSamples);
     final branchP95 = _p95(branchSamples);
     // ignore: avoid_print
     print(
-      'review-card-build 10k x10: baseline median=${baseMed.toStringAsFixed(0)}us '
+      'review-card-build ${memberCount}x$reps: baseline median=${baseMed.toStringAsFixed(0)}us '
       'p95=${baseP95.toStringAsFixed(0)}us branch median=${branchMed.toStringAsFixed(0)}us '
       'p95=${branchP95.toStringAsFixed(0)}us ratio=${(branchMed / baseMed).toStringAsFixed(3)} '
       'rss=${ProcessInfo.currentRss}B',
@@ -285,13 +338,56 @@ void main() {
       lessThanOrEqualTo(baseP95 * 1.1),
       reason: 'bounded prefix p95 must not regress >10%',
     );
-
-    baseSub.close();
-    for (final s in branchSubs) {
-      s.close();
-    }
-    for (final s in selectionSubs) {
-      s.close();
-    }
   }, timeout: const Timeout(Duration(minutes: 5)));
+}
+
+/// Pre-optimisation card layout: renders EVERY member thumbnail per build.
+/// Ordering comes from the production full-ordering method and thumbnails are
+/// the production thumbnail widget — only the "render everything" layout
+/// itself is the historical reference the bounded prefix replaced.
+class _LegacyFullCard extends StatelessWidget {
+  const _LegacyFullCard({required this.group});
+
+  final DuplicateGroup group;
+
+  @override
+  Widget build(BuildContext context) {
+    final ordered = DuplicateGroupCard(
+      group: group,
+      selectedForDeletion: const <String>{},
+      onTap: null,
+    ).orderedCandidatesForTest();
+    return Card(
+      child: Wrap(
+        children: [
+          for (final candidate in ordered)
+            SizedBox(
+              width: 40,
+              height: 88,
+              child: DuplicateThumbnail(media: candidate.media),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+Widget _cardSubject(Widget card) {
+  final transparentPixel = base64Decode(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk'
+    '+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+  );
+  return ProviderScope(
+    overrides: [
+      thumbnailDiskCacheEnabledProvider.overrideWithValue(false),
+      thumbnailLibraryDirectoriesProvider.overrideWith((ref) async => const []),
+      thumbnailProvider.overrideWith(
+        (ref, request) async => ThumbnailResult(
+          payload: MemoryThumbnailPayload(transparentPixel),
+          isCacheHit: true,
+        ),
+      ),
+    ],
+    child: MaterialApp(home: Scaffold(body: card)),
+  );
 }

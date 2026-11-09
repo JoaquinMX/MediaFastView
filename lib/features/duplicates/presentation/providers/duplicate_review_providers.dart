@@ -63,13 +63,15 @@ final duplicateReviewGroupsProvider =
       );
     });
 
-/// Newline-joined group signatures. Strings compare by value, so watching
+/// NUL-joined group signatures. Strings compare by value, so watching
 /// this rebuilds only when membership/order actually changes — keeper swaps
 /// and selection toggles keep every signature identical and stay quiet.
+/// NUL (`\u0000`) is the separator because it is illegal in POSIX filenames
+/// and therefore cannot appear in a signature built from file paths.
 final duplicateGroupOrderKeyProvider = Provider.autoDispose<String>((ref) {
   final groups = ref.watch(duplicateReviewGroupsProvider);
   if (groups.isEmpty) return '';
-  return groups.map((group) => group.signature).join('\n');
+  return groups.map((group) => group.signature).join('\u0000');
 });
 
 /// Ordered group signatures for list builders. Recomputed only when the
@@ -78,7 +80,7 @@ final duplicateGroupOrderKeyProvider = Provider.autoDispose<String>((ref) {
 final duplicateGroupOrderProvider = Provider.autoDispose<List<String>>((ref) {
   final key = ref.watch(duplicateGroupOrderKeyProvider);
   if (key.isEmpty) return const <String>[];
-  return key.split('\n');
+  return key.split('\u0000');
 });
 
 /// One group by signature, preserving object identity for untouched groups.

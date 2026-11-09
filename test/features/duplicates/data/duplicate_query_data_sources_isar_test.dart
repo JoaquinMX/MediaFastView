@@ -10,9 +10,8 @@ import 'package:media_fast_view/features/duplicates/data/isar/dismissed_duplicat
 import 'package:media_fast_view/features/duplicates/data/isar/image_lookup_history_collection.dart';
 
 /// Candidates for the bundled macOS Isar core. The repo-relative path works
-/// after `pod install`; the absolute baseline checkout path keeps this native
-/// test runnable from a bare worktree. An explicit failure (never a skip)
-/// surfaces when none of them exist.
+/// after `pod install`; an explicit failure (never a skip) surfaces when it
+/// is missing. `ISAR_CORE_PATH` overrides for custom layouts.
 String _resolveIsarCorePath() {
   final override = Platform.environment['ISAR_CORE_PATH'];
   if (override != null && File(override).existsSync()) {
@@ -21,9 +20,6 @@ String _resolveIsarCorePath() {
   const candidates = <String>[
     'macos/Flutter/ephemeral/.symlinks/plugins/'
         'isar_flutter_libs/macos/libisar.dylib',
-    '/Users/joaquinmx/personalProjects/prod-pojects/media_fast_view/macos/'
-        'Flutter/ephemeral/.symlinks/plugins/isar_flutter_libs/macos/'
-        'libisar.dylib',
   ];
   for (final candidate in candidates) {
     if (File(candidate).existsSync()) {
@@ -258,6 +254,112 @@ void main() {
       );
       expect(
         await lookup.getMatchingSignatures(const <String>['sig-absent']),
+        isEmpty,
+      );
+    },
+    timeout: const Timeout(Duration(minutes: 5)),
+  );
+
+  test(
+    'malformed payloads and missing references do not break scoped reads',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'duplicate-history-malformed-',
+      );
+      final database = await _openDatabase(directory, 'scoped_history_malformed');
+      addTearDown(() async {
+        await database.close();
+        await directory.delete(recursive: true);
+      });
+      final history = IsarImageLookupHistoryDataSource(database);
+
+      // A payload referencing a file that no longer exists, plus rows whose
+      // payloads are not valid JSON: scoped reads never parse payloadJson,
+      // so every row must round-trip untouched.
+      final stale = await Directory.systemTemp.createTemp(
+        'duplicate-history-gone-',
+      );
+      final gonePath = '${stale.path}/vanished.jpg';
+      await File(gonePath).writeAsString('x');
+      await stale.delete(recursive: true);
+      await history.put(
+        ImageLookupHistoryCollection(
+          sessionId: 'good-1',
+          profileId: 'profile-a',
+          createdAt: DateTime.utc(2025, 3, 4),
+          payloadJson: '{"sessionId":"good-1","files":["$gonePath"]}',
+        ),
+      );
+      await history.put(
+        ImageLookupHistoryCollection(
+          sessionId: 'bad-1',
+          profileId: 'profile-a',
+          createdAt: DateTime.utc(2025, 3, 5),
+          payloadJson: 'not-json{{{',
+        ),
+      );
+      await history.put(
+        ImageLookupHistoryCollection(
+          sessionId: 'bad-other',
+          profileId: 'profile-b',
+          createdAt: DateTime.utc(2025, 3, 6),
+          payloadJson: '{"truncated": tru',
+        ),
+      );
+
+      final rows = await history.getForProfile('profile-a');
+      expect(
+        rows.map((row) => row.sessionId).toList(),
+        <String>['bad-1', 'good-1'],
+      );
+      expect(rows.first.payloadJson, 'not-json{{{');
+      expect(
+        rows.last.payloadJson,
+        contains('vanished.jpg'),
+      );
+      expect(
+        (await history.getForProfile('profile-b'))
+            .map((row) => row.sessionId)
+            .toList(),
+        <String>['bad-other'],
+      );
+
+      // Deleting a session id that was never stored (a dangling reference to
+      // a session whose files are gone) completes without error and changes
+      // nothing.
+      await history.delete('session-that-never-existed');
+      expect(await history.getForProfile('profile-a'), hasLength(2));
+    },
+    timeout: const Timeout(Duration(minutes: 5)),
+  );
+
+  test(
+    'zero-row scoped reads are empty and clearing is a no-op',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'duplicate-history-zero-',
+      );
+      final database = await _openDatabase(directory, 'scoped_history_zero');
+      addTearDown(() async {
+        await database.close();
+        await directory.delete(recursive: true);
+      });
+      final history = IsarImageLookupHistoryDataSource(database);
+
+      // The zero-group scan path: nothing stored, so every scoped read is
+      // empty and clearing an unknown profile must not throw.
+      expect(await history.getForProfile('nobody'), isEmpty);
+      expect(
+        await (history as ImageLookupHistoryAllRowsDataSource).getAll(),
+        isEmpty,
+      );
+      await history.clearProfile('nobody');
+      expect(await history.getForProfile('nobody'), isEmpty);
+
+      final dismissals = IsarDismissedGroupDataSource(database);
+      expect(
+        await (dismissals as DismissedGroupLookupDataSource)
+            .getMatchingSignatures(const <String>['sig-absent']),
         isEmpty,
       );
     },

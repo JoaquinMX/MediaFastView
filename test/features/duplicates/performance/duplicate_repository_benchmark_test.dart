@@ -28,6 +28,10 @@ import '../duplicate_test_helpers.dart';
 // - Vision numbers here use fake matchers; native Vision costs are covered
 //   by the real-Isar maximum-frame benchmark run as a separate regression
 //   check (fake-Vision boundary).
+// - Real engine-decode coverage (JPEG/PNG codec baselines, undecodable-input
+//   nulls) lives in perceptual_hasher_test. Its HEIC/DNG stills validate only
+//   on Apple runtimes and skip on CI Linux by design; Apple-runner evidence
+//   is recorded in the commit/branch report, not in this file.
 
 class _Lcg {
   _Lcg(this.state);
@@ -95,6 +99,12 @@ class _FakeDismissedDataSource implements DismissedGroupDataSource {
 }
 
 class _TrackingHasher extends PerceptualHasher {
+  // Exercises the repository's reuse/persistence plumbing (cache hits skip
+  // decode, misses decode exactly once, writes land in chunks) with synthetic
+  // fingerprints. Real-decode parity — that hashFile returns the right bits
+  // for real files — is covered separately by the PerceptualHasher engine
+  // fixtures in perceptual_hasher_test (recorded macOS codec baselines plus
+  // Apple-gated HEIC/DNG stills).
   int active = 0;
   int maxActive = 0;
   int calls = 0;
@@ -499,7 +509,11 @@ void main() {
           'rssBeforeKb=${rssBefore ~/ 1024} rssAfterKb=${rssAfter ~/ 1024} '
           'peakRssKb=${ProcessInfo.maxRss ~/ 1024}',
         );
-        expect(maxGapMs, lessThan(1000));
+        // Bound: 100ms. Measured ~28ms on the macOS test host for a 10k/64
+        // loose rematch; 100ms keeps ~3x headroom for loaded CI runners
+        // while still catching a genuinely stalled event loop (the rematch
+        // is chunked async work, so any multi-hundred-ms gap is a bug).
+        expect(maxGapMs, lessThan(100));
       },
       timeout: const Timeout(Duration(minutes: 10)),
     );

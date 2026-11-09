@@ -2819,12 +2819,18 @@ class DuplicateRepositoryImpl
   ///
   /// Covers everything matching and grouping observe: order, identity, path
   /// (tie-break order), media type (partitioning), hash, and keeper-visible
-  /// dimensions. Any change misses the lookup and cluster caches.
-  static int _candidateSnapshotKey(List<DuplicateCandidate> candidates) {
-    var key = candidates.length;
+  /// dimensions. The content [hash] is lossy on its own, so it is pinned by
+  /// the list [length] and its boundary ids: a bare hash collision can no
+  /// longer silently reuse a stale lookup index or cluster result. Any real
+  /// change still misses the lookup and cluster caches, and a hit remaps
+  /// onto the fresh candidate objects exactly as before.
+  static _CandidateSnapshot _candidateSnapshotKey(
+    List<DuplicateCandidate> candidates,
+  ) {
+    var hash = candidates.length;
     for (final candidate in candidates) {
-      key = Object.hash(
-        key,
+      hash = Object.hash(
+        hash,
         candidate.id,
         candidate.media.path,
         candidate.media.type.name,
@@ -2833,7 +2839,12 @@ class DuplicateRepositoryImpl
         candidate.height,
       );
     }
-    return key;
+    return (
+      hash: hash,
+      length: candidates.length,
+      firstId: candidates.isEmpty ? null : candidates.first.id,
+      lastId: candidates.isEmpty ? null : candidates.last.id,
+    );
   }
 
   Future<List<DuplicateCandidate>> _loadLookupCandidates(
@@ -4750,19 +4761,18 @@ class DuplicateRepositoryImpl
   /// implementation (including test fakes) keeps the historical full-table
   /// read so its existing behavior is unchanged.
   Future<Set<String>> _matchingDismissals(Set<String> signatures) {
-    // The lookup capability is an unrelated interface by design (the
-    // [DismissedGroupDataSource] contract is unchanged), so `is` does not
-    // promote and the call goes through an explicit cast, matching the P3
-    // call sites.
-    final source = _dismissedDataSource;
-    if (source is DismissedGroupLookupDataSource) {
-      if (signatures.isEmpty) {
-        return Future<Set<String>>.value(<String>{});
-      }
-      return (source as DismissedGroupLookupDataSource)
-          .getMatchingSignatures(signatures);
+    // The lookup capability is an unrelated interface by design (not a
+    // subtype of the data-source contract), so `is` cannot promote a local.
+    // The switch type pattern binds it without an explicit cast instead.
+    switch (_dismissedDataSource) {
+      case DismissedGroupLookupDataSource lookup:
+        if (signatures.isEmpty) {
+          return Future<Set<String>>.value(<String>{});
+        }
+        return lookup.getMatchingSignatures(signatures);
+      default:
+        return _dismissedDataSource.getSignatures();
     }
-    return source.getSignatures();
   }
 
   /// Runs the stateless default clusterer away from the UI isolate. Custom
@@ -5286,10 +5296,20 @@ final class _CandidateLookupIndex {
   }
 }
 
+/// Ordered candidate/hash snapshot identity: a lossy content hash pinned by
+/// the list length and its boundary ids, so a bare hash collision cannot
+/// silently reuse a stale lookup index or cluster result. Compared by value.
+typedef _CandidateSnapshot = ({
+  int hash,
+  int length,
+  String? firstId,
+  String? lastId,
+});
+
 final class _LookupIndexEntry {
   const _LookupIndexEntry(this.key, this.index);
 
-  final int key;
+  final _CandidateSnapshot key;
   final _CandidateLookupIndex index;
 }
 
@@ -5300,8 +5320,9 @@ final class _GroupClusterCache {
     required this.clusters,
   });
 
-  /// Ordered candidate/hash snapshot identity (see `_candidateSnapshotKey`).
-  final int key;
+  /// Ordered candidate/hash snapshot identity (see `_candidateSnapshotKey`):
+  /// content hash pinned by length and boundary ids.
+  final _CandidateSnapshot key;
 
   /// Sensitivity threshold the cached [clusters] were computed with.
   final int threshold;

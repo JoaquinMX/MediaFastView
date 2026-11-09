@@ -206,8 +206,12 @@ void main() {
               final flatSamples = _measure(flatBody);
               final indexedSamples = _measure(indexedBody);
 
-              // Identical harnesses: the index must find exactly what the
-              // brute-force scan finds, on every configuration.
+              // Consistency checks (not independent-oracle verification):
+              // both the index and the brute-force scan below count through
+              // the same production hammingDistance, so these prove the index
+              // finds exactly what the scan finds. Absolute count correctness
+              // against the independent BigInt oracle is pinned separately in
+              // perceptual_hash_test; the shared primitive is identical here.
               expect(
                 indexedBody(),
                 flatBody(),

@@ -77,6 +77,8 @@ class _SaveMenu extends ConsumerWidget {
     final partial = ref.watch(duplicatePartialResultsProvider);
     final viewModel = ref.read(duplicateScanViewModelProvider.notifier);
     // Resolve actual media only when the user opens the menu action.
+    // Deduped by media id (previous behavior): a file appearing in two
+    // groups is listed once.
     List<MediaEntity> displayedMedia() {
       final state = ref.read(duplicateScanViewModelProvider);
       final groups = switch (state) {
@@ -84,9 +86,11 @@ class _SaveMenu extends ConsumerWidget {
         DuplicateScanning(:final groups) => groups,
         _ => const <DuplicateGroup>[],
       };
+      final seen = <String>{};
       return <MediaEntity>[
         for (final group in groups)
-          for (final candidate in group.candidates) candidate.media,
+          for (final candidate in group.candidates)
+            if (seen.add(candidate.media.id)) candidate.media,
       ];
     }
 
@@ -522,7 +526,7 @@ class _ResultsSliverList extends ConsumerWidget {
             key: ValueKey('result-$signature'),
             signature: signature,
           );
-        }, childCount: order.length * 2 - 1),
+        }, childCount: order.isEmpty ? 0 : order.length * 2 - 1),
       ),
     );
   }

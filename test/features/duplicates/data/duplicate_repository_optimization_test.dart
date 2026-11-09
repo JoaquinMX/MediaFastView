@@ -3,6 +3,7 @@ import 'package:media_fast_view/features/duplicates/data/data_sources/dismissed_
 import 'package:media_fast_view/features/duplicates/data/data_sources/perceptual_hash_data_source.dart';
 import 'package:media_fast_view/features/duplicates/data/repositories/duplicate_repository_impl.dart';
 import 'package:media_fast_view/features/duplicates/data/services/duplicate_clusterer.dart';
+import 'package:media_fast_view/features/duplicates/data/services/perceptual_hasher.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/duplicate_candidate.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/duplicate_group.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/duplicate_scan_progress.dart';
@@ -102,6 +103,50 @@ class _CountingClusterer extends DuplicateClusterer {
   ) {
     calls++;
     return super.cluster(candidates, threshold);
+  }
+}
+
+/// Hasher with deterministic synthetic fingerprints for cancellation tests.
+/// Real-decode parity (hash values for real files) is covered by the
+/// PerceptualHasher engine fixtures in perceptual_hasher_test; here only the
+/// persistence/cancellation plumbing matters.
+class _FixedHasher extends PerceptualHasher {
+  int calls = 0;
+
+  @override
+  Future<ImageHashResult?> hashFile(String path) async {
+    calls++;
+    await Future<void>.delayed(Duration.zero);
+    return ImageHashResult(hash: path.hashCode, width: 64, height: 64);
+  }
+}
+
+/// Hash store that aborts the scan from inside the first persistence write,
+/// so the cancellation lands mid-persistence rather than before the scan.
+class _CancellingHashDataSource implements PerceptualHashDataSource {
+  _CancellingHashDataSource(this.store, this.cancellation);
+
+  final Map<String, PerceptualHash> store;
+  final DuplicateScanCancellation cancellation;
+  int puts = 0;
+
+  @override
+  Future<Map<String, PerceptualHash>> getByMediaIds(
+    Iterable<String> mediaIds,
+  ) async {
+    return <String, PerceptualHash>{
+      for (final id in mediaIds)
+        if (store.containsKey(id)) id: store[id]!,
+    };
+  }
+
+  @override
+  Future<void> putAll(List<PerceptualHash> hashes) async {
+    puts++;
+    store.addAll({for (final hash in hashes) hash.mediaId: hash});
+    // The user aborts while the write is in flight: the write completes
+    // (partial work is banked) but nothing further may publish.
+    cancellation.cancel();
   }
 }
 
@@ -415,6 +460,43 @@ void main() {
       expect(batch.results, isEmpty);
       expect(progress, hasLength(1));
       expect(updates, isEmpty);
+    });
+
+    test('cancel during persistence suppresses later results', () async {
+      final library = <MediaEntity>[
+        for (var i = 0; i < 20; i++) buildMedia('persist-$i'),
+      ];
+      final cancellation = DuplicateScanCancellation();
+      final store = <String, PerceptualHash>{};
+      final dataSource = _CancellingHashDataSource(store, cancellation);
+      final hasher = _FixedHasher();
+      final repository = DuplicateRepositoryImpl(
+        mediaRepository: _FakeMediaRepository(library),
+        hashDataSource: dataSource,
+        dismissedDataSource: _FakeDismissedDataSource(),
+        hasher: hasher,
+      );
+
+      final events = await repository
+          .hashLibraryIncremental(cancellation: cancellation)
+          .toList();
+
+      // The abort landed mid-persistence, not before the scan: at least one
+      // write completed and its partial work stays banked.
+      expect(dataSource.puts, greaterThanOrEqualTo(1));
+      expect(store, isNotEmpty);
+      // The stream terminates cancelled, never complete, and publishes no
+      // further progress after the cancel point.
+      expect(events, isNotEmpty);
+      expect(events.last.isCancelled, isTrue);
+      expect(events.any((event) => event.isComplete), isFalse);
+      expect(
+        events.where((event) => !event.isCancelled),
+        isEmpty,
+        reason: 'no later results publish after a mid-persistence abort',
+      );
+      // The scan stopped early: most of the library was never decoded.
+      expect(hasher.calls, lessThan(library.length));
     });
   });
 

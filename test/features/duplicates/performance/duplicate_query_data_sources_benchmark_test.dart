@@ -25,9 +25,6 @@ String _resolveIsarCorePath() {
   const candidates = <String>[
     'macos/Flutter/ephemeral/.symlinks/plugins/'
         'isar_flutter_libs/macos/libisar.dylib',
-    '/Users/joaquinmx/personalProjects/prod-pojects/media_fast_view/macos/'
-        'Flutter/ephemeral/.symlinks/plugins/isar_flutter_libs/macos/'
-        'libisar.dylib',
   ];
   for (final candidate in candidates) {
     if (File(candidate).existsSync()) {
