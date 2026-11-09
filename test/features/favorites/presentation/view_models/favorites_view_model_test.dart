@@ -582,6 +582,15 @@ void main() {
       expect(viewModel.hasLoadedFavorites, isTrue);
     });
 
+    test('initial repository failure publishes an error', () async {
+      favoritesRepository.failMediaIds = Exception('media ids boom');
+
+      await viewModel.loadFavorites();
+
+      expect(viewModel.state, isA<FavoritesError>());
+      expect(viewModel.hasLoadedFavorites, isTrue);
+    });
+
     test('drops a stale load whose reads predate a committed toggle', () async {
       favoritesRepository.seedMedia(<String>['a']);
       mediaRepository.cache = [_media('a'), _media('b')];

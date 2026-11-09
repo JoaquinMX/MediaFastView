@@ -101,7 +101,6 @@ class _ThrowingMedia implements MediaRepository {
   Future<Map<String, DirectoryMediaCounts>> getDirectoryMediaCounts() =>
       throw UnimplementedError();
   @override
-  @override
   Future<List<MediaEntity>> filterMediaByTagsForDirectory(
     List<String> tagIds,
     String directoryPath, {

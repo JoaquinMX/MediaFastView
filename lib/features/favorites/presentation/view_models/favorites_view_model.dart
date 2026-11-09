@@ -175,6 +175,11 @@ class FavoritesViewModel extends StateNotifier<FavoritesState> {
     try {
       return await _favoritesRepository.isFavorite(itemId, type: type);
     } catch (e) {
+      // A broken store must not silently present items as not-favorited;
+      // log the library-relative id so the read failure stays diagnosable.
+      LoggingService.instance.warning(
+        'Failed to check favorite status for $itemId: $e',
+      );
       return false;
     }
   }
@@ -223,8 +228,10 @@ class FavoritesViewModel extends StateNotifier<FavoritesState> {
           _trackPending(ids, false);
         }
       } catch (e) {
+        LoggingService.instance.error('Failed to clear favorites: $e');
         if (mounted) {
-          state = FavoritesError('Failed to clear favorites: $e');
+          // State keeps a stable prefix; raw detail stays in the log above.
+          state = const FavoritesError('Failed to clear favorites.');
         }
       }
     });
@@ -314,8 +321,10 @@ class FavoritesViewModel extends StateNotifier<FavoritesState> {
         removed: removals.length,
       );
     } catch (e) {
+      LoggingService.instance.error('Favorites batch toggle failed: $e');
       if (mounted) {
-        state = FavoritesError(e.toString());
+        // State keeps a stable message; raw detail stays in the log above.
+        state = const FavoritesError('Favorites update failed.');
       }
       return const FavoritesBatchResult.empty();
     } finally {
@@ -383,8 +392,10 @@ class FavoritesViewModel extends StateNotifier<FavoritesState> {
         removed: removals.length,
       );
     } catch (e) {
+      LoggingService.instance.error('Favorites batch toggle failed: $e');
       if (mounted) {
-        state = FavoritesError(e.toString());
+        // State keeps a stable message; raw detail stays in the log above.
+        state = const FavoritesError('Favorites update failed.');
       }
       return const FavoritesBatchResult.empty();
     } finally {
@@ -551,7 +562,9 @@ class FavoritesViewModel extends StateNotifier<FavoritesState> {
         );
         return;
       }
-      state = FavoritesError(e.toString());
+      LoggingService.instance.error('Failed to load favorites: $e');
+      // State keeps a stable message; raw detail stays in the log above.
+      state = const FavoritesError('Failed to load favorites.');
     } finally {
       _hasLoadedFavorites = true;
     }

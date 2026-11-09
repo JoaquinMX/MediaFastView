@@ -69,7 +69,9 @@ void main() {
   group('IsarFavoriteCollectionStore (native)', () {
     test(
       'profile reads use the profile index and come back oldest-first',
-      skip: !canRun,
+      skip: !canRun
+          ? 'requires macOS with the Isar native library present'
+          : false,
       () async {
         final database = await openDatabase();
         final store = IsarFavoriteCollectionStore(database);
@@ -102,7 +104,9 @@ void main() {
 
     test(
       'equal timestamps resolve in deterministic id order',
-      skip: !canRun,
+      skip: !canRun
+          ? 'requires macOS with the Isar native library present'
+          : false,
       () async {
         final database = await openDatabase();
         final store = IsarFavoriteCollectionStore(database);
@@ -138,7 +142,9 @@ void main() {
 
     test(
       'overlapping ids stay isolated across profiles and types',
-      skip: !canRun,
+      skip: !canRun
+          ? 'requires macOS with the Isar native library present'
+          : false,
       () async {
         final database = await openDatabase();
         final store = IsarFavoriteCollectionStore(database);
@@ -188,7 +194,9 @@ void main() {
 
     test(
       'getByType and getAddedAfter apply type and strict threshold',
-      skip: !canRun,
+      skip: !canRun
+          ? 'requires macOS with the Isar native library present'
+          : false,
       () async {
         final database = await openDatabase();
         final store = IsarFavoriteCollectionStore(database);
@@ -234,7 +242,9 @@ void main() {
 
     test(
       'deleteByProfileId removes only that profile',
-      skip: !canRun,
+      skip: !canRun
+          ? 'requires macOS with the Isar native library present'
+          : false,
       () async {
         final database = await openDatabase();
         final store = IsarFavoriteCollectionStore(database);
@@ -260,7 +270,9 @@ void main() {
 
     test(
       'putAll upserts in one batch with last-wins dedupe',
-      skip: !canRun,
+      skip: !canRun
+          ? 'requires macOS with the Isar native library present'
+          : false,
       () async {
         final database = await openDatabase();
         final store = IsarFavoriteCollectionStore(database);
@@ -288,7 +300,9 @@ void main() {
 
     test(
       'aborted write txn rolls back the batch',
-      skip: !canRun,
+      skip: !canRun
+          ? 'requires macOS with the Isar native library present'
+          : false,
       () async {
         final database = await openDatabase();
         final store = IsarFavoriteCollectionStore(database);
@@ -312,7 +326,9 @@ void main() {
 
     test(
       'item id projection skips row decoding',
-      skip: !canRun,
+      skip: !canRun
+          ? 'requires macOS with the Isar native library present'
+          : false,
       () async {
         final database = await openDatabase();
         final store = IsarFavoriteCollectionStore(database);
@@ -352,7 +368,9 @@ void main() {
 
     test(
       'projection survives malformed metadata that breaks model decode',
-      skip: !canRun,
+      skip: !canRun
+          ? 'requires macOS with the Isar native library present'
+          : false,
       () async {
         final database = await openDatabase();
         final store = IsarFavoriteCollectionStore(database);
@@ -414,7 +432,9 @@ void main() {
 
     test(
       'links persist across close and reopen',
-      skip: !canRun,
+      skip: !canRun
+          ? 'requires macOS with the Isar native library present'
+          : false,
       () async {
         final holder = await Directory.systemTemp.createTemp('fav-links-');
         addTearDown(() async {
@@ -462,7 +482,9 @@ void main() {
 
     test(
       'addFavorites writes one batch and typeless removal deletes across types',
-      skip: !canRun,
+      skip: !canRun
+          ? 'requires macOS with the Isar native library present'
+          : false,
       () async {
         final database = await openDatabase();
         final dataSource = IsarFavoritesDataSource(
@@ -490,7 +512,9 @@ void main() {
 
     test(
       'typed removal keeps the other type and the other profile',
-      skip: !canRun,
+      skip: !canRun
+          ? 'requires macOS with the Isar native library present'
+          : false,
       () async {
         final database = await openDatabase();
         final dataSource = IsarFavoritesDataSource(
@@ -523,7 +547,9 @@ void main() {
 
     test(
       'id accessors project without decoding and stay oldest-first',
-      skip: !canRun,
+      skip: !canRun
+          ? 'requires macOS with the Isar native library present'
+          : false,
       () async {
         final database = await openDatabase();
         final dataSource = IsarFavoritesDataSource(
@@ -551,7 +577,9 @@ void main() {
 
     test(
       'malformed metadata surfaces as PersistenceError on model reads',
-      skip: !canRun,
+      skip: !canRun
+          ? 'requires macOS with the Isar native library present'
+          : false,
       () async {
         final database = await openDatabase();
         final store = IsarFavoriteCollectionStore(database);

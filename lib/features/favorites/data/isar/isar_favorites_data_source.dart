@@ -136,6 +136,15 @@ class IsarFavoritesDataSource {
   /// A typed removal addresses rows directly through the deterministic
   /// composite id; a typeless one fans out across both types first, so the
   /// write txn never has to read. Inputs are deduplicated either way.
+  ///
+  /// Read-your-write note: ids resolved here can go stale if a concurrent
+  /// writer adds the same natural key between resolution and `deleteByIds`
+  /// (the added row survives) or re-adds a row resolved for deletion (the
+  /// fresh row is deleted). Scoping stays correct — both paths always carry
+  /// the profile — and view-model mutations are serialized above this layer,
+  /// so the window only matters to independent concurrent repository users.
+  /// Re-reading inside the txn would close it at the cost of the
+  /// read-free batch delete this method exists to provide.
   Future<List<Id>> _resolveFavoriteIds(
     List<String> itemIds,
     FavoriteItemType? type,
@@ -277,6 +286,19 @@ class IsarFavoritesDataSource {
       }
     }
     final favorites = await getFavoritesByType(type, newestFirst: false);
+    // Match the projection path's deterministic (addedAt, itemId, itemType)
+    // order so both ID-accessor implementations agree on equal timestamps.
+    favorites.sort((a, b) {
+      final byDate = a.addedAt.compareTo(b.addedAt);
+      if (byDate != 0) {
+        return byDate;
+      }
+      final byId = a.itemId.compareTo(b.itemId);
+      if (byId != 0) {
+        return byId;
+      }
+      return a.itemType.index.compareTo(b.itemType.index);
+    });
     return favorites.map((favorite) => favorite.itemId).toList(growable: false);
   }
 

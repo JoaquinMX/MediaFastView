@@ -223,20 +223,23 @@ class _SlideshowVideoPlayerState extends State<SlideshowVideoPlayer> {
         } catch (error, stackTrace) {
           // The platform applies the playback speed lazily when playback
           // starts, so a rejected speed surfaces here — after the platform
-          // has already started playback — rather than at setPlaybackSpeed
-          // time. If 1.0 applies cleanly the failure was the speed: fall
-          // back, report it, and continue init with playback already
-          // running. Anything else is a genuine playback failure.
-          var fellBack = false;
+          // has already accepted the play request — rather than at
+          // setPlaybackSpeed time. A retry after restoring 1.0
+          // distinguishes the two cases: if playback now proceeds, the
+          // failure was the speed (fall back, report, continue init);
+          // otherwise it is a genuine playback failure and the original
+          // error is rethrown.
+          var recovered = false;
           if (widget.playbackSpeed != _kFallbackPlaybackSpeed) {
             try {
               await controller.setPlaybackSpeed(_kFallbackPlaybackSpeed);
-              fellBack = true;
+              await controller.play();
+              recovered = true;
             } catch (_) {
-              // Fall through to rethrow the original play failure.
+              // Fall through to rethrow the original play failure below.
             }
           }
-          if (!fellBack) {
+          if (!recovered) {
             rethrow;
           }
           _reportPlaybackSpeedRejection(
@@ -408,7 +411,22 @@ class _SlideshowVideoPlayerState extends State<SlideshowVideoPlayer> {
     final controller = _controller;
     _controller = null;
     controller?.removeListener(_onVideoUpdate);
-    unawaited(controller?.dispose());
+    // Same no-stall rationale as the init paths, with the same logged
+    // onError convention: disposal must never throw out of dispose().
+    final toDispose = controller;
+    if (toDispose != null) {
+      unawaited(
+        toDispose.dispose().then(
+          (_) {},
+          onError: (Object error) {
+            LoggingService.instance.error(
+              'Failed to dispose slideshow video for '
+              '${widget.media.path}: $error',
+            );
+          },
+        ),
+      );
+    }
     super.dispose();
   }
 

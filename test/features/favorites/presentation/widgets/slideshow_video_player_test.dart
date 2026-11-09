@@ -32,6 +32,11 @@ class _ControllableVideoPlatform extends VideoPlayerPlatform {
   final Map<int, Duration> positions = <int, Duration>{};
   final Map<int, Duration> durations = <int, Duration>{};
   final Set<double> failingSpeeds = <double>{};
+
+  /// Scripted `play()` failures: while positive, each `play` call throws and
+  /// decrements. Lets tests distinguish a rejected speed (fallback + retry
+  /// succeeds) from a genuine playback failure (retry fails -> rethrow).
+  int failPlayTimes = 0;
   int _nextId = 0;
   bool gateInit = false;
 
@@ -105,6 +110,10 @@ class _ControllableVideoPlatform extends VideoPlayerPlatform {
   @override
   Future<void> play(int playerId) async {
     calls.add('play');
+    if (failPlayTimes > 0) {
+      failPlayTimes--;
+      throw PlatformException(code: 'play-failed', message: 'nope');
+    }
   }
 
   @override
@@ -453,6 +462,74 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(rejections, equals([(3.0, 1.0), (3.0, 1.0)]));
+  });
+
+  testWidgets('play failure with default speed rethrows and fails init',
+      (tester) async {
+    fake.failPlayTimes = 99;
+    final progress = <double>[];
+    final rejections = <(double, double)>[];
+    await _pumpPlayer(
+      tester,
+      media: _media('a.mp4', MediaType.video),
+      progress: progress,
+      rejections: rejections,
+    );
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+
+    // Genuine playback failure: no AspectRatio, no speed-rejection report,
+    // and only the init-event sample (0.0) is ever published.
+    expect(find.byType(AspectRatio), findsNothing);
+    expect(rejections, isEmpty);
+    expect(progress, equals([0.0]));
+  });
+
+  testWidgets('play failure with rejected speed falls back on retry',
+      (tester) async {
+    fake.failingSpeeds.add(3.0);
+    fake.failPlayTimes = 1;
+    final progress = <double>[];
+    final rejections = <(double, double)>[];
+    await _pumpPlayer(
+      tester,
+      media: _media('a.mp4', MediaType.video),
+      playbackSpeed: 3.0,
+      progress: progress,
+      rejections: rejections,
+    );
+    await tester.pumpAndSettle();
+
+    // First play threw (speed applied lazily at play time); restoring 1.0
+    // and retrying succeeded, so init completed with a reported rejection.
+    expect(find.byType(AspectRatio), findsOneWidget);
+    expect(rejections, equals([(3.0, 1.0)]));
+    expect(progress.first, equals(0.0));
+  });
+
+  testWidgets('persistent play failure rethrows even with speed fallback',
+      (tester) async {
+    fake.failingSpeeds.add(3.0);
+    fake.failPlayTimes = 99;
+    final progress = <double>[];
+    final rejections = <(double, double)>[];
+    await _pumpPlayer(
+      tester,
+      media: _media('a.mp4', MediaType.video),
+      playbackSpeed: 3.0,
+      progress: progress,
+      rejections: rejections,
+    );
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+
+    // Retry also failed: the original play error propagates, init never
+    // completes, and no speed rejection is reported for a dead player.
+    expect(find.byType(AspectRatio), findsNothing);
+    expect(rejections, isEmpty);
+    expect(progress, equals([0.0]));
   });
 
   testWidgets('audio renders the audio surface and reports progress',
