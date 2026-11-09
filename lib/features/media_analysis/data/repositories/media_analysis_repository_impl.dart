@@ -546,6 +546,7 @@ class MediaAnalysisRepositoryImpl implements MediaAnalysisRepository {
       description: preparation.description,
     );
     final key = projection.idempotencyKey;
+    final previous = _pendingProjections[key];
     Object? persistenceError;
     final persistenceAttempts = requiresPersistence
         ? _requiredProjectionDeliveryAttempts
@@ -561,8 +562,9 @@ class MediaAnalysisRepositoryImpl implements MediaAnalysisRepository {
       }
       try {
         await sink.upsert(projection);
-        final current = _pendingProjections[key];
-        if (current == null || identical(current.projection, projection)) {
+        // The fresh projection supersedes a pre-existing stale entry.
+        // Drop it only when it has not been replaced concurrently.
+        if (previous != null && identical(_pendingProjections[key], previous)) {
           _pendingProjections.remove(key);
         }
         return;
@@ -574,13 +576,12 @@ class MediaAnalysisRepositoryImpl implements MediaAnalysisRepository {
       }
     }
     if (requiresPersistence) {
-      if (isStillCurrent()) {
-        throw MediaAnalysisProjectionPersistenceException(
-          'Could not persist the indexed subject projection after '
-          '$persistenceAttempts attempts: $persistenceError',
-        );
-      }
-      return;
+      // Required mode must throw, never silently populate-or-drop via the
+      // pending map: the throw precedes the stale-scope early return below.
+      throw MediaAnalysisProjectionPersistenceException(
+        'Could not persist the indexed subject projection after '
+        '$persistenceAttempts attempts: $persistenceError',
+      );
     }
     if (!isStillCurrent()) {
       return;
@@ -781,6 +782,14 @@ final class _InFlightKey {
   final int? timestampMs;
   final int? cacheGeneration;
   final bool retryFailed;
+
+  @override
+  String toString() =>
+      '_InFlightKey(profileId: $profileId, revision: $revision, '
+      'normalizedPath: $normalizedPath, mediaType: $mediaType, '
+      'bookmarkData: <redacted>, recipe: $recipe, '
+      'timestampMs: $timestampMs, cacheGeneration: $cacheGeneration, '
+      'retryFailed: $retryFailed)';
 
   @override
   bool operator ==(Object other) =>

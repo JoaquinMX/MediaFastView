@@ -971,6 +971,95 @@ void main() {
       expect(sink.projections, isEmpty);
     },
   );
+
+  test(
+    'successful direct upsert clears a pre-existing stale pending entry',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'media-analysis-retry-stale-replay-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final file = File('${root.path}/image.jpg');
+      await file.writeAsBytes(<int>[1, 2, 3]);
+      final native = _FakeNativeBridge();
+      final failing = _FakeProjectionSink()..fail = true;
+      final switchable = _SwitchableProjectionSink(failing);
+      final repository = _repository(root, native, projectionSink: switchable);
+
+      // Seed a stale pending entry with a failing sink.
+      await repository.prepare(_request(file.path));
+      expect(failing.upsertAttempts, 1);
+
+      // A later direct upsert succeeds and supersedes the stale entry.
+      final working = _FakeProjectionSink();
+      switchable.delegate = working;
+      await repository.prepare(_request(file.path));
+      expect(working.upsertAttempts, 1);
+      expect(working.projections, hasLength(1));
+      expect(native.describeCount, 1);
+
+      // The stale entry must not replay over the newer projection.
+      await repository.retryPendingProjections();
+      expect(
+        working.upsertAttempts,
+        1,
+        reason: 'stale entry must not replay after a successful upsert',
+      );
+      expect(working.projections, hasLength(1));
+    },
+  );
+
+  test(
+    'required persistence throws even when the identity scope goes stale',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'media-analysis-required-stale-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final file = File('${root.path}/image.jpg');
+      await file.writeAsBytes(<int>[1, 2, 3]);
+      final native = _FakeNativeBridge();
+      await _repository(root, native).prepare(_request(file.path));
+      var identityCurrent = true;
+      final sink = _FakeProjectionSink()..failuresRemaining = 3;
+      sink.afterFailure = () {
+        if (sink.upsertAttempts >= 3) {
+          identityCurrent = false;
+        }
+      };
+      final repository = _repository(
+        root,
+        native,
+        projectionSink: sink,
+        projectionIdentityResolver: (request, preparation) async =>
+            MediaAnalysisProjectionIdentity(
+              assetId: 'asset-1',
+              mediaId: 'media-1',
+              revision: 'revision-1',
+              path: request.path,
+              isStillCurrent: () => identityCurrent,
+            ),
+      );
+
+      // The request scope stays current; only the identity scope goes stale
+      // after the final persistence attempt.
+      await expectLater(
+        repository.prepare(
+          _request(file.path, requireProjectionPersistence: true),
+        ),
+        throwsA(isA<MediaAnalysisProjectionPersistenceException>()),
+      );
+      expect(sink.upsertAttempts, 3);
+      expect(sink.projections, isEmpty);
+
+      // Required mode never populates the pending map, so a later drain
+      // must not upsert anything for it.
+      await repository.retryPendingProjections();
+      expect(sink.upsertAttempts, 3);
+      expect(sink.projections, isEmpty);
+      expect(native.describeCount, 1);
+    },
+  );
 }
 
 MediaAnalysisRepositoryImpl _repository(
