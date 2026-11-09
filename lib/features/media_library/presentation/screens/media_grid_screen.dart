@@ -1530,9 +1530,16 @@ class _MediaGridScreenState extends ConsumerState<MediaGridScreen> {
           viewerList != null &&
           viewModel.totalCount > viewerList.length) {
         try {
-          final whole = await viewModel.wholeResultForViewer();
-          if (whole.isNotEmpty) {
-            viewerList = whole;
+          final whole = await viewModel.wholeResultForViewerResult();
+          if (whole.items.isNotEmpty) {
+            viewerList = whole.items;
+          }
+          if (whole.truncated) {
+            developer.log(
+              'Viewer list truncated at ${whole.items.length} of '
+              '${whole.totalCount} items',
+              name: 'MediaGridScreen',
+            );
           }
         } catch (_) {
           // Fall back to the resident window.

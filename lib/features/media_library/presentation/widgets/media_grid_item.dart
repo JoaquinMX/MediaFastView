@@ -690,9 +690,12 @@ class _MediaGridItemState extends State<MediaGridItem>
           )
           .then((builder) => builder.takeBytes());
       final content = _decodeBoundedUtf8Prefix(bytes);
-      // Return first N characters as preview
-      return content.length > UiContent.textPreviewMaxLength
-          ? '${content.substring(0, UiContent.textPreviewMaxLength)}...'
+      // Return first N characters as preview, truncating on rune boundaries
+      // so an astral character straddling the cut is kept whole instead of
+      // splitting its UTF-16 surrogate pair.
+      final previewRunes = content.runes;
+      return previewRunes.length > UiContent.textPreviewMaxLength
+          ? '${String.fromCharCodes(previewRunes.take(UiContent.textPreviewMaxLength))}...'
           : content;
     } catch (e) {
       if (kDebugMode) {

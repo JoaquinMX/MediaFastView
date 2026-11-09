@@ -143,6 +143,29 @@ class MediaLoaded extends MediaState {
   }
 }
 
+/// Whole-result viewer payload with an explicit truncation signal.
+///
+/// Page walks are work-bounded ([MediaViewModel.viewerWorkPageCap] pages of at
+/// most [MediaViewModel.viewerMaxItems] entities). When the walk stops early,
+/// [truncated] is true so callers can observe the partial list instead of
+/// silently showing/selecting a subset of a large library.
+class WholeViewerResult {
+  const WholeViewerResult({
+    required this.items,
+    required this.truncated,
+    required this.totalCount,
+  });
+
+  /// Entities collected so far, in global query order.
+  final List<MediaEntity> items;
+
+  /// Whether the walk stopped before covering the whole result.
+  final bool truncated;
+
+  /// Whole-result size known at walk time.
+  final int totalCount;
+}
+
 /// Error state when an operation fails.
 class MediaError extends MediaState {
   const MediaError(this.message);
@@ -179,6 +202,9 @@ class MediaViewModel extends StateNotifier<MediaState> {
     this._ref,
     this._params, {
     required GetMediaUseCase getMediaUseCase,
+    // Accepted for constructor compatibility but intentionally not retained:
+    // persistence is repository-owned (the single pass inside the repository
+    // refresh), so the VM performs no direct cache reads/writes.
     required IsarMediaDataSource mediaDataSource,
     required UpdateDirectoryAccessUseCase updateDirectoryAccessUseCase,
   }) : super(const MediaLoading()) {
@@ -186,10 +212,8 @@ class MediaViewModel extends StateNotifier<MediaState> {
     _directoryName = _params.directoryName;
     _bookmarkData = _params.bookmarkData;
     _getMediaUseCase = getMediaUseCase;
-    // Retained for constructor compatibility; persistence is owned by the
-    // repository refresh (one repository-owned pass). The VM performs no
-    // direct cache reads/deletes/upserts.
-    _mediaDataSource = mediaDataSource;
+    // See the constructor parameter: persistence is repository-owned, so the
+    // data source is deliberately not stored here.
     _updateDirectoryAccessUseCase = updateDirectoryAccessUseCase;
     _gridColumnsSubscription = _ref.listen<int>(
       gridColumnsProvider,
@@ -240,14 +264,21 @@ class MediaViewModel extends StateNotifier<MediaState> {
   /// Rows per entity page. Keeps any single fetch bounded.
   static const int gridPageSize = 100;
 
+  /// Work bound for whole-result walks ([selectAll], viewer resolution,
+  /// [indexOfMedia]): at most this many pages are visited before the walk
+  /// stops and reports truncation. Callers observe the stop via
+  /// [WholeViewerResult.truncated] / [lastSelectAllTruncated].
+  static const int viewerWorkPageCap = 400;
+
+  /// Work bound for viewer-list materialization per walk.
+  static const int viewerMaxItems = 2000;
+
   /// Maximum resident entity pages. Bounds resident entities to
   /// `gridPageSize * maxResidentPages` regardless of whole-result size.
   static const int maxResidentPages = 3;
 
   final Ref _ref;
   late final GetMediaUseCase _getMediaUseCase;
-  // ignore: unused_field
-  late final IsarMediaDataSource _mediaDataSource;
   final MediaViewModelParams _params;
   late String _directoryPath;
   late String _directoryName;
@@ -277,6 +308,9 @@ class MediaViewModel extends StateNotifier<MediaState> {
   int _queryEpoch = 0;
   bool _legacyMode = false;
   bool _isLoadingMore = false;
+  // Whether the most recent [selectAll] stopped at the work bound instead of
+  // covering the whole result. Reset on every select-all attempt.
+  bool _lastSelectAllTruncated = false;
   List<MediaEntity> _legacyCache = const [];
   final Map<int, List<MediaEntity>> _residentPages = <int, List<MediaEntity>>{};
   final Map<String, MediaEntity> _residentById = <String, MediaEntity>{};
@@ -291,6 +325,10 @@ class MediaViewModel extends StateNotifier<MediaState> {
   bool get showUntaggedOnly => _showUntaggedOnly;
   Set<MediaType> get visibleMediaTypes =>
       Set<MediaType>.unmodifiable(_visibleMediaTypes);
+
+  /// Whether the most recent [selectAll] covered the whole result (false)
+  /// or stopped at the work bound, leaving a partial selection (true).
+  bool get lastSelectAllTruncated => _lastSelectAllTruncated;
 
   /// Whole-result size for the active query.
   int get totalCount => _totalCount;
@@ -431,6 +469,10 @@ class MediaViewModel extends StateNotifier<MediaState> {
         resolved.addAll(await _getMediaUseCase.resolveIds(chunk));
       } on UnsupportedError {
         break;
+      } catch (e) {
+        // Keep the resident hits rather than surfacing an async error.
+        LoggingService.instance.error('resolveSelectionEntities failed: $e');
+        break;
       }
     }
     return List<MediaEntity>.unmodifiable([...residentHits, ...resolved]);
@@ -476,8 +518,14 @@ class MediaViewModel extends StateNotifier<MediaState> {
   ///
   /// Collects matching ids page by page (each fetch bounded); resident
   /// entities stay bounded via eviction while the selection holds the full
-  /// id set.
+  /// id set. The walk is work-bounded to [viewerWorkPageCap] pages: when the
+  /// result is larger, the walk stops early, [lastSelectAllTruncated] is set,
+  /// and a warning names the partial selection instead of silently
+  /// under-selecting. The resident window visible before the call is restored
+  /// afterwards (same generation), so select-all never changes what the grid
+  /// shows.
   Future<void> selectAll() async {
+    _lastSelectAllTruncated = false;
     if (_legacyMode) {
       final ids = _applySearchFilters(_legacyCache, _searchQuery).map(
         (media) => media.id,
@@ -485,9 +533,17 @@ class MediaViewModel extends StateNotifier<MediaState> {
       _applySelectionUpdate(Set<String>.from(ids));
       return;
     }
+    // Snapshot the resident window so the whole-result walk below cannot
+    // shift what the grid renders (LRU eviction would otherwise leave the
+    // tail pages resident).
+    final pagesBefore = Map<int, List<MediaEntity>>.of(_residentPages);
+    final lruBefore = List<int>.of(_lru);
+    final generationBefore = _generation;
+    final totalBefore = _totalCount;
     final myRequest = _requestGen;
     final ids = <String>{};
     var pageIndex = 0;
+    var truncated = false;
     while (true) {
       if (!mounted || myRequest != _requestGen) {
         return;
@@ -498,6 +554,15 @@ class MediaViewModel extends StateNotifier<MediaState> {
           _buildQuery(pageIndex: pageIndex),
         );
       } on UnsupportedError {
+        return;
+      } catch (e) {
+        LoggingService.instance.error('selectAll failed: $e');
+        _restoreResidentWindow(
+          pagesBefore,
+          lruBefore,
+          generationBefore,
+          totalBefore,
+        );
         return;
       }
       if (!mounted || myRequest != _requestGen) {
@@ -514,16 +579,59 @@ class MediaViewModel extends StateNotifier<MediaState> {
         break;
       }
       pageIndex++;
-      // Guard against pathological totals; pages are bounded so this caps
-      // work while still covering realistic libraries in tests.
-      if (pageIndex > 400) {
+      // Work bound: stop instead of paging a huge library forever. The stop
+      // is observable via [lastSelectAllTruncated], never silent.
+      if (pageIndex > viewerWorkPageCap) {
+        truncated = true;
         break;
       }
     }
     if (!mounted || myRequest != _requestGen) {
       return;
     }
+    _lastSelectAllTruncated = truncated;
+    if (truncated) {
+      LoggingService.instance.warning(
+        'selectAll stopped after ${viewerWorkPageCap + 1} pages with more '
+        'pages remaining: selection holds ${ids.length} of $_totalCount '
+        'matching ids (partial select-all)',
+      );
+    }
     _applySelectionUpdate(ids);
+    // Re-anchor to the pre-selectAll window ([_restoreResidentWindow] keeps
+    // the current window when the generation moved on mid-walk) so the grid
+    // contents are unchanged by the selection walk.
+    _restoreResidentWindow(
+      pagesBefore,
+      lruBefore,
+      generationBefore,
+      totalBefore,
+    );
+  }
+
+  /// Restores a previously snapshotted resident window without touching the
+  /// selection, then re-emits the loaded state from it. When the cache
+  /// generation moved on mid-walk, the snapshot is stale and the current
+  /// resident window is kept instead.
+  void _restoreResidentWindow(
+    Map<int, List<MediaEntity>> pages,
+    List<int> lru,
+    int generation,
+    int totalCount,
+  ) {
+    if (_generation != generation) {
+      _emitLoadedFromResident();
+      return;
+    }
+    _residentPages
+      ..clear()
+      ..addAll(pages);
+    _lru
+      ..clear()
+      ..addAll(lru.where(_residentPages.containsKey));
+    _generation = generation;
+    _totalCount = totalCount;
+    _rebuildResidentById();
     _emitLoadedFromResident();
   }
 
@@ -976,6 +1084,13 @@ class MediaViewModel extends StateNotifier<MediaState> {
       _emitLoadedFromResident();
     } on UnsupportedError {
       return;
+    } catch (e) {
+      // Persistence/io failures must not escape through the unawaited grid
+      // scroll call sites: log and keep the current window.
+      LoggingService.instance.error('loadMore failed: $e');
+      if (mounted && epoch == _queryEpoch) {
+        _emitLoadedFromResident();
+      }
     } finally {
       _isLoadingMore = false;
       if (mounted &&
@@ -1016,6 +1131,12 @@ class MediaViewModel extends StateNotifier<MediaState> {
       }
       _emitLoadedFromResident();
     } on UnsupportedError {
+      return;
+    } catch (e) {
+      // Persistence/io failures must not escape through the unawaited call
+      // sites (scroll reveal, Cmd+A helpers): log and keep the current
+      // window instead of surfacing an async error.
+      LoggingService.instance.error('ensurePage($pageIndex) failed: $e');
       return;
     }
   }
@@ -1069,6 +1190,9 @@ class MediaViewModel extends StateNotifier<MediaState> {
       }
     } on UnsupportedError {
       return null;
+    } catch (e) {
+      LoggingService.instance.error('indexOfMedia id check failed: $e');
+      return null;
     }
     if (!mounted) {
       return null;
@@ -1084,6 +1208,9 @@ class MediaViewModel extends StateNotifier<MediaState> {
         fetched = await _getMediaUseCase.page(_buildQuery(pageIndex: page));
       } on UnsupportedError {
         return null;
+      } catch (e) {
+        LoggingService.instance.error('indexOfMedia page fetch failed: $e');
+        return null;
       }
       if (!mounted) {
         return null;
@@ -1098,7 +1225,11 @@ class MediaViewModel extends StateNotifier<MediaState> {
         _emitLoadedFromResident();
         return page * gridPageSize + local;
       }
-      if (page > 400) {
+      if (page > viewerWorkPageCap) {
+        LoggingService.instance.warning(
+          'indexOfMedia stopped after ${viewerWorkPageCap + 1} pages with '
+          'more pages remaining: $mediaId reported as not found (partial)',
+        );
         break;
       }
     }
@@ -1142,20 +1273,52 @@ class MediaViewModel extends StateNotifier<MediaState> {
   /// Whole-result entities for viewer navigation, fetched page by page.
   ///
   /// Each fetch is bounded; the calls are bounded per page. Used where the
-  /// external contract (viewer list) requires the full list.
+  /// external contract (viewer list) requires the full list. Prefer
+  /// [wholeResultForViewerResult]: this wrapper keeps the historical return
+  /// type and logs when the walk was truncated.
   Future<List<MediaEntity>> wholeResultForViewer({int maxItems = 2000}) async {
+    final result = await wholeResultForViewerResult(maxItems: maxItems);
+    if (result.truncated) {
+      LoggingService.instance.warning(
+        'wholeResultForViewer truncated at ${result.items.length} of '
+        '${result.totalCount} matching entities (partial viewer list)',
+      );
+    }
+    return result.items;
+  }
+
+  /// Whole-result viewer walk with an explicit truncation signal.
+  ///
+  /// The walk stops at [maxItems] entities or [viewerWorkPageCap] pages,
+  /// whichever comes first. [WholeViewerResult.truncated] reports the early
+  /// stop so viewer and select-all callers stay consistent with each other
+  /// instead of silently operating on a subset.
+  Future<WholeViewerResult> wholeResultForViewerResult({
+    int maxItems = 2000,
+  }) async {
     if (_legacyMode) {
-      return List<MediaEntity>.unmodifiable(
+      final items = List<MediaEntity>.unmodifiable(
         _applySearchFilters(_legacyCache, _searchQuery),
+      );
+      return WholeViewerResult(
+        items: items,
+        truncated: false,
+        totalCount: items.length,
       );
     }
     final out = <MediaEntity>[];
     var pageIndex = 0;
+    var truncated = false;
+    var failed = false;
     while (out.length < maxItems) {
       late final MediaPage page;
       try {
         page = await _getMediaUseCase.page(_buildQuery(pageIndex: pageIndex));
       } on UnsupportedError {
+        break;
+      } catch (e) {
+        LoggingService.instance.error('wholeResultForViewer failed: $e');
+        failed = true;
         break;
       }
       if (!mounted) {
@@ -1166,11 +1329,17 @@ class MediaViewModel extends StateNotifier<MediaState> {
         break;
       }
       pageIndex++;
-      if (pageIndex > 400) {
+      if (out.length >= maxItems || pageIndex > viewerWorkPageCap) {
+        truncated = true;
         break;
       }
     }
-    return List<MediaEntity>.unmodifiable(out);
+    return WholeViewerResult(
+      items: List<MediaEntity>.unmodifiable(out),
+      // A mid-walk failure also leaves a partial list: observable, not silent.
+      truncated: truncated || failed,
+      totalCount: _totalCount,
+    );
   }
 
   /// Filters media to only show favorites when [value] is true.

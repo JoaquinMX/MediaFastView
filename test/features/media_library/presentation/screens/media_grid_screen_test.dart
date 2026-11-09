@@ -1,6 +1,9 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:media_fast_view/core/constants/ui_constants.dart';
 import 'package:media_fast_view/core/utils/batch_update_result.dart';
 import 'package:media_fast_view/features/favorites/domain/entities/favorite_entity.dart';
 import 'package:media_fast_view/features/favorites/domain/entities/favorite_item_type.dart';
@@ -242,7 +245,6 @@ void main() {
     );
     final state = container.read(mediaViewModelProvider(params));
     expect(state, isA<MediaLoaded>());
-    container.dispose();
   });
 
   testWidgets('initial reveal highlights without loading every entity', (
@@ -257,5 +259,67 @@ void main() {
     await tester.pump(const Duration(milliseconds: 100));
     await tester.pump(const Duration(milliseconds: 100));
     expect(find.byType(GridView), findsOneWidget);
+  });
+
+  testWidgets('text preview truncates on rune boundaries, not UTF-16 units', (
+    tester,
+  ) async {
+    final directory = (await tester.runAsync(
+      () => Directory.systemTemp.createTemp('media-grid-item-surrogate-'),
+    ))!;
+    addTearDown(() async {
+      await tester.runAsync(() => directory.delete(recursive: true));
+    });
+    // The 200-char cut straddles an astral character (a UTF-16 surrogate
+    // pair): truncating by code units would split the pair and render a
+    // replacement character.
+    const astral = '\u{1D11E}';
+    final content =
+        '${'a' * (UiContent.textPreviewMaxLength - 1)}$astral${'b' * 50}';
+    final file = File('${directory.path}/notes.txt');
+    await tester.runAsync(() => file.writeAsString(content));
+    final stat = (await tester.runAsync(() => file.stat()))!;
+    final media = MediaEntity(
+      id: 'text-surrogate',
+      path: file.path,
+      name: 'notes.txt',
+      type: MediaType.text,
+      size: stat.size,
+      lastModified: stat.modified,
+      tagIds: const <String>[],
+      directoryId: 'directory',
+    );
+
+    await tester.runAsync(
+      () => tester.pumpWidget(
+        ProviderScope(
+          child: MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 200,
+                height: 250,
+                child: MediaGridItem(
+                  media: media,
+                  onTap: () {},
+                  onSelectionToggle: () {},
+                  isSelected: false,
+                  isSelectionMode: false,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(seconds: 2)),
+    );
+    for (var i = 0; i < 30; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+
+    expect(find.text('${'a' * 199}$astral...'), findsOneWidget);
+    expect(find.textContaining('�'), findsNothing);
+    expect(tester.takeException(), isNull);
   });
 }

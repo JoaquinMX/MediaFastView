@@ -193,7 +193,47 @@ class ReconcileTransferredMediaUseCase {
     final newPath = transfer.destinationPath;
     final newName = p.basename(newPath);
     final newDirectoryId = generateDirectoryId(destinationDirectoryPath);
-    final stat = await _statOrFallback(newPath, transfer);
+    // A failed stat must stay LOUD: an id derived from stale fallback metadata
+    // mis-keys the row, and a later scan re-adds the file untagged while the
+    // stale row is deleted (tag/favorite loss).
+    final destStat = await _statOrNull(newPath);
+    if (destStat == null) {
+      LoggingService.instance.warning(
+        'Could not stat $newPath after the transfer; falling back to the '
+        'values reported by the native call',
+      );
+      if (mode == TransferMode.move && !transfer.sameVolume) {
+        // Cross-volume moves change size/modification time, so the fallback
+        // metadata cannot produce the id a scan will compute. Keep the old
+        // identity on the rebased path (tags and favorite survive untouched)
+        // and mark the row for re-reconcile instead of committing a mis-keyed
+        // id.
+        LoggingService.instance.warning(
+          'Cross-volume move of ${source.path} without a destination stat: '
+          'keeping id ${source.id} at $newPath; re-run the reconcile once '
+          'the destination is stat-able',
+        );
+        await _mediaDataSource.relocateMedia(
+          mediaId: source.id,
+          newPath: newPath,
+          newName: newName,
+          newDirectoryId: newDirectoryId,
+          newSize: transfer.size,
+          newLastModified: transfer.lastModified,
+        );
+        return ReconciledTransfer(
+          media: source.copyWith(
+            path: newPath,
+            name: newName,
+            directoryId: newDirectoryId,
+            size: transfer.size,
+            lastModified: transfer.lastModified,
+          ),
+          identityChanged: false,
+        );
+      }
+    }
+    final stat = destStat ?? _SyntheticStat(transfer.size, transfer.lastModified);
 
     final newId = generateMediaIdFromMetadata(
       size: stat.size,
@@ -354,19 +394,51 @@ class ReconcileTransferredMediaUseCase {
     // chunked in-memory fallback for stores without native Isar). One
     // replaceMediaBatch per page keeps writes bounded; the security scope
     // opened in [call] is held until this loop completes.
-    await for (final page in _descendantPages(oldPath)) {
-      final directoryIds = await _mediaDataSource.movedDirectoryIds(
-        page.map((row) => row.directoryId),
-        oldRoot: oldPath,
-        newRoot: newPath,
+    //
+    // Every page is processed in chunks of at most [descendantPageSize] rows
+    // regardless of the pager page size: [IsarMediaDataSource.movedDirectoryIds]
+    // rejects more than 256 ids per call, so an oversized injected page must
+    // never reach it whole.
+    var completedPages = 0;
+    try {
+      await for (final page in _descendantPages(oldPath)) {
+        for (
+          var start = 0;
+          start < page.length;
+          start += descendantPageSize
+        ) {
+          final end = (start + descendantPageSize).clamp(0, page.length);
+          final chunk = page.sublist(start, end);
+          final directoryIds = await _mediaDataSource.movedDirectoryIds(
+            chunk.map((row) => row.directoryId),
+            oldRoot: oldPath,
+            newRoot: newPath,
+          );
+          await _reconcileSubtree(
+            descendants: chunk,
+            oldPath: oldPath,
+            newPath: newPath,
+            directoryIds: directoryIds,
+            favoriteSnapshot: favoriteSnapshot,
+          );
+        }
+        completedPages++;
+      }
+    } catch (e) {
+      // Multi-page reconcile commits one batch per page, so a mid-loop
+      // failure leaves a PARTIAL move: earlier pages are rebased (with tags
+      // and favorites carried over) while later pages still point at the old
+      // subtree. That state is resumable — re-running this reconcile picks up
+      // exactly the rows still under [oldPath] — but it must complete before
+      // any pruneMissingMedia pass, which would otherwise delete the
+      // not-yet-reconciled rows (and their tags/favorites) as missing.
+      LoggingService.instance.error(
+        'PARTIAL directory move of $oldPath to $newPath: failed after '
+        '$completedPages page(s); ${e.toString()}. Re-run the reconcile to '
+        'completion before pruneMissingMedia or the un-reconciled rows may '
+        'be pruned (tag/favorite loss).',
       );
-      await _reconcileSubtree(
-        descendants: page,
-        oldPath: oldPath,
-        newPath: newPath,
-        directoryIds: directoryIds,
-        favoriteSnapshot: favoriteSnapshot,
-      );
+      rethrow;
     }
 
     return ReconciledTransfer(
@@ -439,12 +511,23 @@ class ReconcileTransferredMediaUseCase {
         if (stat != null) {
           size = stat.size;
           lastModified = stat.modified;
+          newId = generateMediaIdFromMetadata(
+            size: size,
+            lastModified: lastModified,
+            fileName: name,
+          );
+        } else {
+          // A failed stat must stay LOUD and must never mint an id from stale
+          // row metadata: on a changed-volume move that id mis-keys the row,
+          // and a later scan deletes the tagged row and re-adds it untagged.
+          // Keep the old identity on the rebased path (tags and favorites
+          // survive) and mark the row for re-reconcile.
+          LoggingService.instance.warning(
+            'Could not stat $rebased during the move of $oldPath; keeping '
+            'cached id ${row.id} and marking it for re-reconcile',
+          );
+          newId = row.id;
         }
-        newId = generateMediaIdFromMetadata(
-          size: size,
-          lastModified: lastModified,
-          fileName: name,
-        );
       }
 
       entries.add((
@@ -631,23 +714,6 @@ class ReconcileTransferredMediaUseCase {
 
   // MARK: helpers
 
-  Future<FileStat> _statOrFallback(
-    String path,
-    FileTransferResult transfer,
-  ) async {
-    final stat = await _statOrNull(path);
-    if (stat != null) {
-      return stat;
-    }
-    // Falling back to the native result keeps the reconcile going, but the id it
-    // yields may not match what a scan later computes.
-    LoggingService.instance.warning(
-      'Could not stat $path after the transfer; falling back to the values '
-      'reported by the native call',
-    );
-    return _SyntheticStat(transfer.size, transfer.lastModified);
-  }
-
   Future<FileStat?> _statOrNull(String path) async {
     try {
       final statFile = _statFile;
@@ -671,10 +737,16 @@ class ReconcileTransferredMediaUseCase {
       await _bookmarkService.startAccessingBookmark(bookmarkData);
       return bookmarkData;
     } catch (e) {
-      LoggingService.instance.warning(
+      // Aborting is load-bearing: proceeding without the destination scope
+      // would stat the wrong files (or nothing at all) and reconcile rows
+      // against them.
+      LoggingService.instance.error(
+        'Could not open security scope for the destination; aborting the '
+        'reconcile: $e',
+      );
+      throw StateError(
         'Could not open security scope for the destination: $e',
       );
-      return null;
     }
   }
 

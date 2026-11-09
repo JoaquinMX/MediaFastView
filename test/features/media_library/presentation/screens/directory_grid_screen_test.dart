@@ -460,20 +460,78 @@ void main() {
     await tester.pump(const Duration(milliseconds: 100));
     expect(find.byType(GridView), findsOneWidget);
 
-    // Drive the external marquee-selector contract directly: overlay appears.
-    container.read(directorySelectionViewModelProvider.notifier).startMarquee(
-          baseSelection: const {},
-          dragStart: const Offset(0, 400),
-          appendMode: false,
-          cachedItemRects: const {},
-        );
+    // Drive the marquee contract with real tile geometry: three tiles in a
+    // row, so a drag across the first two intersects exactly tiles 0 and 1.
+    final selectionNotifier =
+        container.read(directorySelectionViewModelProvider.notifier);
+    final rects = <String, Rect>{
+      '0': const Rect.fromLTWH(0, 400, 100, 100),
+      '1': const Rect.fromLTWH(100, 400, 100, 100),
+      '2': const Rect.fromLTWH(200, 400, 100, 100),
+    };
+    selectionNotifier.startMarquee(
+      baseSelection: const {},
+      dragStart: const Offset(0, 400),
+      appendMode: false,
+      cachedItemRects: rects,
+    );
     await tester.pump();
     expect(find.byType(Positioned), findsWidgets);
 
-    // Scrolling with an active marquee keeps the grid mounted.
+    selectionNotifier.updateMarqueeDrag(
+      currentPosition: const Offset(150, 450),
+      cachedItemRects: rects,
+    );
+    await tester.pump();
+    final active =
+        container.read(directorySelectionViewModelProvider)
+            as DirectorySelectionActive;
+    expect(
+      active.selectionRect,
+      Rect.fromPoints(const Offset(0, 400), const Offset(150, 450)),
+    );
+    // Same intersection rule the screen applies before pushing the selection
+    // into the directory grid.
+    final intersecting = <String>{
+      for (final entry in active.cachedItemRects.entries)
+        if (entry.value.overlaps(active.selectionRect)) entry.key,
+    };
+    expect(intersecting, {'0', '1'});
+
+    // Scrolling ends the marquee through pointer-up, but the grid stays
+    // mounted; re-driving the same geometry after the scroll intersects the
+    // same tiles.
     await tester.drag(find.byType(GridView), const Offset(0, -300));
     await tester.pump();
     expect(find.byType(GridView), findsOneWidget);
+    expect(
+      container.read(directorySelectionViewModelProvider),
+      isA<DirectorySelectionIdle>(),
+    );
+
+    selectionNotifier.startMarquee(
+      baseSelection: const {},
+      dragStart: const Offset(0, 400),
+      appendMode: false,
+      cachedItemRects: rects,
+    );
+    selectionNotifier.updateMarqueeDrag(
+      currentPosition: const Offset(150, 450),
+      cachedItemRects: rects,
+    );
+    await tester.pump();
+    final afterScroll =
+        container.read(directorySelectionViewModelProvider)
+            as DirectorySelectionActive;
+    expect(
+      afterScroll.cachedItemRects.keys.toSet(),
+      containsAll({'0', '1', '2'}),
+    );
+    final stillIntersecting = <String>{
+      for (final entry in afterScroll.cachedItemRects.entries)
+        if (entry.value.overlaps(afterScroll.selectionRect)) entry.key,
+    };
+    expect(stillIntersecting, {'0', '1'});
 
     // Resizing invalidates cached geometry without crashing.
     tester.view.physicalSize = const Size(600, 800);
@@ -482,10 +540,11 @@ void main() {
     await tester.pump();
     expect(find.byType(GridView), findsOneWidget);
 
-    // Selections made before scroll/resize are retained after marquee ends.
+    // Selections derived from the marquee geometry are retained after the
+    // marquee ends.
     container
         .read(directoryViewModelProvider.notifier)
-        .selectDirectoryRange(const ['0', '1'], append: true);
+        .selectDirectoryRange(stillIntersecting, append: true);
     container.read(directorySelectionViewModelProvider.notifier).endMarquee();
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 100));

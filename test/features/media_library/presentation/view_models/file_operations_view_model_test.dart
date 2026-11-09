@@ -1,5 +1,3 @@
-import 'dart:io';
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_fast_view/core/error/app_error.dart';
 import 'package:media_fast_view/core/services/bookmark_service.dart';
@@ -307,7 +305,7 @@ void main() {
   late _FakeFavoritesRepository favoritesRepo;
   late IsarMediaDataSource mediaDataSource;
 
-  FileOperationsViewModel buildViewModel() {
+  FileOperationsViewModel buildViewModel({bool isMacOS = true}) {
     return FileOperationsViewModel(
       DeleteFileUseCase(repo),
       DeleteDirectoryUseCase(repo),
@@ -323,6 +321,10 @@ void main() {
         _NoopBookmarkService(),
       ),
       mediaDataSource,
+      // Only the native Trash/move channel is macOS-only; the repository and
+      // fake stand-ins run everywhere, so the Isar-purge and
+      // favorites-cleanup assertions below run on every host.
+      isMacOS: () => isMacOS,
     );
   }
 
@@ -361,10 +363,9 @@ void main() {
     expect(repo.deleteFileCalls, 0);
   });
 
-  // The real delete path is macOS-only (moves to Trash). On other hosts the
-  // view model short-circuits with an error, so only assert the routing where
-  // it actually runs.
-  final macOnly = Platform.isMacOS ? false : 'macOS-only delete path';
+  // The native Trash/move channel is macOS-only, but the tests inject the
+  // platform gate, so every test below runs on every host: only the channel
+  // itself is gated, never the Isar-purge or favorites-cleanup assertions.
 
   group('purging the cached row', () {
     test(
@@ -380,7 +381,6 @@ void main() {
         // filters, still listed on the tags screen.
         expect(await mediaDataSource.getMedia(), isEmpty);
       },
-      skip: macOnly,
     );
 
     test(
@@ -405,7 +405,6 @@ void main() {
         final remaining = await mediaDataSource.getMedia();
         expect(remaining.map((m) => m.id), ['keep.jpg']);
       },
-      skip: macOnly,
     );
 
     test(
@@ -419,7 +418,6 @@ void main() {
 
         expect(await mediaDataSource.getMedia(), hasLength(1));
       },
-      skip: macOnly,
     );
 
     test(
@@ -438,7 +436,6 @@ void main() {
         final remaining = await mediaDataSource.getMedia();
         expect(remaining.map((m) => m.id), ['stays.jpg']);
       },
-      skip: macOnly,
     );
   });
 
@@ -458,7 +455,6 @@ void main() {
       expect(state, isA<FileOperationsSuccess>());
       expect((state as FileOperationsSuccess).message, 'Moved to Trash');
     },
-    skip: macOnly,
   );
 
   test(
@@ -482,7 +478,6 @@ void main() {
         'Directory moved to Trash',
       );
     },
-    skip: macOnly,
   );
 
   test(
@@ -497,7 +492,6 @@ void main() {
       expect(favoritesRepo.removedIds, isEmpty);
       expect(viewModel.debugState, isA<FileOperationsSuccess>());
     },
-    skip: macOnly,
   );
 
   test(
@@ -538,7 +532,6 @@ void main() {
       expect(repo.deletedDirPath, '/library/photos/vacation');
       expect(repo.deletedDirBookmark, 'ROOT-BOOKMARK');
     },
-    skip: macOnly,
   );
 
   group('deleteMediaBatch', () {
@@ -588,7 +581,6 @@ void main() {
           'Moved 3 items to Trash',
         );
       },
-      skip: macOnly,
     );
 
     test(
@@ -623,7 +615,6 @@ void main() {
         expect(result.hasFailures, isFalse);
         expect(favoritesRepo.removedIds, ['nested.jpg']);
       },
-      skip: macOnly,
     );
 
     test(
@@ -649,7 +640,6 @@ void main() {
           'Moved 2 items to Trash, 1 failed',
         );
       },
-      skip: macOnly,
     );
 
     test(
@@ -676,7 +666,6 @@ void main() {
         expect(favoritesRepo.removedIds, isEmpty);
         expect(viewModel.debugState, isA<FileOperationsError>());
       },
-      skip: macOnly,
     );
   });
 
@@ -706,7 +695,6 @@ void main() {
         expect(transfer.mode, TransferMode.move);
         expect(viewModel.debugState, isA<FileOperationsTransferSuccess>());
       },
-      skip: macOnly,
     );
 
     test(
@@ -724,7 +712,6 @@ void main() {
         expect(repo.transfers.single.destinationBookmark, 'picked-bookmark');
         expect(repo.transfers.single.mode, TransferMode.copy);
       },
-      skip: macOnly,
     );
 
     test(
@@ -746,7 +733,6 @@ void main() {
         expect(repo.transfers, isEmpty);
         expect(viewModel.debugState, isA<FileOperationsError>());
       },
-      skip: macOnly,
     );
 
     test(
@@ -770,7 +756,6 @@ void main() {
         );
         expect(repo.transfers.single.strategy, ConflictStrategy.fail);
       },
-      skip: macOnly,
     );
 
     test(
@@ -791,11 +776,10 @@ void main() {
         expect(repo.transfers.single.strategy, ConflictStrategy.keepBoth);
         expect(viewModel.debugState, isA<FileOperationsTransferSuccess>());
       },
-      skip: macOnly,
     );
 
     test('is rejected off macOS, without touching the disk', () async {
-      final viewModel = buildViewModel();
+      final viewModel = buildViewModel(isMacOS: false);
 
       await viewModel.transferMedia(
         _file('image.jpg'),
@@ -804,12 +788,18 @@ void main() {
         mode: TransferMode.move,
       );
 
-      if (Platform.isMacOS) {
-        expect(viewModel.debugState, isA<FileOperationsTransferSuccess>());
-      } else {
-        expect(repo.transfers, isEmpty);
-        expect(viewModel.debugState, isA<FileOperationsError>());
-      }
+      expect(repo.transfers, isEmpty);
+      expect(viewModel.debugState, isA<FileOperationsError>());
+    });
+
+    test('rejects deletes off macOS, without touching the disk', () async {
+      final viewModel = buildViewModel(isMacOS: false);
+
+      await viewModel.deleteMedia(_media(), deleteFromSource: true);
+
+      expect(repo.deleteFileCalls, 0);
+      expect(viewModel.debugState, isA<FileOperationsError>());
+      expect(await mediaDataSource.getMedia(), isEmpty);
     });
   });
 
@@ -843,7 +833,6 @@ void main() {
         expect(favoritesRepo.removedIds, ['vacation']);
         expect(viewModel.state, isA<FileOperationsSuccess>());
       },
-      skip: macOnly,
     );
 
     test(
@@ -871,7 +860,6 @@ void main() {
         expect(remaining, hasLength(2));
         expect(favoritesRepo.removedIds, isEmpty);
       },
-      skip: macOnly,
     );
 
     test(
@@ -899,7 +887,6 @@ void main() {
         expect(favoritesRepo.removedIds, containsAll(['gone', 'inner.jpg']));
         expect(favoritesRepo.removedIds, isNot(contains('stays.jpg')));
       },
-      skip: macOnly,
     );
   });
 }

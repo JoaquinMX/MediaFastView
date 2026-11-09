@@ -416,6 +416,46 @@ class PagedStaleMediaRepository extends PagedInMemoryMediaRepository {
   }
 }
 
+/// Serves one item per page so whole-result walks span many pages from a
+/// small in-memory list. Exercises the select-all work bound without
+/// materializing tens of thousands of rows.
+class SingleItemPagedRepository extends PagedInMemoryMediaRepository {
+  SingleItemPagedRepository(super.media);
+
+  @override
+  Future<MediaPage> queryMediaPage(MediaQuery query) async {
+    final ordered = _scope(query);
+    final start = query.pageIndex;
+    final items = start >= ordered.length
+        ? const <MediaEntity>[]
+        : ordered.sublist(start, (start + 1).clamp(0, ordered.length));
+    pageSizes.add(1);
+    return MediaPage(
+      items: List<MediaEntity>.unmodifiable(items),
+      totalCount: ordered.length,
+      pageIndex: query.pageIndex,
+      pageSize: 1,
+      generation: _generation,
+    );
+  }
+}
+
+/// Fails page queries once armed, so loadMore/ensurePage/selectAll error
+/// paths run against the real view model.
+class FailingPagedRepository extends PagedInMemoryMediaRepository {
+  FailingPagedRepository(super.media);
+
+  bool armed = false;
+
+  @override
+  Future<MediaPage> queryMediaPage(MediaQuery query) async {
+    if (armed && query.pageIndex > 0) {
+      throw Exception('injected page failure');
+    }
+    return super.queryMediaPage(query);
+  }
+}
+
 class InMemoryFavoritesRepository implements FavoritesRepository {
   final Map<String, FavoriteEntity> _favorites = <String, FavoriteEntity>{};
 
@@ -1151,13 +1191,24 @@ void main() {
       expect(state.media.length, MediaViewModel.gridPageSize);
       expect(state.media.first.name, 'm-001.jpg');
 
-      // Walk the whole result via bounded pages; concatenation must equal
-      // the globally sorted order.
-      final seen = <String>[];
-      seen.addAll(state.media.map((m) => m.id));
+      // Walk the whole result via bounded pages; every window is appended as
+      // it loads and the full concatenation must equal the globally sorted
+      // order (not just the tail window after eviction).
+      final seenIds = <String>{};
+      final concatenated = <String>[];
+      void appendWindow(List<MediaEntity> window) {
+        for (final item in window) {
+          if (seenIds.add(item.id)) {
+            concatenated.add(item.id);
+          }
+        }
+      }
+
+      appendWindow(state.media);
       while (vm.hasMore) {
         await vm.loadMore();
         state = container.read(mediaViewModelProvider(params)) as MediaLoaded;
+        appendWindow(state.media);
         // Resident stays bounded while the whole result is reachable.
         expect(vm.residentCount, lessThanOrEqualTo(
           MediaViewModel.gridPageSize * MediaViewModel.maxResidentPages,
@@ -1165,11 +1216,19 @@ void main() {
       }
       // After eviction the tail window holds the globally largest ids.
       expect(state.media.last.name, 'm-250.jpg');
+      // Full concatenation across the walk equals the globally sorted order.
+      expect(
+        concatenated,
+        <String>[
+          for (var i = 1; i <= 250; i++)
+            'm-${i.toString().padLeft(3, '0')}',
+        ],
+      );
       // Page fetches were bounded.
       for (final call in repo.pageSizes) {
         expect(call, lessThanOrEqualTo(MediaQuery.maxPageSize));
       }
-      expect(seen.first, 'm-001');
+      expect(concatenated.first, 'm-001');
     });
 
     test('resident entities stay bounded with eviction', () async {
@@ -1352,6 +1411,169 @@ void main() {
       verifyNever(localCache.upsertMedia(any));
       final state = container.read(mediaViewModelProvider(params)) as MediaLoaded;
       expect(state.media.single.tagIds, contains('kept'));
+    });
+
+    test('whole-result viewer walk signals truncation instead of hiding it',
+        () async {
+      final media = <MediaEntity>[
+        for (var i = 0; i < 2050; i++) pagedEntity('w-$i', '/dir1'),
+      ];
+      final repo = pagedRepo(media);
+      final container = pagedContainer(
+        repo,
+        mediaCache,
+        favoritesRepository,
+        updateDirectoryAccessUseCase,
+      );
+      addTearDown(container.dispose);
+      container.listen(mediaViewModelProvider(params), (_, __) {});
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+      await vm.loadMedia();
+      expect(vm.totalCount, 2050);
+
+      final result = await vm.wholeResultForViewerResult();
+      // Bounded to 2000 entities out of 2050: partial, and observable.
+      expect(result.items, hasLength(2000));
+      expect(result.truncated, isTrue);
+      expect(result.totalCount, 2050);
+
+      // A small result walks to completion with no truncation signal.
+      final smallResult = await vm.wholeResultForViewerResult(maxItems: 5000);
+      expect(smallResult.items, hasLength(2050));
+      expect(smallResult.truncated, isFalse);
+    });
+
+    test('selectAll signals truncation at the page work bound', () async {
+      final media = <MediaEntity>[
+        for (var i = 0; i < 405; i++) pagedEntity('t-$i', '/dir1'),
+      ];
+      // One item per page: 405 pages from 405 rows.
+      final repo = SingleItemPagedRepository(media);
+      final container = pagedContainer(
+        repo,
+        mediaCache,
+        favoritesRepository,
+        updateDirectoryAccessUseCase,
+      );
+      addTearDown(container.dispose);
+      container.listen(mediaViewModelProvider(params), (_, __) {});
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+      await vm.loadMedia();
+
+      await vm.selectAll();
+
+      // The walk stopped at the work bound with pages remaining: the partial
+      // selection is observable instead of silent.
+      expect(vm.lastSelectAllTruncated, isTrue);
+      expect(
+        vm.selectedMediaCount,
+        MediaViewModel.viewerWorkPageCap + 1,
+      );
+
+      // A result covered inside the bound selects everything with no signal.
+      final small = <MediaEntity>[
+        for (var i = 0; i < 10; i++) pagedEntity('s-$i', '/dir1'),
+      ];
+      final smallRepo = SingleItemPagedRepository(small);
+      final smallContainer = pagedContainer(
+        smallRepo,
+        mediaCache,
+        favoritesRepository,
+        updateDirectoryAccessUseCase,
+      );
+      addTearDown(smallContainer.dispose);
+      smallContainer.listen(mediaViewModelProvider(params), (_, __) {});
+      final smallVm =
+          smallContainer.read(mediaViewModelProvider(params).notifier);
+      await smallVm.loadMedia();
+      await smallVm.selectAll();
+      expect(smallVm.lastSelectAllTruncated, isFalse);
+      expect(smallVm.selectedMediaCount, 10);
+    });
+
+    test('selectAll leaves the resident grid window unchanged', () async {
+      final media = <MediaEntity>[
+        for (var i = 0; i < 350; i++) pagedEntity('g-$i', '/dir1'),
+      ];
+      final repo = pagedRepo(media);
+      final container = pagedContainer(
+        repo,
+        mediaCache,
+        favoritesRepository,
+        updateDirectoryAccessUseCase,
+      );
+      addTearDown(container.dispose);
+      container.listen(mediaViewModelProvider(params), (_, __) {});
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+      await vm.loadMedia();
+      final before =
+          (container.read(mediaViewModelProvider(params)) as MediaLoaded)
+              .media
+              .map((m) => m.id)
+              .toList();
+
+      await vm.selectAll();
+
+      expect(vm.selectedMediaCount, 350);
+      expect(vm.lastSelectAllTruncated, isFalse);
+      final after =
+          (container.read(mediaViewModelProvider(params)) as MediaLoaded)
+              .media
+              .map((m) => m.id)
+              .toList();
+      // The whole-result walk re-anchors to the pre-selectAll window: the
+      // grid shows exactly what it showed before selecting.
+      expect(after, before);
+    });
+
+    test('page failures keep the current window without async errors',
+        () async {
+      final media = <MediaEntity>[
+        for (var i = 0; i < 350; i++) pagedEntity('f-$i', '/dir1'),
+      ];
+      final repo = FailingPagedRepository(media);
+      final container = pagedContainer(
+        repo,
+        mediaCache,
+        favoritesRepository,
+        updateDirectoryAccessUseCase,
+      );
+      addTearDown(container.dispose);
+      container.listen(mediaViewModelProvider(params), (_, __) {});
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+      await vm.loadMedia();
+      final window =
+          (container.read(mediaViewModelProvider(params)) as MediaLoaded)
+              .media
+              .map((m) => m.id)
+              .toList();
+      repo.armed = true;
+
+      // Each future completes normally (no unhandled async error) and the
+      // resident window is retained.
+      await vm.loadMore();
+      var state =
+          container.read(mediaViewModelProvider(params)) as MediaLoaded;
+      expect(
+        state.media.map((m) => m.id).toList(),
+        window,
+      );
+      expect(state.isLoadingMore, isFalse);
+
+      await vm.ensurePage(2);
+      state = container.read(mediaViewModelProvider(params)) as MediaLoaded;
+      expect(
+        state.media.map((m) => m.id).toList(),
+        window,
+      );
+
+      await vm.selectAll();
+      state = container.read(mediaViewModelProvider(params)) as MediaLoaded;
+      expect(vm.selectedMediaCount, 0);
+      expect(
+        state.media.map((m) => m.id).toList(),
+        window,
+      );
     });
   });
 }

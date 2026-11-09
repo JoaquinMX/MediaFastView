@@ -147,16 +147,26 @@ class InMemoryDirectoryRepository implements DirectoryRepository {
   Future<BatchUpdateResult> updateDirectoryTagsBatch(
     Map<String, List<String>> directoryTags,
   ) async {
-    int updated = 0;
+    // Id-based like production: only known ids succeed, unknown ids fail with
+    // a reason. (A first-N success list would silently credit the wrong rows
+    // and drop failures, making partial-failure tests meaningless.)
+    final successfulIds = <String>[];
+    final failureReasons = <String, String>{};
     for (final entry in directoryTags.entries) {
       final index = _directories.indexWhere((dir) => dir.id == entry.key);
       if (index != -1) {
-        _directories[index] = _directories[index].copyWith(tagIds: entry.value);
-        updated++;
+        _directories[index] = _directories[index].copyWith(
+          tagIds: entry.value,
+        );
+        successfulIds.add(entry.key);
+      } else {
+        failureReasons[entry.key] = 'Unknown directory ${entry.key}';
       }
     }
-    final successfulIds = _directories.take(updated).map((d) => d.id).toList();
-    return BatchUpdateResult(successfulIds: successfulIds);
+    return BatchUpdateResult(
+      successfulIds: successfulIds,
+      failureReasons: failureReasons,
+    );
   }
 }
 
@@ -674,6 +684,30 @@ void main() {
       expect(loaded.directories.firstWhere((dir) => dir.id == '1').tagIds, [
         'bulk',
       ]);
+      // The success list is id-based: the second selected directory is
+      // updated in state too, not whatever row happens to sit second.
+      expect(loaded.directories.firstWhere((dir) => dir.id == '3').tagIds, [
+        'bulk',
+      ]);
+      expect(loaded.directories.firstWhere((dir) => dir.id == '2').tagIds, [
+        'shared',
+        'tag2',
+      ]);
+    },
+  );
+
+  test(
+    'updateDirectoryTagsBatch reports id-based successes and failures',
+    () async {
+      final result = await directoryRepository.updateDirectoryTagsBatch({
+        '1': const ['x'],
+        'missing': const ['y'],
+      });
+
+      expect(result.successfulIds, ['1']);
+      expect(result.failureReasons.keys, ['missing']);
+      final repoDirectories = await directoryRepository.getDirectories();
+      expect(repoDirectories.firstWhere((dir) => dir.id == '1').tagIds, ['x']);
     },
   );
 

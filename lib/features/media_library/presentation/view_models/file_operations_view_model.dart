@@ -93,8 +93,13 @@ class FileOperationsViewModel extends StateNotifier<FileOperationsState> {
     this._mediaDataSource, {
     CollectionIdentityCoordinator? collectionsIdentity,
     String? profileId,
+    // Injectable so tests can exercise the Isar-purge and favorites-cleanup
+    // paths on any host. Only the native Trash/move channel itself is
+    // macOS-only; everything around it runs everywhere.
+    bool Function()? isMacOS,
   }) : _collectionsIdentity = collectionsIdentity,
        _profileId = profileId,
+       _isMacOS = isMacOS ?? (() => Platform.isMacOS),
        super(const FileOperationsInitial());
 
   final DeleteFileUseCase _deleteFileUseCase;
@@ -108,6 +113,7 @@ class FileOperationsViewModel extends StateNotifier<FileOperationsState> {
   final IsarMediaDataSource _mediaDataSource;
   final CollectionIdentityCoordinator? _collectionsIdentity;
   final String? _profileId;
+  final bool Function() _isMacOS;
 
   static const String _unsupportedMessage =
       'Deleting files from the device is only supported on macOS.';
@@ -126,7 +132,7 @@ class FileOperationsViewModel extends StateNotifier<FileOperationsState> {
     String? destinationBookmarkData,
     ConflictStrategy conflictStrategy = ConflictStrategy.fail,
   }) async {
-    if (!Platform.isMacOS) {
+    if (!_isMacOS()) {
       state = const FileOperationsError(_unsupportedTransferMessage);
       return;
     }
@@ -369,7 +375,7 @@ class FileOperationsViewModel extends StateNotifier<FileOperationsState> {
     if (!deleteFromSource) {
       return 'Delete from source is disabled in settings.';
     }
-    if (!Platform.isMacOS) {
+    if (!_isMacOS()) {
       return _unsupportedMessage;
     }
     return null;
