@@ -1026,33 +1026,43 @@ class IsarCollectionsRepository
     await _ensureReady();
     await _requireCollection(profileId, collectionId);
     final pageLimit = _boundedLimit(limit, maximum: 100);
-    var query = _members
-        .filter()
-        .profileIdEqualTo(profileId)
-        .and()
-        .collectionIdEqualTo(collectionId);
-    if (afterAssetId != null) {
-      query = query.assetIdGreaterThan(afterAssetId);
-    }
-    final rows = await query.sortByAssetId().limit(pageLimit + 1).findAll();
+    // Ordered paging on the `assetId` value index keeps the range scan
+    // ordered and lets Isar expose the post-filter sort stage; the
+    // profile/collection predicates stay as filters for isolation.
+    final rows = afterAssetId == null
+        ? await _members
+              .where()
+              .anyAssetId()
+              .filter()
+              .profileIdEqualTo(profileId)
+              .and()
+              .collectionIdEqualTo(collectionId)
+              .sortByAssetId()
+              .limit(pageLimit + 1)
+              .findAll()
+        : await _members
+              .where()
+              .assetIdGreaterThan(afterAssetId)
+              .filter()
+              .profileIdEqualTo(profileId)
+              .and()
+              .collectionIdEqualTo(collectionId)
+              .sortByAssetId()
+              .limit(pageLimit + 1)
+              .findAll();
     final hasMore = rows.length > pageLimit;
     final visibleRows = rows.take(pageLimit).toList(growable: false);
-    final members = <CollectionMember>[];
-    for (final row in visibleRows) {
-      members.add(await _toMember(row));
-    }
+    final members = await _hydrateMembers(visibleRows);
+    // Prefix equality on the composite index scopes both counts without a
+    // full filter scan.
     final totalCount = await _members
-        .filter()
-        .profileIdEqualTo(profileId)
-        .and()
-        .collectionIdEqualTo(collectionId)
+        .where()
+        .collectionIdProfileIdEqualToAnyAssetId(collectionId, profileId)
         .count();
     final availableCount = await _members
+        .where()
+        .collectionIdProfileIdEqualToAnyAssetId(collectionId, profileId)
         .filter()
-        .profileIdEqualTo(profileId)
-        .and()
-        .collectionIdEqualTo(collectionId)
-        .and()
         .availabilityEqualTo(CollectionAssetAvailability.available)
         .count();
     return CollectionMemberPage(
@@ -1141,10 +1151,7 @@ class IsarCollectionsRepository
     previous.sort((left, right) => left.assetId.compareTo(right.assetId));
     final following = nextRows.take(afterLimit).toList(growable: false);
     final rows = <CollectionMemberRecord>[...previous, anchor, ...following];
-    final members = <CollectionMember>[];
-    for (final row in rows) {
-      members.add(await _toMember(row));
-    }
+    final members = await _hydrateMembers(rows);
     return CollectionMemberWindow(
       members: List<CollectionMember>.unmodifiable(members),
       anchorIndex: previous.length,
@@ -5455,6 +5462,85 @@ class IsarCollectionsRepository
         contributions.map((contribution) => contribution.toDomain()),
       ),
     );
+  }
+
+  /// Hydrates one page of member rows with bounded bulk reads.
+  ///
+  /// Assets resolve with a single [IsarCollection.getAll] over the page's
+  /// distinct ids and contributions resolve with one grouped `anyOf` query,
+  /// so a page of N members costs 2 reads instead of 2N. Ordering, profile
+  /// isolation, and missing-asset failures match [_toMember].
+  Future<List<CollectionMember>> _hydrateMembers(
+    List<CollectionMemberRecord> rows,
+  ) async {
+    if (rows.isEmpty) {
+      return const <CollectionMember>[];
+    }
+    final assetIds = <String>[];
+    final seenAssetIds = <String>{};
+    for (final row in rows) {
+      if (seenAssetIds.add(row.assetId)) {
+        assetIds.add(row.assetId);
+      }
+    }
+    final assetRecords = await _assets.getAll(
+      assetIds.map(_assetRecordId).toList(growable: false),
+    );
+    final assetsById = <String, CollectionAssetRecord>{};
+    for (var index = 0; index < assetIds.length; index += 1) {
+      final record = assetRecords[index];
+      if (record != null) {
+        assetsById[assetIds[index]] = record;
+      }
+    }
+    final profileId = rows.first.profileId;
+    final collectionId = rows.first.collectionId;
+    final contributionRows = await _contributions
+        .filter()
+        .profileIdEqualTo(profileId)
+        .and()
+        .collectionIdEqualTo(collectionId)
+        .and()
+        .group(
+          (query) => query.anyOf(
+            assetIds,
+            (inner, assetId) => inner.assetIdEqualTo(assetId),
+          ),
+        )
+        .sortByCreatedAt()
+        .findAll();
+    final contributionsByAssetId =
+        <String, List<CollectionContributionRecord>>{};
+    for (final contribution in contributionRows) {
+      if (contribution.profileId != profileId ||
+          contribution.collectionId != collectionId) {
+        continue;
+      }
+      (contributionsByAssetId[contribution.assetId] ??=
+              <CollectionContributionRecord>[])
+          .add(contribution);
+    }
+    final members = <CollectionMember>[];
+    for (final row in rows) {
+      final asset = assetsById[row.assetId];
+      if (asset == null ||
+          asset.assetId != row.assetId ||
+          asset.profileId != row.profileId) {
+        throw StateError('Collection member has no stable asset reference.');
+      }
+      final contributions =
+          contributionsByAssetId[row.assetId] ??
+          const <CollectionContributionRecord>[];
+      members.add(
+        CollectionMember(
+          asset: asset.toDomain(),
+          contributions: List<CollectionMembershipContribution>.unmodifiable(
+            contributions.map((contribution) => contribution.toDomain()),
+          ),
+        ),
+      );
+    }
+    return members;
   }
 
   Future<void> _removeFaceContribution(
