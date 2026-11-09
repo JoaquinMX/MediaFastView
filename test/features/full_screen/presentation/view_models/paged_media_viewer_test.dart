@@ -10,6 +10,7 @@ import 'package:media_fast_view/features/settings/domain/entities/playback_setti
 import 'package:media_fast_view/features/tagging/domain/entities/tag_entity.dart';
 
 import '../mocks.dart';
+import '../../support/full_screen_test_fakes.dart';
 
 void main() {
   test(
@@ -120,8 +121,221 @@ void main() {
         ),
       );
       await initializing;
+      expect(viewModel.state, isA<FullScreenLoading>());
     },
   );
+
+  test(
+    'local steps complete while a boundary refill stays unresolved',
+    () async {
+      final viewModel = _viewModel(MockLoadMediaForViewingUseCase());
+      addTearDown(viewModel.dispose);
+      final held = Completer<PagedMediaViewerWindow>();
+      var calls = 0;
+      final source = CountingPagedSource(
+        onLoad: (anchor) {
+          calls++;
+          if (calls == 1) {
+            return Future.value(windowAround(total: 20, anchor: 5, radius: 2));
+          }
+          return held.future;
+        },
+      );
+
+      await viewModel.initializePaged(source, 'asset-5');
+      expect((viewModel.state as FullScreenLoaded).currentMedia.id, 'media-5');
+
+      final advancing = await viewModel.nextMedia();
+      expect(advancing.mediaAdvanced, isTrue);
+      expect((viewModel.state as FullScreenLoaded).currentMedia.id, 'media-6');
+      expect(calls, 2);
+      expect(held.isCompleted, isFalse);
+
+      final second = await viewModel.nextMedia();
+      expect(second.mediaAdvanced, isTrue);
+      expect(calls, 2);
+      unawaited(held.future.then((_) {}, onError: (_) {}));
+      held.complete(windowAround(total: 20, anchor: 7, radius: 2));
+      await Future<void>.delayed(Duration.zero);
+      expect((viewModel.state as FullScreenLoaded).currentMedia.id, 'media-7');
+    },
+  );
+
+  test('overlapping boundary steps share one in-flight refill', () async {
+    final viewModel = _viewModel(MockLoadMediaForViewingUseCase());
+    addTearDown(viewModel.dispose);
+    final refill = Completer<PagedMediaViewerWindow>();
+    var calls = 0;
+    final source = CountingPagedSource(
+      onLoad: (anchor) {
+        calls++;
+        if (calls == 1) {
+          return Future.value(
+            PagedMediaViewerWindow(
+              items: [testWindowItem(0)],
+              currentIndex: 0,
+              hasEarlier: false,
+              hasLater: true,
+            ),
+          );
+        }
+        return refill.future;
+      },
+    );
+
+    await viewModel.initializePaged(source, 'asset-0');
+    final first = viewModel.nextMedia();
+    await Future<void>.delayed(Duration.zero);
+    final second = viewModel.nextMedia();
+    await Future<void>.delayed(Duration.zero);
+    expect(calls, 2);
+
+    refill.complete(
+      PagedMediaViewerWindow(
+        items: [testWindowItem(0), testWindowItem(1)],
+        currentIndex: 0,
+        hasEarlier: false,
+        hasLater: true,
+      ),
+    );
+    final results = await Future.wait([first, second]);
+
+    expect(calls, 2);
+    expect(results.where((r) => r.mediaAdvanced), hasLength(1));
+    expect((viewModel.state as FullScreenLoaded).currentMedia.id, 'media-1');
+  });
+
+  test(
+    'overlapping directory navigation advances twice without loss',
+    () async {
+      final load = MockLoadMediaForViewingUseCase();
+      final viewModel = _viewModel(load);
+      addTearDown(viewModel.dispose);
+      await viewModel.initialize(
+        '/dir',
+        mediaList: [
+          testMedia(id: 'a'),
+          testMedia(id: 'b'),
+          testMedia(id: 'c'),
+        ],
+      );
+
+      final results = await Future.wait([
+        viewModel.nextMedia(),
+        viewModel.nextMedia(),
+      ]);
+
+      expect(results.every((r) => r.mediaAdvanced), isTrue);
+      expect((viewModel.state as FullScreenLoaded).currentIndex, 2);
+      verifyZeroInteractions(load);
+    },
+  );
+
+  test('source replacement discards the stale window', () async {
+    final viewModel = _viewModel(MockLoadMediaForViewingUseCase());
+    addTearDown(viewModel.dispose);
+    final slow = Completer<PagedMediaViewerWindow>();
+    final sourceA = CountingPagedSource(onLoad: (_) => slow.future);
+    final sourceB = CountingPagedSource(
+      onLoad: (_) async => windowAround(total: 10, anchor: 9, radius: 2),
+    );
+
+    final stale = viewModel.initializePaged(sourceA, 'asset-1');
+    await Future<void>.delayed(Duration.zero);
+    await viewModel.initializePaged(sourceB, 'asset-9');
+    slow.complete(windowAround(total: 10, anchor: 1, radius: 2));
+    await stale;
+
+    expect((viewModel.state as FullScreenLoaded).currentMedia.id, 'media-9');
+  });
+
+  test('failed init surfaces an error and a later init recovers', () async {
+    final viewModel = _viewModel(MockLoadMediaForViewingUseCase());
+    addTearDown(viewModel.dispose);
+    final failing = CountingPagedSource(
+      onLoad: (_) async => throw StateError('collection gone'),
+    );
+
+    await viewModel.initializePaged(failing, 'asset-0');
+    expect(viewModel.state, isA<FullScreenError>());
+
+    final recovering = CountingPagedSource(
+      onLoad: (_) async => windowAround(total: 10, anchor: 3, radius: 2),
+    );
+    await viewModel.initializePaged(recovering, 'asset-3');
+    expect((viewModel.state as FullScreenLoaded).currentMedia.id, 'media-3');
+  });
+
+  test('empty window installs the collection-empty error', () async {
+    final viewModel = _viewModel(MockLoadMediaForViewingUseCase());
+    addTearDown(viewModel.dispose);
+    final source = CountingPagedSource(
+      onLoad: (_) async => PagedMediaViewerWindow(
+        items: const <PagedMediaViewerItem>[],
+        currentIndex: 0,
+        hasEarlier: false,
+        hasLater: false,
+      ),
+    );
+
+    await viewModel.initializePaged(source, 'asset-0');
+
+    final state = viewModel.state;
+    expect(state, isA<FullScreenError>());
+    expect(
+      (state as FullScreenError).message,
+      'This collection has no remaining members.',
+    );
+  });
+
+  test('availability gates neighbors without blocking navigation', () async {
+    final viewModel = _viewModel(MockLoadMediaForViewingUseCase());
+    addTearDown(viewModel.dispose);
+    final source = CountingPagedSource(
+      onLoad: (_) async =>
+          windowAround(total: 10, anchor: 4, radius: 2, unavailable: const {5}),
+    );
+
+    await viewModel.initializePaged(source, 'asset-4');
+    expect(viewModel.currentAssetAvailable, isTrue);
+    expect(viewModel.getNeighborMedia(1), isNull);
+    expect(viewModel.getNeighborMedia(-1)?.id, 'media-3');
+
+    expect((await viewModel.nextMedia()).mediaAdvanced, isTrue);
+    expect((viewModel.state as FullScreenLoaded).currentMedia.id, 'media-5');
+    expect(viewModel.currentAssetAvailable, isFalse);
+  });
+
+  test('non-organizational removal returns false', () async {
+    final viewModel = _viewModel(MockLoadMediaForViewingUseCase());
+    addTearDown(viewModel.dispose);
+    final source = CountingPagedSource(
+      onLoad: (_) async => windowAround(total: 10, anchor: 4, radius: 2),
+    );
+
+    await viewModel.initializePaged(source, 'asset-4');
+
+    expect(viewModel.canRemoveCurrentMembership, isFalse);
+    expect(await viewModel.removeCurrentMembership(), isFalse);
+    expect((viewModel.state as FullScreenLoaded).currentMedia.id, 'media-4');
+  });
+
+  test('paged goTo resolves within the window with no scan', () async {
+    final load = MockLoadMediaForViewingUseCase();
+    final viewModel = _viewModel(load);
+    addTearDown(viewModel.dispose);
+    final source = CountingPagedSource(
+      onLoad: (anchor) async => windowAround(total: 50, anchor: 25, radius: 5),
+    );
+
+    await viewModel.initializePaged(source, 'asset-25');
+    final before = source.loads;
+    await viewModel.goToMedia(2);
+
+    expect((viewModel.state as FullScreenLoaded).currentIndex, 2);
+    expect(source.loads, before);
+    verifyZeroInteractions(load);
+  });
 }
 
 FullScreenViewModel _viewModel(MockLoadMediaForViewingUseCase load) {

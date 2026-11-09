@@ -1,19 +1,15 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
-import 'package:mockito/annotations.dart';
 import 'package:mockito/mockito.dart';
 
 import 'package:media_fast_view/core/utils/batch_update_result.dart';
-import 'package:media_fast_view/features/favorites/domain/repositories/favorites_repository.dart';
-import 'package:media_fast_view/features/favorites/presentation/view_models/favorites_view_model.dart';
 import 'package:media_fast_view/features/full_screen/domain/entities/viewer_state_entity.dart';
-import 'package:media_fast_view/features/full_screen/domain/use_cases/load_media_for_viewing_use_case.dart';
 import 'package:media_fast_view/features/full_screen/presentation/view_models/full_screen_view_model.dart';
 import 'package:media_fast_view/features/media_library/domain/entities/media_entity.dart';
+import 'package:media_fast_view/features/media_library/presentation/models/directory_navigation_target.dart';
 import 'package:media_fast_view/features/tagging/domain/entities/tag_entity.dart';
-import 'package:media_fast_view/features/tagging/domain/use_cases/assign_tag_use_case.dart';
 import 'package:media_fast_view/features/settings/domain/entities/playback_settings.dart';
-import 'package:media_fast_view/shared/utils/tag_cache_refresher.dart';
-import 'package:media_fast_view/shared/utils/tag_lookup.dart';
 import 'package:media_fast_view/shared/utils/tag_mutation_service.dart';
 import 'package:media_fast_view/shared/utils/tag_usage_ranker.dart';
 
@@ -52,29 +48,30 @@ void main() {
       playbackSettings,
       tagUsageRanker: const TagUsageRanker(limit: 10),
     );
+    addTearDown(viewModel.dispose);
   });
 
-  test('toggleTagOnCurrentMedia adds tag and refreshes caches', () async {
-    final media = MediaEntity(
-      id: 'media-1',
-      path: '/tmp/media.jpg',
-      name: 'media.jpg',
-      type: MediaType.image,
+  MediaEntity media(
+    String id, {
+    MediaType type = MediaType.image,
+    List<String> tagIds = const <String>[],
+  }) {
+    return MediaEntity(
+      id: id,
+      path: '/tmp/$id.jpg',
+      name: '$id.jpg',
+      type: type,
       size: 0,
       lastModified: DateTime(2024, 1, 1),
-      tagIds: const <String>[],
+      tagIds: tagIds,
       directoryId: 'dir-1',
     );
-    final tag = TagEntity(
-      id: 'tag-1',
-      name: 'Favorite',
-      color: 0xFF0000FF,
-      createdAt: DateTime(2023, 1, 1),
-    );
+  }
 
-    viewModel.state = FullScreenLoaded(
-      mediaList: [media],
-      currentIndex: 0,
+  FullScreenLoaded loadedState(List<MediaEntity> items, {int index = 0}) {
+    return FullScreenLoaded(
+      mediaList: items,
+      currentIndex: index,
       isPlaying: false,
       isMuted: false,
       isLooping: false,
@@ -86,9 +83,26 @@ void main() {
       allTags: const <TagEntity>[],
       shortcutTags: const <TagEntity>[],
     );
+  }
+
+  void stubImmediateMetadata({bool favorite = false}) {
+    when(favoritesRepository.isFavorite(any)).thenAnswer((_) async => favorite);
+    when(tagLookup.getAllTags()).thenAnswer((_) async => const <TagEntity>[]);
+  }
+
+  test('toggleTagOnCurrentMedia adds tag and refreshes caches', () async {
+    final item = media('media-1');
+    final tag = TagEntity(
+      id: 'tag-1',
+      name: 'Favorite',
+      color: 0xFF0000FF,
+      createdAt: DateTime(2023, 1, 1),
+    );
+
+    viewModel.state = loadedState([item]);
 
     when(
-      assignTagUseCase.assignTagToMedia(media.id, tag),
+      assignTagUseCase.assignTagToMedia(item.id, tag),
     ).thenAnswer((_) async {});
     when(tagLookup.getTagsByIds(['tag-1'])).thenAnswer((_) async => [tag]);
     when(tagLookup.refresh()).thenAnswer((_) async {});
@@ -102,7 +116,7 @@ void main() {
     expect(updatedState.currentMediaTags, [tag]);
     expect(updatedState.shortcutTags, [tag]);
 
-    verify(assignTagUseCase.assignTagToMedia(media.id, tag)).called(1);
+    verify(assignTagUseCase.assignTagToMedia(item.id, tag)).called(1);
     verify(tagLookup.refresh()).called(1);
     verify(tagCacheRefresher.refresh()).called(1);
   });
@@ -114,19 +128,10 @@ void main() {
       color: 0xFF0000FF,
       createdAt: DateTime(2023, 1, 1),
     );
-    final media = MediaEntity(
-      id: 'media-1',
-      path: '/tmp/media.jpg',
-      name: 'media.jpg',
-      type: MediaType.image,
-      size: 0,
-      lastModified: DateTime(2024, 1, 1),
-      tagIds: const ['tag-1'],
-      directoryId: 'dir-1',
-    );
+    final item = media('media-1', tagIds: const ['tag-1']);
 
     viewModel.state = FullScreenLoaded(
-      mediaList: [media],
+      mediaList: [item],
       currentIndex: 0,
       isPlaying: false,
       isMuted: false,
@@ -141,7 +146,7 @@ void main() {
     );
 
     when(
-      assignTagUseCase.removeTagFromMedia(media.id, tag),
+      assignTagUseCase.removeTagFromMedia(item.id, tag),
     ).thenAnswer((_) async {});
     when(
       tagLookup.getTagsByIds(const <String>[]),
@@ -157,7 +162,7 @@ void main() {
     expect(updatedState.currentMediaTags, isEmpty);
     expect(updatedState.shortcutTags, isEmpty);
 
-    verify(assignTagUseCase.removeTagFromMedia(media.id, tag)).called(1);
+    verify(assignTagUseCase.removeTagFromMedia(item.id, tag)).called(1);
     verify(tagLookup.refresh()).called(1);
     verify(tagCacheRefresher.refresh()).called(1);
   });
@@ -175,19 +180,10 @@ void main() {
       color: 0xFF00FF00,
       createdAt: DateTime(2023, 6, 1),
     );
-    final media = MediaEntity(
-      id: 'media-1',
-      path: '/tmp/media.jpg',
-      name: 'media.jpg',
-      type: MediaType.image,
-      size: 0,
-      lastModified: DateTime(2024, 1, 1),
-      tagIds: const ['tag-1'],
-      directoryId: 'dir-1',
-    );
+    final item = media('media-1', tagIds: const ['tag-1']);
 
     viewModel.state = FullScreenLoaded(
-      mediaList: [media],
+      mediaList: [item],
       currentIndex: 0,
       isPlaying: false,
       isMuted: false,
@@ -238,6 +234,282 @@ void main() {
     verify(tagCacheRefresher.refresh()).called(1);
   });
 
+  group('directory initialization ordering', () {
+    test('favorite + tag snapshot start before either resolves, terminal state '
+        'installed before initialize completes', () async {
+      final items = [media('a'), media('b')];
+      final favoriteGate = Completer<bool>();
+      final tagGate = Completer<List<TagEntity>>();
+      unawaited(
+        Future.wait([
+          favoriteGate.future,
+          tagGate.future,
+        ]).then((_) {}, onError: (_) {}),
+      );
+      when(
+        favoritesRepository.isFavorite(any),
+      ).thenAnswer((_) => favoriteGate.future);
+      when(tagLookup.getAllTags()).thenAnswer((_) => tagGate.future);
+
+      final initializing = viewModel.initialize('/dir', mediaList: items);
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+
+      verify(favoritesRepository.isFavorite('a')).called(1);
+      verify(tagLookup.getAllTags()).called(1);
+      expect(viewModel.state, isA<FullScreenLoading>());
+
+      favoriteGate.complete(true);
+      tagGate.complete(const <TagEntity>[]);
+      await initializing;
+
+      final state = viewModel.state;
+      expect(state, isA<FullScreenLoaded>());
+      expect((state as FullScreenLoaded).isFavorite, isTrue);
+      expect(state.mediaList, same(items));
+      verifyZeroInteractions(loadMediaForViewingUseCase);
+    });
+
+    test('stale init completion cannot overwrite a newer init', () async {
+      final first = [media('first-0'), media('first-1')];
+      final second = [media('second-0')];
+      final favoriteGate = Completer<bool>();
+      final tagGate = Completer<List<TagEntity>>();
+      when(
+        favoritesRepository.isFavorite(any),
+      ).thenAnswer((_) => favoriteGate.future);
+      when(tagLookup.getAllTags()).thenAnswer((_) => tagGate.future);
+
+      final stale = viewModel.initialize('/dir', mediaList: first);
+      await Future<void>.delayed(Duration.zero);
+      final current = viewModel.initialize('/dir', mediaList: second);
+      await Future<void>.delayed(Duration.zero);
+
+      favoriteGate.complete(false);
+      tagGate.complete(const <TagEntity>[]);
+      await current;
+      await stale;
+
+      final state = viewModel.state as FullScreenLoaded;
+      expect(state.mediaList, same(second));
+      expect(state.currentMedia.id, 'second-0');
+    });
+
+    test(
+      'stale navigation commit is discarded after an intervening init',
+      () async {
+        stubImmediateMetadata();
+        viewModel.state = loadedState([media('a'), media('b')]);
+
+        final favoriteGate = Completer<bool>();
+        final tagGate = Completer<List<TagEntity>>();
+        when(
+          favoritesRepository.isFavorite(any),
+        ).thenAnswer((_) => favoriteGate.future);
+        when(tagLookup.getAllTags()).thenAnswer((_) => tagGate.future);
+
+        final navigating = viewModel.nextMedia();
+        await Future<void>.delayed(Duration.zero);
+        stubImmediateMetadata();
+        await viewModel.initialize('/other', mediaList: [media('other-0')]);
+
+        favoriteGate.complete(false);
+        tagGate.complete(const <TagEntity>[]);
+        final advanced = await navigating;
+
+        expect(advanced.mediaAdvanced, isFalse);
+        final state = viewModel.state as FullScreenLoaded;
+        expect(state.currentMedia.id, 'other-0');
+      },
+    );
+
+    test(
+      'overlapping nextMedia commands serialize FIFO without loss',
+      () async {
+        stubImmediateMetadata();
+        viewModel.state = loadedState([media('a'), media('b'), media('c')]);
+
+        final first = viewModel.nextMedia();
+        final second = viewModel.nextMedia();
+        final results = await Future.wait([first, second]);
+
+        expect(results.map((r) => r.mediaAdvanced), [isTrue, isTrue]);
+        expect((viewModel.state as FullScreenLoaded).currentIndex, 2);
+      },
+    );
+
+    test(
+      'terminal error state is installed before initialize completes',
+      () async {
+        when(
+          loadMediaForViewingUseCase.call(any, any),
+        ).thenAnswer((_) async => throw StateError('disk gone'));
+
+        await viewModel.initialize('/dir');
+
+        expect(viewModel.state, isA<FullScreenError>());
+      },
+    );
+
+    test('missing anchor reports an error without scanning further', () async {
+      stubImmediateMetadata();
+
+      await viewModel.initialize(
+        '/dir',
+        mediaList: [media('a')],
+        initialMediaId: 'missing',
+      );
+
+      final state = viewModel.state;
+      expect(state, isA<FullScreenError>());
+      expect((state as FullScreenError).message, 'Initial media not found');
+      verifyZeroInteractions(loadMediaForViewingUseCase);
+      verifyNever(favoritesRepository.isFavorite(any));
+    });
+
+    test('empty media list reports no-media error', () async {
+      stubImmediateMetadata();
+
+      await viewModel.initialize('/dir', mediaList: const []);
+
+      expect(viewModel.state, isA<FullScreenError>());
+      expect((viewModel.state as FullScreenError).message, 'No media found');
+    });
+
+    test('permission failure maps to the revoked state', () async {
+      when(loadMediaForViewingUseCase.call(any, any)).thenAnswer(
+        (_) async => throw Exception('Operation not permitted (errno = 1)'),
+      );
+
+      await viewModel.initialize('/dir');
+
+      expect(viewModel.state, isA<FullScreenPermissionRevoked>());
+    });
+
+    test('boundary next exposes the sibling directory target', () async {
+      stubImmediateMetadata();
+      const siblings = [
+        DirectoryNavigationTarget(path: '/a', name: 'a'),
+        DirectoryNavigationTarget(path: '/b', name: 'b'),
+      ];
+
+      await viewModel.initialize(
+        '/a',
+        mediaList: [media('a')],
+        siblingDirectories: siblings,
+        currentDirectoryIndex: 0,
+      );
+      final result = await viewModel.nextMedia();
+
+      expect(result.mediaAdvanced, isFalse);
+      expect(result.hasDirectoryOption, isTrue);
+      expect(result.directoryTarget?.path, '/b');
+    });
+
+    test('goToMedia ignores out-of-range indexes without emitting', () async {
+      stubImmediateMetadata();
+      viewModel.state = loadedState([media('a'), media('b')]);
+      var emissions = 0;
+      final removeListener = viewModel.addListener(
+        (_) => emissions++,
+        fireImmediately: false,
+      );
+      addTearDown(removeListener);
+
+      await viewModel.goToMedia(-1);
+      await viewModel.goToMedia(99);
+      await viewModel.goToMedia(0);
+
+      expect(emissions, 0);
+      expect((viewModel.state as FullScreenLoaded).currentIndex, 0);
+    });
+  });
+
+  group('tick dedup + metadata reuse', () {
+    test('duplicate ticks emit no state', () async {
+      viewModel.state = loadedState([
+        media('v', type: MediaType.video),
+      ], index: 0);
+      var emissions = 0;
+      final removeListener = viewModel.addListener(
+        (_) => emissions++,
+        fireImmediately: false,
+      );
+      addTearDown(removeListener);
+
+      viewModel.updateVideoPosition(const Duration(seconds: 3));
+      expect(emissions, 1);
+      viewModel.updateVideoPosition(const Duration(seconds: 3));
+      expect(emissions, 1);
+
+      viewModel.updateVideoDuration(const Duration(seconds: 10));
+      expect(emissions, 2);
+      viewModel.updateVideoDuration(const Duration(seconds: 10));
+      expect(emissions, 2);
+
+      viewModel.updatePlayingState(true);
+      expect(emissions, 3);
+      viewModel.updatePlayingState(true);
+      expect(emissions, 3);
+
+      viewModel.seekTo(const Duration(seconds: 3));
+      expect(emissions, 3);
+    });
+
+    test('navigation reuses one snapshot per install, no list reads', () async {
+      stubImmediateMetadata();
+      await viewModel.initialize(
+        '/dir',
+        mediaList: [media('a'), media('b'), media('c')],
+      );
+      await viewModel.nextMedia();
+      await viewModel.previousMedia();
+
+      verify(tagLookup.getAllTags()).called(3);
+      verifyNever(tagLookup.getTagsByIds(any));
+    });
+  });
+
+  group('neighbor + removal regressions', () {
+    test('neighbor getter only exposes adjacent available images', () async {
+      stubImmediateMetadata();
+      await viewModel.initialize(
+        '/dir',
+        mediaList: [
+          media('img-0'),
+          media('vid-1', type: MediaType.video),
+          media('img-2'),
+        ],
+      );
+
+      expect(viewModel.getNeighborMedia(0), isNull);
+      expect(viewModel.getNeighborMedia(2), isNull);
+      expect(viewModel.getNeighborMedia(-1), isNull);
+      expect(viewModel.getNeighborMedia(1), isNull);
+
+      await viewModel.goToMedia(2);
+      expect(viewModel.getNeighborMedia(-1), isNull);
+    });
+
+    test('removeCurrentMembership is a no-op for directory sources', () async {
+      stubImmediateMetadata();
+      await viewModel.initialize('/dir', mediaList: [media('a')]);
+
+      expect(viewModel.canRemoveCurrentMembership, isFalse);
+      expect(await viewModel.removeCurrentMembership(), isFalse);
+      expect((viewModel.state as FullScreenLoaded).currentMedia.id, 'a');
+    });
+
+    test('removeCurrentMedia advances then reports close at the end', () async {
+      stubImmediateMetadata();
+      await viewModel.initialize('/dir', mediaList: [media('a'), media('b')]);
+
+      expect(await viewModel.removeCurrentMedia(), isTrue);
+      expect((viewModel.state as FullScreenLoaded).currentMedia.id, 'b');
+      expect(await viewModel.removeCurrentMedia(), isFalse);
+    });
+  });
+
   group('audio playback controls', () {
     FullScreenLoaded audioState({
       bool isPlaying = false,
@@ -245,19 +517,10 @@ void main() {
       bool isLooping = false,
       double playbackSpeed = 1.0,
     }) {
-      final media = MediaEntity(
-        id: 'audio-1',
-        path: '/tmp/song.mp3',
-        name: 'song.mp3',
-        type: MediaType.audio,
-        size: 0,
-        lastModified: DateTime(2024, 1, 1),
-        tagIds: const <String>[],
-        directoryId: 'dir-1',
-      );
+      final audio = media('audio-1', type: MediaType.audio);
 
       return FullScreenLoaded(
-        mediaList: [media],
+        mediaList: [audio],
         currentIndex: 0,
         isPlaying: isPlaying,
         isMuted: isMuted,
@@ -324,6 +587,36 @@ void main() {
         (viewModel.state as FullScreenLoaded).currentPosition,
         const Duration(seconds: 5),
       );
+    });
+
+    test('playback toggles ignore still images', () {
+      viewModel.state = loadedState([media('img', type: MediaType.image)]);
+
+      viewModel.togglePlayPause();
+      viewModel.toggleMute();
+      viewModel.toggleLoop();
+
+      final state = viewModel.state as FullScreenLoaded;
+      expect(state.isPlaying, isFalse);
+      expect(state.isMuted, isFalse);
+      expect(state.isLooping, isFalse);
+    });
+
+    test('loop override pins looping against preference updates', () {
+      final video = media('v', type: MediaType.video);
+      viewModel.state = loadedState([video]);
+      viewModel.toggleLoop();
+      expect((viewModel.state as FullScreenLoaded).isLooping, isTrue);
+
+      viewModel.updatePlaybackPreferences(
+        const PlaybackSettings(
+          autoplayVideos: false,
+          loopVideos: false,
+          startMuted: false,
+        ),
+      );
+
+      expect((viewModel.state as FullScreenLoaded).isLooping, isTrue);
     });
   });
 }
