@@ -6,7 +6,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:media_fast_view/features/media_analysis/data/repositories/media_analysis_repository_impl.dart';
 import 'package:media_fast_view/features/media_analysis/data/services/media_analysis_inference_scheduler.dart';
 import 'package:media_fast_view/features/media_analysis/domain/entities/media_analysis_description.dart';
+import 'package:media_fast_view/features/media_analysis/domain/entities/media_analysis_cache_entry.dart';
 import 'package:media_fast_view/features/media_analysis/domain/entities/media_analysis_preparation.dart';
+import 'package:media_fast_view/features/media_analysis/domain/repositories/media_analysis_cache.dart';
 import 'package:media_fast_view/features/media_analysis/domain/entities/media_analysis_request.dart';
 import 'package:media_fast_view/features/media_analysis/domain/repositories/media_analysis_file_metadata_reader.dart';
 import 'package:media_fast_view/features/media_analysis/domain/repositories/media_analysis_native_bridge.dart';
@@ -567,6 +569,333 @@ void main() {
       );
     },
   );
+
+  test(
+    'fresh prepare uses three metadata reads with sink and two without',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'media-analysis-metadata-fresh-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final file = File('${root.path}/image.jpg');
+      await file.writeAsBytes(<int>[1, 2, 3]);
+
+      final nativeSink = _FakeNativeBridge();
+      final countingSink = _CountingMetadataReader(
+        const LocalSimilarMediaFileMetadataReader(),
+      );
+      final withSink = _repository(
+        root,
+        nativeSink,
+        metadataReader: countingSink,
+        projectionSink: _FakeProjectionSink(),
+      );
+      final fresh = await withSink.prepare(_request(file.path));
+      // Was 4 before removing the pre-loop projection source check.
+      expect(fresh.wasCached, isFalse);
+      expect(countingSink.reads, 3);
+      expect(nativeSink.describeCount, 1);
+
+      final nativeBare = _FakeNativeBridge();
+      final rootBare = await Directory.systemTemp.createTemp(
+        'media-analysis-metadata-fresh-bare-',
+      );
+      addTearDown(() => rootBare.delete(recursive: true));
+      final bareFile = File('${rootBare.path}/image.jpg');
+      await bareFile.writeAsBytes(<int>[1, 2, 3]);
+      final countingBare = _CountingMetadataReader(
+        const LocalSimilarMediaFileMetadataReader(),
+      );
+      final bare = _repository(
+        rootBare,
+        nativeBare,
+        metadataReader: countingBare,
+      );
+      final bareFresh = await bare.prepare(_request(bareFile.path));
+      expect(bareFresh.wasCached, isFalse);
+      expect(countingBare.reads, 2);
+    },
+  );
+
+  test(
+    'cached prepare uses two metadata reads with sink and one without',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'media-analysis-metadata-cached-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final file = File('${root.path}/image.jpg');
+      await file.writeAsBytes(<int>[1, 2, 3]);
+
+      final native = _FakeNativeBridge();
+      final counting = _CountingMetadataReader(
+        const LocalSimilarMediaFileMetadataReader(),
+      );
+      final repository = _repository(
+        root,
+        native,
+        metadataReader: counting,
+        projectionSink: _FakeProjectionSink(),
+      );
+      await repository.prepare(_request(file.path));
+      counting.reads = 0;
+      final cached = await repository.prepare(_request(file.path));
+      // Was 3 before removing the pre-loop projection source check.
+      expect(cached.wasCached, isTrue);
+      expect(counting.reads, 2);
+      expect(native.describeCount, 1);
+
+      final bareRoot = await Directory.systemTemp.createTemp(
+        'media-analysis-metadata-cached-bare-',
+      );
+      addTearDown(() => bareRoot.delete(recursive: true));
+      final bareFile = File('${bareRoot.path}/image.jpg');
+      await bareFile.writeAsBytes(<int>[1, 2, 3]);
+      final bareNative = _FakeNativeBridge();
+      final bareCounting = _CountingMetadataReader(
+        const LocalSimilarMediaFileMetadataReader(),
+      );
+      final bare = _repository(
+        bareRoot,
+        bareNative,
+        metadataReader: bareCounting,
+      );
+      await bare.prepare(_request(bareFile.path));
+      bareCounting.reads = 0;
+      final bareCached = await bare.prepare(_request(bareFile.path));
+      expect(bareCached.wasCached, isTrue);
+      expect(bareCounting.reads, 1);
+      expect(bareNative.describeCount, 1);
+    },
+  );
+
+  test(
+    'failure cache reads are skipped for explicit retry and cache hits',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'media-analysis-failure-reads-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final file = File('${root.path}/image.jpg');
+      await file.writeAsBytes(<int>[1, 2, 3]);
+      final native = _FakeNativeBridge()..fail = true;
+      final cache = _CountingCache(SimilarMediaCacheStore(rootDirectory: root));
+      final repository = _repository(root, native, cache: cache);
+      final request = _request(file.path);
+
+      await expectLater(
+        repository.prepare(request),
+        throwsA(isA<StateError>()),
+      );
+      // First miss: one description read plus one failure read.
+      expect(cache.descriptionReads, 1);
+      expect(cache.failureReads, 1);
+      expect(native.describeCount, 1);
+
+      // Ordinary miss after a recorded failure performs one failure read
+      // and is suppressed without a second Vision call.
+      cache.descriptionReads = 0;
+      cache.failureReads = 0;
+      await expectLater(
+        repository.prepare(request),
+        throwsA(isA<MediaAnalysisSuppressedFailureException>()),
+      );
+      expect(cache.descriptionReads, 1);
+      expect(cache.failureReads, 1);
+      expect(native.describeCount, 1);
+
+      // Explicit retry bypasses suppression with zero failure reads.
+      native.fail = false;
+      cache.descriptionReads = 0;
+      cache.failureReads = 0;
+      final retry = await repository.prepare(
+        request.copyWith(retryFailed: true),
+      );
+      expect(retry.wasCached, isFalse);
+      expect(cache.descriptionReads, 1);
+      expect(cache.failureReads, 0);
+      expect(native.describeCount, 2);
+
+      // Description hit performs zero failure reads.
+      cache.descriptionReads = 0;
+      cache.failureReads = 0;
+      final hit = await repository.prepare(request);
+      expect(hit.wasCached, isTrue);
+      expect(cache.descriptionReads, 1);
+      expect(cache.failureReads, 0);
+      expect(native.describeCount, 2);
+    },
+  );
+
+  test('equivalent normalized paths share in-flight work', () async {
+    final root = await Directory.systemTemp.createTemp(
+      'media-analysis-equivalent-path-',
+    );
+    addTearDown(() => root.delete(recursive: true));
+    final file = File('${root.path}/image.jpg');
+    await file.writeAsBytes(<int>[1, 2, 3]);
+    final native = _FakeNativeBridge()..holdDescription = true;
+    final repository = _repository(root, native);
+    final canonical = _request(file.path);
+    final nonNormalized = _request('${root.path}/./image.jpg');
+
+    final first = repository.prepare(canonical);
+    await native.started.future;
+    final second = repository.prepare(nonNormalized);
+    native.completeDescription();
+    final results = await Future.wait(<Future<MediaAnalysisPreparation>>[
+      first,
+      second,
+    ]);
+
+    expect(native.describeCount, 1);
+    expect(results[0].description.subjects['cat'], .9);
+    expect(results[1].description.subjects['cat'], .9);
+    expect(results[0].wasCached, isFalse);
+  });
+
+  test('in-flight work separates every identity dimension', () async {
+    final cases = <String, MediaAnalysisRequest Function(String)>{
+      'profile': (path) => _requestFull(path, profileId: 'profile-2'),
+      'revision': (path) => _requestFull(path, revision: 'revision-2'),
+      'mediaType': (path) => _requestFull(path, mediaType: MediaType.video),
+      'bookmark-empty-vs-null': (path) => _requestFull(path, bookmarkData: ''),
+      'bookmark-grant': (path) => _requestFull(path, bookmarkData: 'grant-two'),
+      'recipe': (path) => _requestFull(path, recipe: 'recipe-2'),
+      'timestamp': (path) => _requestFull(path, timestampMs: 1200),
+      'generation': (path) => _requestFull(path, cacheGeneration: 1),
+      'retry': (path) => _requestFull(path, retryFailed: true),
+    };
+    for (final entry in cases.entries) {
+      final root = await Directory.systemTemp.createTemp(
+        'media-analysis-separation-${entry.key}-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final file = File('${root.path}/image.jpg');
+      await file.writeAsBytes(<int>[1, 2, 3]);
+      final native = _FakeNativeBridge()..holdDescription = true;
+      final repository = _repository(
+        root,
+        native,
+        metadataReader: const _BookmarkIgnoringMetadataReader(),
+      );
+      final first = repository.prepare(_requestFull(file.path));
+      await native.started.future.timeout(const Duration(seconds: 2));
+      final second = repository.prepare(entry.value(file.path));
+      native.completeDescription();
+      // Recipe mismatch still proves separation: the second Vision call
+      // ran and then failed validation.
+      if (entry.key == 'recipe') {
+        final firstResult = await first;
+        expect(firstResult.wasCached, isFalse);
+        await expectLater(second, throwsA(isA<FormatException>()));
+      } else {
+        await Future.wait(<Future<MediaAnalysisPreparation>>[first, second]);
+      }
+      expect(
+        native.describeCount,
+        2,
+        reason: 'dimension ${entry.key} must separate in-flight work',
+      );
+    }
+  });
+
+  test('overlapping retryPendingProjections shares a single drain', () async {
+    final root = await Directory.systemTemp.createTemp(
+      'media-analysis-retry-coalesce-',
+    );
+    addTearDown(() => root.delete(recursive: true));
+    final file = File('${root.path}/image.jpg');
+    await file.writeAsBytes(<int>[1, 2, 3]);
+    final native = _FakeNativeBridge();
+    final switchable = _SwitchableProjectionSink(
+      _FakeProjectionSink()..fail = true,
+    );
+    final repository = _repository(root, native, projectionSink: switchable);
+    await repository.prepare(_request(file.path));
+    expect(switchable.upsertAttempts, 1);
+
+    final gated = _GatedProjectionSink();
+    switchable.delegate = gated;
+    final first = repository.retryPendingProjections();
+    await gated.entered.future.timeout(const Duration(seconds: 2));
+    final second = repository.retryPendingProjections();
+    // Release the shared drain only after both callers are attached.
+    gated.gate.complete();
+    await Future.wait(<Future<void>>[first, second]);
+
+    expect(gated.upsertAttempts, 1);
+    expect(gated.projections, hasLength(1));
+  });
+
+  test('failed retry entries remain recoverable on the next drain', () async {
+    final root = await Directory.systemTemp.createTemp(
+      'media-analysis-retry-recoverable-',
+    );
+    addTearDown(() => root.delete(recursive: true));
+    final file = File('${root.path}/image.jpg');
+    await file.writeAsBytes(<int>[1, 2, 3]);
+    final native = _FakeNativeBridge();
+    final switchable = _SwitchableProjectionSink(
+      _FakeProjectionSink()..fail = true,
+    );
+    final repository = _repository(root, native, projectionSink: switchable);
+    await repository.prepare(_request(file.path));
+
+    await repository.retryPendingProjections();
+    expect(switchable.upsertAttempts, 2);
+
+    final recovered = _FakeProjectionSink();
+    switchable.delegate = recovered;
+    await repository.retryPendingProjections();
+
+    expect(recovered.projections, hasLength(1));
+    expect(recovered.projections.single.description.subjects['cat'], .9);
+    // A further drain finds nothing left to persist.
+    await repository.retryPendingProjections();
+    expect(recovered.upsertAttempts, 1);
+  });
+
+  test(
+    'replacement pending entries survive an older drain completion',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'media-analysis-retry-replacement-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final file = File('${root.path}/image.jpg');
+      await file.writeAsBytes(<int>[1, 2, 3]);
+      final native = _FakeNativeBridge();
+      final switchable = _SwitchableProjectionSink(
+        _FakeProjectionSink()..fail = true,
+      );
+      final repository = _repository(root, native, projectionSink: switchable);
+      await repository.prepare(_request(file.path));
+
+      final gated = _GatedProjectionSink();
+      switchable.delegate = gated;
+      final olderDrain = repository.retryPendingProjections();
+      await gated.entered.future.timeout(const Duration(seconds: 2));
+
+      // While the older drain is blocked, a newer preparation replaces the
+      // pending entry with a new projection instance under the same key.
+      switchable.delegate = _FakeProjectionSink()..fail = true;
+      await repository.prepare(_request(file.path));
+
+      gated.gate.complete();
+      await olderDrain;
+      expect(gated.projections, hasLength(1));
+
+      final recovered = _FakeProjectionSink();
+      switchable.delegate = recovered;
+      await repository.retryPendingProjections();
+      expect(
+        recovered.projections,
+        hasLength(1),
+        reason: 'older drain must not discard the replacement entry',
+      );
+    },
+  );
 }
 
 MediaAnalysisRepositoryImpl _repository(
@@ -576,9 +905,10 @@ MediaAnalysisRepositoryImpl _repository(
   MediaAnalysisProjectionIdentityResolver? projectionIdentityResolver,
   MediaAnalysisInferenceScheduler? scheduler,
   MediaAnalysisFileMetadataReader? metadataReader,
+  MediaAnalysisCache? cache,
 }) => MediaAnalysisRepositoryImpl(
   nativeBridge: native,
-  cache: SimilarMediaCacheStore(rootDirectory: root),
+  cache: cache ?? SimilarMediaCacheStore(rootDirectory: root),
   metadataReader: metadataReader ?? const LocalSimilarMediaFileMetadataReader(),
   projectionSink: projectionSink,
   projectionIdentityResolver: projectionIdentityResolver,
@@ -594,21 +924,165 @@ MediaAnalysisRequest _request(
   int? timestampMs,
   int? cacheGeneration,
   bool Function()? isStillCurrent,
-}) => MediaAnalysisRequest(
-  profileId: 'profile-1',
-  path: path,
+}) => _requestFull(
+  path,
+  retryFailed: retryFailed,
+  requireProjectionPersistence: requireProjectionPersistence,
   mediaType: mediaType,
-  recipe: 'recipe-1',
   bookmarkData: bookmarkData,
   timestampMs: timestampMs,
-  assetId: 'asset-1',
-  mediaId: 'media-1',
-  revision: 'revision-1',
+  cacheGeneration: cacheGeneration,
+  isStillCurrent: isStillCurrent,
+);
+
+MediaAnalysisRequest _requestFull(
+  String path, {
+  String profileId = 'profile-1',
+  MediaType mediaType = MediaType.image,
+  String recipe = 'recipe-1',
+  String? bookmarkData,
+  int? timestampMs,
+  String? assetId = 'asset-1',
+  String? mediaId = 'media-1',
+  String? revision = 'revision-1',
+  bool retryFailed = false,
+  bool requireProjectionPersistence = false,
+  int? cacheGeneration,
+  bool Function()? isStillCurrent,
+}) => MediaAnalysisRequest(
+  profileId: profileId,
+  path: path,
+  mediaType: mediaType,
+  recipe: recipe,
+  bookmarkData: bookmarkData,
+  timestampMs: timestampMs,
+  assetId: assetId,
+  mediaId: mediaId,
+  revision: revision,
   retryFailed: retryFailed,
   requireProjectionPersistence: requireProjectionPersistence,
   cacheGeneration: cacheGeneration,
   isStillCurrent: isStillCurrent,
 );
+
+class _CountingMetadataReader implements MediaAnalysisFileMetadataReader {
+  _CountingMetadataReader(this.delegate);
+
+  final MediaAnalysisFileMetadataReader delegate;
+  int reads = 0;
+
+  @override
+  Future<MediaAnalysisFileMetadata?> read({
+    required String path,
+    String? bookmarkData,
+  }) {
+    reads++;
+    return delegate.read(path: path, bookmarkData: bookmarkData);
+  }
+}
+
+class _CountingCache implements MediaAnalysisCache {
+  _CountingCache(this.delegate);
+
+  final MediaAnalysisCache delegate;
+  int descriptionReads = 0;
+  int failureReads = 0;
+
+  @override
+  String? get storageWarning => delegate.storageWarning;
+
+  @override
+  Future<MediaAnalysisCachedDescription?> readDescription({
+    required String profileId,
+    required String path,
+    required String fingerprint,
+    int? timestampMs,
+    String? recipe,
+  }) {
+    descriptionReads++;
+    return delegate.readDescription(
+      profileId: profileId,
+      path: path,
+      fingerprint: fingerprint,
+      timestampMs: timestampMs,
+      recipe: recipe,
+    );
+  }
+
+  @override
+  Future<MediaAnalysisCachedFailure?> readFailure({
+    required String profileId,
+    required String path,
+    required String fingerprint,
+    int? timestampMs,
+    String? recipe,
+  }) {
+    failureReads++;
+    return delegate.readFailure(
+      profileId: profileId,
+      path: path,
+      fingerprint: fingerprint,
+      timestampMs: timestampMs,
+      recipe: recipe,
+    );
+  }
+
+  @override
+  Future<void> writeDescription({
+    required String profileId,
+    required MediaAnalysisCachedDescription description,
+    int? expectedGeneration,
+    bool Function()? isStillValid,
+  }) => delegate.writeDescription(
+    profileId: profileId,
+    description: description,
+    expectedGeneration: expectedGeneration,
+    isStillValid: isStillValid,
+  );
+
+  @override
+  Future<void> writeFailure({
+    required String profileId,
+    required MediaAnalysisCachedFailure failure,
+    int? expectedGeneration,
+    bool Function()? isStillValid,
+  }) => delegate.writeFailure(
+    profileId: profileId,
+    failure: failure,
+    expectedGeneration: expectedGeneration,
+    isStillValid: isStillValid,
+  );
+}
+
+class _SwitchableProjectionSink implements MediaAnalysisProjectionSink {
+  _SwitchableProjectionSink(this.delegate);
+
+  MediaAnalysisProjectionSink delegate;
+  int get upsertAttempts => delegate is _FakeProjectionSink
+      ? (delegate as _FakeProjectionSink).upsertAttempts
+      : -1;
+
+  @override
+  Future<void> upsert(MediaAnalysisProjection projection) =>
+      delegate.upsert(projection);
+}
+
+class _GatedProjectionSink implements MediaAnalysisProjectionSink {
+  final List<MediaAnalysisProjection> projections = <MediaAnalysisProjection>[];
+  final Completer<void> entered = Completer<void>();
+  Completer<void> gate = Completer<void>();
+  int upsertAttempts = 0;
+
+  @override
+  Future<void> upsert(MediaAnalysisProjection projection) async {
+    upsertAttempts++;
+    if (!entered.isCompleted) {
+      entered.complete();
+    }
+    await gate.future;
+    projections.add(projection);
+  }
+}
 
 class _FakeNativeBridge implements MediaAnalysisNativeBridge {
   int describeCount = 0;
