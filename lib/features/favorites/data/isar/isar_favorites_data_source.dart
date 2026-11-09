@@ -84,6 +84,10 @@ class IsarFavoritesDataSource {
   }
 
   /// Adds multiple [favorites] ensuring existing entries are replaced.
+  ///
+  /// A single bulk write replaces the per-row puts: repeats of one natural key
+  /// collapse to the last occurrence first, matching sequential-put last-wins
+  /// semantics while touching each row once.
   Future<void> addFavorites(List<FavoriteModel> favorites) async {
     if (favorites.isEmpty) {
       return;
@@ -92,9 +96,7 @@ class IsarFavoritesDataSource {
     final collections = await _mapModels(favorites);
     await _executeSafely(() async {
       await _favoriteStore.writeTxn(() async {
-        for (final collection in collections) {
-          await _favoriteStore.put(collection);
-        }
+        await _favoriteStore.putAll(_dedupeByNaturalKey(collections));
       });
     }, 'Failed to add favorites');
   }
@@ -117,29 +119,39 @@ class IsarFavoritesDataSource {
     }
 
     await _executeSafely(() async {
+      // Resolve every primary id first, outside the write txn, so the txn
+      // itself is a single uninterrupted delete with no reads inside it.
+      final ids = await _resolveFavoriteIds(itemIds, type);
+      if (ids.isEmpty) {
+        return;
+      }
       await _favoriteStore.writeTxn(() async {
-        if (type != null) {
-          final ids = itemIds
-              .map((itemId) => favoriteCollectionId(profileId, itemId, type))
-              .toList(growable: false);
-          await _favoriteStore.deleteByIds(ids);
-          return;
-        }
-
-        final toDelete = <Id>[];
-        for (final itemId in itemIds) {
-          final matches = await _favoriteStore.getByItemId(profileId, itemId);
-          if (matches.isEmpty) {
-            continue;
-          }
-          toDelete.addAll(matches.map((collection) => collection.id));
-        }
-
-        if (toDelete.isNotEmpty) {
-          await _favoriteStore.deleteByIds(toDelete);
-        }
+        await _favoriteStore.deleteByIds(ids);
       });
     }, 'Failed to remove favorites');
+  }
+
+  /// Resolves the Isar primary ids for [itemIds] ahead of the deleting txn.
+  ///
+  /// A typed removal addresses rows directly through the deterministic
+  /// composite id; a typeless one fans out across both types first, so the
+  /// write txn never has to read. Inputs are deduplicated either way.
+  Future<List<Id>> _resolveFavoriteIds(
+    List<String> itemIds,
+    FavoriteItemType? type,
+  ) async {
+    await _ensureReady();
+    if (type != null) {
+      return itemIds.toSet()
+          .map((itemId) => favoriteCollectionId(profileId, itemId, type))
+          .toList(growable: false);
+    }
+    final ids = <Id>{};
+    for (final itemId in itemIds.toSet()) {
+      final matches = await _favoriteStore.getByItemId(profileId, itemId);
+      ids.addAll(matches.map((collection) => collection.id));
+    }
+    return ids.toList(growable: false);
   }
 
   /// Removes this profile's favorites, leaving other profiles' alone.
@@ -231,25 +243,63 @@ class IsarFavoritesDataSource {
   }
 
   /// Convenience accessor returning IDs for all favorited media items.
-  Future<List<String>> getFavoriteMediaIds() async {
-    await _ensureReady();
-    final mediaFavorites =
-        await getFavoritesByType(FavoriteItemType.media, newestFirst: false);
-    return mediaFavorites
-        .map((favorite) => favorite.itemId)
-        .toList(growable: false);
-  }
+  ///
+  /// Projects only the item ids when the injected store offers that
+  /// capability, so rows are never decoded; otherwise falls back to mapping
+  /// the full models. Either way the order is oldest-first.
+  Future<List<String>> getFavoriteMediaIds() =>
+      _getFavoriteItemIds(FavoriteItemType.media);
 
   /// Convenience accessor returning IDs for all favorited directories.
-  Future<List<String>> getFavoriteDirectoryIds() async {
+  ///
+  /// Projects only the item ids when the injected store offers that
+  /// capability, so rows are never decoded; otherwise falls back to mapping
+  /// the full models. Either way the order is oldest-first.
+  Future<List<String>> getFavoriteDirectoryIds() =>
+      _getFavoriteItemIds(FavoriteItemType.directory);
+
+  Future<List<String>> _getFavoriteItemIds(FavoriteItemType type) async {
     await _ensureReady();
-    final directoryFavorites = await getFavoritesByType(
-      FavoriteItemType.directory,
-      newestFirst: false,
-    );
-    return directoryFavorites
-        .map((favorite) => favorite.itemId)
-        .toList(growable: false);
+    // `is` does not promote across unrelated interfaces here, so bind the
+    // capability with a pattern instead of relying on promotion.
+    if (_favoriteStore case final FavoriteItemIdStore projection) {
+      try {
+        return await projection.getItemIdsByType(
+          profileId,
+          type,
+          newestFirst: false,
+        );
+      } catch (error, stackTrace) {
+        Error.throwWithStackTrace(
+          PersistenceError('Failed to load favorite ids: $error'),
+          stackTrace,
+        );
+      }
+    }
+    final favorites = await getFavoritesByType(type, newestFirst: false);
+    return favorites.map((favorite) => favorite.itemId).toList(growable: false);
+  }
+
+  /// Collapses repeats of one natural key to the last occurrence.
+  ///
+  /// The composite unique index would replace them on write anyway; deduping
+  /// first keeps the batch to one row per key with last-wins semantics, the
+  /// same outcome sequential puts produced.
+  static List<FavoriteCollection> _dedupeByNaturalKey(
+    List<FavoriteCollection> collections,
+  ) {
+    if (collections.length < 2) {
+      return collections;
+    }
+    final unique = <String, FavoriteCollection>{};
+    for (final collection in collections) {
+      unique[favoriteKey(
+        collection.profileId,
+        collection.itemId,
+        collection.itemType,
+      )] = collection;
+    }
+    return unique.values.toList(growable: false);
   }
 
   Future<List<FavoriteCollection>> _mapModels(
@@ -375,7 +425,23 @@ abstract interface class FavoriteCollectionStore {
   Future<T> writeTxn<T>(Future<T> Function() action);
 }
 
-class IsarFavoriteCollectionStore implements FavoriteCollectionStore {
+/// Optional capability a [FavoriteCollectionStore] can offer to project only
+/// the favorited item ids for a profile and type, without decoding full rows.
+///
+/// The data source prefers it when the injected store provides it and falls
+/// back to mapping full models otherwise, so pre-existing implementers keep
+/// working unchanged.
+abstract interface class FavoriteItemIdStore {
+  /// Item ids for [profileId] and [type], oldest-first unless [newestFirst].
+  Future<List<String>> getItemIdsByType(
+    String profileId,
+    FavoriteItemType type, {
+    required bool newestFirst,
+  });
+}
+
+class IsarFavoriteCollectionStore
+    implements FavoriteCollectionStore, FavoriteItemIdStore {
   IsarFavoriteCollectionStore(IsarDatabase database)
     : _resolveIsar = (() => database.instance);
 
@@ -399,17 +465,34 @@ class IsarFavoriteCollectionStore implements FavoriteCollectionStore {
 
   @override
   Future<List<FavoriteCollection>> getByProfileId(String profileId) {
-    return _collection.filter().profileIdEqualTo(profileId).findAll();
+    return _collection
+        .where()
+        .profileIdEqualTo(profileId)
+        .sortByAddedAt()
+        .thenByItemId()
+        .thenByItemType()
+        .findAll();
   }
 
   @override
   Future<void> putAll(List<FavoriteCollection> favorites) async {
+    if (favorites.isEmpty) {
+      return;
+    }
     await _collection.putAll(favorites);
+    // The async bulk path persists rows but never their links — only the sync
+    // put does — so save them explicitly while still in the caller's write
+    // txn. Covered by the close/reopen link tests: without this the rows
+    // survive but every link reads back null.
+    for (final favorite in favorites) {
+      await favorite.media.save();
+      await favorite.directory.save();
+    }
   }
 
   @override
   Future<void> put(FavoriteCollection favorite) {
-    return _collection.put(favorite);
+    return putAll(<FavoriteCollection>[favorite]);
   }
 
   @override
@@ -432,7 +515,7 @@ class IsarFavoriteCollectionStore implements FavoriteCollectionStore {
 
   @override
   Future<void> deleteByProfileId(String profileId) async {
-    await _collection.filter().profileIdEqualTo(profileId).deleteAll();
+    await _collection.where().profileIdEqualTo(profileId).deleteAll();
   }
 
   @override
@@ -452,10 +535,13 @@ class IsarFavoriteCollectionStore implements FavoriteCollectionStore {
     String profileId,
     String itemId,
   ) {
+    // Leads with the composite unique index on itemId, then scopes the few
+    // rows sharing that content-derived id down to this profile.
     return _collection
+        .where()
+        .itemIdEqualToAnyItemTypeProfileId(itemId)
         .filter()
         .profileIdEqualTo(profileId)
-        .itemIdEqualTo(itemId)
         .findAll();
   }
 
@@ -465,9 +551,13 @@ class IsarFavoriteCollectionStore implements FavoriteCollectionStore {
     FavoriteItemType type,
   ) {
     return _collection
-        .filter()
+        .where()
         .profileIdEqualTo(profileId)
+        .filter()
         .itemTypeEqualTo(type)
+        .sortByAddedAt()
+        .thenByItemId()
+        .thenByItemType()
         .findAll();
   }
 
@@ -478,13 +568,50 @@ class IsarFavoriteCollectionStore implements FavoriteCollectionStore {
     FavoriteItemType? type,
   }) {
     var query = _collection
-        .filter()
+        .where()
         .profileIdEqualTo(profileId)
+        .filter()
         .addedAtGreaterThan(threshold, include: false);
     if (type != null) {
       query = query.itemTypeEqualTo(type);
     }
-    return query.findAll();
+    return query
+        .sortByAddedAt()
+        .thenByItemId()
+        .thenByItemType()
+        .findAll();
+  }
+
+  @override
+  Future<List<String>> getItemIdsByType(
+    String profileId,
+    FavoriteItemType type, {
+    required bool newestFirst,
+  }) {
+    // Projects the indexed itemId property straight from the query, so no row
+    // — and in particular no metadataJson — is ever decoded on this path. The
+    // itemId/itemType tiebreak matches the model reads: equal timestamps keep
+    // the same deterministic order in both directions, mirroring the old
+    // stable-sort behavior.
+    final filtered = _collection
+        .where()
+        .profileIdEqualTo(profileId)
+        .filter()
+        .itemTypeEqualTo(type);
+    if (newestFirst) {
+      return filtered
+          .sortByAddedAtDesc()
+          .thenByItemId()
+          .thenByItemType()
+          .itemIdProperty()
+          .findAll();
+    }
+    return filtered
+        .sortByAddedAt()
+        .thenByItemId()
+        .thenByItemType()
+        .itemIdProperty()
+        .findAll();
   }
 
   @override

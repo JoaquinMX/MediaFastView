@@ -1,4 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:media_fast_view/core/error/app_error.dart';
+import 'package:media_fast_view/core/services/isar_database.dart';
+import 'package:media_fast_view/features/favorites/data/isar/favorite_collection.dart';
 import 'package:media_fast_view/features/favorites/data/isar/isar_favorites_data_source.dart';
 import 'package:media_fast_view/features/favorites/data/models/favorite_model.dart';
 import 'package:media_fast_view/features/favorites/domain/entities/favorite_item_type.dart';
@@ -32,7 +35,7 @@ void main() {
       );
     });
 
-    FavoriteModel _buildFavorite(
+    FavoriteModel buildFavorite(
       String id,
       FavoriteItemType type, {
       DateTime? addedAt,
@@ -46,7 +49,7 @@ void main() {
       );
     }
 
-    MediaModel _buildMedia(String id, String directoryId) {
+    MediaModel buildMedia(String id, String directoryId) {
       return MediaModel(
         id: id,
         path: '/media/$id',
@@ -58,7 +61,7 @@ void main() {
       );
     }
 
-    DirectoryModel _buildDirectory(String id) {
+    DirectoryModel buildDirectory(String id) {
       return DirectoryModel(
         id: id,
         path: '/dir/$id',
@@ -67,11 +70,11 @@ void main() {
       );
     }
 
-    Future<void> _seedMedia(List<MediaModel> media) async {
+    Future<void> seedMedia(List<MediaModel> media) async {
       await mediaStore.putAll(media.map((item) => item.toCollection()).toList());
     }
 
-    Future<void> _seedDirectories(List<DirectoryModel> directories) async {
+    Future<void> seedDirectories(List<DirectoryModel> directories) async {
       await directoryStore
           .putAll(directories.map((dir) => dir.toCollection()).toList());
     }
@@ -83,7 +86,7 @@ void main() {
     });
 
     test('addFavorite stores favorite data', () async {
-      final favorite = _buildFavorite('media-1', FavoriteItemType.media);
+      final favorite = buildFavorite('media-1', FavoriteItemType.media);
 
       await dataSource.addFavorite(favorite);
 
@@ -93,9 +96,9 @@ void main() {
 
     test('saveFavorites replaces existing entries', () async {
       await dataSource
-          .saveFavorites(<FavoriteModel>[_buildFavorite('media-1', FavoriteItemType.media)]);
+          .saveFavorites(<FavoriteModel>[buildFavorite('media-1', FavoriteItemType.media)]);
 
-      final replacement = _buildFavorite('dir-1', FavoriteItemType.directory);
+      final replacement = buildFavorite('dir-1', FavoriteItemType.directory);
       await dataSource.saveFavorites(<FavoriteModel>[replacement]);
 
       final favorites = await dataSource.getFavorites();
@@ -103,7 +106,7 @@ void main() {
     });
 
     test('toggleFavorite removes existing entry', () async {
-      final favorite = _buildFavorite('media-1', FavoriteItemType.media);
+      final favorite = buildFavorite('media-1', FavoriteItemType.media);
       await dataSource.addFavorite(favorite);
 
       await dataSource.toggleFavorite(favorite);
@@ -113,7 +116,7 @@ void main() {
     });
 
     test('toggleFavorite adds entry when missing', () async {
-      final favorite = _buildFavorite('media-1', FavoriteItemType.media);
+      final favorite = buildFavorite('media-1', FavoriteItemType.media);
 
       await dataSource.toggleFavorite(favorite);
 
@@ -122,8 +125,8 @@ void main() {
     });
 
     test('removeFavorite deletes by type when provided', () async {
-      final favoriteA = _buildFavorite('item-1', FavoriteItemType.media);
-      final favoriteB = _buildFavorite('item-1', FavoriteItemType.directory);
+      final favoriteA = buildFavorite('item-1', FavoriteItemType.media);
+      final favoriteB = buildFavorite('item-1', FavoriteItemType.directory);
       await dataSource.saveFavorites(<FavoriteModel>[favoriteA, favoriteB]);
 
       await dataSource.removeFavorite('item-1', type: FavoriteItemType.media);
@@ -133,8 +136,8 @@ void main() {
     });
 
     test('removeFavorites deletes all matching IDs when type omitted', () async {
-      final favoriteA = _buildFavorite('item-1', FavoriteItemType.media);
-      final favoriteB = _buildFavorite('item-2', FavoriteItemType.media);
+      final favoriteA = buildFavorite('item-1', FavoriteItemType.media);
+      final favoriteB = buildFavorite('item-2', FavoriteItemType.media);
       await dataSource.saveFavorites(<FavoriteModel>[favoriteA, favoriteB]);
 
       await dataSource.removeFavorites(<String>['item-1']);
@@ -144,7 +147,7 @@ void main() {
     });
 
     test('isFavorite honours optional type parameter', () async {
-      final favorite = _buildFavorite('media-1', FavoriteItemType.media);
+      final favorite = buildFavorite('media-1', FavoriteItemType.media);
       await dataSource.addFavorite(favorite);
 
       final anyType = await dataSource.isFavorite('media-1');
@@ -159,12 +162,12 @@ void main() {
     });
 
     test('getFavoritesByType returns newest first when requested', () async {
-      final oldFavorite = _buildFavorite(
+      final oldFavorite = buildFavorite(
         'media-1',
         FavoriteItemType.media,
         addedAt: DateTime.utc(2024, 1, 1),
       );
-      final newFavorite = _buildFavorite(
+      final newFavorite = buildFavorite(
         'media-2',
         FavoriteItemType.media,
         addedAt: DateTime.utc(2024, 2, 1),
@@ -180,17 +183,17 @@ void main() {
     });
 
     test('getFavoritesAddedAfter filters by threshold and type', () async {
-      final early = _buildFavorite(
+      final early = buildFavorite(
         'media-1',
         FavoriteItemType.media,
         addedAt: DateTime.utc(2024, 1, 1),
       );
-      final lateMedia = _buildFavorite(
+      final lateMedia = buildFavorite(
         'media-2',
         FavoriteItemType.media,
         addedAt: DateTime.utc(2024, 3, 1),
       );
-      final lateDirectory = _buildFavorite(
+      final lateDirectory = buildFavorite(
         'dir-1',
         FavoriteItemType.directory,
         addedAt: DateTime.utc(2024, 3, 1),
@@ -206,9 +209,9 @@ void main() {
     });
 
     test('getFavoriteMediaIds returns IDs for media favorites', () async {
-      final mediaFavorite = _buildFavorite('media-1', FavoriteItemType.media);
+      final mediaFavorite = buildFavorite('media-1', FavoriteItemType.media);
       final directoryFavorite =
-          _buildFavorite('dir-1', FavoriteItemType.directory);
+          buildFavorite('dir-1', FavoriteItemType.directory);
       await dataSource
           .saveFavorites(<FavoriteModel>[mediaFavorite, directoryFavorite]);
 
@@ -217,15 +220,274 @@ void main() {
       expect(ids, equals(<String>['media-1']));
     });
 
-    test('mapping attaches links when available', () async {
-      final directory = _buildDirectory('dir-1');
-      final media = _buildMedia('media-1', directory.id);
-      await _seedDirectories(<DirectoryModel>[directory]);
-      await _seedMedia(<MediaModel>[media]);
+    test('getFavorites returns oldest first', () async {
+      final oldFavorite = buildFavorite(
+        'media-old',
+        FavoriteItemType.media,
+        addedAt: DateTime.utc(2024, 1, 1),
+      );
+      final newFavorite = buildFavorite(
+        'media-new',
+        FavoriteItemType.media,
+        addedAt: DateTime.utc(2024, 3, 1),
+      );
+      await dataSource.saveFavorites(<FavoriteModel>[newFavorite, oldFavorite]);
 
-      final favoriteMedia = _buildFavorite('media-1', FavoriteItemType.media);
+      expect(await dataSource.getFavorites(), <FavoriteModel>[
+        oldFavorite,
+        newFavorite,
+      ]);
+    });
+
+    test('getFavoritesByType defaults to newest first', () async {
+      final oldFavorite = buildFavorite(
+        'media-1',
+        FavoriteItemType.media,
+        addedAt: DateTime.utc(2024, 1, 1),
+      );
+      final newFavorite = buildFavorite(
+        'media-2',
+        FavoriteItemType.media,
+        addedAt: DateTime.utc(2024, 2, 1),
+      );
+      await dataSource.saveFavorites(<FavoriteModel>[oldFavorite, newFavorite]);
+
+      expect(
+        await dataSource.getFavoritesByType(FavoriteItemType.media),
+        <FavoriteModel>[newFavorite, oldFavorite],
+      );
+      expect(
+        await dataSource.getFavoritesByType(
+          FavoriteItemType.media,
+          newestFirst: false,
+        ),
+        <FavoriteModel>[oldFavorite, newFavorite],
+      );
+    });
+
+    test('getFavoritesAddedAfter excludes the threshold itself', () async {
+      final threshold = DateTime.utc(2024, 2, 1);
+      final atThreshold = buildFavorite(
+        'media-1',
+        FavoriteItemType.media,
+        addedAt: threshold,
+      );
+      final afterThreshold = buildFavorite(
+        'media-2',
+        FavoriteItemType.media,
+        addedAt: threshold.add(const Duration(milliseconds: 1)),
+      );
+      await dataSource.saveFavorites(<FavoriteModel>[
+        atThreshold,
+        afterThreshold,
+      ]);
+
+      expect(
+        await dataSource.getFavoritesAddedAfter(threshold),
+        <FavoriteModel>[afterThreshold],
+      );
+    });
+
+    test('profiles stay isolated across overlapping ids and types', () async {
+      final other = IsarFavoritesDataSource(
+        database,
+        profileId: 'profile-2',
+        favoriteStoreBuilder: (_) => favoriteStore,
+        mediaStoreBuilder: (_) => mediaStore,
+        directoryStoreBuilder: (_) => directoryStore,
+      );
+      final moment = DateTime.utc(2024, 3, 1);
+      await dataSource.saveFavorites(<FavoriteModel>[
+        buildFavorite('shared', FavoriteItemType.media, addedAt: moment),
+        buildFavorite('shared', FavoriteItemType.directory, addedAt: moment),
+      ]);
+      await other.saveFavorites(<FavoriteModel>[
+        buildFavorite('shared', FavoriteItemType.media,
+            profileId: 'profile-2', addedAt: moment),
+      ]);
+
+      expect(await dataSource.getFavorites(), hasLength(2));
+      expect(await other.getFavorites(), hasLength(1));
+
+      await dataSource.clearFavorites();
+
+      expect(await dataSource.getFavorites(), isEmpty);
+      expect(await other.getFavorites(), hasLength(1));
+
+      await other.toggleFavorite(
+        buildFavorite('shared', FavoriteItemType.media,
+            profileId: 'profile-2', addedAt: moment),
+      );
+      expect(await other.getFavorites(), isEmpty);
+      expect(await dataSource.getFavorites(), isEmpty);
+    });
+
+    test('saveFavorites replaces only the calling profile', () async {
+      final other = IsarFavoritesDataSource(
+        database,
+        profileId: 'profile-2',
+        favoriteStoreBuilder: (_) => favoriteStore,
+        mediaStoreBuilder: (_) => mediaStore,
+        directoryStoreBuilder: (_) => directoryStore,
+      );
+      final kept = buildFavorite('media-9', FavoriteItemType.media,
+          profileId: 'profile-2');
+      await other.saveFavorites(<FavoriteModel>[kept]);
+      await dataSource.saveFavorites(<FavoriteModel>[
+        buildFavorite('media-1', FavoriteItemType.media),
+      ]);
+
+      expect(await other.getFavorites(), <FavoriteModel>[kept]);
+    });
+
+    test('typeless removeFavorites deletes across types at once', () async {
+      await dataSource.saveFavorites(<FavoriteModel>[
+        buildFavorite('item-1', FavoriteItemType.media),
+        buildFavorite('item-1', FavoriteItemType.directory),
+        buildFavorite('item-2', FavoriteItemType.media),
+      ]);
+
+      // Duplicated and unknown ids are tolerated, not errors.
+      await dataSource.removeFavorites(<String>['item-1', 'item-1', 'nope']);
+
+      expect(await dataSource.getFavorites(), <FavoriteModel>[
+        buildFavorite('item-2', FavoriteItemType.media),
+      ]);
+    });
+
+    test('addFavorites dedupes repeats keeping the last occurrence', () async {
+      final first = FavoriteModel(
+        itemId: 'media-1',
+        profileId: 'profile-1',
+        itemType: FavoriteItemType.media,
+        addedAt: DateTime.utc(2024, 1, 1),
+        metadata: const <String, dynamic>{'v': 1},
+      );
+      final last = FavoriteModel(
+        itemId: 'media-1',
+        profileId: 'profile-1',
+        itemType: FavoriteItemType.media,
+        addedAt: DateTime.utc(2024, 2, 1),
+        metadata: const <String, dynamic>{'v': 2},
+      );
+      await dataSource.addFavorites(<FavoriteModel>[first, last]);
+
+      expect(await dataSource.getFavorites(), <FavoriteModel>[last]);
+    });
+
+    test('id accessors fall back to decoded models oldest-first', () async {
+      // The injected in-memory store does not offer the id-projection
+      // capability, so this exercises the fallback path by construction.
+      expect(favoriteStore, isNot(isA<FavoriteItemIdStore>()));
+      final moment = DateTime.utc(2024, 3, 1);
+      await dataSource.saveFavorites(<FavoriteModel>[
+        buildFavorite('m-new', FavoriteItemType.media,
+            addedAt: moment.add(const Duration(hours: 1))),
+        buildFavorite('m-old', FavoriteItemType.media, addedAt: moment),
+        buildFavorite('d-1', FavoriteItemType.directory, addedAt: moment),
+      ]);
+
+      expect(await dataSource.getFavoriteMediaIds(), <String>[
+        'm-old',
+        'm-new',
+      ]);
+      expect(await dataSource.getFavoriteDirectoryIds(), <String>['d-1']);
+    });
+
+    test('isFavorite is scoped to the calling profile', () async {
+      final other = IsarFavoritesDataSource(
+        database,
+        profileId: 'profile-2',
+        favoriteStoreBuilder: (_) => favoriteStore,
+        mediaStoreBuilder: (_) => mediaStore,
+        directoryStoreBuilder: (_) => directoryStore,
+      );
+      await dataSource.addFavorite(
+        buildFavorite('media-1', FavoriteItemType.media),
+      );
+
+      expect(await dataSource.isFavorite('media-1'), isTrue);
+      expect(await other.isFavorite('media-1'), isFalse);
+    });
+
+    test('store failures surface as PersistenceError', () async {
+      IsarFavoritesDataSource failing({
+        FavoriteCollectionStore Function(IsarDatabase)? favoriteStoreBuilder,
+      }) {
+        return IsarFavoritesDataSource(
+          database,
+          profileId: 'profile-1',
+          favoriteStoreBuilder: favoriteStoreBuilder,
+          mediaStoreBuilder: (_) => mediaStore,
+          directoryStoreBuilder: (_) => directoryStore,
+        );
+      }
+
+      final readFailing = failing(
+        favoriteStoreBuilder: (_) => _ThrowingReadsFavoriteStore(),
+      );
+      await expectLater(
+        readFailing.getFavorites(),
+        throwsA(isA<PersistenceError>()),
+      );
+      await expectLater(
+        readFailing.getFavoritesByType(FavoriteItemType.media),
+        throwsA(isA<PersistenceError>()),
+      );
+      await expectLater(
+        readFailing.getFavoritesAddedAfter(DateTime.utc(2024, 1, 1)),
+        throwsA(isA<PersistenceError>()),
+      );
+
+      final txnStore = _ThrowingTxnFavoriteStore();
+      final txnFailing = IsarFavoritesDataSource(
+        database,
+        profileId: 'profile-1',
+        favoriteStoreBuilder: (_) => txnStore,
+        mediaStoreBuilder: (_) => mediaStore,
+        directoryStoreBuilder: (_) => directoryStore,
+      );
+      // Seed past the throwing txn so removal reaches the failing delete.
+      await txnStore.put(
+        buildFavorite('media-1', FavoriteItemType.media).toCollection(),
+      );
+      await expectLater(
+        txnFailing.saveFavorites(<FavoriteModel>[
+          buildFavorite('media-1', FavoriteItemType.media),
+        ]),
+        throwsA(isA<PersistenceError>()),
+      );
+      await expectLater(
+        txnFailing.addFavorites(<FavoriteModel>[
+          buildFavorite('media-1', FavoriteItemType.media),
+        ]),
+        throwsA(isA<PersistenceError>()),
+      );
+      await expectLater(
+        txnFailing.removeFavorites(<String>['media-1']),
+        throwsA(isA<PersistenceError>()),
+      );
+      await expectLater(
+        txnFailing.clearFavorites(),
+        throwsA(isA<PersistenceError>()),
+      );
+      await expectLater(
+        txnFailing.toggleFavorite(
+          buildFavorite('media-1', FavoriteItemType.media),
+        ),
+        throwsA(isA<PersistenceError>()),
+      );
+    });
+
+    test('mapping attaches links when available', () async {
+      final directory = buildDirectory('dir-1');
+      final media = buildMedia('media-1', directory.id);
+      await seedDirectories(<DirectoryModel>[directory]);
+      await seedMedia(<MediaModel>[media]);
+
+      final favoriteMedia = buildFavorite('media-1', FavoriteItemType.media);
       final favoriteDirectory =
-          _buildFavorite('dir-1', FavoriteItemType.directory);
+          buildFavorite('dir-1', FavoriteItemType.directory);
 
       await dataSource.saveFavorites(
         <FavoriteModel>[favoriteMedia, favoriteDirectory],
@@ -244,4 +506,35 @@ void main() {
       );
     });
   });
+}
+
+class _ThrowingReadsFavoriteStore extends InMemoryFavoriteCollectionStore {
+  @override
+  Future<List<FavoriteCollection>> getByProfileId(String profileId) {
+    throw StateError('disk gone');
+  }
+
+  @override
+  Future<List<FavoriteCollection>> getByType(
+    String profileId,
+    FavoriteItemType type,
+  ) {
+    throw StateError('disk gone');
+  }
+
+  @override
+  Future<List<FavoriteCollection>> getAddedAfter(
+    String profileId,
+    DateTime threshold, {
+    FavoriteItemType? type,
+  }) {
+    throw StateError('disk gone');
+  }
+}
+
+class _ThrowingTxnFavoriteStore extends InMemoryFavoriteCollectionStore {
+  @override
+  Future<T> writeTxn<T>(Future<T> Function() action) {
+    throw StateError('txn failed');
+  }
 }
