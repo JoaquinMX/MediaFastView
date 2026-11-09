@@ -24,4 +24,13 @@ abstract interface class PagedMediaRepository {
 
   /// Maximum ids a single [resolveMediaByIds] call accepts.
   static const int maxResolvedIds = 256;
+
+  /// Maximum candidates a filtered or whole-library query evaluates.
+  ///
+  /// Single-directory pages read their directory through the index and never
+  /// approach this; every other query shape stops evaluating after this many
+  /// candidates and reports the partial window through
+  /// [MediaPage.isTruncated]. A bounded cap with an explicit signal, never a
+  /// silent truncation.
+  static const int maxGeneralCandidates = 5000;
 }

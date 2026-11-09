@@ -67,9 +67,12 @@ class IsarMediaDataSource {
   /// it; query pages carry the generation they were selected from.
   int _generation = 0;
 
-  /// Compact per-generation global orderings (sorted id lists only, never
-  /// entities) backing computed-comparator pages.
-  final MediaOrderingCache _orderingCache = MediaOrderingCache();
+  /// Maximum rows persisted per write transaction by [saveMedia]/[addMedia].
+  ///
+  /// Keeps any single transaction bounded no matter how large the incoming
+  /// list is; small refreshes (the common case) still complete in one write.
+  /// Visible for tests asserting batch boundaries.
+  static const int writeBatchSize = 500;
 
   final IsarMediaQuery _queryExecutor = const IsarMediaQuery();
 
@@ -101,10 +104,7 @@ class IsarMediaDataSource {
           .toList(growable: false);
       final collections = await _mediaStore.getAll();
       final scoped = collections
-          .where(
-            (collection) =>
-                roots.any((root) => p.isWithin(root, collection.path)),
-          )
+          .where((collection) => _isUnderRoots(collection.path, roots))
           .toList(growable: false);
       final models = await _toScopedModels(scoped);
 
@@ -126,16 +126,28 @@ class IsarMediaDataSource {
     }
   }
 
-  /// Persists [media] replacing any existing records.
+  /// Persists [media] replacing any existing records, in bounded write
+  /// batches so a large import never holds one giant transaction open.
   Future<void> saveMedia(List<MediaModel> media) async {
     await _executeSafely(() async {
       final collections = await _mapModels(media);
-      await _mediaStore.writeTxn(() async {
-        await _mediaStore.clear();
-        if (collections.isNotEmpty) {
-          await _mediaStore.putAll(collections);
-        }
-      });
+      for (var index = 0; index < collections.length; index += writeBatchSize) {
+        final end = (index + writeBatchSize).clamp(0, collections.length);
+        final batch = collections.sublist(index, end);
+        await _mediaStore.writeTxn(() async {
+          if (index == 0) {
+            await _mediaStore.clear();
+          }
+          if (batch.isNotEmpty) {
+            await _mediaStore.putAll(batch);
+          }
+        });
+      }
+      if (collections.isEmpty) {
+        await _mediaStore.writeTxn(() async {
+          await _mediaStore.clear();
+        });
+      }
     }, 'Failed to save media');
     _bumpGeneration();
   }
@@ -218,7 +230,7 @@ class IsarMediaDataSource {
         mediaIds.length,
         'mediaIds',
         'Resolving media ids is bounded to '
-        '${PagedMediaRepository.maxResolvedIds} per call',
+            '${PagedMediaRepository.maxResolvedIds} per call',
       );
     }
     if (mediaIds.isEmpty) {
@@ -249,12 +261,30 @@ class IsarMediaDataSource {
   /// Selects one page of [query] with global ordering applied before the
   /// page slice.
   ///
-  /// Single-directory queries without computed predicates run through native
-  /// Isar predicates with database order/limit (plus the unique-id
-  /// tie-breaker); everything else uses indexed fetches for candidates and
-  /// the shared executor for predicates, then records the compact global id
-  /// ordering under the current generation.
+  /// Single-directory queries without computed predicates run through indexed
+  /// fetches plus the shared in-memory canonical ordering; everything else
+  /// streams bounded candidate chunks and selects matches with the shared
+  /// executor, accumulating at most
+  /// [PagedMediaRepository.maxGeneralCandidates] of them.
+  ///
+  /// Filtered and whole-library queries are cap-bounded by contract: the cap
+  /// only bites when the query itself matches more than the cap allows, in
+  /// which case the page reports [MediaPage.isTruncated] and
+  /// [MediaPage.totalCount] covers the evaluated window — a partial answer
+  /// with an explicit signal, never a silent truncation. Selective queries
+  /// stay exact no matter how large the library is.
+  ///
+  /// Pages carry the generation observed when the query *started*. A write
+  /// that lands mid-query bumps the live generation; the returned page still
+  /// reports the snapshot it was selected from, and the next query observes
+  /// the new generation.
+  ///
+  /// Every page costs one query: nothing is retained between calls, so a
+  /// repeated query re-fetches and re-sorts rather than consulting a cache.
   Future<MediaPage> queryMediaPage(MediaQuery query) async {
+    // Captured before the first await: anything that bumps [_generation]
+    // afterwards belongs to the next snapshot, not this page.
+    final startGeneration = _generation;
     await _ensureReady();
     if (query.pageIndex < 0) {
       throw ArgumentError.value(
@@ -265,35 +295,49 @@ class IsarMediaDataSource {
     }
     final pageSize = query.pageSize.clamp(1, MediaQuery.maxPageSize);
     try {
-      final native = await _queryNativePage(query, pageSize);
+      final native = await _queryNativePage(query, pageSize, startGeneration);
       if (native != null) {
         return native;
       }
-      final candidates = await _queryCandidates(query);
       // Visibility matches [getMedia]: only rows living under this profile's
       // directories are selectable, no matter which id scope was asked for.
       final roots = await _profileRoots();
-      final visible = candidates
-          .where((row) => _isUnderRoots(row.path, roots))
-          .toList(growable: false);
-      final scoped = await _toScopedModels(visible);
-      final ordered = _queryExecutor.selectOrdered(scoped, query);
-      _orderingCache.store(
-        _generation,
-        <String>[for (final model in ordered) model.id],
-      );
+      final cap = PagedMediaRepository.maxGeneralCandidates;
+      final matches = <MediaModel>[];
+      var truncated = false;
+      await for (final chunk in _candidateChunks(query)) {
+        final visible =
+            chunk
+                .where((row) => _isUnderRoots(row.path, roots))
+                .toList(growable: false);
+        if (visible.isEmpty) {
+          continue;
+        }
+        final scoped = await _toScopedModels(visible);
+        for (final model in _queryExecutor.filter(scoped, query)) {
+          if (matches.length >= cap) {
+            truncated = true;
+            break;
+          }
+          matches.add(model);
+        }
+        if (truncated) {
+          break;
+        }
+      }
+      final ordered = <MediaModel>[...matches];
+      _queryExecutor.sortOrdered(ordered, query);
       final page = _queryExecutor.slicePage(
         ordered,
         query.copyWith(pageSize: pageSize),
       );
       return MediaPage(
-        items: <MediaEntity>[
-          for (final model in page) _modelToEntity(model),
-        ],
+        items: <MediaEntity>[for (final model in page) _modelToEntity(model)],
         totalCount: ordered.length,
         pageIndex: query.pageIndex,
         pageSize: pageSize,
-        generation: _generation,
+        generation: startGeneration,
+        isTruncated: truncated,
       );
     } catch (error, stackTrace) {
       Error.throwWithStackTrace(
@@ -353,11 +397,19 @@ class IsarMediaDataSource {
     }
   }
 
-  /// Native predicate/order/limit path for single-directory queries.
+  /// Native predicate/limit path for single-directory queries.
   ///
-  /// Returns null when [query] needs computed predicates, so the caller
-  /// falls back to the general path.
-  Future<MediaPage?> _queryNativePage(MediaQuery query, int pageSize) async {
+  /// Returns null when [query] needs computed predicates or when the
+  /// directory holds more than [PagedMediaRepository.maxGeneralCandidates]
+  /// rows, so the caller falls back to the general path (which reports the
+  /// cap through [MediaPage.isTruncated] instead of truncating silently).
+  /// The [startGeneration] snapshot captured at query start is threaded
+  /// through so every return path reports one consistent generation.
+  Future<MediaPage?> _queryNativePage(
+    MediaQuery query,
+    int pageSize,
+    int startGeneration,
+  ) async {
     final store = _mediaStore;
     if (store is! IsarMediaCollectionStore ||
         !IsarMediaQuery.isNativeFriendly(query)) {
@@ -371,10 +423,15 @@ class IsarMediaDataSource {
         totalCount: 0,
         pageIndex: query.pageIndex,
         pageSize: pageSize,
-        generation: _generation,
+        generation: startGeneration,
       );
     }
     final total = await store.countByDirectoryId(directoryId);
+    if (total > PagedMediaRepository.maxGeneralCandidates) {
+      // Too large for the bounded native window: the general path evaluates
+      // the same cap but reports it through MediaPage.isTruncated.
+      return null;
+    }
     final offset = query.pageIndex * pageSize;
     if (offset >= total) {
       return MediaPage(
@@ -382,7 +439,7 @@ class IsarMediaDataSource {
         totalCount: total,
         pageIndex: query.pageIndex,
         pageSize: pageSize,
-        generation: _generation,
+        generation: startGeneration,
       );
     }
     final rows = await store.whereDirectoryPage(
@@ -398,26 +455,86 @@ class IsarMediaDataSource {
       totalCount: total,
       pageIndex: query.pageIndex,
       pageSize: pageSize,
-      generation: _generation,
+      generation: startGeneration,
     );
   }
 
-  /// Fetches candidate rows for [query] through indexed store reads.
-  Future<List<MediaCollection>> _queryCandidates(MediaQuery query) async {
+  /// Streams candidate rows for [query] in bounded chunks.
+  ///
+  /// Nothing on the general path materializes an unbounded mirror of the
+  /// library: per-directory scopes page through the `directoryId` index in
+  /// bounded fetches (deduplicated across scopes), and the whole-library
+  /// scope walks the primary-key cursor — or chunks one fetch when the store
+  /// cannot cursor. Callers filter each chunk and keep only the bounded
+  /// match window, so peak memory stays O(chunk + cap) however large the
+  /// library is.
+  Stream<List<MediaCollection>> _candidateChunks(MediaQuery query) async* {
+    const int chunkSize = 256;
     if (query.directoryIds.isNotEmpty) {
-      final candidates = <MediaCollection>[];
       final seen = <String>{};
+      final store = _mediaStore;
       for (final directoryId in query.directoryIds.toSet()) {
-        final rows = await _mediaStore.getByDirectoryId(directoryId);
-        for (final row in rows) {
-          if (seen.add(row.mediaId)) {
-            candidates.add(row);
+        if (store is IsarMediaCollectionStore) {
+          var offset = 0;
+          while (true) {
+            final rows = await store.fetchByDirectoryId(
+              directoryId,
+              offset: offset,
+              limit: chunkSize,
+            );
+            if (rows.isEmpty) {
+              break;
+            }
+            offset += rows.length;
+            final fresh =
+                rows.where((row) => seen.add(row.mediaId)).toList();
+            if (fresh.isNotEmpty) {
+              yield fresh;
+            }
+            if (rows.length < chunkSize) {
+              break;
+            }
+          }
+        } else {
+          final rows = await store.getByDirectoryId(directoryId);
+          for (var index = 0; index < rows.length; index += chunkSize) {
+            final end = (index + chunkSize).clamp(0, rows.length);
+            final fresh =
+                rows
+                    .sublist(index, end)
+                    .where((row) => seen.add(row.mediaId))
+                    .toList();
+            if (fresh.isNotEmpty) {
+              yield fresh;
+            }
           }
         }
       }
-      return candidates;
+      return;
     }
-    return _mediaStore.getAll();
+    final store = _mediaStore;
+    if (store is IsarMediaCollectionStore) {
+      int? cursor;
+      while (true) {
+        final rows = await store.fetchIdOrdered(
+          afterId: cursor,
+          limit: chunkSize,
+        );
+        if (rows.isEmpty) {
+          return;
+        }
+        cursor = rows.last.id;
+        yield rows;
+        if (rows.length < chunkSize) {
+          return;
+        }
+      }
+    }
+    final all = await _mediaStore.getAll();
+    for (var index = 0; index < all.length; index += chunkSize) {
+      final end = (index + chunkSize).clamp(0, all.length);
+      yield all.sublist(index, end);
+    }
   }
 
   /// This profile's directory roots, used for visibility checks.
@@ -431,9 +548,12 @@ class IsarMediaDataSource {
     return _isUnderRoots(path, roots);
   }
 
+  /// Visibility rule shared by every path-based read: a row is visible when
+  /// it lives at a profile root or anywhere beneath one. The equality arm
+  /// matters — a row stored exactly at its root must not vanish.
   bool _isUnderRoots(String path, List<String> roots) {
     for (final root in roots) {
-      if (p.isWithin(root, path)) {
+      if (p.equals(path, root) || p.isWithin(root, path)) {
         return true;
       }
     }
@@ -458,7 +578,7 @@ class IsarMediaDataSource {
     _generation += 1;
   }
 
-  /// Adds new media records to the store.
+  /// Adds new media records to the store, in bounded write batches.
   Future<void> addMedia(List<MediaModel> mediaItems) async {
     var added = false;
     await _executeSafely(() async {
@@ -466,9 +586,13 @@ class IsarMediaDataSource {
       if (collections.isEmpty) {
         return;
       }
-      await _mediaStore.writeTxn(() async {
-        await _mediaStore.putAll(collections);
-      });
+      for (var index = 0; index < collections.length; index += writeBatchSize) {
+        final end = (index + writeBatchSize).clamp(0, collections.length);
+        final batch = collections.sublist(index, end);
+        await _mediaStore.writeTxn(() async {
+          await _mediaStore.putAll(batch);
+        });
+      }
       added = true;
     }, 'Failed to add media');
     if (added) {
@@ -775,7 +899,11 @@ class IsarMediaDataSource {
     try {
       final all = await _mediaStore.getAll();
       return all
-          .where((collection) => p.isWithin(directoryPath, collection.path))
+          .where(
+            (collection) =>
+                p.equals(directoryPath, collection.path) ||
+                p.isWithin(directoryPath, collection.path),
+          )
           .map((collection) => collection.toModel())
           .toList(growable: false);
     } catch (error, stackTrace) {
@@ -875,11 +1003,15 @@ class IsarMediaDataSource {
     _bumpGeneration();
   }
 
-  /// Removes media whose [directoryId] values are absent from [directoryIds],
+  /// Removes media whose [directoryId] values are positively orphaned,
   /// leaving entries (and their tag assignments) for known directories intact.
   ///
-  /// Rows whose directory cannot be verified are retained: an empty delete
-  /// still bumps nothing but never guesses.
+  /// Retention is real, not documentary: only rows whose directory id resolves
+  /// to *no* directory record are deleted. Rows under a directory the store
+  /// still knows — even one absent from the supplied list, which may simply be
+  /// a partial list — are retained, because deleting them on the strength of
+  /// a list that never claimed to be complete would destroy live tags.
+  /// An empty [directoryIds] deletes nothing.
   Future<void> removeMediaNotInDirectories(List<String> directoryIds) async {
     if (directoryIds.isEmpty) {
       return;
@@ -888,9 +1020,14 @@ class IsarMediaDataSource {
     var removedAny = false;
     await _executeSafely(() async {
       final allowedIds = directoryIds.toSet();
+      final knownIds = <String>{...allowedIds};
+      final directories = await _directoryStore.getAll();
+      for (final directory in directories) {
+        knownIds.add(directory.directoryId);
+      }
       final allMedia = await _mediaStore.getAll();
       final orphanedIds = allMedia
-          .where((media) => !allowedIds.contains(media.directoryId))
+          .where((media) => !knownIds.contains(media.directoryId))
           .map((media) => media.id)
           .toList(growable: false);
 
@@ -1121,11 +1258,9 @@ class IsarMediaCollectionStore implements MediaCollectionStore {
     // so the where clause resolves without scanning. A case-insensitive
     // filter remains as a fallback for values the index normalizes
     // differently, at single-row cost.
-    return _collection
-        .where()
-        .pathEqualTo(path)
-        .findFirst()
-        .then((found) async {
+    return _collection.where().pathEqualTo(path).findFirst().then((
+      found,
+    ) async {
       if (found != null) {
         return found;
       }
@@ -1143,33 +1278,70 @@ class IsarMediaCollectionStore implements MediaCollectionStore {
     return _collection.where().directoryIdEqualTo(directoryId).findAll();
   }
 
+  /// Fetches one bounded page of a directory's rows in index order.
+  ///
+  /// Lets multi-directory and filtered queries stream a large directory in
+  /// chunks instead of materializing it; callers sort with the shared
+  /// canonical comparator before slicing user-visible pages.
+  Future<List<MediaCollection>> fetchByDirectoryId(
+    String directoryId, {
+    required int offset,
+    required int limit,
+  }) {
+    return _collection
+        .where()
+        .directoryIdEqualTo(directoryId)
+        .offset(offset)
+        .limit(limit)
+        .findAll();
+  }
+
   /// Counts the rows carrying [directoryId] through the same index.
   Future<int> countByDirectoryId(String directoryId) {
     return _collection.where().directoryIdEqualTo(directoryId).count();
   }
 
-  /// Selects one page of a single directory through native predicates with
-  /// database order/limit, stabilizing equal keys with the unique id.
+  /// Selects one page of a single directory through an indexed fetch plus
+  /// the shared canonical in-memory ordering.
+  ///
+  /// Database `sortBy` order is binary code-unit order and must never decide
+  /// user-visible pages: it ranks `Zebra.jpg` before `apple.jpg` while the
+  /// in-memory path does the opposite. So this fetches the directory's rows
+  /// through the `directoryId` index (bounded by
+  /// [PagedMediaRepository.maxGeneralCandidates] as defense-in-depth;
+  /// callers pre-check the exact count) and sorts them with
+  /// [IsarMediaQuery.sortOrdered] — literally the same comparator the
+  /// general path uses — before slicing.
   Future<List<MediaCollection>> whereDirectoryPage(
     String directoryId, {
     required int offset,
     required int limit,
     required MediaSortField sortField,
     required bool ascending,
-  }) {
-    var query = _collection.where().directoryIdEqualTo(directoryId);
-    final sorted = switch (sortField) {
-      MediaSortField.name =>
-        ascending ? query.sortByName() : query.sortByNameDesc(),
-      MediaSortField.path =>
-        ascending ? query.sortByPath() : query.sortByPathDesc(),
-      MediaSortField.lastModified => ascending
-          ? query.sortByLastModified()
-          : query.sortByLastModifiedDesc(),
-      MediaSortField.size =>
-        ascending ? query.sortBySize() : query.sortBySizeDesc(),
+  }) async {
+    final rows = await _collection
+        .where()
+        .directoryIdEqualTo(directoryId)
+        .limit(PagedMediaRepository.maxGeneralCandidates)
+        .findAll();
+    if (rows.isEmpty) {
+      return const <MediaCollection>[];
+    }
+    final byMediaId = <String, MediaCollection>{
+      for (final row in rows) row.mediaId: row,
     };
-    return sorted.thenById().offset(offset).limit(limit).findAll();
+    final models = rows.map((row) => row.toModel()).toList(growable: false);
+    const IsarMediaQuery().sortOrdered(
+      models,
+      MediaQuery(sortField: sortField, ascending: ascending),
+    );
+    if (offset >= models.length) {
+      return const <MediaCollection>[];
+    }
+    final end = (offset + limit).clamp(0, models.length);
+    return <MediaCollection>[
+      for (final model in models.sublist(offset, end)) byMediaId[model.id]!,
+    ];
   }
 
   /// Fetches up to [limit] rows ordered by primary key after [afterId].

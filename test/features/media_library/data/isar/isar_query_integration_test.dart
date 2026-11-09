@@ -1,4 +1,9 @@
+import 'dart:ffi';
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
+import 'package:isar/isar.dart';
+import 'package:media_fast_view/core/services/isar_database.dart';
 import 'package:media_fast_view/features/media_library/data/isar/directory_collection.dart';
 import 'package:media_fast_view/features/media_library/data/isar/isar_directory_cover_data_source.dart';
 import 'package:media_fast_view/features/media_library/data/isar/isar_media_data_source.dart';
@@ -12,6 +17,7 @@ import 'package:media_fast_view/features/media_library/domain/entities/media_ent
 import 'package:media_fast_view/features/media_library/domain/entities/media_query.dart';
 import 'package:media_fast_view/features/media_library/domain/repositories/paged_media_repository.dart';
 import 'package:media_fast_view/features/tagging/data/isar/tag_collection.dart';
+import 'package:path/path.dart' as p;
 
 import '../../../../helpers/in_memory_isar_stores.dart';
 
@@ -80,11 +86,7 @@ void main() {
       // 'ghost' is deliberately never seeded: assignments to deleted tags are
       // retained on read, not treated as foreign.
 
-      Future<void> seedDirectory(
-        String id,
-        String path,
-        String owner,
-      ) async {
+      Future<void> seedDirectory(String id, String path, String owner) async {
         await directoryStore.put(
           DirectoryModel(
             id: id,
@@ -181,11 +183,13 @@ void main() {
       }
     });
 
-    List<String> idsOf(List<MediaEntity> items) =>
-        <String>[for (final item in items) item.id];
+    List<String> idsOf(List<MediaEntity> items) => <String>[
+      for (final item in items) item.id,
+    ];
 
-    List<String> idsOfModels(List<MediaModel> items) =>
-        <String>[for (final item in items) item.id];
+    List<String> idsOfModels(List<MediaModel> items) => <String>[
+      for (final item in items) item.id,
+    ];
 
     test('selects exact multi-page outcomes with global ordering', () async {
       const query = MediaQuery(pageSize: 2);
@@ -224,10 +228,12 @@ void main() {
       final jpg = await dataSource.queryMediaPage(
         const MediaQuery(search: 'JPG', pageSize: 50),
       );
-      expect(
-        idsOf(jpg.items),
-        <String>['m-apple', 'm-cherry', 'm-dup-a', 'm-dup-b'],
-      );
+      expect(idsOf(jpg.items), <String>[
+        'm-apple',
+        'm-cherry',
+        'm-dup-a',
+        'm-dup-b',
+      ]);
 
       final apple = await dataSource.queryMediaPage(
         const MediaQuery(search: 'apple', pageSize: 50),
@@ -264,9 +270,11 @@ void main() {
       final byId = await dataSource.getMediaById('m-other');
       expect(byId, isNull);
 
-      final resolved = await dataSource.resolveMediaByIds(
-        <String>['m-apple', 'm-other', 'missing'],
-      );
+      final resolved = await dataSource.resolveMediaByIds(<String>[
+        'm-apple',
+        'm-other',
+        'missing',
+      ]);
       expect(idsOfModels(resolved), <String>['m-apple']);
 
       // The foreign tag is hidden on read ...
@@ -344,9 +352,11 @@ void main() {
     });
 
     test('id resolution is bounded and skips unknown ids', () async {
-      final resolved = await dataSource.resolveMediaByIds(
-        <String>['m-doc', 'missing', 'm-doc'],
-      );
+      final resolved = await dataSource.resolveMediaByIds(<String>[
+        'm-doc',
+        'missing',
+        'm-doc',
+      ]);
       expect(idsOfModels(resolved), <String>['m-doc']);
 
       expect(
@@ -431,10 +441,9 @@ void main() {
         ),
       );
       await scoped.removeCoverForSource('/lib/a/one.jpg');
-      expect(
-        (await scoped.getCover('/lib/a'))?.sourceFileNames,
-        <String>['two.jpg'],
-      );
+      expect((await scoped.getCover('/lib/a'))?.sourceFileNames, <String>[
+        'two.jpg',
+      ]);
       // Deleting the final selection deletes the row itself.
       await scoped.removeCoverForSource('/lib/a/two.jpg');
       expect(await scoped.getCover('/lib/a'), isNull);
@@ -450,14 +459,18 @@ void main() {
       expect(await scoped.getCover('/lib/a/nested'), isNull);
     });
 
-    test('ordering cache keeps compact id lists with a bound', () async {
-      final cache = MediaOrderingCache(maxGenerations: 2);
-      cache.store(1, const <String>['a']);
-      cache.store(2, const <String>['b']);
-      cache.store(3, const <String>['c']);
-      expect(cache.length, 2);
-      expect(cache.lookup(1), isNull);
-      expect(cache.lookup(3), <String>['c']);
+    test('reads never retain ordering state between calls', () async {
+      final first = await dataSource.queryMediaPage(
+        const MediaQuery(pageSize: 2),
+      );
+      final second = await dataSource.queryMediaPage(
+        const MediaQuery(pageSize: 2),
+      );
+      // Pages are computed on demand per query — a repeat returns the same
+      // order without any retained cache, and reads never bump the generation.
+      expect(idsOf(second.items), idsOf(first.items));
+      expect(second.generation, first.generation);
+      expect(dataSource.generation, first.generation);
     });
 
     test('media query value semantics round-trip', () async {
@@ -484,4 +497,383 @@ void main() {
       );
     });
   });
+
+  group('native Isar round-trips', () {
+    // The repo's usual core location is the Flutter ephemeral symlink; CI
+    // checkouts without a macOS build fall back to the pub-cache dylib so
+    // these tests execute instead of skipping. When neither exists the
+    // tests skip with the probed locations as evidence.
+    final String? corePath = _nativeIsarCorePath();
+    final bool canRunNative = Platform.isMacOS && corePath != null;
+    final Object? nativeSkip = canRunNative
+        ? null
+        : 'native Isar core unavailable '
+              '(probed Flutter ephemeral symlink and pub-cache '
+              'isar_flutter_libs-*/macos/libisar.dylib)';
+
+    setUpAll(() async {
+      final String? coreLibrary = corePath;
+      if (!canRunNative || coreLibrary == null) {
+        return;
+      }
+      await Isar.initializeIsarCore(
+        libraries: <Abi, String>{
+          Abi.macosArm64: coreLibrary,
+          Abi.macosX64: coreLibrary,
+        },
+      );
+    });
+
+    Future<IsarDatabase> openDatabase() async {
+      final directory = await Directory.systemTemp.createTemp(
+        'media-native-query-',
+      );
+      final database = IsarDatabase(
+        schemas: const <CollectionSchema<dynamic>>[
+          DirectoryCollectionSchema,
+          MediaCollectionSchema,
+          TagCollectionSchema,
+        ],
+        name: 'native_query_${DateTime.now().microsecondsSinceEpoch}',
+        directoryResolver: () async => directory,
+      );
+      await database.open();
+      addTearDown(() async {
+        await database.close();
+        if (await directory.exists()) {
+          await directory.delete(recursive: true);
+        }
+      });
+      return database;
+    }
+
+    MediaModel nativeMedia({
+      required String id,
+      required String name,
+      DateTime? lastModified,
+      int size = 100,
+    }) {
+      return MediaModel(
+        id: id,
+        path: '/lib/n/$id',
+        name: name,
+        type: MediaType.image,
+        size: size,
+        lastModified: lastModified ?? DateTime.utc(2024, 1, 1),
+        tagIds: const <String>[],
+        directoryId: 'dir-n',
+      );
+    }
+
+    Future<({IsarMediaDataSource dataSource, IsarDatabase database})>
+    seedNative() async {
+      final database = await openDatabase();
+      final isar = database.instance;
+      await isar.writeTxn(() async {
+        await isar.collection<DirectoryCollection>().putAll(
+          <DirectoryCollection>[
+            DirectoryModel(
+              id: 'dir-n',
+              path: '/lib/n',
+              name: 'Native',
+              profileIds: const <String>[_profile],
+              lastModified: DateTime.utc(2024, 1, 1),
+            ).toCollection(),
+            DirectoryModel(
+              id: 'dir-foreign',
+              path: '/lib/foreign',
+              name: 'Foreign',
+              profileIds: const <String>[_otherProfile],
+              lastModified: DateTime.utc(2024, 1, 1),
+            ).toCollection(),
+          ],
+        );
+        await isar.collection<MediaCollection>().putAll(
+          <MediaModel>[
+            nativeMedia(
+              id: 'n-apple',
+              name: 'Apple.jpg',
+              lastModified: DateTime.utc(2024, 1, 3),
+            ),
+            nativeMedia(
+              id: 'n-banana',
+              name: 'banana.PNG',
+              lastModified: DateTime.utc(2024, 1, 2),
+            ),
+            nativeMedia(
+              id: 'n-cherry',
+              name: 'CHERRY.jpg',
+              lastModified: DateTime.utc(2024, 1, 1),
+            ),
+            nativeMedia(id: 'n-dup-a', name: 'same.jpg'),
+            nativeMedia(id: 'n-dup-b', name: 'Same.JPG'),
+            MediaModel(
+              id: 'n-foreign',
+              path: '/lib/foreign/n-foreign',
+              name: 'foreign.jpg',
+              type: MediaType.image,
+              size: 10,
+              lastModified: DateTime.utc(2024, 1, 1),
+              tagIds: const <String>[],
+              directoryId: 'dir-foreign',
+            ),
+          ].map((MediaModel model) => model.toCollection()).toList(),
+        );
+      });
+      return (
+        dataSource: IsarMediaDataSource(database, profileId: _profile),
+        database: database,
+      );
+    }
+
+    test(
+      'native single-directory page matches the in-memory ordering',
+      () async {
+        final seeded = await seedNative();
+        final dataSource = seeded.dataSource;
+
+        // The native where() path (single directory id) ...
+        final native = await dataSource.queryMediaPage(
+          const MediaQuery(directoryIds: <String>['dir-n'], pageSize: 50),
+        );
+        // ... against the general path over the same scope (a path scope is
+        // a computed predicate, so it never takes the native branch).
+        final general = await dataSource.queryMediaPage(
+          const MediaQuery(directoryPaths: <String>['/lib/n'], pageSize: 50),
+        );
+
+        const expected = <String>[
+          'n-apple',
+          'n-banana',
+          'n-cherry',
+          'n-dup-a',
+          'n-dup-b',
+        ];
+        expect(<String>[for (final item in native.items) item.id], expected);
+        expect(<String>[for (final item in general.items) item.id], expected);
+        expect(native.totalCount, 5);
+        expect(general.totalCount, 5);
+        expect(general.isTruncated, isFalse);
+
+        final descendingNative = await dataSource.queryMediaPage(
+          const MediaQuery(
+            directoryIds: <String>['dir-n'],
+            ascending: false,
+            pageSize: 50,
+          ),
+        );
+        final descendingGeneral = await dataSource.queryMediaPage(
+          const MediaQuery(
+            directoryPaths: <String>['/lib/n'],
+            ascending: false,
+            pageSize: 50,
+          ),
+        );
+        // Reversed primary keys, but the unique-id tie-breaker stays
+        // ascending so the 'same.jpg' pair never flips.
+        const expectedDescending = <String>[
+          'n-dup-a',
+          'n-dup-b',
+          'n-cherry',
+          'n-banana',
+          'n-apple',
+        ];
+        expect(<String>[
+          for (final item in descendingNative.items) item.id,
+        ], expectedDescending);
+        expect(<String>[
+          for (final item in descendingGeneral.items) item.id,
+        ], expectedDescending);
+      },
+      skip: nativeSkip,
+    );
+
+    test('whereDirectoryPage pages the index with exact counts', () async {
+      final seeded = await seedNative();
+      final store = IsarMediaCollectionStore(seeded.database);
+
+      expect(await store.countByDirectoryId('dir-n'), 5);
+
+      final first = await store.whereDirectoryPage(
+        'dir-n',
+        offset: 0,
+        limit: 2,
+        sortField: MediaSortField.name,
+        ascending: true,
+      );
+      expect(
+        <String>[for (final row in first) row.mediaId],
+        <String>['n-apple', 'n-banana'],
+      );
+      final second = await store.whereDirectoryPage(
+        'dir-n',
+        offset: 4,
+        limit: 10,
+        sortField: MediaSortField.name,
+        ascending: true,
+      );
+      expect(
+        <String>[for (final row in second) row.mediaId],
+        <String>['n-dup-b'],
+      );
+
+      // The store page slices the same canonical ordering the executor
+      // produces over the full directory: identical elements in identical
+      // positions, so user-visible order never depends on the path taken.
+      final allRows = await store.fetchByDirectoryId(
+        'dir-n',
+        offset: 0,
+        limit: 50,
+      );
+      final executorOrder = const IsarMediaQuery()
+          .selectOrdered(<MediaModel>[
+            for (final row in allRows) row.toModel(),
+          ], const MediaQuery(sortField: MediaSortField.name))
+          .map((MediaModel model) => model.id)
+          .toList();
+      expect(<String>[
+        for (final row in first) row.mediaId,
+      ], executorOrder.sublist(0, 2));
+      expect(<String>[
+        for (final row in second) row.mediaId,
+      ], executorOrder.sublist(4));
+      expect(
+        await store.whereDirectoryPage(
+          'dir-n',
+          offset: 5,
+          limit: 10,
+          sortField: MediaSortField.name,
+          ascending: true,
+        ),
+        isEmpty,
+      );
+    }, skip: nativeSkip);
+
+    test('profile check gates native reads before counting', () async {
+      final dataSource = (await seedNative()).dataSource;
+
+      final foreign = await dataSource.queryMediaPage(
+        const MediaQuery(directoryIds: <String>['dir-foreign'], pageSize: 50),
+      );
+      expect(foreign.items, isEmpty);
+      expect(foreign.totalCount, 0);
+
+      expect(
+        await dataSource.countMedia(
+          const MediaQuery(directoryIds: <String>['dir-foreign']),
+        ),
+        0,
+      );
+      expect(await dataSource.getMediaById('n-foreign'), isNull);
+    }, skip: nativeSkip);
+
+    test(
+      'primary-key cursor pages the whole store in bounded fetches',
+      () async {
+        final database = await openDatabase();
+        final isar = database.instance;
+        await isar.writeTxn(() async {
+          await isar.collection<DirectoryCollection>().put(
+            DirectoryModel(
+              id: 'dir-cursor',
+              path: '/lib/cursor',
+              name: 'Cursor',
+              profileIds: const <String>[_profile],
+              lastModified: DateTime.utc(2024, 1, 1),
+            ).toCollection(),
+          );
+          await isar.collection<MediaCollection>().putAll(<MediaCollection>[
+            for (var index = 0; index < 300; index += 1)
+              MediaModel(
+                id: 'cursor-$index',
+                path: '/lib/cursor/cursor-$index',
+                name: 'cursor-$index.jpg',
+                type: MediaType.image,
+                size: index,
+                lastModified: DateTime.utc(2024, 1, 1),
+                tagIds: const <String>[],
+                directoryId: 'dir-cursor',
+              ).toCollection(),
+          ]);
+        });
+        final store = IsarMediaCollectionStore(database);
+
+        final pages = <List<MediaCollection>>[];
+        int? cursor;
+        while (true) {
+          final rows = await store.fetchIdOrdered(afterId: cursor, limit: 256);
+          if (rows.isEmpty) {
+            break;
+          }
+          cursor = rows.last.id;
+          pages.add(rows);
+          if (rows.length < 256) {
+            break;
+          }
+        }
+
+        expect(pages, hasLength(2));
+        expect(pages[0], hasLength(256));
+        expect(pages[1], hasLength(44));
+        final union = <String>{
+          for (final page in pages)
+            for (final row in page) row.mediaId,
+        };
+        expect(union, hasLength(300));
+
+        final dataSource = IsarMediaDataSource(database, profileId: _profile);
+        expect(await dataSource.countMedia(const MediaQuery()), 300);
+        final streamed = <String>[];
+        await for (final batch in dataSource.streamMediaBatches()) {
+          streamed.addAll(<String>[for (final item in batch) item.id]);
+        }
+        expect(streamed, hasLength(300));
+        expect(streamed.toSet(), union);
+      },
+      skip: nativeSkip,
+    );
+  });
+}
+
+/// Locates a native Isar core library: the Flutter ephemeral symlink first
+/// (the layout every other native test in this repo probes), then the
+/// pub-cache copy so the tests run on checkouts without a macOS build.
+String? _nativeIsarCorePath() {
+  const String symlink =
+      'macos/Flutter/ephemeral/.symlinks/plugins/'
+      'isar_flutter_libs/macos/libisar.dylib';
+  final File linked = File(symlink);
+  if (linked.existsSync()) {
+    return linked.absolute.path;
+  }
+  final String? pubCache = Platform.environment['PUB_CACHE'];
+  final String home = Platform.environment['HOME'] ?? '';
+  final List<String> roots = <String>[
+    if (pubCache != null && pubCache.isNotEmpty) '$pubCache/hosted/pub.dev',
+    if (home.isNotEmpty) '$home/.pub-cache/hosted/pub.dev',
+  ];
+  final List<File> found = <File>[];
+  for (final String root in roots) {
+    final Directory hosted = Directory(root);
+    if (!hosted.existsSync()) {
+      continue;
+    }
+    for (final FileSystemEntity entity in hosted.listSync()) {
+      if (entity is! Directory) {
+        continue;
+      }
+      if (!p.basename(entity.path).startsWith('isar_flutter_libs-')) {
+        continue;
+      }
+      final File candidate = File('${entity.path}/macos/libisar.dylib');
+      if (candidate.existsSync()) {
+        found.add(candidate);
+      }
+    }
+  }
+  if (found.isEmpty) {
+    return null;
+  }
+  found.sort((File a, File b) => a.path.compareTo(b.path));
+  return found.last.path;
 }

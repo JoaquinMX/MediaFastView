@@ -33,13 +33,35 @@ class IsarMediaQuery {
 
   /// Filters and globally orders [models] for [query].
   ///
-  /// Returns the full ordered match list; callers slice pages from it and
-  /// retain only the compact id ordering per generation (see
-  /// [MediaOrderingCache]), never a mirror of these entities.
-  List<MediaModel> selectOrdered(
-    List<MediaModel> models,
-    MediaQuery query,
-  ) {
+  /// Returns the full ordered match list; callers slice pages from it. The
+  /// input must already be bounded (see
+  /// [PagedMediaRepository.maxGeneralCandidates]) — this method never caps,
+  /// it orders exactly what it is given.
+  List<MediaModel> selectOrdered(List<MediaModel> models, MediaQuery query) {
+    final filtered = filter(models, query);
+    sortOrdered(filtered, query);
+    return filtered;
+  }
+
+  /// Sorts [models] in place with the canonical user-visible ordering.
+  ///
+  /// This is the ONE ordering definition for paged media: case-insensitive
+  /// name/path comparison (binary database order would rank `Zebra` before
+  /// `apple`), chronological/size comparison otherwise, and the unique media
+  /// id as the ascending tie-breaker so equal keys still page
+  /// deterministically. Both the in-memory path and the native
+  /// single-directory path sort through here, so the same query returns the
+  /// same global order whichever path executes it.
+  void sortOrdered(List<MediaModel> models, MediaQuery query) {
+    models.sort(_comparator(query));
+  }
+
+  /// Applies every predicate of [query] to already profile-scoped models.
+  ///
+  /// Public so the data source can filter bounded candidate chunks while
+  /// streaming; [selectOrdered] is the filter-then-sort convenience over a
+  /// fully materialized (and already bounded) list.
+  List<MediaModel> filter(List<MediaModel> models, MediaQuery query) {
     final search = query.search?.trim().toLowerCase();
     final favorites = query.favoriteIds;
     final filtered = <MediaModel>[];
@@ -105,7 +127,6 @@ class IsarMediaQuery {
       }
       filtered.add(model);
     }
-    filtered.sort(_comparator(query));
     return filtered;
   }
 
@@ -164,38 +185,4 @@ class IsarMediaQuery {
   bool _isUnder(String path, String root) {
     return p.equals(path, root) || p.isWithin(root, path);
   }
-}
-
-/// Compact per-generation ordering metadata for computed comparators.
-///
-/// Maps a cache generation to the globally ordered id list that produced
-/// it. Only ids are retained — never entities — and only the most recent
-/// [maxGenerations] orderings are kept.
-class MediaOrderingCache {
-  MediaOrderingCache({this.maxGenerations = 4});
-
-  final int maxGenerations;
-  final Map<int, List<String>> _orderings = <int, List<String>>{};
-
-  /// Remembers the global id ordering behind [generation].
-  void store(int generation, List<String> orderedIds) {
-    _orderings[generation] = List<String>.unmodifiable(orderedIds);
-    while (_orderings.length > maxGenerations) {
-      final oldest = _orderings.keys.reduce(
-        (first, second) => first < second ? first : second,
-      );
-      _orderings.remove(oldest);
-    }
-  }
-
-  /// The ordered ids stored for [generation], if still retained.
-  List<String>? lookup(int generation) => _orderings[generation];
-
-  /// Drops every ordering except [liveGeneration], if retained.
-  void retainOnly(int liveGeneration) {
-    _orderings.removeWhere((generation, _) => generation != liveGeneration);
-  }
-
-  /// Number of generations currently retained.
-  int get length => _orderings.length;
 }

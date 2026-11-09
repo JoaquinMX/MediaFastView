@@ -58,10 +58,14 @@ void main() {
       );
       final names = <String>{for (final item in media) item.name};
 
-      expect(
-        names,
-        <String>{'a.jpg', 'B.PNG', 'clip.mp4', 'note.txt', 'song.mp3', 'sub'},
-      );
+      expect(names, <String>{
+        'a.jpg',
+        'B.PNG',
+        'clip.mp4',
+        'note.txt',
+        'song.mp3',
+        'sub',
+      });
       final sub = media.firstWhere((item) => item.name == 'sub');
       expect(sub.type, MediaType.directory);
       // The scan is shallow: nested files surface through their own folder.
@@ -70,9 +74,48 @@ void main() {
       expect(names, isNot(contains('.hidden')));
     });
 
-    test('streamed batches union to the full scan within batch bounds',
-        () async {
+    test(
+      'streamed batches union to the full scan within batch bounds',
+      () async {
+        for (var index = 0; index < 300; index += 1) {
+          await writeFile('file-$index.jpg');
+        }
+
+        final directoryId = generateDirectoryId(tempRoot.path);
+        final full = await scanner.scanMediaForDirectory(
+          tempRoot.path,
+          directoryId,
+        );
+        final batches = <List<MediaModel>>[];
+        await for (final batch in scanner.streamMediaForDirectory(
+          tempRoot.path,
+          directoryId,
+        )) {
+          batches.add(batch);
+        }
+
+        expect(batches, isNotEmpty);
+        for (final batch in batches) {
+          expect(
+            batch.length,
+            lessThanOrEqualTo(FilesystemMediaDataSource.scanBatchSize),
+          );
+        }
+        final streamedIds = <String>{
+          for (final batch in batches)
+            for (final item in batch) item.id,
+        };
+        expect(streamedIds, <String>{for (final item in full) item.id});
+        // 300 files stream as 256 + 44 with no subdirectory batch here.
+        expect(batches.length, 2);
+      },
+    );
+
+    test('large subdirectory sets stream in bounded batches', () async {
       for (var index = 0; index < 300; index += 1) {
+        Directory('${tempRoot.path}/dir-$index').createSync();
+      }
+      for (var index = 0; index < 10; index += 1) {
         await writeFile('file-$index.jpg');
       }
 
@@ -89,20 +132,24 @@ void main() {
         batches.add(batch);
       }
 
-      expect(batches, isNotEmpty);
+      // Subdirectory entries stream first in bounded batches instead of one
+      // unbounded batch: 300 dirs in 256 + 44, then the 10 files.
+      expect(batches.length, 3);
       for (final batch in batches) {
         expect(
           batch.length,
           lessThanOrEqualTo(FilesystemMediaDataSource.scanBatchSize),
         );
       }
+      expect(batches[0].length, FilesystemMediaDataSource.scanBatchSize);
+      expect(batches[1].length, 44);
+      expect(batches[2].length, 10);
       final streamedIds = <String>{
         for (final batch in batches)
           for (final item in batch) item.id,
       };
       expect(streamedIds, <String>{for (final item in full) item.id});
-      // 300 files stream as 256 + 44 with no subdirectory batch here.
-      expect(batches.length, 2);
+      expect(full, hasLength(310));
     });
 
     test('gets media by id through a rescan', () async {
@@ -159,11 +206,10 @@ void main() {
         directoryStoreBuilder: (_) => directoryStore,
         tagStoreBuilder: (_) => tagStore,
       );
-      final tagged =
-          scanned.firstWhere((item) => item.name == 'tagged.jpg');
-      await persistence.saveMedia(
-        <MediaModel>[tagged.copyWith(tagIds: const <String>['keep-me'])],
-      );
+      final tagged = scanned.firstWhere((item) => item.name == 'tagged.jpg');
+      await persistence.saveMedia(<MediaModel>[
+        tagged.copyWith(tagIds: const <String>['keep-me']),
+      ]);
 
       final filtered = await scanner.filterMediaByTags(
         tempRoot.path,
@@ -186,19 +232,23 @@ void main() {
     });
 
     test('deduplicates overlapping and repeated roots', () async {
-      final deduped = FilesystemMediaDataSource.deduplicateRoots(
-        <String>['/lib', '/lib/a', '/LIB', '/lib/a/b', '/other'],
-      );
+      final deduped = FilesystemMediaDataSource.deduplicateRoots(<String>[
+        '/lib',
+        '/lib/a',
+        '/LIB',
+        '/lib/a/b',
+        '/other',
+      ]);
       expect(deduped, <String>['/lib', '/other']);
-      expect(FilesystemMediaDataSource.deduplicateRoots(const <String>[]),
-          isEmpty);
+      expect(
+        FilesystemMediaDataSource.deduplicateRoots(const <String>[]),
+        isEmpty,
+      );
     });
 
     test('identifies skipped enumeration directories', () async {
       expect(
-        FilesystemMediaDataSource.isSkippedEnumerationDirectory(
-          '/lib/.hidden',
-        ),
+        FilesystemMediaDataSource.isSkippedEnumerationDirectory('/lib/.hidden'),
         isTrue,
       );
       expect(

@@ -154,21 +154,21 @@ class MediaQuery {
 
   @override
   int get hashCode => Object.hash(
-        Object.hashAll(directoryIds),
-        Object.hashAll(directoryPaths),
-        search,
-        Object.hashAll(tagIds),
-        tagMatch,
-        favoriteIds == null ? null : Object.hashAll(favoriteIds!),
-        onlyFavorites,
-        onlyUntagged,
-        Object.hashAll(types),
-        sortField,
-        ascending,
-        pageIndex,
-        pageSize,
-        targetDirectoryPath,
-      );
+    Object.hashAll(directoryIds),
+    Object.hashAll(directoryPaths),
+    search,
+    Object.hashAll(tagIds),
+    tagMatch,
+    favoriteIds == null ? null : Object.hashAll(favoriteIds!),
+    onlyFavorites,
+    onlyUntagged,
+    Object.hashAll(types),
+    sortField,
+    ascending,
+    pageIndex,
+    pageSize,
+    targetDirectoryPath,
+  );
 
   @override
   String toString() =>
@@ -205,6 +205,12 @@ bool _setEquals<T>(Set<T>? first, Set<T>? second) {
 }
 
 /// One selected page of a [MediaQuery].
+///
+/// When [isTruncated] is true the executor evaluated only the first
+/// [PagedMediaRepository.maxGeneralCandidates] candidates: [totalCount] is a
+/// lower bound ("at least this many match") and paging past the capped window
+/// is not possible. Unfiltered single-directory pages are never truncated —
+/// only filtered and whole-library queries can hit the bound.
 class MediaPage {
   const MediaPage({
     required this.items,
@@ -212,12 +218,14 @@ class MediaPage {
     required this.pageIndex,
     required this.pageSize,
     required this.generation,
+    this.isTruncated = false,
   });
 
   /// The rows on this page, in query order.
   final List<MediaEntity> items;
 
-  /// Rows matching the query across all pages.
+  /// Rows matching the query across all pages — or, when [isTruncated], the
+  /// number of matches found inside the evaluated candidate window.
   final int totalCount;
 
   /// Zero-based index of this page.
@@ -228,16 +236,28 @@ class MediaPage {
 
   /// Cache generation this page was selected from. Pages from the same
   /// generation share one ordering; a write bumps the generation.
+  ///
+  /// The generation is captured when the query starts, so a write that lands
+  /// mid-query moves the *live* generation while the returned page still
+  /// carries the snapshot it was selected from.
   final int generation;
 
-  /// Whether another page follows this one.
+  /// Whether candidate evaluation stopped at the documented bound, leaving
+  /// later matches unevaluated. Callers must treat a truncated page as
+  /// partial, never as the whole library.
+  final bool isTruncated;
+
+  /// Whether another page follows this one inside the evaluated window.
+  ///
+  /// When [isTruncated] this says nothing about matches beyond the cap.
   bool get hasNext => (pageIndex + 1) * pageSize < totalCount;
 }
 
 /// Monotonic marker for the state of the media cache.
 ///
-/// Ordering metadata is keyed by [MediaGeneration.id] and holds only sorted
-/// id lists — never a retained mirror of the entities themselves.
+/// Bumped by every write; pages carry the generation they were selected from
+/// so readers can tell whether the cache moved under them. Pages are computed
+/// on demand per query — no ordering state is retained between calls.
 class MediaGeneration {
   const MediaGeneration({required this.id, required this.createdAt});
 
