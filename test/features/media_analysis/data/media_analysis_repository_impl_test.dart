@@ -896,6 +896,81 @@ void main() {
       );
     },
   );
+
+  test(
+    'joiner awaiting a drain also attempts entries inserted mid-drain',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'media-analysis-retry-joiner-followup-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final fileA = File('${root.path}/a.jpg');
+      await fileA.writeAsBytes(<int>[1, 2, 3]);
+      final fileB = File('${root.path}/b.jpg');
+      await fileB.writeAsBytes(<int>[4, 5, 6]);
+      final native = _FakeNativeBridge();
+      final switchable = _SwitchableProjectionSink(
+        _FakeProjectionSink()..fail = true,
+      );
+      final repository = _repository(root, native, projectionSink: switchable);
+      await repository.prepare(_requestFull(fileA.path, assetId: 'asset-a'));
+      expect(switchable.upsertAttempts, 1);
+
+      final gated = _GatedProjectionSink();
+      switchable.delegate = gated;
+      final first = repository.retryPendingProjections();
+      await gated.entered.future.timeout(const Duration(seconds: 2));
+
+      // Insert a second pending entry while the first drain is blocked; its
+      // snapshot predates this insert.
+      switchable.delegate = _FakeProjectionSink()..fail = true;
+      await repository.prepare(_requestFull(fileB.path, assetId: 'asset-b'));
+
+      switchable.delegate = gated;
+      final joiner = repository.retryPendingProjections();
+      gated.gate.complete();
+      await Future.wait(<Future<void>>[first, joiner]);
+
+      expect(gated.upsertAttempts, 2);
+      expect(
+        gated.projections.map((projection) => projection.assetId),
+        containsAll(<String>['asset-a', 'asset-b']),
+      );
+    },
+  );
+
+  test(
+    'stale-at-insert entries are never retained for a later drain',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'media-analysis-retry-stale-insert-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final file = File('${root.path}/image.jpg');
+      await file.writeAsBytes(<int>[1, 2, 3]);
+      final native = _FakeNativeBridge();
+      var isCurrent = true;
+      final sink = _FakeProjectionSink()
+        ..failuresRemaining = 1
+        ..afterFailure = () => isCurrent = false;
+      final repository = _repository(root, native, projectionSink: sink);
+
+      await expectLater(
+        repository.prepare(
+          _request(file.path, isStillCurrent: () => isCurrent),
+        ),
+        throwsA(isA<MediaAnalysisCancelledException>()),
+      );
+      expect(sink.upsertAttempts, 1);
+
+      // The entry was stale at insert time, so even after the scope reads
+      // current again there must be nothing left to drain.
+      isCurrent = true;
+      await repository.retryPendingProjections();
+      expect(sink.upsertAttempts, 1);
+      expect(sink.projections, isEmpty);
+    },
+  );
 }
 
 MediaAnalysisRepositoryImpl _repository(

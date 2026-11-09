@@ -229,11 +229,30 @@ class MediaAnalysisRepositoryImpl implements MediaAnalysisRepository {
     );
   }
 
+  // Best effort: a joiner that waited on an in-flight drain runs at most one
+  // extra bounded drain pass for entries inserted after that drain's snapshot.
   @override
   Future<void> retryPendingProjections() async {
     final ongoing = _pendingProjectionsDrain;
     if (ongoing != null) {
       await ongoing;
+      if (_pendingProjections.isEmpty) {
+        return;
+      }
+      final next = _pendingProjectionsDrain;
+      if (next != null) {
+        await next;
+        return;
+      }
+      final followUp = _drainPendingProjections();
+      _pendingProjectionsDrain = followUp;
+      try {
+        await followUp;
+      } finally {
+        if (identical(_pendingProjectionsDrain, followUp)) {
+          _pendingProjectionsDrain = null;
+        }
+      }
       return;
     }
     final drain = _drainPendingProjections();
@@ -563,6 +582,9 @@ class MediaAnalysisRepositoryImpl implements MediaAnalysisRepository {
       }
       return;
     }
+    if (!isStillCurrent()) {
+      return;
+    }
     _pendingProjections[key] = _PendingProjection(
       projection: projection,
       isStillCurrent: isStillCurrent,
@@ -605,6 +627,9 @@ class MediaAnalysisRepositoryImpl implements MediaAnalysisRepository {
       bookmarkData: request.bookmarkData,
     );
     _checkPreparationCurrent(cancellation, isStillCurrent);
+    // Every input of mediaAnalysisFingerprint (size, lastModified
+    // microseconds, timestampMs which is request-constant here) must stay
+    // covered by this comparison.
     if (current == null ||
         current.size != metadata.size ||
         current.lastModified != metadata.lastModified) {
@@ -731,6 +756,8 @@ String mediaAnalysisFingerprint({
   int? timestampMs,
 }) => '$size:${lastModified.microsecondsSinceEpoch}:${timestampMs ?? 'all'}';
 
+// _InFlightKey retains raw bookmark grants (opaque credentials) and must
+// never be logged or printed.
 @immutable
 final class _InFlightKey {
   const _InFlightKey({
