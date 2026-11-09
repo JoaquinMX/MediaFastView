@@ -19,7 +19,11 @@ class SetDirectoryProfilesUseCase {
   final void Function(Set<String> profileIds)? _onScopeChanged;
 
   Future<void> call(String directoryPath, Set<String> profileIds) async {
-    if (profileIds.isEmpty) {
+    // Defensive copy BEFORE the first await: `profileIds` is caller-owned and
+    // may be mutated across awaits. Snapshot it so the membership write,
+    // the removed-set computation, and the notification all agree.
+    final requested = Set.of(profileIds);
+    if (requested.isEmpty) {
       throw const ProfileValidationException(
         'A directory must belong to at least one profile. Remove it from the '
         'library instead.',
@@ -28,7 +32,7 @@ class SetDirectoryProfilesUseCase {
 
     // Any profile will do to read the row: the lookup is unscoped, and the
     // membership list it carries is the same whoever asks.
-    final reader = _sourcesFor(profileIds.first);
+    final reader = _sourcesFor(requested.first);
     final existing = await reader.directories.getDirectoryByPathUnscoped(
       directoryPath,
     );
@@ -38,19 +42,26 @@ class SetDirectoryProfilesUseCase {
       );
     }
 
-    final removed = existing.profileIds.toSet().difference(profileIds);
+    final removed = existing.profileIds.toSet().difference(requested);
 
     await reader.directories.updateDirectory(
-      existing.copyWith(profileIds: profileIds.toList(growable: false)),
+      existing.copyWith(profileIds: requested.toList(growable: false)),
     );
 
     // Visibility is already committed. Notify even if ancillary tag cleanup
     // later fails, so revoked analysis cannot commit a late suggestion.
-    _onScopeChanged?.call(<String>{...existing.profileIds, ...profileIds});
+    _onScopeChanged?.call(<String>{...existing.profileIds, ...requested});
 
     // A profile that loses the directory loses its tag assignments on it too.
     // Otherwise re-adding the folder later would resurrect tags the user last
     // saw when they took it out.
+    //
+    // The per-profile cleanup below MUST stay sequential (plain `for` + await):
+    // the directory and media rows are shared, and each profile's tag-batch
+    // write is a read-modify-write that merges only its own ids. Running those
+    // concurrently would let two profiles interleave their reads and have the
+    // later write clobber the earlier one's merge — a lost-update on the tag
+    // list. Sequential awaits keep each merge strictly ordered.
     for (final profileId in removed) {
       final scoped = _sourcesFor(profileId);
 

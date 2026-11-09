@@ -25,7 +25,12 @@ class RenameProfileUseCase {
       );
     }
 
-    final renamed = profile.copyWith(name: name.trim());
+    final trimmed = name.trim();
+    if (trimmed == profile.name) {
+      return profile;
+    }
+
+    final renamed = profile.copyWith(name: trimmed);
     await _repository.saveProfile(renamed);
     return renamed;
   }
