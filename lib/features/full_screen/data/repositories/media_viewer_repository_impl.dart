@@ -1,7 +1,6 @@
 import '../../../media_library/domain/entities/media_entity.dart';
 import '../../../media_library/domain/repositories/media_repository.dart';
 import '../../domain/repositories/media_viewer_repository.dart';
-import '../../../../core/services/logging_service.dart';
 
 /// Implementation of MediaViewerRepository
 class MediaViewerRepositoryImpl implements MediaViewerRepository {
@@ -11,10 +10,7 @@ class MediaViewerRepositoryImpl implements MediaViewerRepository {
 
   @override
   Future<List<MediaEntity>> loadMediaForDirectory(String directoryId) async {
-    LoggingService.instance.debug('loadMediaForDirectory called with directoryId: $directoryId');
-    final result = await _mediaRepository.getMediaForDirectory(directoryId);
-    LoggingService.instance.info('getMediaForDirectory returned ${result.length} items');
-    return result;
+    return _mediaRepository.getMediaForDirectory(directoryId);
   }
 
   @override
