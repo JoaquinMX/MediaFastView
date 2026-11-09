@@ -76,14 +76,14 @@ String visualPerceptualFingerprint({
 /// The number of differing bits between two 64-bit hashes — the similarity
 /// metric for dHash. Smaller means more alike (0 == identical grids).
 ///
-/// Uses an unsigned right shift so the sign bit of a negative hash is counted
-/// like any other bit.
+/// Uses a branch-free SWAR popcount over the xor of the two hashes. Shifts
+/// are unsigned (`>>>`) so the sign bit of a negative hash is counted like
+/// any other bit, and every mask is a positive `int` constant so the result
+/// is the exact 64-bit population count (0..64).
 int hammingDistance(int a, int b) {
   var x = a ^ b;
-  var count = 0;
-  for (var i = 0; i < 64; i++) {
-    count += x & 1;
-    x >>>= 1;
-  }
-  return count;
+  x = x - ((x >>> 1) & 0x5555555555555555);
+  x = (x & 0x3333333333333333) + ((x >>> 2) & 0x3333333333333333);
+  x = (x + (x >>> 4)) & 0x0F0F0F0F0F0F0F0F;
+  return (x * 0x0101010101010101) >>> 56;
 }

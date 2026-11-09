@@ -32,6 +32,75 @@ void main() {
     });
   });
 
+  group('hammingDistance matches an independent 64-bit reference', () {
+    // Independent oracle: mask the xor down to 64 bits with BigInt and count
+    // '1' characters in the base-2 string. No shifts, no SWAR, no popcount.
+    int referenceHamming(int a, int b) {
+      final x =
+          (BigInt.from(a) ^ BigInt.from(b)) &
+          BigInt.parse('FFFFFFFFFFFFFFFF', radix: 16);
+      return x
+          .toRadixString(2)
+          .split('')
+          .where((char) => char == '1')
+          .length;
+    }
+
+    test('Hamming count matches an independent 64-bit reference', () {
+      const fixed = <List<int>>[
+        [0, 0],
+        [0, 1],
+        [0, 3],
+        [0, 7],
+        [0, -1], // all 64 bits differ
+        [-1, -1],
+        [0, 1 << 63], // sign bit only
+        [-1, 1 << 63],
+        [-1, 0x7FFFFFFFFFFFFFFF], // sign bit only differs
+        [0x7FFFFFFFFFFFFFFF, 0],
+        [-1, 0],
+        [123456789, 123456789],
+        [0x1234, 0x1235], // 1 bit
+        [0, 0xF0F0], // 8 bits: threshold boundary probe
+        [0, 0xFFF], // 12 bits: threshold boundary probe
+        [0, 0xF], // 4 bits: threshold boundary probe
+        [-2, -1], // single low-bit difference on all-ones
+        [1 << 63, 1 << 63],
+      ];
+      for (final pair in fixed) {
+        expect(
+          hammingDistance(pair[0], pair[1]),
+          referenceHamming(pair[0], pair[1]),
+          reason: 'a=${pair[0]} b=${pair[1]}',
+        );
+      }
+
+      // Deterministic pseudo-random sweep across the full signed 64-bit
+      // range, including negatives and sign-bit values.
+      var state = 0x9E3779B97F4A7C15;
+      int next() {
+        state = (state * 0x5851F42D4C957F2D + 0x14057B7EF767814F) &
+            0x7FFFFFFFFFFFFFFF;
+        state = (state * 0x5851F42D4C957F2D + 0x14057B7EF767814F) &
+            0x7FFFFFFFFFFFFFFF;
+        final hi = state;
+        state = (state * 0x5851F42D4C957F2D + 0x14057B7EF767814F) &
+            0x7FFFFFFFFFFFFFFF;
+        return ((hi << 31) ^ state) - (1 << 62);
+      }
+
+      for (var i = 0; i < 2000; i++) {
+        final a = next();
+        final b = next();
+        expect(
+          hammingDistance(a, b),
+          referenceHamming(a, b),
+          reason: 'random pair $i: a=$a b=$b',
+        );
+      }
+    });
+  });
+
   group('perceptualFingerprint', () {
     test('combines size and modified millis', () {
       final fingerprint = perceptualFingerprint(
