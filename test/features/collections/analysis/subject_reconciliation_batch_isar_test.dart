@@ -9,10 +9,12 @@ import 'package:media_fast_view/core/services/isar_schemas.dart';
 import 'package:media_fast_view/features/collections/data/analysis/indexed_subject_suggestion_engine.dart';
 import 'package:media_fast_view/features/collections/data/analysis/isar_subject_evidence_index.dart';
 import 'package:media_fast_view/features/collections/data/catalog/isar_library_media_catalog.dart';
+import 'package:media_fast_view/features/collections/data/isar/collection_records.dart';
 import 'package:media_fast_view/features/collections/data/repositories/isar_collections_repository.dart';
 import 'package:media_fast_view/features/collections/domain/analysis/subject_evidence.dart';
 import 'package:media_fast_view/features/collections/domain/catalog/collection_asset_revision.dart';
 import 'package:media_fast_view/features/collections/domain/catalog/library_media_catalog.dart';
+import 'package:media_fast_view/features/collections/domain/entities/collection_types.dart';
 import 'package:media_fast_view/features/collections/domain/repositories/collection_projection_repository.dart';
 import 'package:media_fast_view/features/media_analysis/domain/entities/media_analysis_preparation.dart';
 import 'package:media_fast_view/features/media_analysis/domain/repositories/media_analysis_file_metadata_reader.dart';
@@ -130,6 +132,61 @@ final class _MutatingCatalog extends _CountingCatalog {
       mediaIds: mediaIds,
       rootDirectoryIds: rootDirectoryIds,
     );
+  }
+}
+
+/// Mutates AFTER the bulk map is returned, hiding the generation bump until
+/// the per-row loop: the first generation read after the mutation (the
+/// engine's immediate post-bulk check) still sees the pre-mutation value,
+/// simulating an Isar watch event that arrives asynchronously. Later reads
+/// reveal the bump, so only per-row revalidation can catch the victim.
+/// Delegates every read to the real catalog; only mutation timing is staged.
+final class _PostBulkMutatingCatalog extends _CountingCatalog {
+  _PostBulkMutatingCatalog(super.inner, this._isar, this._victimMediaId);
+
+  final Isar _isar;
+  final String _victimMediaId;
+  var _mutated = false;
+  var _reads = 0;
+  int? _preGeneration;
+
+  @override
+  int get generation {
+    _reads++;
+    if (!_mutated) {
+      return super.generation;
+    }
+    // Hide the bump through the engine's post-bulk check AND its
+    // bulk-observed refresh (three reads total: pre-bulk, post-bulk check,
+    // observed refresh), simulating a watch event that arrives while the
+    // per-row loop is already running.
+    if (_reads <= 3) {
+      return _preGeneration ?? super.generation;
+    }
+    return (_preGeneration ?? super.generation) + 1;
+  }
+
+  @override
+  Future<Map<String, LibraryCatalogAsset>> resolveMediaIds({
+    required String profileId,
+    required Iterable<String> mediaIds,
+    List<String> rootDirectoryIds = const <String>[],
+  }) async {
+    final isBulk = mediaIds.length > 1;
+    final result = await super.resolveMediaIds(
+      profileId: profileId,
+      mediaIds: mediaIds,
+      rootDirectoryIds: rootDirectoryIds,
+    );
+    if (isBulk && !_mutated) {
+      _mutated = true;
+      _preGeneration = super.generation;
+      await _isar.writeTxn(() async {
+        final id = mediaCollectionIdFromMediaId(_victimMediaId);
+        await _isar.collection<MediaCollection>().delete(id);
+      });
+    }
+    return result;
   }
 }
 
@@ -272,7 +329,7 @@ void main() {
 
       expect(catalog.resolveCalls, 1);
       expect(result.failed, 0);
-      expect(result.processed, greaterThanOrEqualTo(2));
+      expect(result.processed, 4);
       final tally = await fixture.evidenceIndex.countLabel(
         profileId: 'profile-a',
         recipe: _recipe,
@@ -413,6 +470,56 @@ void main() {
   );
 
   test(
+    'catalog mutation after the bulk read never persists stale evidence',
+    () async {
+      final fixture = await _Fixture.open(count: 4);
+      addTearDown(fixture.close);
+      // Deletes media-2 AFTER the bulk map is returned but hides the
+      // generation bump through the engine's immediate post-bulk check, so
+      // only per-row revalidation can observe the vanished row.
+      final mutating = _PostBulkMutatingCatalog(
+        fixture.catalog,
+        fixture.isar,
+        'media-2',
+      );
+      final engine = fixture.engine(mutating);
+
+      final result = await engine.reconcilePage(
+        profileId: 'profile-a',
+        rootDirectoryIds: const <String>[],
+      );
+
+      expect(result.failed, 0);
+      expect(result.processed, 4);
+      // One bulk read plus one single-row revalidation per persist-candidate
+      // row once the move is observed.
+      expect(mutating.resolveCalls, 5);
+      final page = await fixture.evidenceIndex.pageAssetsForLabel(
+        profileId: 'profile-a',
+        recipe: _recipe,
+        rootScopeKey: 'all',
+        visionLabel: 'tree',
+        minimumConfidence: 0.20,
+      );
+      expect(
+        page.evidence.map((item) => item.assetId),
+        isNot(contains('stable-2')),
+      );
+      expect(page.evidence, hasLength(3));
+      // The victim's subject candidates must not be reconciled either.
+      final victimEvidence = await fixture.evidenceIndex.getAssetForLabel(
+        profileId: 'profile-a',
+        assetId: 'stable-2',
+        recipe: _recipe,
+        rootScopeKey: 'all',
+        visionLabel: 'tree',
+      );
+      expect(victimEvidence, isNull);
+    },
+    skip: canRun ? false : 'Requires the bundled macOS Isar core.',
+  );
+
+  test(
     'generation change during resolution revalidates with a second read',
     () async {
       final fixture = await _Fixture.open(count: 4);
@@ -442,6 +549,54 @@ void main() {
     },
     skip: canRun ? false : 'Requires the bundled macOS Isar core.',
   );
+
+  test('member page uniformity guard rejects mixed profiles/collections', () {
+    CollectionMemberRecord row({
+      required String profileId,
+      required String collectionId,
+      required String assetId,
+    }) => CollectionMemberRecord(
+      memberId: '$collectionId:$assetId',
+      profileId: profileId,
+      collectionId: collectionId,
+      assetId: assetId,
+      contributionCount: 0,
+      availability: CollectionAssetAvailability.available,
+    );
+    expect(
+      () => IsarCollectionsRepository.assertUniformMemberPage(
+        <CollectionMemberRecord>[
+          row(profileId: 'p', collectionId: 'c', assetId: 'a1'),
+          row(profileId: 'p', collectionId: 'c', assetId: 'a2'),
+        ],
+        'p',
+        'c',
+      ),
+      returnsNormally,
+    );
+    expect(
+      () => IsarCollectionsRepository.assertUniformMemberPage(
+        <CollectionMemberRecord>[
+          row(profileId: 'p', collectionId: 'c', assetId: 'a1'),
+          row(profileId: 'p', collectionId: 'other', assetId: 'a2'),
+        ],
+        'p',
+        'c',
+      ),
+      throwsStateError,
+    );
+    expect(
+      () => IsarCollectionsRepository.assertUniformMemberPage(
+        <CollectionMemberRecord>[
+          row(profileId: 'p', collectionId: 'c', assetId: 'a1'),
+          row(profileId: 'other', collectionId: 'c', assetId: 'a2'),
+        ],
+        'p',
+        'c',
+      ),
+      throwsStateError,
+    );
+  });
 }
 
 final class _Fixture {

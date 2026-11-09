@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
 import 'package:isar/isar.dart';
 import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
@@ -5464,6 +5465,26 @@ class IsarCollectionsRepository
     );
   }
 
+  /// Throws if a member page mixes profiles or collections.
+  ///
+  /// All hydration callers filter by a single (profileId, collectionId), so
+  /// mixed pages indicate a query bug. Failing loudly beats silently dropping
+  /// the foreign rows' contributions.
+  @visibleForTesting
+  static void assertUniformMemberPage(
+    List<CollectionMemberRecord> rows,
+    String profileId,
+    String collectionId,
+  ) {
+    for (final row in rows) {
+      if (row.profileId != profileId || row.collectionId != collectionId) {
+        throw StateError(
+          'Collection member page mixes profiles or collections.',
+        );
+      }
+    }
+  }
+
   /// Hydrates one page of member rows with bounded bulk reads.
   ///
   /// Assets resolve with a single [IsarCollection.getAll] over the page's
@@ -5495,6 +5516,7 @@ class IsarCollectionsRepository
     }
     final profileId = rows.first.profileId;
     final collectionId = rows.first.collectionId;
+    assertUniformMemberPage(rows, profileId, collectionId);
     final contributionRows = await _contributions
         .filter()
         .profileIdEqualTo(profileId)
@@ -5514,7 +5536,9 @@ class IsarCollectionsRepository
     for (final contribution in contributionRows) {
       if (contribution.profileId != profileId ||
           contribution.collectionId != collectionId) {
-        continue;
+        throw StateError(
+          'Collection contributions mix profiles or collections.',
+        );
       }
       (contributionsByAssetId[contribution.assetId] ??=
               <CollectionContributionRecord>[])

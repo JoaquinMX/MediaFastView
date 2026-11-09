@@ -246,6 +246,8 @@ void main() {
     expect(preservedCount, commonCount);
     expect(insertMemberDelta, 1);
     expect(scrollAfter, scrollBefore);
+    // Documentation asserts kept intentionally: they always pass once the
+    // AFTER asserts above pass, recording the BEFORE baseline for readers.
     expect(kBeforeProgressRebuilds, greaterThan(progressRebuilds));
     expect(kBeforeEquivalentRebuilds, greaterThan(equivalentRebuilds));
     // New covers resolve exactly once (parity with BEFORE: no extra churn).

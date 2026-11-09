@@ -79,13 +79,23 @@ final class IndexedSubjectSuggestionEngine implements SubjectSuggestionEngine {
     var nextProjectionId = afterProjectionId;
     final changedLabelKeys = <({String recipe, String label})>{};
     // One bounded bulk read for the whole page; at most 256 distinct IDs.
+    // A failed bulk read fails the whole page without persisting anything.
+    // Resolver throws are page-global: per-path visibility errors are
+    // swallowed inside _CatalogPathAccess and surface as missing entries,
+    // so a bulk throw cannot be mapped back to one offending projection.
+    // The page is therefore failed as a unit (up to 256 rows) and the caller
+    // retries; no partial evidence is written.
     final distinctMediaIds = <String>{
       for (final projection in projections) projection.mediaId,
     }.toList(growable: false);
     Map<String, LibraryCatalogAsset> resolved =
         const <String, LibraryCatalogAsset>{};
+    var observedGeneration = _catalog.generation;
+    // Once set, every remaining persist-candidate row revalidates: one bump
+    // can affect any subset of rows, so the first row to observe it must not
+    // consume the signal for later victims.
+    var bulkMoved = false;
     if (projections.isNotEmpty) {
-      final observedGeneration = _catalog.generation;
       try {
         resolved = await _catalog.resolveMediaIds(
           profileId: profileId,
@@ -94,8 +104,8 @@ final class IndexedSubjectSuggestionEngine implements SubjectSuggestionEngine {
         );
       } catch (_) {
         // A failed bulk read must not prune evidence: every row fails
-        // without persisting anything, preserving the per-projection
-        // failure accounting of sequential resolution.
+        // without persisting anything, failing the page as a unit (see
+        // above) for the caller to retry.
         for (final projection in projections) {
           nextProjectionId = _projectionCursor(projection);
           failed++;
@@ -129,9 +139,10 @@ final class IndexedSubjectSuggestionEngine implements SubjectSuggestionEngine {
             hasMore: projections.length == boundedLimit,
           );
         }
-        // If it moved again we keep the freshest map; per-row revision and
-        // physical checks remain authoritative.
+        // Keep the freshest map; per-row generation checks below remain
+        // authoritative for mutations that land after this second read.
       }
+      observedGeneration = _catalog.generation;
     }
     for (final projection in projections) {
       nextProjectionId = _projectionCursor(projection);
@@ -139,8 +150,35 @@ final class IndexedSubjectSuggestionEngine implements SubjectSuggestionEngine {
         if (projection.profileId != profileId || projection.recipe.isEmpty) {
           throw const FormatException('Projection identity is incomplete.');
         }
-        final asset = resolved[projection.mediaId];
+        var asset = resolved[projection.mediaId];
         final labels = _parseLabels(projection.payload);
+        if (asset != null && asset.revision == projection.revision) {
+          // Narrow the bulk-read/persist window per row (F1 option a): if
+          // the catalog generation moved since the bulk read, a library
+          // rescan may have deleted this row or hidden its root after the
+          // bulk map was taken. Re-resolve just this row before persisting
+          // so stale SubjectAssetEvidence is never written for a vanished
+          // asset, and keep revalidating every remaining row once a move
+          // is observed. The generation signal is best-effort (Isar watch
+          // events arrive asynchronously); the fresh single-row read is
+          // authoritative when it runs.
+          if (_catalog.generation != observedGeneration) {
+            bulkMoved = true;
+          }
+          if (bulkMoved) {
+            try {
+              final fresh = await _catalog.resolveMediaIds(
+                profileId: profileId,
+                mediaIds: <String>[projection.mediaId],
+                rootDirectoryIds: rootIds,
+              );
+              asset = fresh[projection.mediaId];
+            } catch (_) {
+              failed++;
+              continue;
+            }
+          }
+        }
         if (asset == null ||
             asset.revision != projection.revision ||
             !await _matchesPhysicalRevision(asset)) {

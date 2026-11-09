@@ -224,6 +224,8 @@ void main() {
   group('collection summary comparison', () {
     CollectionSummary card({
       String id = 'card-1',
+      String profileId = 'profile-1',
+      CollectionKind kind = CollectionKind.manual,
       String name = 'Card',
       String? coverAssetId,
       String? coverAnchorId,
@@ -239,8 +241,8 @@ void main() {
     }) => CollectionSummary(
       collection: CollectionEntity(
         id: id,
-        profileId: 'profile-1',
-        kind: CollectionKind.manual,
+        profileId: profileId,
+        kind: kind,
         name: name,
         coverAssetId: coverAssetId,
         coverFaceAnchorId: coverAnchorId,
@@ -350,6 +352,50 @@ void main() {
             rule: const SubjectCollectionRule(visionLabel: 'river'),
           ),
           card(
+            coverAssetId: 'asset-1',
+            coverAnchorId: 'anchor-1',
+            rule: const SubjectCollectionRule(
+              visionLabel: 'mountain',
+              directoryPaths: <String>['/photos/trip'],
+            ),
+          ),
+          card(
+            coverAssetId: 'asset-1',
+            coverAnchorId: 'anchor-1',
+            rule: const SubjectCollectionRule(
+              visionLabel: 'mountain',
+              strongConfidence: 0.90,
+            ),
+          ),
+          card(
+            coverAssetId: 'asset-1',
+            coverAnchorId: 'anchor-1',
+            rule: const SubjectCollectionRule(
+              visionLabel: 'mountain',
+              possibleConfidence: 0.40,
+            ),
+          ),
+          card(
+            coverAssetId: 'asset-1',
+            coverAnchorId: 'anchor-1',
+            rule: const SubjectCollectionRule(
+              visionLabel: 'mountain',
+              minimumStrongFiles: 5,
+            ),
+          ),
+          card(
+            profileId: 'profile-2',
+            coverAssetId: 'asset-1',
+            coverAnchorId: 'anchor-1',
+            rule: rule,
+          ),
+          card(
+            kind: CollectionKind.subject,
+            coverAssetId: 'asset-1',
+            coverAnchorId: 'anchor-1',
+            rule: rule,
+          ),
+          card(
             id: 'card-2',
             coverAssetId: 'asset-1',
             coverAnchorId: 'anchor-1',
@@ -397,6 +443,55 @@ void main() {
         );
       },
     );
+
+    test('subject rule fields each break equivalence', () {
+      const base = SubjectCollectionRule(visionLabel: 'mountain');
+      expect(subjectCollectionRulesEquivalent(base, base), isTrue);
+      expect(
+        subjectCollectionRulesEquivalent(
+          base,
+          const SubjectCollectionRule(
+            visionLabel: 'mountain',
+            directoryPaths: <String>['/photos/trip'],
+          ),
+        ),
+        isFalse,
+        reason: 'directoryPaths',
+      );
+      expect(
+        subjectCollectionRulesEquivalent(
+          base,
+          const SubjectCollectionRule(
+            visionLabel: 'mountain',
+            strongConfidence: 0.90,
+          ),
+        ),
+        isFalse,
+        reason: 'strongConfidence',
+      );
+      expect(
+        subjectCollectionRulesEquivalent(
+          base,
+          const SubjectCollectionRule(
+            visionLabel: 'mountain',
+            possibleConfidence: 0.40,
+          ),
+        ),
+        isFalse,
+        reason: 'possibleConfidence',
+      );
+      expect(
+        subjectCollectionRulesEquivalent(
+          base,
+          const SubjectCollectionRule(
+            visionLabel: 'mountain',
+            minimumStrongFiles: 5,
+          ),
+        ),
+        isFalse,
+        reason: 'minimumStrongFiles',
+      );
+    });
   });
 }
 
