@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -24,6 +25,108 @@ import 'directory_preview_catalog_invalidator.dart';
 const Duration _previewProviderKeepAliveDuration = Duration(milliseconds: 500);
 const int _directoryPreviewLimit = 5;
 const int _videoProbeLimit = 50;
+
+/// Maximum simultaneous directory-catalog builds across the process.
+///
+/// Grids mount dozens of tiles at once; without a bound every tile would scan
+/// the filesystem and probe the disk cache concurrently. Builds beyond the
+/// bound wait in FIFO order, and queued builds are cancelled when their
+/// provider is disposed before a permit becomes available.
+const int directoryPreviewCatalogMaxConcurrency = 4;
+
+/// Cancellation token for one catalog build.
+///
+/// Cancelled by `ref.onDispose`, so queued or in-flight work stops touching
+/// the filesystem, the disk cache, and security-scoped bookmarks once the last
+/// listener goes away.
+class _PreviewBuildToken {
+  bool _cancelled = false;
+  final List<void Function()> _listeners = <void Function()>[];
+
+  bool get isCancelled => _cancelled;
+
+  void onCancel(void Function() listener) {
+    if (_cancelled) {
+      listener();
+      return;
+    }
+    _listeners.add(listener);
+  }
+
+  void cancel() {
+    if (_cancelled) {
+      return;
+    }
+    _cancelled = true;
+    final listeners = List<void Function()>.of(_listeners);
+    _listeners.clear();
+    for (final listener in listeners) {
+      try {
+        listener();
+      } catch (_) {
+        // Listener cleanup must not break disposal.
+      }
+    }
+  }
+}
+
+class _PreviewWorkGate {
+  static int _permits = directoryPreviewCatalogMaxConcurrency;
+  static final Queue<Completer<bool>> _waiters = Queue<Completer<bool>>();
+
+  /// Acquires a build permit in FIFO order.
+  ///
+  /// Returns false when [token] is cancelled while queued, in which case no
+  /// permit is held and the caller must not call [release].
+  static Future<bool> acquire(_PreviewBuildToken token) async {
+    if (token.isCancelled) {
+      return false;
+    }
+    if (_waiters.isEmpty && _permits > 0) {
+      _permits -= 1;
+      return true;
+    }
+    // The completer carries whether a permit was transferred: [release]
+    // completes with true, while a queued cancellation completes with false
+    // so a transferred permit is never mistaken for pool capacity (or leaked).
+    final waiter = Completer<bool>();
+    var cancelledWhileQueued = false;
+    void cancelWaiter() {
+      if (_waiters.remove(waiter)) {
+        cancelledWhileQueued = true;
+        if (!waiter.isCompleted) {
+          waiter.complete(false);
+        }
+      }
+    }
+
+    _waiters.add(waiter);
+    token.onCancel(cancelWaiter);
+    final transferred = await waiter.future;
+    if (token.isCancelled || !transferred) {
+      if (transferred && !cancelledWhileQueued) {
+        // A permit was transferred by [release] before the cancellation
+        // landed; hand it on instead of leaking it.
+        release();
+      }
+      return false;
+    }
+    return true;
+  }
+
+  /// Returns a permit, handing it directly to the oldest live waiter.
+  static void release() {
+    while (_waiters.isNotEmpty) {
+      final next = _waiters.removeFirst();
+      if (!next.isCompleted) {
+        next.complete(true);
+        return;
+      }
+    }
+    _permits += 1;
+    assert(_permits <= directoryPreviewCatalogMaxConcurrency);
+  }
+}
 
 void _configurePreviewProviderKeepAlive(Ref ref) {
   final keepAliveLink = ref.keepAlive();
@@ -143,126 +246,24 @@ final directoryPreviewCatalogProvider = FutureProvider.autoDispose
         return const DirectoryPreviewCatalog(previews: <DirectoryPreview>[]);
       }
 
-      final diskCacheEnabled = ref.watch(thumbnailDiskCacheEnabledProvider);
-      final thumbnailDiskCache = diskCacheEnabled
-          ? ref.watch(thumbnailDiskCacheProvider)
-          : null;
-      final effectiveBookmarkData =
-          query.bookmarkData ??
-          await ref.watch(
-            directoryPreviewInheritedBookmarkProvider(
-              query.directoryPath,
-            ).future,
-          );
-
-      final fileService = ref.watch(fileServiceProvider);
-      return _withPreviewBookmarkScope(
-        ref: ref,
-        directoryPath: query.directoryPath,
-        bookmarkData: effectiveBookmarkData,
-        resolve: (scanTarget) async {
-          final scan = await _scanDirectFiles(fileService, scanTarget);
-          if (scan == null) {
-            // A scan failure never proves a custom cover stale. Returning an
-            // empty catalog makes a broken folder isolated from its neighbours.
-            return const DirectoryPreviewCatalog(
-              previews: <DirectoryPreview>[],
-            );
-          }
-
-          final files = scan;
-          final previews = <DirectoryPreview>[];
-          final customSourcePaths = <String>{};
-          final missingCustomCoverFileNames = <String>[];
-
-          if (customCover?.mode == DirectoryCoverMode.media) {
-            for (final selection in customCover!.selections) {
-              final customFile = _findDirectChildByName(
-                files,
-                selection.sourceFileName,
-              );
-              if (customFile == null) {
-                // Missing entries are only reported after [_scanDirectFiles]
-                // succeeds. Inaccessible directories therefore retain every
-                // persisted selection.
-                missingCustomCoverFileNames.add(selection.sourceFileName);
-                continue;
-              }
-              customSourcePaths.add(_normalizedSourcePath(customFile.path));
-              final customPreview = await _createCustomPreview(
-                file: customFile,
-                fileService: fileService,
-                mediaType: selection.mediaType,
-                directoryPath: query.directoryPath,
-                bookmarkData: effectiveBookmarkData,
-              );
-              if (customPreview != null) {
-                previews.add(customPreview);
-              }
-            }
-          }
-
-          final hasStaleCustomCover = missingCustomCoverFileNames.isNotEmpty;
-          for (final file in files) {
-            if (previews.length >= _directoryPreviewLimit) {
-              break;
-            }
-            if (customSourcePaths.contains(_normalizedSourcePath(file.path)) ||
-                _mediaTypeForPath(fileService, file.path) != MediaType.image) {
-              continue;
-            }
-            previews.add(
-              DirectoryImagePreview(
-                sourcePath: file.path,
-                bookmarkData: effectiveBookmarkData,
-                hasStaleCustomCover: hasStaleCustomCover,
-              ),
-            );
-          }
-
-          if (thumbnailDiskCache != null &&
-              previews.length < _directoryPreviewLimit) {
-            var probedVideos = 0;
-            for (final file in files) {
-              if (previews.length >= _directoryPreviewLimit ||
-                  probedVideos >= _videoProbeLimit) {
-                break;
-              }
-              if (customSourcePaths.contains(
-                    _normalizedSourcePath(file.path),
-                  ) ||
-                  _mediaTypeForPath(fileService, file.path) !=
-                      MediaType.video) {
-                continue;
-              }
-              probedVideos += 1;
-              final thumbnailPath = await _findCachedVideoThumbnail(
-                file,
-                thumbnailDiskCache,
-                fileService: fileService,
-                bookmarkData: effectiveBookmarkData,
-              );
-              if (thumbnailPath != null) {
-                previews.add(
-                  DirectoryVideoPreview(
-                    sourcePath: file.path,
-                    thumbnailPath: thumbnailPath,
-                    bookmarkData: effectiveBookmarkData,
-                    hasStaleCustomCover: hasStaleCustomCover,
-                  ),
-                );
-              }
-            }
-          }
-
-          return DirectoryPreviewCatalog(
-            previews: List<DirectoryPreview>.unmodifiable(previews),
-            missingCustomCoverFileNames: List<String>.unmodifiable(
-              missingCustomCoverFileNames,
-            ),
-          );
-        },
-      );
+      final buildToken = _PreviewBuildToken();
+      ref.onDispose(buildToken.cancel);
+      final permitAcquired = await _PreviewWorkGate.acquire(buildToken);
+      if (!permitAcquired || buildToken.isCancelled) {
+        // Disposed while queued: never touch the filesystem or bookmarks.
+        // The empty catalog is discarded with the provider.
+        return const DirectoryPreviewCatalog(previews: <DirectoryPreview>[]);
+      }
+      try {
+        return await _buildCatalog(
+          ref,
+          query,
+          customCover: customCover,
+          buildToken: buildToken,
+        );
+      } finally {
+        _PreviewWorkGate.release();
+      }
     });
 
 /// Selects the first preview for existing single-preview callers.
@@ -312,6 +313,8 @@ Future<T> _withPreviewBookmarkScope<T>({
   required Ref ref,
   required String directoryPath,
   required String? bookmarkData,
+  required _PreviewBuildToken buildToken,
+  required T cancellationValue,
   required Future<T> Function(String scanTarget) resolve,
 }) async {
   final bookmarkAccess = ref.read(directoryPreviewBookmarkAccessProvider);
@@ -333,6 +336,9 @@ Future<T> _withPreviewBookmarkScope<T>({
   }
 
   try {
+    if (buildToken.isCancelled) {
+      return cancellationValue;
+    }
     return await resolve(scanTarget);
   } finally {
     if (startedAccess) {
@@ -345,20 +351,251 @@ Future<T> _withPreviewBookmarkScope<T>({
   }
 }
 
-Future<List<File>?> _scanDirectFiles(
+Future<DirectoryPreviewCatalog> _buildCatalog(
+  Ref ref,
+  DirectoryPreviewCatalogQuery query, {
+  required DirectoryCoverEntity? customCover,
+  required _PreviewBuildToken buildToken,
+}) async {
+  const emptyCatalog = DirectoryPreviewCatalog(previews: <DirectoryPreview>[]);
+  if (buildToken.isCancelled) {
+    return emptyCatalog;
+  }
+  final diskCacheEnabled = ref.watch(thumbnailDiskCacheEnabledProvider);
+  final thumbnailDiskCache = diskCacheEnabled
+      ? ref.watch(thumbnailDiskCacheProvider)
+      : null;
+  final effectiveBookmarkData =
+      query.bookmarkData ??
+      await ref.watch(
+        directoryPreviewInheritedBookmarkProvider(query.directoryPath).future,
+      );
+  if (buildToken.isCancelled) {
+    return emptyCatalog;
+  }
+
+  final fileService = ref.watch(fileServiceProvider);
+  return _withPreviewBookmarkScope(
+    ref: ref,
+    directoryPath: query.directoryPath,
+    bookmarkData: effectiveBookmarkData,
+    buildToken: buildToken,
+    cancellationValue: emptyCatalog,
+    resolve: (scanTarget) async {
+      final customNames = <String>{
+        if (customCover?.mode == DirectoryCoverMode.media)
+          for (final selection in customCover!.selections)
+            p.basename(selection.sourceFileName).toLowerCase(),
+      };
+      final candidates = await _scanPreviewCandidates(
+        fileService,
+        scanTarget,
+        customNames,
+      );
+      if (buildToken.isCancelled) {
+        // Disposed mid-build: discard without further filesystem work.
+        return emptyCatalog;
+      }
+      if (candidates == null) {
+        // A scan failure never proves a custom cover stale. Returning an
+        // empty catalog makes a broken folder isolated from its neighbours.
+        return emptyCatalog;
+      }
+
+      final previews = <DirectoryPreview>[];
+      final customSourcePaths = <String>{};
+      final missingCustomCoverFileNames = <String>[];
+
+      if (customCover?.mode == DirectoryCoverMode.media) {
+        for (final selection in customCover!.selections) {
+          if (buildToken.isCancelled) {
+            return emptyCatalog;
+          }
+          final customFile = candidates
+              .customFiles[p.basename(selection.sourceFileName).toLowerCase()];
+          if (customFile == null) {
+            // Missing entries are only reported after a successful scan.
+            // Inaccessible directories therefore retain every persisted
+            // selection.
+            missingCustomCoverFileNames.add(selection.sourceFileName);
+            continue;
+          }
+          customSourcePaths.add(_normalizedSourcePath(customFile.path));
+          final customPreview = await _createCustomPreview(
+            file: customFile,
+            fileService: fileService,
+            mediaType: selection.mediaType,
+            directoryPath: query.directoryPath,
+            bookmarkData: effectiveBookmarkData,
+          );
+          if (buildToken.isCancelled) {
+            return emptyCatalog;
+          }
+          if (customPreview != null) {
+            previews.add(customPreview);
+          }
+        }
+      }
+
+      final hasStaleCustomCover = missingCustomCoverFileNames.isNotEmpty;
+      for (final file in candidates.images) {
+        if (previews.length >= _directoryPreviewLimit) {
+          break;
+        }
+        if (customSourcePaths.contains(_normalizedSourcePath(file.path))) {
+          continue;
+        }
+        previews.add(
+          DirectoryImagePreview(
+            sourcePath: file.path,
+            bookmarkData: effectiveBookmarkData,
+            hasStaleCustomCover: hasStaleCustomCover,
+          ),
+        );
+      }
+
+      if (thumbnailDiskCache != null &&
+          previews.length < _directoryPreviewLimit) {
+        var probedVideos = 0;
+        for (final file in candidates.videos) {
+          if (buildToken.isCancelled) {
+            return emptyCatalog;
+          }
+          if (previews.length >= _directoryPreviewLimit ||
+              probedVideos >= _videoProbeLimit) {
+            break;
+          }
+          if (customSourcePaths.contains(_normalizedSourcePath(file.path))) {
+            continue;
+          }
+          probedVideos += 1;
+          final thumbnailPath = await _findCachedVideoThumbnail(
+            file,
+            thumbnailDiskCache,
+            fileService: fileService,
+            bookmarkData: effectiveBookmarkData,
+          );
+          if (buildToken.isCancelled) {
+            return emptyCatalog;
+          }
+          if (thumbnailPath != null) {
+            previews.add(
+              DirectoryVideoPreview(
+                sourcePath: file.path,
+                thumbnailPath: thumbnailPath,
+                bookmarkData: effectiveBookmarkData,
+                hasStaleCustomCover: hasStaleCustomCover,
+              ),
+            );
+          }
+        }
+      }
+
+      return DirectoryPreviewCatalog(
+        previews: List<DirectoryPreview>.unmodifiable(previews),
+        missingCustomCoverFileNames: List<String>.unmodifiable(
+          missingCustomCoverFileNames,
+        ),
+      );
+    },
+  );
+}
+
+/// Bounded, pre-sorted preview candidates from one directory scan.
+///
+/// Only the smallest images (up to the catalog limit plus any custom
+/// selections that may displace them) and the smallest videos (up to the probe
+/// limit plus custom selections) are retained, each in exact
+/// [_compareFilesByName] order. This keeps the catalog's observable ordering
+/// identical to a full sort while bounding work and memory for huge folders.
+class _PreviewCandidates {
+  const _PreviewCandidates({
+    required this.customFiles,
+    required this.images,
+    required this.videos,
+  });
+
+  /// Custom-selection matches by lowercased basename; each value is the
+  /// smallest-sorted direct child with that name.
+  final Map<String, File> customFiles;
+
+  /// Bounded smallest images in [_compareFilesByName] order.
+  final List<File> images;
+
+  /// Bounded smallest videos in [_compareFilesByName] order.
+  final List<File> videos;
+}
+
+Future<_PreviewCandidates?> _scanPreviewCandidates(
   FileService fileService,
   String directoryPath,
+  Set<String> customNames,
 ) async {
+  late final List<FileSystemEntity> contents;
   try {
-    final contents = await fileService.getDirectoryContents(directoryPath);
-    final files = contents
-        .whereType<File>()
-        .where((file) => !isExcludedMediaFileName(p.basename(file.path)))
-        .toList(growable: false);
-    files.sort(_compareFilesByName);
-    return files;
+    contents = await fileService.getDirectoryContents(directoryPath);
   } catch (_) {
     return null;
+  }
+  final customFiles = <String, File>{};
+  final images = <File>[];
+  final videos = <File>[];
+  // Custom selections can only displace automatic entries, so the bounds grow
+  // with the (small) selection set while staying independent of the folder.
+  final imageBound = _directoryPreviewLimit + customNames.length;
+  final videoBound = _videoProbeLimit + customNames.length;
+  for (final entity in contents) {
+    if (entity is! File) {
+      continue;
+    }
+    final baseName = p.basename(entity.path);
+    if (isExcludedMediaFileName(baseName)) {
+      continue;
+    }
+    final lowerName = baseName.toLowerCase();
+    if (customNames.contains(lowerName)) {
+      final existing = customFiles[lowerName];
+      if (existing == null || _compareFilesByName(entity, existing) < 0) {
+        customFiles[lowerName] = entity;
+      }
+    }
+    switch (_mediaTypeForPath(fileService, entity.path)) {
+      case MediaType.image:
+        _insertBoundedCandidate(images, entity, imageBound);
+      case MediaType.video:
+        _insertBoundedCandidate(videos, entity, videoBound);
+      case _:
+        continue;
+    }
+  }
+  return _PreviewCandidates(
+    customFiles: customFiles,
+    images: images,
+    videos: videos,
+  );
+}
+
+/// Inserts [file] into [sorted] keeping [_compareFilesByName] order.
+///
+/// The list never grows beyond [limit]; larger trailing entries are dropped,
+/// so the retained prefix always equals the first entries of a full sort.
+void _insertBoundedCandidate(List<File> sorted, File file, int limit) {
+  var low = 0;
+  var high = sorted.length;
+  while (low < high) {
+    final mid = (low + high) >> 1;
+    if (_compareFilesByName(sorted[mid], file) <= 0) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  if (low >= limit && sorted.length >= limit) {
+    return;
+  }
+  sorted.insert(low, file);
+  if (sorted.length > limit) {
+    sorted.removeLast();
   }
 }
 
@@ -373,16 +610,6 @@ int _compareFilesByName(File first, File second) {
 
 String _normalizedSourcePath(String sourcePath) {
   return p.normalize(sourcePath).toLowerCase();
-}
-
-File? _findDirectChildByName(List<File> files, String sourceFileName) {
-  final expectedName = p.basename(sourceFileName).toLowerCase();
-  for (final file in files) {
-    if (p.basename(file.path).toLowerCase() == expectedName) {
-      return file;
-    }
-  }
-  return null;
 }
 
 MediaType? _mediaTypeForPath(FileService fileService, String path) {

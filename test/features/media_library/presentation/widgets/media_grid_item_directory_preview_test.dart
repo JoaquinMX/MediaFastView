@@ -13,6 +13,7 @@ import 'package:media_fast_view/features/media_library/presentation/widgets/medi
 import 'package:media_fast_view/shared/providers/active_profile_provider.dart';
 import 'package:media_fast_view/shared/providers/repository_providers.dart';
 import 'package:media_fast_view/shared/providers/settings_providers.dart';
+import 'package:media_fast_view/shared/utils/directory_id_utils.dart';
 import 'package:visibility_detector/visibility_detector.dart';
 
 MediaEntity _nestedDirectory() {
@@ -30,7 +31,13 @@ MediaEntity _nestedDirectory() {
 
 void main() {
   setUp(() {
+    final previousInterval =
+        VisibilityDetectorController.instance.updateInterval;
     VisibilityDetectorController.instance.updateInterval = Duration.zero;
+    addTearDown(
+      () => VisibilityDetectorController.instance.updateInterval =
+          previousInterval,
+    );
   });
 
   testWidgets('opens a nested directory card carousel after pointer dwell', (
@@ -271,4 +278,60 @@ void main() {
       }
     },
   );
+
+  testWidgets('shows only its own directory counts from the shared map', (
+    tester,
+  ) async {
+    const catalog = DirectoryPreviewCatalog(
+      previews: <DirectoryPreview>[
+        DirectoryVideoPreview(
+          sourcePath: '/library/root/nested/one.mp4',
+          thumbnailPath: '/cache/one.jpg',
+        ),
+      ],
+    );
+    final nestedId = generateDirectoryId('/library/root/nested');
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: <Override>[
+          directoryPreviewCatalogProvider.overrideWith((ref, query) => catalog),
+          activeProfileIdProvider.overrideWith(
+            () => ActiveProfileIdNotifier('profile-1'),
+          ),
+          showDirectoryTaggedMediaCountsProvider.overrideWithValue(true),
+          directoryMediaCountsProvider.overrideWith(
+            (ref) => <String, DirectoryMediaCounts>{
+              nestedId: const DirectoryMediaCounts(
+                totalMediaCount: 7,
+                taggedMediaCount: 3,
+              ),
+              'unrelated-directory': const DirectoryMediaCounts(
+                totalMediaCount: 99,
+                taggedMediaCount: 99,
+              ),
+            },
+          ),
+        ],
+        child: MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 200,
+              height: 350,
+              child: MediaGridItem(
+                media: _nestedDirectory(),
+                onTap: () {},
+                onSelectionToggle: () {},
+                isSelected: false,
+                isSelectionMode: false,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('3 / 7 tagged'), findsOneWidget);
+    expect(find.text('99 / 99 tagged'), findsNothing);
+  });
 }

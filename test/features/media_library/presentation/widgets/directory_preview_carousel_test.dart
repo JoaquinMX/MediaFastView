@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_fast_view/features/media_library/presentation/models/directory_preview.dart';
 import 'package:media_fast_view/features/media_library/presentation/widgets/directory_thumbnail.dart';
+import 'package:visibility_detector/visibility_detector.dart';
 
 const Duration _dwell = Duration(milliseconds: 250);
 const Duration _advance = Duration(milliseconds: 2500);
@@ -71,6 +72,16 @@ Future<void> _finishFade(WidgetTester tester) async {
 }
 
 void main() {
+  setUp(() {
+    final previousInterval =
+        VisibilityDetectorController.instance.updateInterval;
+    VisibilityDetectorController.instance.updateInterval = Duration.zero;
+    addTearDown(
+      () => VisibilityDetectorController.instance.updateInterval =
+          previousInterval,
+    );
+  });
+
   test('maps iOS touch positions through bounded edge insets', () {
     expect(
       DirectoryPreviewCarousel.previewPositionForLocalDx(
@@ -590,5 +601,82 @@ void main() {
     } finally {
       debugDefaultTargetPlatformOverride = null;
     }
+  });
+
+  testWidgets('pauses auto-advance while the app is backgrounded', (
+    tester,
+  ) async {
+    addTearDown(
+      () => tester.binding.handleAppLifecycleStateChanged(
+        AppLifecycleState.resumed,
+      ),
+    );
+    final catalog = _catalog(2);
+    await tester.pumpWidget(
+      _subject(catalog: catalog, isPointerHovering: true),
+    );
+    await tester.pump(_dwell);
+    await _finishFade(tester);
+    expect(find.byKey(DirectoryPreviewCarousel.previewKey(0)), findsOneWidget);
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pump();
+    await tester.pump(_advance);
+    await tester.pump(_fade);
+    await tester.pump();
+    // Backgrounding stops the timer instead of advancing off-screen.
+    expect(find.byKey(DirectoryPreviewCarousel.previewKey(0)), findsOneWidget);
+    expect(find.byKey(DirectoryPreviewCarousel.previewKey(1)), findsNothing);
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    await tester.pump(_advance);
+    await _finishFade(tester);
+    expect(find.byKey(DirectoryPreviewCarousel.previewKey(1)), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('does not start browsing while the tile is not visible', (
+    tester,
+  ) async {
+    final catalog = _catalog(2);
+    await tester.pumpWidget(
+      _subject(catalog: catalog, isPointerHovering: true),
+    );
+
+    // The visibility detector reports the tile as fully clipped away before
+    // the dwell elapses.
+    tester
+        .widget<VisibilityDetector>(find.byType(VisibilityDetector))
+        .onVisibilityChanged
+        ?.call(
+          const VisibilityInfo(
+            key: Key('tile'),
+            size: Size(160, 120),
+            visibleBounds: Rect.zero,
+          ),
+        );
+    await tester.pump(_dwell);
+    await tester.pump(_fade);
+    await tester.pump();
+
+    expect(find.byKey(DirectoryPreviewCollage.collageKey), findsOneWidget);
+    expect(find.byKey(DirectoryPreviewCarousel.previewKey(0)), findsNothing);
+
+    // Becoming visible again re-arms the dwell for the still-hovered tile.
+    tester
+        .widget<VisibilityDetector>(find.byType(VisibilityDetector))
+        .onVisibilityChanged
+        ?.call(
+          const VisibilityInfo(
+            key: Key('tile'),
+            size: Size(160, 120),
+            visibleBounds: Rect.fromLTWH(0, 0, 160, 120),
+          ),
+        );
+    await tester.pump(_dwell);
+    await _finishFade(tester);
+    expect(find.byKey(DirectoryPreviewCarousel.previewKey(0)), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 }
