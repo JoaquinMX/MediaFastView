@@ -347,6 +347,57 @@ void main() {
         const Duration(milliseconds: 500);
   });
 
+  test('marquee coalesces N same-frame moves into one emission', () {
+    // Unit-level batching contract behind the widget marquee test below:
+    // several pointer moves landing in one frame must not rebuild the grid
+    // once per move.
+    final viewModel = DirectorySelectionViewModel();
+    var emissions = 0;
+    // No immediate fire: every emission below maps to exactly one operation.
+    viewModel.addListener((_) => emissions++, fireImmediately: false);
+    final geometry = <String, Rect>{
+      '1': const Rect.fromLTWH(0, 0, 100, 100),
+    };
+    viewModel.startMarquee(
+      baseSelection: const <String>{},
+      dragStart: Offset.zero,
+      appendMode: false,
+      cachedItemRects: geometry,
+    );
+    expect(emissions, 1);
+
+    // Five moves resolving to the same rect within one frame: only the
+    // first emits; the rest are coalesced.
+    for (var i = 0; i < 5; i++) {
+      viewModel.updateMarqueeDrag(
+        currentPosition: const Offset(50, 50),
+        cachedItemRects: geometry,
+      );
+    }
+    expect(emissions, 2);
+
+    // Moves to distinct rects still emit (no over-coalescing).
+    for (final target in <Offset>[
+      const Offset(60, 60),
+      const Offset(70, 70),
+      const Offset(80, 80),
+    ]) {
+      viewModel.updateMarqueeDrag(
+        currentPosition: target,
+        cachedItemRects: geometry,
+      );
+    }
+    expect(emissions, 5);
+
+    // Same-frame selection updates with an unchanged set stay quiet too.
+    viewModel.updateMarqueeSelection(desiredSelection: const {'1'});
+    expect(emissions, 6);
+    for (var i = 0; i < 5; i++) {
+      viewModel.updateMarqueeSelection(desiredSelection: const {'1'});
+    }
+    expect(emissions, 6);
+  });
+
   testWidgets('renders directories in sibling order from the real view model',
       (tester) async {
     final directoryRepository = _ScreenDirectoryRepository([
@@ -360,7 +411,7 @@ void main() {
     );
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 100));
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 100));
 
     expect(find.byType(DirectoryGridItem), findsNWidgets(3));
     final tiles = tester
@@ -546,7 +597,8 @@ void main() {
             reason: 'tile ${expectedTileIds[i]} shares the overlay origin',
           );
         }
-        expect(rect.size, isNotNull);
+        // (Rect.size is non-nullable, so asserting non-nullness would pass
+        // vacuously; the width/height checks below carry the real weight.)
         expect(
           (rect.width - expectedTileRects[i].width).abs(),
           lessThanOrEqualTo(1.0),

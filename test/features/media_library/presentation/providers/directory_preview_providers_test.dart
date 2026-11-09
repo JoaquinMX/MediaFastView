@@ -85,10 +85,15 @@ class _GatedFileService extends FileService {
   final Future<List<FileSystemEntity>> scanFuture;
   final void Function(String filePath)? onFileStat;
 
+  /// Entries into the gated scan, so tests can wait for the in-flight
+  /// build deterministically instead of sleeping a fixed window.
+  int scanCalls = 0;
+
   @override
   Future<List<FileSystemEntity>> getDirectoryContents(
     String directoryPath,
   ) async {
+    scanCalls++;
     return scanFuture;
   }
 
@@ -312,6 +317,100 @@ void main() {
         videoC.path,
       ]);
       expect(cache.requests.single.thumbnailSize, ThumbnailSize.medium);
+    },
+  );
+
+  test(
+    'retains the smallest bounded image candidates in sorted order',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'media-fast-view-preview-candidate-bound-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      // Eight images presented largest-first: the catalog must order by
+      // name, not retain scan order, and cap at five previews.
+      const names = <String>[
+        'h.jpg',
+        'g.jpg',
+        'f.jpg',
+        'e.jpg',
+        'd.jpg',
+        'c.jpg',
+        'b.jpg',
+        'a.jpg',
+      ];
+      for (final name in names) {
+        await _writeFile(directory, name);
+      }
+      final container = _createContainer(
+        fileService: _FakeFileService(<String, List<FileSystemEntity>>{
+          directory.path: <FileSystemEntity>[
+            for (final name in names) File('${directory.path}/$name'),
+          ],
+        }),
+        thumbnailDiskCache: _FakeThumbnailDiskCache(<String, String>{}),
+      );
+      addTearDown(container.dispose);
+
+      final catalog = await container.read(
+        directoryPreviewCatalogProvider(_query(directory.path)).future,
+      );
+
+      expect(catalog.previews, hasLength(5));
+      expect(catalog.previews.map((preview) => preview.sourcePath), <String>[
+        for (final name in <String>[
+          'a.jpg',
+          'b.jpg',
+          'c.jpg',
+          'd.jpg',
+          'e.jpg',
+        ])
+          '${directory.path}/$name',
+      ]);
+    },
+  );
+
+  test(
+    'single-preview and strip selects share the catalog ordering and count',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'media-fast-view-preview-derived-selects-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      for (final name in <String>['c.jpg', 'a.jpg', 'b.jpg']) {
+        await _writeFile(directory, name);
+      }
+      final container = _createContainer(
+        fileService: _FakeFileService(<String, List<FileSystemEntity>>{
+          directory.path: <FileSystemEntity>[
+            for (final name in <String>['c.jpg', 'a.jpg', 'b.jpg'])
+              File('${directory.path}/$name'),
+          ],
+        }),
+        thumbnailDiskCache: _FakeThumbnailDiskCache(<String, String>{}),
+      );
+      addTearDown(container.dispose);
+
+      final catalog = await container.read(
+        directoryPreviewCatalogProvider(_query(directory.path)).future,
+      );
+      final single = await container.read(
+        directoryPreviewProvider(directory.path).future,
+      );
+      final strip = await container.read(
+        directoryPreviewStripProvider(directory.path).future,
+      );
+
+      // The derived selects narrow the same catalog: identical primary,
+      // identical ordered list, identical count.
+      expect(catalog.previews, hasLength(3));
+      expect(single?.sourcePath, catalog.primaryPreview?.sourcePath);
+      expect(
+        strip.previews.map((preview) => preview.sourcePath),
+        catalog.previews.map((preview) => preview.sourcePath),
+      );
+      expect(strip.previews, hasLength(catalog.previews.length));
+      expect(strip.hasStaleCustomCover, catalog.hasStaleCustomCover);
     },
   );
 
@@ -908,6 +1007,13 @@ void main() {
   test(
     'refetches an idle catalog after the keep-alive window expires',
     () async {
+      // Timing note: the catalog keep-alive is 500ms
+      // (_previewProviderKeepAliveDuration). The delays below are
+      // deliberately generous — 100ms of idle must NOT expire (5x margin
+      // under the window) while 650ms of idle MUST (150ms past it) — so
+      // ordinary CI jitter cannot flip either assertion. This file does not
+      // run under FakeAsync, so wall-clock delays with wide margins are the
+      // honest option; no production timing is asserted tightly.
       const directoryPath = '/tmp/catalog-expiry';
       final fileService = _FakeFileService(<String, List<FileSystemEntity>>{
         directoryPath: <FileSystemEntity>[File('$directoryPath/one.jpg')],
@@ -1229,8 +1335,14 @@ void main() {
 
       final provider = directoryPreviewCatalogProvider(_query(directoryPath));
       final pending = container.read(provider.future);
-      // Let the build reach the in-flight scan, then dispose underneath it.
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+      // Wait until the build has entered the in-flight scan, then dispose
+      // underneath it: a deterministic gate instead of a fixed sleep.
+      final scanDeadline = DateTime.now().add(const Duration(seconds: 10));
+      while (fileService.scanCalls == 0 &&
+          DateTime.now().isBefore(scanDeadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+      expect(fileService.scanCalls, 1);
       container.dispose();
       scanGate.complete(<FileSystemEntity>[File('$directoryPath/one.jpg')]);
 

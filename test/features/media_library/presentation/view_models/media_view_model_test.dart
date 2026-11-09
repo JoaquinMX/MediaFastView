@@ -419,25 +419,42 @@ class PagedStaleMediaRepository extends PagedInMemoryMediaRepository {
   }
 }
 
-/// Serves one item per page so whole-result walks span many pages from a
-/// small in-memory list. Exercises the select-all work bound without
-/// materializing tens of thousands of rows.
-class SingleItemPagedRepository extends PagedInMemoryMediaRepository {
-  SingleItemPagedRepository(super.media);
+/// Serves production-geometry pages (100/page) from a lazily computed
+/// sequence: no materialized mirror, so the select-all work bound is
+/// exercised at real page sizes without a 40k-row fixture.
+class ArithmeticPagedRepository extends PagedInMemoryMediaRepository {
+  ArithmeticPagedRepository(this.total) : super(const <MediaEntity>[]);
+
+  final int total;
+
+  /// Every served page size, in call order.
+  final List<int> servedPageSizes = <int>[];
 
   @override
   Future<MediaPage> queryMediaPage(MediaQuery query) async {
-    final ordered = _scope(query);
-    final start = query.pageIndex;
-    final items = start >= ordered.length
+    final size = query.pageSize.clamp(1, MediaQuery.maxPageSize);
+    servedPageSizes.add(size);
+    final start = query.pageIndex * size;
+    final items = start >= total
         ? const <MediaEntity>[]
-        : ordered.sublist(start, (start + 1).clamp(0, ordered.length));
-    pageSizes.add(1);
+        : <MediaEntity>[
+            for (var i = start; i < (start + size).clamp(0, total); i++)
+              MediaEntity(
+                id: 'a-${i.toString().padLeft(5, '0')}',
+                path: '/dir1/a-${i.toString().padLeft(5, '0')}.jpg',
+                name: 'a-${i.toString().padLeft(5, '0')}.jpg',
+                type: MediaType.image,
+                size: 100,
+                lastModified: DateTime(2024, 1, 1),
+                tagIds: const [],
+                directoryId: generateDirectoryId('/dir1'),
+              ),
+          ];
     return MediaPage(
       items: List<MediaEntity>.unmodifiable(items),
-      totalCount: ordered.length,
+      totalCount: total,
       pageIndex: query.pageIndex,
-      pageSize: 1,
+      pageSize: size,
       generation: _generation,
     );
   }
@@ -607,6 +624,25 @@ class InMemoryFavoritesRepository implements FavoritesRepository {
 
 // Mocks are now generated; remove inline Mock declarations
 
+/// Polls [done] until it holds (10s budget, 5ms steps): a deterministic gate
+/// for deferred/bus-driven effects, replacing fixed sleeps that are either
+/// too short on slow CI or pure waste on fast runs. Fails loudly on timeout
+/// instead of asserting against a half-settled state.
+Future<void> _pollUntil(bool Function() done, {String? reason}) async {
+  final deadline = DateTime.now().add(const Duration(seconds: 10));
+  while (!done()) {
+    if (!DateTime.now().isBefore(deadline)) {
+      break;
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+  }
+  expect(
+    done(),
+    isTrue,
+    reason: reason ?? 'timed out waiting for the expected state',
+  );
+}
+
 ProviderContainer _createMediaTestContainer({
   required IsarMediaDataSource mediaDataSource,
   required InMemoryMediaRepository mediaRepository,
@@ -722,7 +758,7 @@ void main() {
       updateDirectoryAccessUseCase: updateDirectoryAccessUseCase,
     );
     addTearDown(container.dispose);
-    container.listen(mediaViewModelProvider(params), (_, __) {});
+    addTearDown(container.listen(mediaViewModelProvider(params), (_, __) {}).close);
 
     final viewModel = container.read(mediaViewModelProvider(params).notifier);
     await viewModel.loadMedia();
@@ -756,7 +792,7 @@ void main() {
       updateDirectoryAccessUseCase: updateDirectoryAccessUseCase,
     );
     addTearDown(container.dispose);
-    container.listen(mediaViewModelProvider(params), (_, __) {});
+    addTearDown(container.listen(mediaViewModelProvider(params), (_, __) {}).close);
 
     final viewModel = container.read(mediaViewModelProvider(params).notifier);
     await viewModel.loadMedia();
@@ -787,7 +823,7 @@ void main() {
       updateDirectoryAccessUseCase: updateDirectoryAccessUseCase,
     );
     addTearDown(container.dispose);
-    container.listen(mediaViewModelProvider(params), (_, __) {});
+    addTearDown(container.listen(mediaViewModelProvider(params), (_, __) {}).close);
 
     final viewModel = container.read(mediaViewModelProvider(params).notifier);
     await viewModel.loadMedia();
@@ -812,7 +848,7 @@ void main() {
       updateDirectoryAccessUseCase: updateDirectoryAccessUseCase,
     );
     addTearDown(container.dispose);
-    container.listen(mediaViewModelProvider(params), (_, __) {});
+    addTearDown(container.listen(mediaViewModelProvider(params), (_, __) {}).close);
 
     final viewModel = container.read(mediaViewModelProvider(params).notifier);
     await viewModel.loadMedia();
@@ -837,7 +873,7 @@ void main() {
       updateDirectoryAccessUseCase: updateDirectoryAccessUseCase,
     );
     addTearDown(container.dispose);
-    container.listen(mediaViewModelProvider(params), (_, __) {});
+    addTearDown(container.listen(mediaViewModelProvider(params), (_, __) {}).close);
 
     final viewModel = container.read(mediaViewModelProvider(params).notifier);
     await viewModel.loadMedia();
@@ -935,7 +971,7 @@ void main() {
         updateDirectoryAccessUseCase: updateDirectoryAccessUseCase,
       );
       addTearDown(container.dispose);
-    container.listen(mediaViewModelProvider(params), (_, __) {});
+    addTearDown(container.listen(mediaViewModelProvider(params), (_, __) {}).close);
 
       final viewModel = container.read(mediaViewModelProvider(params).notifier);
       await viewModel.loadMedia();
@@ -982,17 +1018,18 @@ void main() {
         updateDirectoryAccessUseCase: updateDirectoryAccessUseCase,
       );
       addTearDown(container.dispose);
-      container.listen(mediaViewModelProvider(params), (_, __) {});
+      addTearDown(container.listen(mediaViewModelProvider(params), (_, __) {}).close);
 
       final viewModel = container.read(mediaViewModelProvider(params).notifier);
       await viewModel.loadMedia();
 
       // Recorded only from here on, so the load's own MediaLoading is excluded.
       final states = <MediaState>[];
-      container.listen<MediaState>(
+      final statesSubscription = container.listen<MediaState>(
         mediaViewModelProvider(params),
         (_, next) => states.add(next),
       );
+      addTearDown(statesSubscription.close);
       return (container: container, viewModel: viewModel, states: states);
     }
 
@@ -1194,7 +1231,7 @@ void main() {
 
       // The bus keeps its last mutation. A grid built afterwards has already
       // scanned the truth, so replaying it would drop a tile twice.
-      container.listen(mediaViewModelProvider(params), (_, __) {});
+      addTearDown(container.listen(mediaViewModelProvider(params), (_, __) {}).close);
       final viewModel = container.read(mediaViewModelProvider(params).notifier);
       await viewModel.loadMedia();
 
@@ -1269,7 +1306,7 @@ void main() {
         updateDirectoryAccessUseCase,
       );
       addTearDown(container.dispose);
-      container.listen(mediaViewModelProvider(params), (_, __) {});
+      addTearDown(container.listen(mediaViewModelProvider(params), (_, __) {}).close);
       final vm = container.read(mediaViewModelProvider(params).notifier);
       await vm.loadMedia();
 
@@ -1331,7 +1368,7 @@ void main() {
         updateDirectoryAccessUseCase,
       );
       addTearDown(container.dispose);
-      container.listen(mediaViewModelProvider(params), (_, __) {});
+      addTearDown(container.listen(mediaViewModelProvider(params), (_, __) {}).close);
       final vm = container.read(mediaViewModelProvider(params).notifier);
       await vm.loadMedia();
       expect(vm.totalCount, 500);
@@ -1349,6 +1386,120 @@ void main() {
       ));
     });
 
+    test('eviction follows LRU order with re-touch recency', () async {
+      // Zero-padded names pin page boundaries: page k holds
+      // l-(100k)..l-(100k+99), so victim identity is observable through the
+      // resident window instead of an internal LRU list.
+      final media = <MediaEntity>[
+        for (var i = 0; i < 500; i++)
+          pagedEntity('l-${i.toString().padLeft(3, '0')}', '/dir1'),
+      ];
+      final repo = pagedRepo(media);
+      final container = pagedContainer(
+        repo,
+        mediaCache,
+        favoritesRepository,
+        updateDirectoryAccessUseCase,
+      );
+      addTearDown(container.dispose);
+      addTearDown(container.listen(mediaViewModelProvider(params), (_, __) {}).close);
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+      await vm.loadMedia();
+
+      Set<String> residentIds() =>
+          (container.read(mediaViewModelProvider(params)) as MediaLoaded)
+              .media
+              .map((m) => m.id)
+              .toSet();
+
+      await vm.ensurePage(1);
+      await vm.ensurePage(2);
+      await vm.ensurePage(3);
+      // Four pages touched, three resident: page 0 (oldest untouched) is
+      // the victim.
+      expect(
+        vm.residentCount,
+        3 * MediaViewModel.gridPageSize,
+      );
+      var ids = residentIds();
+      expect(ids, hasLength(3 * MediaViewModel.gridPageSize));
+      expect(ids.contains('l-000'), isFalse);
+      expect(ids.contains('l-100'), isTrue);
+      expect(ids.contains('l-399'), isTrue);
+
+      // Re-touch page 1, then fetch page 4: the victim is page 2 (oldest
+      // untouched), not the re-touched page 1.
+      await vm.ensurePage(1);
+      await vm.ensurePage(4);
+      expect(
+        vm.residentCount,
+        3 * MediaViewModel.gridPageSize,
+      );
+      ids = residentIds();
+      expect(ids.contains('l-100'), isTrue);
+      expect(ids.contains('l-200'), isFalse);
+      expect(ids.contains('l-300'), isTrue);
+      expect(ids.contains('l-400'), isTrue);
+      // Whole result still known while residence is bounded.
+      expect(vm.totalCount, 500);
+    });
+
+    test('range selection spanning evicted pages resolves in bounded chunks',
+        () async {
+      // 600 rows with alternating tags; zero-padded names pin page k to
+      // g-(100k)..g-(100k+99).
+      final media = <MediaEntity>[
+        for (var i = 0; i < 600; i++)
+          pagedEntity(
+            'g-${i.toString().padLeft(3, '0')}',
+            '/dir1',
+            tags: <String>[if (i.isEven) 'even' else 'odd'],
+          ),
+      ];
+      final repo = pagedRepo(media);
+      final container = pagedContainer(
+        repo,
+        mediaCache,
+        favoritesRepository,
+        updateDirectoryAccessUseCase,
+      );
+      addTearDown(container.dispose);
+      addTearDown(container.listen(mediaViewModelProvider(params), (_, __) {}).close);
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+      await vm.loadMedia();
+
+      // Range-select the whole result in two appends, then toggle one id off
+      // and back on.
+      vm.selectMediaRange(<String>[
+        for (var i = 0; i < 300; i++) 'g-${i.toString().padLeft(3, '0')}',
+      ]);
+      vm.selectMediaRange(<String>[
+        for (var i = 300; i < 600; i++) 'g-${i.toString().padLeft(3, '0')}',
+      ], append: true);
+      expect(vm.selectedMediaCount, 600);
+      vm.toggleMediaSelection('g-000');
+      expect(vm.selectedMediaCount, 599);
+      vm.toggleMediaSelection('g-000');
+      expect(vm.selectedMediaCount, 600);
+
+      // Evict pages 0..2; only pages 3..5 stay resident.
+      for (var page = 1; page <= 5; page++) {
+        await vm.ensurePage(page);
+      }
+      // Eviction never clears the selection.
+      expect(vm.selectedMediaCount, 600);
+
+      // The tag union spans evicted pages, so resolution walks the missing
+      // ids in bounded chunks.
+      final union = await vm.tagIdsInSelectionAsync();
+      expect(union.toSet(), <String>{'even', 'odd'});
+      expect(repo.resolveCalls, 2);
+      expect(repo.resolveBatchSizes, <int>[256, 44]);
+      for (final batch in repo.resolveBatchSizes) {
+        expect(batch, lessThanOrEqualTo(PagedMediaRepository.maxResolvedIds));
+      }
+    });
+
     test('selection survives eviction', () async {
       final media = <MediaEntity>[
         for (var i = 0; i < 350; i++) pagedEntity('s-$i', '/dir1'),
@@ -1361,7 +1512,7 @@ void main() {
         updateDirectoryAccessUseCase,
       );
       addTearDown(container.dispose);
-      container.listen(mediaViewModelProvider(params), (_, __) {});
+      addTearDown(container.listen(mediaViewModelProvider(params), (_, __) {}).close);
       final vm = container.read(mediaViewModelProvider(params).notifier);
       await vm.loadMedia();
       await vm.selectAll();
@@ -1395,7 +1546,7 @@ void main() {
         updateDirectoryAccessUseCase,
       );
       addTearDown(container.dispose);
-      container.listen(mediaViewModelProvider(params), (_, __) {});
+      addTearDown(container.listen(mediaViewModelProvider(params), (_, __) {}).close);
       final vm = container.read(mediaViewModelProvider(params).notifier);
 
       final first = vm.loadMedia();
@@ -1407,6 +1558,179 @@ void main() {
       expect(state, isA<MediaLoaded>());
       // Only the live generation emits; no error or torn window.
       expect((state as MediaLoaded).totalCount, 2);
+    });
+
+    test('disposing mid-load drops the late fetch without a stale publish',
+        () async {
+      final media = <MediaEntity>[
+        pagedEntity('d-1', '/dir1'),
+        pagedEntity('d-2', '/dir1'),
+      ];
+      final repo = GateOncePagedRepository(media);
+      final container = pagedContainer(
+        repo,
+        mediaCache,
+        favoritesRepository,
+        updateDirectoryAccessUseCase,
+      );
+      addTearDown(container.dispose);
+      final keepAlive = container.listen(
+        mediaViewModelProvider(params),
+        (_, __) {},
+      );
+      addTearDown(keepAlive.close);
+
+      // Gate the constructor auto-load's page-0 fetch before the VM exists.
+      repo.gateNextPageZero = true;
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+      // Wait until the load is parked inside the gated page-0 fetch ...
+      await _pollUntil(
+        () => repo.gate != null,
+        reason: 'auto-load never reached the gated page-0 fetch',
+      );
+      // ... then dispose the grid: dropping the last listener auto-disposes
+      // the provider mid-load (one of ~30 dispose guards in the VM).
+      keepAlive.close();
+      await container.pump();
+      // While the old grid is dead, the library changes underneath it.
+      media.add(pagedEntity('d-3', '/dir1'));
+
+      // The parked fetch completes late, against a dead grid. The
+      // mounted/request guards must drop it: no state assignment on a
+      // disposed notifier (which would throw), no unhandled async error.
+      final shadow = PagedInMemoryMediaRepository(media);
+      repo.gate!.complete(await shadow.queryMediaPage(repo.gatedQuery!));
+      await container.pump();
+
+      // The provider was disposed and recreates fresh on next read ...
+      final fresh = container.read(mediaViewModelProvider(params).notifier);
+      expect(identical(fresh, vm), isFalse);
+      // Hold the fresh grid alive: without a listener every poll-loop read
+      // below would recreate the auto-disposed provider and restart its
+      // auto-load instead of observing one load settle.
+      final freshKeepAlive = container.listen(
+        mediaViewModelProvider(params),
+        (_, __) {},
+      );
+      addTearDown(freshKeepAlive.close);
+      // ... and the fresh grid loads current truth, never the parked
+      // snapshot: the row added while the old grid was dead is visible.
+      await _pollUntil(
+        () => container.read(mediaViewModelProvider(params)) is MediaLoaded,
+        reason: 'fresh grid never loaded after the mid-load dispose',
+      );
+      final reloaded =
+          container.read(mediaViewModelProvider(params)) as MediaLoaded;
+      expect(reloaded.totalCount, 3);
+      expect(
+        reloaded.media.map((m) => m.id),
+        contains('d-3'),
+      );
+    });
+
+    test('selection-only updates retain the resident list identity', () async {
+      // Mirrors the directory-side projection-identity pattern: selection
+      // changes must not rebuild the tile list.
+      final media = <MediaEntity>[
+        pagedEntity('i-1', '/dir1'),
+        pagedEntity('i-2', '/dir1'),
+        pagedEntity('i-3', '/dir1'),
+      ];
+      final repo = pagedRepo(media);
+      final container = pagedContainer(
+        repo,
+        mediaCache,
+        favoritesRepository,
+        updateDirectoryAccessUseCase,
+      );
+      addTearDown(container.dispose);
+      addTearDown(container.listen(mediaViewModelProvider(params), (_, __) {}).close);
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+      await vm.loadMedia();
+      final before =
+          container.read(mediaViewModelProvider(params)) as MediaLoaded;
+
+      vm.toggleMediaSelection('i-1');
+      final selected =
+          container.read(mediaViewModelProvider(params)) as MediaLoaded;
+      expect(selected.selectedMediaIds, {'i-1'});
+      expect(identical(before.media, selected.media), isTrue);
+
+      vm.selectMediaRange(const ['i-1', 'i-2']);
+      final ranged =
+          container.read(mediaViewModelProvider(params)) as MediaLoaded;
+      expect(ranged.selectedMediaIds, {'i-1', 'i-2'});
+      expect(identical(selected.media, ranged.media), isTrue);
+
+      vm.clearMediaSelection();
+      final cleared =
+          container.read(mediaViewModelProvider(params)) as MediaLoaded;
+      expect(cleared.selectedMediaIds, isEmpty);
+      expect(identical(ranged.media, cleared.media), isTrue);
+    });
+
+    test('select()-based slices stay quiet across unrelated window changes',
+        () async {
+      final media = <MediaEntity>[
+        for (var i = 0; i < 250; i++)
+          pagedEntity('v-${i.toString().padLeft(3, '0')}', '/dir1'),
+      ];
+      final repo = pagedRepo(media);
+      final container = pagedContainer(
+        repo,
+        mediaCache,
+        favoritesRepository,
+        updateDirectoryAccessUseCase,
+      );
+      addTearDown(container.dispose);
+      addTearDown(container.listen(mediaViewModelProvider(params), (_, __) {}).close);
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+      await vm.loadMedia();
+
+      var sortEmits = 0;
+      var countEmits = 0;
+      final sortSubscription = container.listen<MediaSortOption>(
+        mediaGridSortProvider(params),
+        (_, __) => sortEmits++,
+      );
+      addTearDown(sortSubscription.close);
+      final countSubscription = container.listen<int>(
+        selectedMediaCountProvider(params),
+        (_, __) => countEmits++,
+      );
+      addTearDown(countSubscription.close);
+
+      // Paging the window changes the resident list but neither the sort
+      // option nor the selection count: select() suppresses both.
+      await vm.loadMore();
+      expect(sortEmits, 0);
+      expect(countEmits, 0);
+
+      // A real selection change notifies exactly once, and only the count
+      // slice. The derived value is read first (pulling the selector
+      // update through), then the notification is asserted.
+      vm.toggleMediaSelection('v-000');
+      expect(container.read(selectedMediaCountProvider(params)), 1);
+      expect(countEmits, 1);
+      expect(sortEmits, 0);
+
+      // With the count listener proven live, a further window change stays
+      // quiet on it.
+      await vm.loadMore();
+      expect(countEmits, 1);
+      expect(sortEmits, 0);
+
+      // A real sort change notifies only the sort slice: the reload commits
+      // asynchronously, so poll for the new sort before asserting.
+      vm.changeSortOption(MediaSortOption.nameDescending);
+      await _pollUntil(
+        () =>
+            container.read(mediaGridSortProvider(params)) ==
+            MediaSortOption.nameDescending,
+        reason: 'sort change never committed after the reload',
+      );
+      expect(sortEmits, 1);
+      expect(countEmits, 1);
     });
 
     test('mutation arriving during refresh is not lost', () async {
@@ -1422,7 +1746,7 @@ void main() {
         updateDirectoryAccessUseCase,
       );
       addTearDown(container.dispose);
-      container.listen(mediaViewModelProvider(params), (_, __) {});
+      addTearDown(container.listen(mediaViewModelProvider(params), (_, __) {}).close);
       final vm = container.read(mediaViewModelProvider(params).notifier);
 
       final loading = vm.loadMedia();
@@ -1432,8 +1756,16 @@ void main() {
         [pagedEntity('k-1', '/dir1')],
       );
       await loading;
-      // Allow the deferred mutation to apply.
-      await Future<void>.delayed(const Duration(milliseconds: 20));
+      // The deferred mutation applies after the load commits: poll for its
+      // effect instead of sleeping a fixed window.
+      await _pollUntil(
+        () {
+          final state = container.read(mediaViewModelProvider(params));
+          return state is MediaLoaded &&
+              state.media.every((m) => m.id != 'k-1');
+        },
+        reason: 'deferred delete of k-1 never applied after the refresh',
+      );
 
       final state = container.read(mediaViewModelProvider(params));
       expect(state, isA<MediaLoaded>());
@@ -1455,7 +1787,7 @@ void main() {
         updateDirectoryAccessUseCase,
       );
       addTearDown(container.dispose);
-      container.listen(mediaViewModelProvider(params), (_, __) {});
+      addTearDown(container.listen(mediaViewModelProvider(params), (_, __) {}).close);
       final vm = container.read(mediaViewModelProvider(params).notifier);
       await vm.loadMedia();
 
@@ -1484,7 +1816,7 @@ void main() {
         updateDirectoryAccessUseCase,
       );
       addTearDown(container.dispose);
-      container.listen(mediaViewModelProvider(params), (_, __) {});
+      addTearDown(container.listen(mediaViewModelProvider(params), (_, __) {}).close);
       final vm = container.read(mediaViewModelProvider(params).notifier);
       await vm.loadMedia();
       // The constructor auto-loads once; reset and verify a single
@@ -1514,7 +1846,7 @@ void main() {
         updateDirectoryAccessUseCase,
       );
       addTearDown(container.dispose);
-      container.listen(mediaViewModelProvider(params), (_, __) {});
+      addTearDown(container.listen(mediaViewModelProvider(params), (_, __) {}).close);
       final vm = container.read(mediaViewModelProvider(params).notifier);
       await vm.loadMedia();
       expect(vm.totalCount, 2050);
@@ -1532,11 +1864,10 @@ void main() {
     });
 
     test('selectAll signals truncation at the page work bound', () async {
-      final media = <MediaEntity>[
-        for (var i = 0; i < 405; i++) pagedEntity('t-$i', '/dir1'),
-      ];
-      // One item per page: 405 pages from 405 rows.
-      final repo = SingleItemPagedRepository(media);
+      // Production page geometry (100/page): the partial-selection count is
+      // pages x page size, never a 1-item-page artifact where the count
+      // merely equals the page count.
+      final repo = ArithmeticPagedRepository(50000);
       final container = pagedContainer(
         repo,
         mediaCache,
@@ -1544,9 +1875,10 @@ void main() {
         updateDirectoryAccessUseCase,
       );
       addTearDown(container.dispose);
-      container.listen(mediaViewModelProvider(params), (_, __) {});
+      addTearDown(container.listen(mediaViewModelProvider(params), (_, __) {}).close);
       final vm = container.read(mediaViewModelProvider(params).notifier);
       await vm.loadMedia();
+      expect(vm.totalCount, 50000);
 
       await vm.selectAll();
 
@@ -1555,14 +1887,17 @@ void main() {
       expect(vm.lastSelectAllTruncated, isTrue);
       expect(
         vm.selectedMediaCount,
-        MediaViewModel.viewerWorkPageCap + 1,
+        (MediaViewModel.viewerWorkPageCap + 1) *
+            MediaViewModel.gridPageSize,
       );
+      // Every fetch (including the initial load) used production geometry.
+      expect(repo.servedPageSizes, isNotEmpty);
+      for (final size in repo.servedPageSizes) {
+        expect(size, MediaViewModel.gridPageSize);
+      }
 
       // A result covered inside the bound selects everything with no signal.
-      final small = <MediaEntity>[
-        for (var i = 0; i < 10; i++) pagedEntity('s-$i', '/dir1'),
-      ];
-      final smallRepo = SingleItemPagedRepository(small);
+      final smallRepo = ArithmeticPagedRepository(10);
       final smallContainer = pagedContainer(
         smallRepo,
         mediaCache,
@@ -1570,7 +1905,7 @@ void main() {
         updateDirectoryAccessUseCase,
       );
       addTearDown(smallContainer.dispose);
-      smallContainer.listen(mediaViewModelProvider(params), (_, __) {});
+      addTearDown(smallContainer.listen(mediaViewModelProvider(params), (_, __) {}).close);
       final smallVm =
           smallContainer.read(mediaViewModelProvider(params).notifier);
       await smallVm.loadMedia();
@@ -1591,7 +1926,7 @@ void main() {
         updateDirectoryAccessUseCase,
       );
       addTearDown(container.dispose);
-      container.listen(mediaViewModelProvider(params), (_, __) {});
+      addTearDown(container.listen(mediaViewModelProvider(params), (_, __) {}).close);
       final vm = container.read(mediaViewModelProvider(params).notifier);
       await vm.loadMedia();
       final before =
@@ -1627,7 +1962,7 @@ void main() {
         updateDirectoryAccessUseCase,
       );
       addTearDown(container.dispose);
-      container.listen(mediaViewModelProvider(params), (_, __) {});
+      addTearDown(container.listen(mediaViewModelProvider(params), (_, __) {}).close);
       final vm = container.read(mediaViewModelProvider(params).notifier);
       await vm.loadMedia();
       final window =
@@ -1677,7 +2012,7 @@ void main() {
         updateDirectoryAccessUseCase,
       );
       addTearDown(container.dispose);
-      container.listen(mediaViewModelProvider(params), (_, __) {});
+      addTearDown(container.listen(mediaViewModelProvider(params), (_, __) {}).close);
       final vm = container.read(mediaViewModelProvider(params).notifier);
       await vm.loadMedia();
 
@@ -1693,13 +2028,19 @@ void main() {
       // The epoch moved mid-walk: the partial walk is reported, never a
       // mixed-query list presented as whole.
       expect(result.truncated, isTrue);
+      // The reload kicked off by the filter change runs unawaited: poll until
+      // it commits (an empty result lands on MediaEmpty) instead of sleeping
+      // a fixed window before asserting what it fetched.
+      await _pollUntil(
+        () => container.read(mediaViewModelProvider(params)) is MediaEmpty,
+        reason: 'filter-change reload never committed after the aborted walk',
+      );
       // The walk never fetched page 1 (which the new filter would have
       // answered): every page-1 fetch would carry the changed search.
       expect(
         repo.seenQueries.where((q) => q.pageIndex == 1),
         isEmpty,
       );
-      await Future<void>.delayed(const Duration(milliseconds: 50));
     });
 
     test('a truncated first page surfaces on the loaded state', () async {
@@ -1714,7 +2055,7 @@ void main() {
         updateDirectoryAccessUseCase,
       );
       addTearDown(container.dispose);
-      container.listen(mediaViewModelProvider(params), (_, __) {});
+      addTearDown(container.listen(mediaViewModelProvider(params), (_, __) {}).close);
       final vm = container.read(mediaViewModelProvider(params).notifier);
       await vm.loadMedia();
 
@@ -1744,7 +2085,7 @@ void main() {
         updateDirectoryAccessUseCase,
       );
       addTearDown(container.dispose);
-      container.listen(mediaViewModelProvider(params), (_, __) {});
+      addTearDown(container.listen(mediaViewModelProvider(params), (_, __) {}).close);
       final vm = container.read(mediaViewModelProvider(params).notifier);
       await vm.loadMedia();
       expect(vm.currentGeneration, 0);
@@ -1784,7 +2125,7 @@ void main() {
         updateDirectoryAccessUseCase,
       );
       addTearDown(container.dispose);
-      container.listen(mediaViewModelProvider(params), (_, __) {});
+      addTearDown(container.listen(mediaViewModelProvider(params), (_, __) {}).close);
       final vm = container.read(mediaViewModelProvider(params).notifier);
       await vm.loadMedia();
       expect(vm.currentGeneration, 0);
@@ -1839,7 +2180,7 @@ void main() {
         ),
       );
       addTearDown(container.dispose);
-      container.listen(mediaViewModelProvider(params), (_, __) {});
+      addTearDown(container.listen(mediaViewModelProvider(params), (_, __) {}).close);
       final vm = container.read(mediaViewModelProvider(params).notifier);
       await vm.loadMedia();
 
@@ -1888,7 +2229,7 @@ void main() {
         updateDirectoryAccessUseCase,
       );
       addTearDown(container.dispose);
-      container.listen(mediaViewModelProvider(params), (_, __) {});
+      addTearDown(container.listen(mediaViewModelProvider(params), (_, __) {}).close);
       final vm = container.read(mediaViewModelProvider(params).notifier);
       await vm.loadMedia();
 
@@ -1923,7 +2264,7 @@ void main() {
         updateDirectoryAccessUseCase,
       );
       addTearDown(container.dispose);
-      container.listen(mediaViewModelProvider(params), (_, __) {});
+      addTearDown(container.listen(mediaViewModelProvider(params), (_, __) {}).close);
       final vm = container.read(mediaViewModelProvider(params).notifier);
       await vm.loadMedia();
       final before =
@@ -1960,7 +2301,7 @@ void main() {
         updateDirectoryAccessUseCase,
       );
       addTearDown(container.dispose);
-      container.listen(mediaViewModelProvider(params), (_, __) {});
+      addTearDown(container.listen(mediaViewModelProvider(params), (_, __) {}).close);
       final vm = container.read(mediaViewModelProvider(params).notifier);
       await vm.loadMedia();
       expect(vm.totalCount, 250);
@@ -2042,7 +2383,7 @@ void main() {
         updateDirectoryAccessUseCase,
       );
       addTearDown(container.dispose);
-      container.listen(mediaViewModelProvider(params), (_, __) {});
+      addTearDown(container.listen(mediaViewModelProvider(params), (_, __) {}).close);
       final vm = container.read(mediaViewModelProvider(params).notifier);
 
       repo.failNextRefresh = true;

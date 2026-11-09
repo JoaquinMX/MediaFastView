@@ -931,6 +931,14 @@ void main() {
         }
 
         final seenPageSizes = <int>[];
+        // Test-only simplification: this injected pager pre-materializes the
+        // subtree with one getAll, so it cannot prove the production walk is
+        // bounded. That guarantee comes from the no-injected-pager test
+        // ('moves more than 256 descendants with no injected pager through
+        // the real store in bounded batches' at
+        // reconcile_transferred_media_use_case_test.dart:1738), which drives
+        // the real store's chunked fallback; here only page boundaries and
+        // the one-batch-per-page commit discipline are under test.
         Stream<List<MediaModel>> pager(String path) async* {
           final under = (await media.getAll())
               .where((c) => p.isWithin(path, c.path))
@@ -1680,7 +1688,11 @@ void main() {
         }
 
         // One unbounded yield: the reconciler must still resolve directory
-        // identities and commit in 256-row chunks.
+        // identities and commit in 256-row chunks. Like the bounded pager
+        // above, this yield pre-materializes via getAll (test-only); the
+        // production bounded-walk guarantee is covered by the
+        // no-injected-pager test at
+        // reconcile_transferred_media_use_case_test.dart:1738.
         Stream<List<MediaModel>> oversizedPager(String path) async* {
           final under = (await media.getAll())
               .where((c) => p.isWithin(path, c.path))

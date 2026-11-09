@@ -625,6 +625,14 @@ void main() {
         expect(repo.deleteDirCalls, 1);
         expect(repo.deletedFileBookmark, 'BOOKMARK-DATA');
         expect(repo.deletedDirBookmark, 'BOOKMARK-DATA');
+        // Deletes run sequentially in selection order (the native Trash call
+        // blocks the platform thread): the recorded path order is the call
+        // order, files before the directory exactly as selected.
+        expect(repo.deletedPaths, <String>[
+          '/library/a.jpg',
+          '/library/b.jpg',
+          '/library/clips',
+        ]);
         expect(result.successfulIds, ['a.jpg', 'b.jpg', 'clips']);
         expect(result.hasFailures, isFalse);
         expect(progress, [1, 2, 3]);
@@ -879,6 +887,12 @@ void main() {
           ['keep.jpg'],
           reason: 'every descendant row is purged, nothing else',
         );
+        // Trash channel call order: exactly one directory delete for the
+        // folder root — the 300 descendants ride along with their parent and
+        // are never trashed individually.
+        expect(repo.deleteDirCalls, 1);
+        expect(repo.deleteFileCalls, 0);
+        expect(repo.deletedPaths, <String>['/library/vacation']);
         // The cache mutation is published through the generation marker.
         expect(mediaDataSource.generation, greaterThan(generationBefore));
         // A single directory delete cleans its own favorite; covered children

@@ -498,6 +498,103 @@ void main() {
     });
   });
 
+  test(
+    'native branch selects only single-directory unfiltered queries',
+    () {
+      // The native index path is selected by predicate shape alone (the
+      // store type is checked separately at query time): exactly one
+      // directory id with no computed predicates. This runs everywhere,
+      // unlike the skipped native round-trips below, so the branch
+      // selection itself is always verified.
+      const friendly = MediaQuery(
+        directoryIds: <String>['dir-n'],
+        pageSize: 50,
+      );
+      expect(IsarMediaQuery.isNativeFriendly(friendly), isTrue);
+
+      // Every computed predicate opts out of the native index path ...
+      expect(
+        IsarMediaQuery.isNativeFriendly(
+          friendly.copyWith(directoryPaths: <String>['/lib/n']),
+        ),
+        isFalse,
+      );
+      expect(
+        IsarMediaQuery.isNativeFriendly(
+          friendly.copyWith(search: () => 'apple'),
+        ),
+        isFalse,
+      );
+      expect(
+        IsarMediaQuery.isNativeFriendly(
+          friendly.copyWith(tagIds: <String>['t1']),
+        ),
+        isFalse,
+      );
+      expect(
+        IsarMediaQuery.isNativeFriendly(
+          friendly.copyWith(favoriteIds: () => <String>{'m-apple'}),
+        ),
+        isFalse,
+      );
+      expect(
+        IsarMediaQuery.isNativeFriendly(
+          friendly.copyWith(onlyFavorites: true),
+        ),
+        isFalse,
+      );
+      expect(
+        IsarMediaQuery.isNativeFriendly(
+          friendly.copyWith(onlyUntagged: true),
+        ),
+        isFalse,
+      );
+      expect(
+        IsarMediaQuery.isNativeFriendly(
+          friendly.copyWith(types: <MediaType>{MediaType.video}),
+        ),
+        isFalse,
+      );
+      expect(
+        IsarMediaQuery.isNativeFriendly(
+          friendly.copyWith(targetDirectoryPath: () => '/lib/n'),
+        ),
+        isFalse,
+      );
+      // ... as does any directory scope other than exactly one id.
+      expect(
+        IsarMediaQuery.isNativeFriendly(const MediaQuery(pageSize: 50)),
+        isFalse,
+      );
+      expect(
+        IsarMediaQuery.isNativeFriendly(
+          const MediaQuery(
+            directoryIds: <String>['dir-n', 'dir-other'],
+            pageSize: 50,
+          ),
+        ),
+        isFalse,
+      );
+
+      // Ordering never deselects: the index slice is re-sorted in Dart
+      // through the same canonical comparator, so every sort stays eligible.
+      for (final field in MediaSortField.values) {
+        expect(
+          IsarMediaQuery.isNativeFriendly(
+            friendly.copyWith(sortField: field),
+          ),
+          isTrue,
+        );
+        expect(
+          IsarMediaQuery.isNativeFriendly(
+            friendly.copyWith(sortField: field, ascending: false),
+          ),
+          isTrue,
+        );
+      }
+    },
+  );
+
   group('native Isar round-trips', () {
     // The repo's usual core location is the Flutter ephemeral symlink; CI
     // checkouts without a macOS build fall back to the pub-cache dylib so
@@ -720,6 +817,16 @@ void main() {
       // The store page slices the same canonical ordering the executor
       // produces over the full directory: identical elements in identical
       // positions, so user-visible order never depends on the path taken.
+      // Hand-written anchor (name ascending, id tie-break): asserted
+      // directly so a comparator regression cannot hide behind a
+      // self-consistent executor-vs-store cross-check.
+      const expectedOrder = <String>[
+        'n-apple',
+        'n-banana',
+        'n-cherry',
+        'n-dup-a',
+        'n-dup-b',
+      ];
       final allRows = await store.fetchByDirectoryId(
         'dir-n',
         offset: 0,
@@ -731,12 +838,13 @@ void main() {
           ], const MediaQuery(sortField: MediaSortField.name))
           .map((MediaModel model) => model.id)
           .toList();
+      expect(executorOrder, expectedOrder);
       expect(<String>[
         for (final row in first) row.mediaId,
-      ], executorOrder.sublist(0, 2));
+      ], expectedOrder.sublist(0, 2));
       expect(<String>[
         for (final row in second) row.mediaId,
-      ], executorOrder.sublist(4));
+      ], expectedOrder.sublist(4));
       expect(
         await store.whereDirectoryPage(
           'dir-n',
