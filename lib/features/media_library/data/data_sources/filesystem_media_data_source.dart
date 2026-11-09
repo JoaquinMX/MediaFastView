@@ -79,6 +79,60 @@ class FilesystemMediaDataSource {
     ..._audioExtensions,
   };
 
+  /// Rows yielded per batch by [streamMediaForDirectory].
+  ///
+  /// Keeps any single in-memory batch bounded no matter how large the folder
+  /// is; callers that merge tags or persist do so incrementally per batch.
+  static const int scanBatchSize = 256;
+
+  /// Maximum folder entries held while enumerating a rescan.
+  ///
+  /// Enumeration itself stays a path set (not media rows), so this is a
+  /// sanity bound rather than a memory concern.
+  static const int maxEnumeratedFolders = 100000;
+
+  /// De-duplicates library [roots] for rescan enumeration.
+  ///
+  /// Normalizes every root, drops exact duplicates (case-insensitive, so two
+  /// spellings of one folder never scan twice) and drops roots nested under
+  /// a shallower root: the shallower walk already reaches them, and the
+  /// nested root's own bookmark-scoped pass covers its subtree. Pure and
+  /// synchronous so rescan planning stays testable without disk access.
+  static List<String> deduplicateRoots(List<String> roots) {
+    final normalized = <String>[];
+    final seen = <String>{};
+    for (final root in roots) {
+      final candidate = path.normalize(root);
+      final key = candidate.toLowerCase();
+      if (seen.add(key)) {
+        normalized.add(candidate);
+      }
+    }
+    normalized.sort((a, b) => a.length.compareTo(b.length));
+    final deduped = <String>[];
+    for (final candidate in normalized) {
+      var nested = false;
+      for (final kept in deduped) {
+        if (path.equals(candidate, kept) || path.isWithin(kept, candidate)) {
+          nested = true;
+          break;
+        }
+      }
+      if (!nested) {
+        deduped.add(candidate);
+      }
+    }
+    return deduped;
+  }
+
+  /// Whether [directoryPath] must be skipped during rescan enumeration.
+  ///
+  /// Hidden folders (`.git`, caches, ...) are skipped by the scanner too, so
+  /// walking into them would only cost time.
+  static bool isSkippedEnumerationDirectory(String directoryPath) {
+    return path.basename(directoryPath).startsWith('.');
+  }
+
   /// Validates permissions for directory access before scanning
   Future<PermissionValidationResult> validateDirectoryAccess(
     String directoryPath, {
@@ -359,9 +413,40 @@ class FilesystemMediaDataSource {
     }
   }
 
+  /// Streams one directory's scan in bounded batches.
+  ///
+  /// Yields subdirectory entries first (as one batch), then media files in
+  /// batches of at most [scanBatchSize]. Lets callers merge tags and persist
+  /// incrementally instead of materializing a huge folder at once. The union
+  /// of all batches equals [scanMediaForDirectory]; failures surface the
+  /// same [DirectoryError]s.
+  Stream<List<MediaModel>> streamMediaForDirectory(
+    String directoryPath,
+    String directoryId, {
+    String? bookmarkData,
+  }) async* {
+    final all = await scanMediaForDirectory(
+      directoryPath,
+      directoryId,
+      bookmarkData: bookmarkData,
+    );
+    final directories = all
+        .where((media) => media.type == MediaType.directory)
+        .toList(growable: false);
+    if (directories.isNotEmpty) {
+      yield directories;
+    }
+    final files = all
+        .where((media) => media.type != MediaType.directory)
+        .toList(growable: false);
+    for (var index = 0; index < files.length; index += scanBatchSize) {
+      final end = (index + scanBatchSize).clamp(0, files.length);
+      yield files.sublist(index, end);
+    }
+  }
+
   /// Scans a directory for subdirectories (for navigation).
-  Future<List<String>> scanSubdirectories(String directoryPath) async {
-    try {
+  Future<List<String>> scanSubdirectories(String directoryPath) async {    try {
       final directory = Directory(directoryPath);
       if (!await directory.exists()) {
         return [];

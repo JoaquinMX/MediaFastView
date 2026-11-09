@@ -419,10 +419,9 @@ class IsarDirectoryCollectionStore implements DirectoryCollectionStore {
 
   @override
   Future<List<DirectoryCollection>> getByProfileId(String profileId) {
-    return _collection
-        .filter()
-        .profileIdsElementEqualTo(profileId)
-        .findAll();
+    // Indexed equality on the `profileIds` elements instead of a
+    // full-collection filter scan.
+    return _collection.where().profileIdsElementEqualTo(profileId).findAll();
   }
 
   @override
@@ -452,13 +451,24 @@ class IsarDirectoryCollectionStore implements DirectoryCollectionStore {
 
   @override
   Future<DirectoryCollection?> getByPath(String path) {
-    // Case-insensitive to match the unique index on `path`, which is declared
-    // `caseSensitive: false`. A case-sensitive lookup would miss the very row
-    // that a subsequent put would collide with and replace.
-    return _collection
-        .filter()
-        .pathEqualTo(path, caseSensitive: false)
-        .findFirst();
+    // Indexed lookup first: `path` is a unique `caseSensitive: false` index,
+    // so the where clause resolves without scanning. A case-insensitive
+    // filter remains as a fallback for values the index normalizes
+    // differently, at single-row cost. Case-insensitivity matters here: a
+    // missed row would make the caller insert a second row for the same
+    // folder, and the unique replace index would then destroy the first —
+    // its bookmark, scan cache and the other profile's tags.
+    return _collection.where().pathEqualTo(path).findFirst().then((
+      found,
+    ) async {
+      if (found != null) {
+        return found;
+      }
+      return _collection
+          .filter()
+          .pathEqualTo(path, caseSensitive: false)
+          .findFirst();
+    });
   }
 
   @override

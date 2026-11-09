@@ -1,10 +1,16 @@
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mockito/annotations.dart';
 import 'package:mockito/mockito.dart';
 
+import 'package:media_fast_view/core/error/app_error.dart';
 import 'package:media_fast_view/core/services/bookmark_service.dart';
 import 'package:media_fast_view/core/services/permission_service.dart';
 import 'package:media_fast_view/features/media_library/data/data_sources/filesystem_media_data_source.dart';
+import 'package:media_fast_view/features/media_library/data/isar/directory_collection.dart';
+import 'package:media_fast_view/features/media_library/data/isar/media_collection.dart';
+import 'package:media_fast_view/features/media_library/data/models/directory_model.dart';
 import 'package:media_fast_view/features/media_library/data/models/media_model.dart';
 import 'package:media_fast_view/features/media_library/data/isar/isar_media_data_source.dart';
 import 'package:media_fast_view/features/media_library/data/repositories/filesystem_media_repository_impl.dart';
@@ -13,6 +19,7 @@ import 'package:media_fast_view/features/media_library/domain/entities/media_ent
 import 'package:media_fast_view/features/media_library/domain/repositories/directory_repository.dart';
 import 'package:media_fast_view/shared/utils/directory_id_utils.dart';
 
+import '../../../../helpers/in_memory_isar_stores.dart';
 import 'filesystem_media_repository_impl_test.mocks.dart';
 
 @GenerateMocks([
@@ -395,4 +402,262 @@ void main() {
       verify(directoryRepository.getDirectories()).called(1);
     });
   });
+
+  group('failure-safe refresh', () {
+    test('a failed scan leaves the previous cache untouched', () async {
+      when(
+        filesystemDataSource.scanMediaForDirectory(
+          any,
+          any,
+          bookmarkData: anyNamed('bookmarkData'),
+        ),
+      ).thenThrow(DirectoryScanError('disk vanished'));
+
+      await expectLater(
+        repository.getMediaForDirectoryPath('/test/failing'),
+        throwsA(isA<DirectoryScanError>()),
+      );
+      verifyNever(isarMediaDataSource.removeMediaForDirectory(any));
+      verifyNever(isarMediaDataSource.addMedia(any));
+    });
+  });
+
+  group('temp-filesystem refresh with real stores', () {
+    late Directory tempRoot;
+    late InMemoryDirectoryCollectionStore realDirectoryStore;
+    late InMemoryMediaCollectionStore realMediaStore;
+    late InMemoryTagCollectionStore realTagStore;
+    late IsarMediaDataSource realMediaDataSource;
+    late _StaticDirectoryRepository staticDirectories;
+
+    DirectoryEntity rootEntity(String path) {
+      return DirectoryEntity(
+        id: generateDirectoryId(path),
+        path: path,
+        name: path.split(Platform.pathSeparator).last,
+        thumbnailPath: null,
+        tagIds: const [],
+        profileIds: const ['repo-profile'],
+        lastModified: DateTime(2024),
+        bookmarkData: path,
+      );
+    }
+
+    Future<void> seedDirectoryRow(String path) async {
+      await realDirectoryStore.put(
+        DirectoryModel(
+          id: generateDirectoryId(path),
+          path: path,
+          name: path.split(Platform.pathSeparator).last,
+          profileIds: const ['repo-profile'],
+          lastModified: DateTime(2024),
+        ).toCollection(),
+      );
+    }
+
+    FilesystemMediaRepositoryImpl buildRepository() {
+      final bookmark = _EchoBookmarkService();
+      final permissions = _GrantingPermissionService();
+      return FilesystemMediaRepositoryImpl(
+        bookmark,
+        staticDirectories,
+        realMediaDataSource,
+        permissionService: permissions,
+        filesystemDataSource: FilesystemMediaDataSource(
+          bookmark,
+          permissions,
+        ),
+      );
+    }
+
+    setUp(() async {
+      tempRoot = await Directory.systemTemp.createTemp('p1-repo-');
+      addTearDown(() async {
+        if (await tempRoot.exists()) {
+          await tempRoot.delete(recursive: true);
+        }
+      });
+      realDirectoryStore = InMemoryDirectoryCollectionStore();
+      realMediaStore = InMemoryMediaCollectionStore();
+      realTagStore = InMemoryTagCollectionStore();
+      realMediaDataSource = IsarMediaDataSource(
+        FakeIsarDatabase(),
+        profileId: 'repo-profile',
+        mediaStoreBuilder: (_) => realMediaStore,
+        directoryStoreBuilder: (_) => realDirectoryStore,
+        tagStoreBuilder: (_) => realTagStore,
+      );
+      staticDirectories = _StaticDirectoryRepository(<DirectoryEntity>[]);
+    });
+
+    test('rescan picks up changes once, skips hidden and nested roots',
+        () async {
+      final sub = Directory('${tempRoot.path}/sub')..createSync();
+      Directory('${tempRoot.path}/other').createSync();
+      Directory('${tempRoot.path}/.hidden').createSync();
+      File('${tempRoot.path}/keep.jpg').writeAsBytesSync(const <int>[1]);
+      File('${tempRoot.path}/gone.jpg').writeAsBytesSync(const <int>[1]);
+      File('${sub.path}/nested.jpg').writeAsBytesSync(const <int>[1]);
+      File(
+        '${tempRoot.path}/.hidden/secret.jpg',
+      ).writeAsBytesSync(const <int>[1]);
+
+      staticDirectories.directories.addAll(<DirectoryEntity>[
+        rootEntity(tempRoot.path),
+        rootEntity(sub.path),
+      ]);
+      await seedDirectoryRow(tempRoot.path);
+      await seedDirectoryRow(sub.path);
+      final realRepository = buildRepository();
+
+      final rootId = generateDirectoryId(tempRoot.path);
+      await realRepository.getMediaForDirectoryPath(tempRoot.path);
+      final cached = await realMediaDataSource.getMediaForDirectory(rootId);
+      final keep = cached.firstWhere((item) => item.name == 'keep.jpg');
+      await realMediaDataSource.updateMediaTags(
+        keep.id,
+        const <String>['retained'],
+      );
+
+      File('${tempRoot.path}/gone.jpg').deleteSync();
+      File('${tempRoot.path}/new.jpg').writeAsBytesSync(const <int>[1]);
+
+      final progress = <List<int>>[];
+      final total = await realRepository.rescanLibrary(
+        onProgress: (done, whole) => progress.add(<int>[done, whole]),
+      );
+
+      // root, the nested root (its own pass), and other — hidden skipped and
+      // the nested subtree never walked twice.
+      expect(total, 3);
+      expect(progress.last, <int>[3, 3]);
+      expect(
+        progress.map((entry) => entry[1]).toSet(),
+        <int>{3},
+      );
+
+      final after = await realMediaDataSource.getMedia();
+      final names = <String>{for (final item in after) item.name};
+      expect(
+        names,
+        containsAll(
+          <String>['keep.jpg', 'new.jpg', 'sub', 'other', 'nested.jpg'],
+        ),
+      );
+      expect(names, isNot(contains('gone.jpg')));
+      expect(names, isNot(contains('secret.jpg')));
+      final keepAfter = after.firstWhere((item) => item.name == 'keep.jpg');
+      expect(keepAfter.tagIds, contains('retained'));
+    });
+
+    test('prune removes confirmed-missing rows, retains unverifiable ones',
+        () async {
+      File('${tempRoot.path}/stay.jpg').writeAsBytesSync(const <int>[1]);
+      File('${tempRoot.path}/doomed.jpg').writeAsBytesSync(const <int>[1]);
+
+      staticDirectories.directories.add(rootEntity(tempRoot.path));
+      await seedDirectoryRow(tempRoot.path);
+      final realRepository = buildRepository();
+
+      await realRepository.getMediaForDirectoryPath(tempRoot.path);
+      final cached = await realMediaDataSource.getMedia();
+      final stay = cached.firstWhere((item) => item.name == 'stay.jpg');
+      final doomed = cached.firstWhere((item) => item.name == 'doomed.jpg');
+      await realMediaDataSource.updateMediaTags(
+        stay.id,
+        const <String>['kept-tag'],
+      );
+      // Cached but outside every bookmarked root: missing on disk, yet
+      // unverifiable, so it must be retained with its tags.
+      await realMediaStore.put(
+        MediaModel(
+          id: 'ghost-1',
+          path: '/elsewhere/ghost.jpg',
+          name: 'ghost.jpg',
+          type: MediaType.image,
+          size: 1,
+          lastModified: DateTime(2024),
+          tagIds: const <String>['ghost-tag'],
+          directoryId: 'dir-elsewhere',
+        ).toCollection(),
+      );
+
+      File('${tempRoot.path}/doomed.jpg').deleteSync();
+
+      final pruned = await realRepository.pruneMissingMedia();
+      expect(pruned, 1);
+      expect(await realMediaStore.getByMediaId(doomed.id), isNull);
+
+      final stayAfter = await realMediaStore.getByMediaId(stay.id);
+      expect(stayAfter, isNotNull);
+      expect(stayAfter!.tagIds, contains('kept-tag'));
+
+      final ghostAfter = await realMediaStore.getByMediaId('ghost-1');
+      expect(ghostAfter, isNotNull);
+      expect(ghostAfter!.tagIds, contains('ghost-tag'));
+    });
+  });
+}
+
+class _EchoBookmarkService extends Fake implements BookmarkService {
+  @override
+  Future<bool> isBookmarkValid(String bookmarkData) async => true;
+
+  @override
+  Future<String> startAccessingBookmark(String bookmarkData) async =>
+      bookmarkData;
+
+  @override
+  Future<void> stopAccessingBookmark(String bookmarkData) async {}
+}
+
+class _GrantingPermissionService extends Fake implements PermissionService {
+  @override
+  Future<PermissionStatus> checkDirectoryAccess(
+    String directoryPath, {
+    String? bookmarkData,
+  }) async {
+    return PermissionStatus.granted;
+  }
+
+  @override
+  Future<BookmarkValidationResult> validateBookmark(
+    String bookmarkData,
+  ) async {
+    return const BookmarkValidationResult(isValid: true);
+  }
+
+  @override
+  void logPermissionEvent(
+    String event, {
+    String? path,
+    String? error,
+    String? details,
+  }) {}
+}
+
+class _StaticDirectoryRepository extends Fake implements DirectoryRepository {
+  _StaticDirectoryRepository(this.directories);
+
+  final List<DirectoryEntity> directories;
+
+  @override
+  Future<List<DirectoryEntity>> getDirectories() async =>
+      List<DirectoryEntity>.of(directories);
+
+  @override
+  Future<DirectoryEntity?> getDirectoryById(String id) async {
+    for (final directory in directories) {
+      if (directory.id == id) {
+        return directory;
+      }
+    }
+    return null;
+  }
+
+  @override
+  Future<void> updateDirectoryBookmark(
+    String directoryId,
+    String? bookmarkData,
+  ) async {}
 }

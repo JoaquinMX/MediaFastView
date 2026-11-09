@@ -10,8 +10,12 @@ import '../../../../core/services/logging_service.dart';
 import '../../../../core/utils/batch_update_result.dart';
 import '../../../tagging/data/isar/isar_tag_data_source.dart';
 import '../../../tagging/data/isar/tag_collection.dart';
+import '../../domain/entities/media_entity.dart';
+import '../../domain/entities/media_query.dart';
+import '../../domain/repositories/paged_media_repository.dart';
 import '../models/media_model.dart';
 import 'isar_directory_data_source.dart';
+import 'isar_media_query.dart';
 import 'media_collection.dart';
 import 'package:media_fast_view/shared/utils/directory_id_utils.dart';
 
@@ -58,6 +62,20 @@ class IsarMediaDataSource {
     _database,
   );
   late final TagCollectionStore _tagStore = _tagStoreBuilder(_database);
+
+  /// Monotonic generation of the cached media state. Every mutation bumps
+  /// it; query pages carry the generation they were selected from.
+  int _generation = 0;
+
+  /// Compact per-generation global orderings (sorted id lists only, never
+  /// entities) backing computed-comparator pages.
+  final MediaOrderingCache _orderingCache = MediaOrderingCache();
+
+  final IsarMediaQuery _queryExecutor = const IsarMediaQuery();
+
+  /// Current cache generation. Mainly for tests asserting that writes move
+  /// pages to a new generation.
+  int get generation => _generation;
 
   /// Loads the media under this profile's directories.
   ///
@@ -119,10 +137,12 @@ class IsarMediaDataSource {
         }
       });
     }, 'Failed to save media');
+    _bumpGeneration();
   }
 
   /// Upserts the provided [media] while keeping unmatched entries intact.
   Future<void> upsertMedia(List<MediaModel> media) async {
+    var wrote = false;
     await _executeSafely(() async {
       final collections = await _mapModels(media);
       if (collections.isEmpty) {
@@ -133,7 +153,11 @@ class IsarMediaDataSource {
           await _mediaStore.put(collection);
         }
       });
+      wrote = true;
     }, 'Failed to upsert media');
+    if (wrote) {
+      _bumpGeneration();
+    }
   }
 
   /// Retrieves media belonging to [directoryId].
@@ -157,8 +181,286 @@ class IsarMediaDataSource {
     }
   }
 
+  /// Resolves a single media id through its primary key — never by loading
+  /// the whole profile library.
+  ///
+  /// Returns null for unknown ids and for rows outside this profile's
+  /// directories (same visibility rule as [getMedia]). Tags are scoped to
+  /// this profile, hiding foreign profiles' assignments.
+  Future<MediaModel?> getMediaById(String mediaId) async {
+    await _ensureReady();
+    try {
+      final collection = await _mediaStore.getByMediaId(mediaId);
+      if (collection == null) {
+        return null;
+      }
+      if (!await _isVisiblePath(collection.path)) {
+        return null;
+      }
+      final scoped = await _toScopedModels(<MediaCollection>[collection]);
+      return scoped.isEmpty ? null : scoped.first;
+    } catch (error, stackTrace) {
+      Error.throwWithStackTrace(
+        PersistenceError('Failed to load media $mediaId: $error'),
+        stackTrace,
+      );
+    }
+  }
+
+  /// Resolves up to [PagedMediaRepository.maxResolvedIds] media ids through
+  /// bounded primary-key lookups.
+  ///
+  /// Throws [ArgumentError] beyond the bound. Unknown ids are skipped and
+  /// rows invisible to this profile resolve to nothing.
+  Future<List<MediaModel>> resolveMediaByIds(List<String> mediaIds) async {
+    if (mediaIds.length > PagedMediaRepository.maxResolvedIds) {
+      throw ArgumentError.value(
+        mediaIds.length,
+        'mediaIds',
+        'Resolving media ids is bounded to '
+        '${PagedMediaRepository.maxResolvedIds} per call',
+      );
+    }
+    if (mediaIds.isEmpty) {
+      return const <MediaModel>[];
+    }
+    await _ensureReady();
+    try {
+      final roots = await _profileRoots();
+      if (roots.isEmpty) {
+        return const <MediaModel>[];
+      }
+      final found = <MediaCollection>[];
+      for (final mediaId in mediaIds.toSet()) {
+        final collection = await _mediaStore.getByMediaId(mediaId);
+        if (collection != null && _isUnderRoots(collection.path, roots)) {
+          found.add(collection);
+        }
+      }
+      return await _toScopedModels(found);
+    } catch (error, stackTrace) {
+      Error.throwWithStackTrace(
+        PersistenceError('Failed to resolve media ids: $error'),
+        stackTrace,
+      );
+    }
+  }
+
+  /// Selects one page of [query] with global ordering applied before the
+  /// page slice.
+  ///
+  /// Single-directory queries without computed predicates run through native
+  /// Isar predicates with database order/limit (plus the unique-id
+  /// tie-breaker); everything else uses indexed fetches for candidates and
+  /// the shared executor for predicates, then records the compact global id
+  /// ordering under the current generation.
+  Future<MediaPage> queryMediaPage(MediaQuery query) async {
+    await _ensureReady();
+    if (query.pageIndex < 0) {
+      throw ArgumentError.value(
+        query.pageIndex,
+        'pageIndex',
+        'Page index must be zero or greater',
+      );
+    }
+    final pageSize = query.pageSize.clamp(1, MediaQuery.maxPageSize);
+    try {
+      final native = await _queryNativePage(query, pageSize);
+      if (native != null) {
+        return native;
+      }
+      final candidates = await _queryCandidates(query);
+      // Visibility matches [getMedia]: only rows living under this profile's
+      // directories are selectable, no matter which id scope was asked for.
+      final roots = await _profileRoots();
+      final visible = candidates
+          .where((row) => _isUnderRoots(row.path, roots))
+          .toList(growable: false);
+      final scoped = await _toScopedModels(visible);
+      final ordered = _queryExecutor.selectOrdered(scoped, query);
+      _orderingCache.store(
+        _generation,
+        <String>[for (final model in ordered) model.id],
+      );
+      final page = _queryExecutor.slicePage(
+        ordered,
+        query.copyWith(pageSize: pageSize),
+      );
+      return MediaPage(
+        items: <MediaEntity>[
+          for (final model in page) _modelToEntity(model),
+        ],
+        totalCount: ordered.length,
+        pageIndex: query.pageIndex,
+        pageSize: pageSize,
+        generation: _generation,
+      );
+    } catch (error, stackTrace) {
+      Error.throwWithStackTrace(
+        PersistenceError('Failed to query media: $error'),
+        stackTrace,
+      );
+    }
+  }
+
+  /// Counts the rows matching [query] across all pages.
+  Future<int> countMedia(MediaQuery query) async {
+    final page = await queryMediaPage(
+      query.copyWith(pageIndex: 0, pageSize: 1),
+    );
+    return page.totalCount;
+  }
+
+  /// Streams this profile's visible media in bounded batches.
+  ///
+  /// Backed by a primary-key cursor with [batchSize] rows per batch when the
+  /// native store is in use (never a retained full mirror); other stores
+  /// fall back to chunking one fetch. Used by count/prune work so a large
+  /// library never has to sit fully materialized in memory twice.
+  Stream<List<MediaModel>> streamMediaBatches({int batchSize = 256}) async* {
+    await _ensureReady();
+    final size = batchSize.clamp(1, 1000);
+    final store = _mediaStore;
+    if (store is! IsarMediaCollectionStore) {
+      final roots = await _profileRoots();
+      final all = await store.getAll();
+      final visible = all
+          .where((row) => _isUnderRoots(row.path, roots))
+          .toList(growable: false);
+      for (var index = 0; index < visible.length; index += size) {
+        final end = (index + size).clamp(0, visible.length);
+        yield await _toScopedModels(visible.sublist(index, end));
+      }
+      return;
+    }
+    final roots = await _profileRoots();
+    int? cursor;
+    while (true) {
+      final rows = await store.fetchIdOrdered(afterId: cursor, limit: size);
+      if (rows.isEmpty) {
+        return;
+      }
+      cursor = rows.last.id;
+      final visible = rows
+          .where((row) => _isUnderRoots(row.path, roots))
+          .toList(growable: false);
+      if (visible.isNotEmpty) {
+        yield await _toScopedModels(visible);
+      }
+      if (rows.length < size) {
+        return;
+      }
+    }
+  }
+
+  /// Native predicate/order/limit path for single-directory queries.
+  ///
+  /// Returns null when [query] needs computed predicates, so the caller
+  /// falls back to the general path.
+  Future<MediaPage?> _queryNativePage(MediaQuery query, int pageSize) async {
+    final store = _mediaStore;
+    if (store is! IsarMediaCollectionStore ||
+        !IsarMediaQuery.isNativeFriendly(query)) {
+      return null;
+    }
+    final directoryId = query.directoryIds.single;
+    final directory = await _directoryStore.getByDirectoryId(directoryId);
+    if (directory == null || !directory.profileIds.contains(profileId)) {
+      return MediaPage(
+        items: const <MediaEntity>[],
+        totalCount: 0,
+        pageIndex: query.pageIndex,
+        pageSize: pageSize,
+        generation: _generation,
+      );
+    }
+    final total = await store.countByDirectoryId(directoryId);
+    final offset = query.pageIndex * pageSize;
+    if (offset >= total) {
+      return MediaPage(
+        items: const <MediaEntity>[],
+        totalCount: total,
+        pageIndex: query.pageIndex,
+        pageSize: pageSize,
+        generation: _generation,
+      );
+    }
+    final rows = await store.whereDirectoryPage(
+      directoryId,
+      offset: offset,
+      limit: pageSize,
+      sortField: query.sortField,
+      ascending: query.ascending,
+    );
+    final scoped = await _toScopedModels(rows);
+    return MediaPage(
+      items: <MediaEntity>[for (final model in scoped) _modelToEntity(model)],
+      totalCount: total,
+      pageIndex: query.pageIndex,
+      pageSize: pageSize,
+      generation: _generation,
+    );
+  }
+
+  /// Fetches candidate rows for [query] through indexed store reads.
+  Future<List<MediaCollection>> _queryCandidates(MediaQuery query) async {
+    if (query.directoryIds.isNotEmpty) {
+      final candidates = <MediaCollection>[];
+      final seen = <String>{};
+      for (final directoryId in query.directoryIds.toSet()) {
+        final rows = await _mediaStore.getByDirectoryId(directoryId);
+        for (final row in rows) {
+          if (seen.add(row.mediaId)) {
+            candidates.add(row);
+          }
+        }
+      }
+      return candidates;
+    }
+    return _mediaStore.getAll();
+  }
+
+  /// This profile's directory roots, used for visibility checks.
+  Future<List<String>> _profileRoots() async {
+    final directories = await _directoryStore.getByProfileId(profileId);
+    return <String>[for (final directory in directories) directory.path];
+  }
+
+  Future<bool> _isVisiblePath(String path) async {
+    final roots = await _profileRoots();
+    return _isUnderRoots(path, roots);
+  }
+
+  bool _isUnderRoots(String path, List<String> roots) {
+    for (final root in roots) {
+      if (p.isWithin(root, path)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  MediaEntity _modelToEntity(MediaModel model) {
+    return MediaEntity(
+      id: model.id,
+      path: model.path,
+      name: model.name,
+      type: model.type,
+      size: model.size,
+      lastModified: model.lastModified,
+      tagIds: model.tagIds,
+      directoryId: model.directoryId,
+      bookmarkData: model.bookmarkData,
+    );
+  }
+
+  void _bumpGeneration() {
+    _generation += 1;
+  }
+
   /// Adds new media records to the store.
   Future<void> addMedia(List<MediaModel> mediaItems) async {
+    var added = false;
     await _executeSafely(() async {
       final collections = await _mapModels(mediaItems);
       if (collections.isEmpty) {
@@ -167,7 +469,11 @@ class IsarMediaDataSource {
       await _mediaStore.writeTxn(() async {
         await _mediaStore.putAll(collections);
       });
+      added = true;
     }, 'Failed to add media');
+    if (added) {
+      _bumpGeneration();
+    }
   }
 
   /// Replaces this profile's tag set for the media entry identified by [mediaId].
@@ -176,6 +482,7 @@ class IsarMediaDataSource {
   /// profile also carries that profile's tag ids, and a straight overwrite would
   /// silently delete them.
   Future<void> updateMediaTags(String mediaId, List<String> tagIds) async {
+    var updated = false;
     await _executeSafely(() async {
       await _mediaStore.writeTxn(() async {
         final existing = await _mediaStore.getByMediaId(mediaId);
@@ -187,8 +494,12 @@ class IsarMediaDataSource {
           incoming: tagIds,
         );
         await _mediaStore.put(existing);
+        updated = true;
       });
     }, 'Failed to update media tags');
+    if (updated) {
+      _bumpGeneration();
+    }
   }
 
   /// Updates tags for multiple media entries without rewriting the entire
@@ -228,6 +539,7 @@ class IsarMediaDataSource {
             await _mediaStore.put(collection);
           }
         });
+        _bumpGeneration();
       }
 
       return BatchUpdateResult(
@@ -261,6 +573,7 @@ class IsarMediaDataSource {
         await _mediaStore.deleteByIds(ids);
       });
     }, 'Failed to remove media by id');
+    _bumpGeneration();
   }
 
   /// Removes every media record associated with [directoryId].
@@ -274,6 +587,7 @@ class IsarMediaDataSource {
         final ids = collections.map<Id>((collection) => collection.id).toList();
         await _mediaStore.deleteByIds(ids);
       });
+      _bumpGeneration();
     }, 'Failed to remove media for directory');
   }
 
@@ -345,6 +659,7 @@ class IsarMediaDataSource {
         }
       });
     }, 'Failed to migrate media directory references');
+    _bumpGeneration();
   }
 
   /// Moves the record for [mediaId] to a new location, keeping its identity.
@@ -382,6 +697,7 @@ class IsarMediaDataSource {
         if (newLastModified != null) existing.lastModified = newLastModified;
         await _mediaStore.put(existing);
       });
+      _bumpGeneration();
     }, 'Failed to relocate media');
   }
 
@@ -445,6 +761,7 @@ class IsarMediaDataSource {
           await _mediaStore.put(collection);
         }
       });
+      _bumpGeneration();
     }, 'Failed to replace media');
   }
 
@@ -555,15 +872,20 @@ class IsarMediaDataSource {
       () async => _mediaStore.clear(),
       'Failed to clear media cache',
     );
+    _bumpGeneration();
   }
 
   /// Removes media whose [directoryId] values are absent from [directoryIds],
   /// leaving entries (and their tag assignments) for known directories intact.
+  ///
+  /// Rows whose directory cannot be verified are retained: an empty delete
+  /// still bumps nothing but never guesses.
   Future<void> removeMediaNotInDirectories(List<String> directoryIds) async {
     if (directoryIds.isEmpty) {
       return;
     }
 
+    var removedAny = false;
     await _executeSafely(() async {
       final allowedIds = directoryIds.toSet();
       final allMedia = await _mediaStore.getAll();
@@ -572,10 +894,16 @@ class IsarMediaDataSource {
           .map((media) => media.id)
           .toList(growable: false);
 
-      await _mediaStore.writeTxn(() async {
-        await _mediaStore.deleteByIds(orphanedIds);
-      });
+      if (orphanedIds.isNotEmpty) {
+        await _mediaStore.writeTxn(() async {
+          await _mediaStore.deleteByIds(orphanedIds);
+        });
+        removedAny = true;
+      }
     }, 'Failed to prune orphaned media cache');
+    if (removedAny) {
+      _bumpGeneration();
+    }
   }
 
   Future<void> _executeSafely(
@@ -789,15 +1117,74 @@ class IsarMediaCollectionStore implements MediaCollectionStore {
 
   @override
   Future<MediaCollection?> getByPath(String path) {
+    // Indexed lookup first: `path` is a unique `caseSensitive: false` index,
+    // so the where clause resolves without scanning. A case-insensitive
+    // filter remains as a fallback for values the index normalizes
+    // differently, at single-row cost.
     return _collection
-        .filter()
-        .pathEqualTo(path, caseSensitive: false)
-        .findFirst();
+        .where()
+        .pathEqualTo(path)
+        .findFirst()
+        .then((found) async {
+      if (found != null) {
+        return found;
+      }
+      return _collection
+          .filter()
+          .pathEqualTo(path, caseSensitive: false)
+          .findFirst();
+    });
   }
 
   @override
   Future<List<MediaCollection>> getByDirectoryId(String directoryId) {
-    return _collection.filter().directoryIdEqualTo(directoryId).findAll();
+    // Indexed equality on `directoryId` instead of a full-collection filter
+    // scan. Retains the same result contract for existing callers.
+    return _collection.where().directoryIdEqualTo(directoryId).findAll();
+  }
+
+  /// Counts the rows carrying [directoryId] through the same index.
+  Future<int> countByDirectoryId(String directoryId) {
+    return _collection.where().directoryIdEqualTo(directoryId).count();
+  }
+
+  /// Selects one page of a single directory through native predicates with
+  /// database order/limit, stabilizing equal keys with the unique id.
+  Future<List<MediaCollection>> whereDirectoryPage(
+    String directoryId, {
+    required int offset,
+    required int limit,
+    required MediaSortField sortField,
+    required bool ascending,
+  }) {
+    var query = _collection.where().directoryIdEqualTo(directoryId);
+    final sorted = switch (sortField) {
+      MediaSortField.name =>
+        ascending ? query.sortByName() : query.sortByNameDesc(),
+      MediaSortField.path =>
+        ascending ? query.sortByPath() : query.sortByPathDesc(),
+      MediaSortField.lastModified => ascending
+          ? query.sortByLastModified()
+          : query.sortByLastModifiedDesc(),
+      MediaSortField.size =>
+        ascending ? query.sortBySize() : query.sortBySizeDesc(),
+    };
+    return sorted.thenById().offset(offset).limit(limit).findAll();
+  }
+
+  /// Fetches up to [limit] rows ordered by primary key after [afterId].
+  ///
+  /// Works for negative ids too: the cursor is a plain lower bound, and
+  /// [MediaCollection] ids are signed hashes. Null [afterId] starts from
+  /// the smallest key.
+  Future<List<MediaCollection>> fetchIdOrdered({
+    required Id? afterId,
+    required int limit,
+  }) {
+    final base = afterId == null
+        ? _collection.where().anyId()
+        : _collection.where().idGreaterThan(afterId);
+    return base.limit(limit).findAll();
   }
 
   @override

@@ -313,7 +313,9 @@ class IsarDirectoryCoverCollectionStore
 
   @override
   Future<List<DirectoryCoverCollection>> getByProfileId(String profileId) {
-    return _collection.filter().profileIdEqualTo(profileId).findAll();
+    // Indexed equality on `profileId` instead of a full-collection filter
+    // scan. Primary-key getters above are retained as-is.
+    return _collection.where().profileIdEqualTo(profileId).findAll();
   }
 
   @override
@@ -333,7 +335,8 @@ class IsarDirectoryCoverCollectionStore
 
   @override
   Future<void> deleteByProfileId(String profileId) async {
-    await _collection.filter().profileIdEqualTo(profileId).deleteAll();
+    // Indexed delete through the `profileId` where clause.
+    await _collection.where().profileIdEqualTo(profileId).deleteAll();
   }
 
   @override
