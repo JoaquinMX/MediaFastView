@@ -1,5 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+// Transitive plugin-interface pin: video_player re-exports only a subset of
+// this package, so the platform instance swap imports it directly. Adding it
+// to the pubspec is out of scope for this partition.
+// ignore: depend_on_referenced_packages
 import 'package:video_player_platform_interface/video_player_platform_interface.dart';
 
 import 'package:media_fast_view/features/full_screen/presentation/widgets/full_screen_video_player.dart';
@@ -82,12 +86,23 @@ void main() {
     final b = videoMedia('b');
     final c = videoMedia('c');
 
+    // Gate init so all three requests overlap deterministically: A starts
+    // its attempt, B/C arrive while it is in flight and coalesce into a
+    // single pending request for the latest media (P3 bounded coalescing:
+    // superseded requests never start their own attempt).
+    backend.gateInit = true;
     await tester.pumpWidget(playerFor(a, isPlaying: true));
+    await tester.pump();
+    expect(backend.createdIds, hasLength(1));
     await tester.pumpWidget(playerFor(b, isPlaying: true));
     await tester.pumpWidget(playerFor(c, isPlaying: true));
-    await tester.pumpAndSettle();
-
-    expect(backend.createdIds, hasLength(3));
+    await tester.pump();
+    expect(backend.createdIds, hasLength(1));
+    backend.gateInit = false;
+    backend.releaseAllInit();
+    await pumpBoundedSettle(tester);
+    // A was created then discarded; only C was installed.
+    expect(backend.createdIds, hasLength(2));
     expect(backend.liveIds, hasLength(1));
     expect(backend.liveIds.single, backend.createdIds.last);
     final live = backend.liveIds.single;
@@ -127,7 +142,7 @@ void main() {
     await state.stopPlayback();
     backend.releaseAllInit();
     backend.gateInit = false;
-    await tester.pumpAndSettle();
+    await pumpBoundedSettle(tester);
 
     final live = backend.liveIds.single;
     expect(backend.playCalls[live] ?? 0, 0);
@@ -141,7 +156,7 @@ void main() {
     await tester.pump();
     final seenPositions = positionUpdates;
     backend.releaseAllInit();
-    await tester.pumpAndSettle();
+    await pumpBoundedSettle(tester);
     expect(positionUpdates, seenPositions);
 
     backend.gateInit = false;
@@ -151,13 +166,13 @@ void main() {
     tester,
   ) async {
     await tester.pumpWidget(playerFor(videoMedia('a', '/videos/a-v1.mp4')));
-    await tester.pumpAndSettle();
+    await pumpBoundedSettle(tester);
     expect(backend.liveIds, hasLength(1));
     final first = backend.liveIds.single;
     final firstDurations = durationUpdates;
 
     await tester.pumpWidget(playerFor(videoMedia('a', '/videos/a-v2.mp4')));
-    await tester.pumpAndSettle();
+    await pumpBoundedSettle(tester);
 
     expect(backend.createdIds, hasLength(2));
     expect(backend.liveIds, hasLength(1));
@@ -185,7 +200,7 @@ void main() {
     await tester.pump();
     backend.gateInit = false;
     backend.releaseAllInit();
-    await tester.pumpAndSettle();
+    await pumpBoundedSettle(tester);
 
     final live = backend.liveIds.single;
     expect(backend.playCalls[live], 1);
@@ -202,7 +217,7 @@ void main() {
     backend.failCreate = true;
 
     await tester.pumpWidget(playerFor(videoMedia('a')));
-    await tester.pumpAndSettle();
+    await pumpBoundedSettle(tester);
 
     expect(backend.createdIds, isEmpty);
     expect(find.byType(CircularProgressIndicator), findsOneWidget);
@@ -218,13 +233,13 @@ void main() {
     tester,
   ) async {
     await tester.pumpWidget(playerFor(videoMedia('a'), isPlaying: true));
-    await tester.pumpAndSettle();
+    await pumpBoundedSettle(tester);
     final first = backend.liveIds.single;
     backend.failPauseIds.add(first);
     backend.failVolumeIds.add(first);
 
     await tester.pumpWidget(playerFor(videoMedia('b'), isPlaying: true));
-    await tester.pumpAndSettle();
+    await pumpBoundedSettle(tester);
 
     expect(backend.liveIds, hasLength(1));
     expect(backend.liveIds.single, isNot(first));
@@ -254,7 +269,7 @@ void main() {
     );
 
     await tester.pumpWidget(playerFor(audio, speed: 2.0));
-    await tester.pumpAndSettle();
+    await pumpBoundedSettle(tester);
 
     expect(find.byIcon(Icons.music_note), findsOneWidget);
     expect(find.text('song.mp3'), findsOneWidget);
@@ -271,7 +286,7 @@ void main() {
     tester,
   ) async {
     await tester.pumpWidget(playerFor(videoMedia('a'), isPlaying: true));
-    await tester.pumpAndSettle();
+    await pumpBoundedSettle(tester);
     final live = backend.liveIds.single;
     final playsAfterInit = backend.playCalls[live] ?? 0;
 

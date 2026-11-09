@@ -320,9 +320,12 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
     );
   }
 
-  /// Shared single-flight prefetch: at most one [loadWindow] is in flight per
-  /// viewer generation. Concurrent boundary steps share it; it is cleared on
-  /// settle and on every init entry.
+  /// Shared single-flight prefetch: at most one [loadWindow] future is in
+  /// flight (or cached completed-but-unconsumed) per viewer generation.
+  /// Concurrent boundary steps share it; it is cleared when a crossing
+  /// consumes it, on error, and on every init entry. Completed results are
+  /// retained until consumed so a full near-boundary zone triggers exactly
+  /// one load per refill cycle instead of one load per step.
   Future<PagedMediaViewerWindow> _sharedPrefetch(
     PagedMediaViewerSource source,
     String anchorAssetId,
@@ -337,9 +340,8 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
     _pagedPrefetchGeneration = generation;
     future.then<void>(
       (_) {
-        if (identical(_pagedPrefetch, future)) {
-          _pagedPrefetch = null;
-        }
+        // Keep the completed window cached until a boundary crossing
+        // consumes it, so near-boundary local steps keep sharing one load.
       },
       onError: (Object _, StackTrace __) {
         if (identical(_pagedPrefetch, future)) {

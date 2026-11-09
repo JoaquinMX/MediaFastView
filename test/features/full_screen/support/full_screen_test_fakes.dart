@@ -4,6 +4,10 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+// Direct platform-interface import: video_player re-exports only a subset
+// of this package, and adding it to the pubspec is out of scope.
+// ignore: depend_on_referenced_packages
 import 'package:video_player_platform_interface/video_player_platform_interface.dart';
 
 import 'package:media_fast_view/features/full_screen/domain/paged_media_viewer_source.dart';
@@ -40,6 +44,56 @@ TagEntity testTag(String id, [String? name]) {
     color: 0xFF0000FF,
     createdAt: DateTime.utc(2023),
   );
+}
+
+/// Bounded frame settle for widget tests: pumps until no frame is scheduled
+/// for [quietNeeded] consecutive pumps or [maxSteps] is reached. Never hangs
+/// on perpetual animations the way [WidgetTester.pumpAndSettle] does.
+Future<void> pumpBoundedSettle(
+  WidgetTester tester, {
+  int maxSteps = 100,
+  Duration step = const Duration(milliseconds: 100),
+  int quietNeeded = 3,
+}) async {
+  var quiet = 0;
+  for (var i = 0; i < maxSteps; i++) {
+    await tester.pump(step);
+    if (!tester.binding.hasScheduledFrame) {
+      quiet++;
+      if (quiet >= quietNeeded) {
+        return;
+      }
+    } else {
+      quiet = 0;
+    }
+  }
+}
+
+/// Real-IO settle for widget tests: like [pumpBoundedSettle], but every
+/// fake-clock pump is followed by a short real delay, so OS file reads,
+/// image decodes, and their error paths (which complete on real time) can
+/// finish. Call inside `tester.runAsync` when driving real IO so the delay
+/// is real; the bounded frame cap still prevents infinite waiting.
+Future<void> pumpRealSettle(
+  WidgetTester tester, {
+  int maxSteps = 100,
+  Duration step = const Duration(milliseconds: 100),
+  int quietNeeded = 3,
+  Duration realDelay = const Duration(milliseconds: 10),
+}) async {
+  var quiet = 0;
+  for (var i = 0; i < maxSteps; i++) {
+    await tester.pump(step);
+    await Future<void>.delayed(realDelay);
+    if (!tester.binding.hasScheduledFrame) {
+      quiet++;
+      if (quiet >= quietNeeded) {
+        return;
+      }
+    } else {
+      quiet = 0;
+    }
+  }
 }
 
 List<MediaEntity> testMediaList(
@@ -181,7 +235,13 @@ final class ControllableVideoBackend extends VideoPlayerPlatform {
     calls[id] = (calls[id] ?? 0) + 1;
   }
 
+  final Set<int> _emittedInitIds = <int>{};
+  final Set<int> _pendingEmitOnListenIds = <int>{};
+
   void _emitInitialized(int id) {
+    if (!_emittedInitIds.add(id)) {
+      return;
+    }
     final controller = _events[id];
     if (controller == null || controller.isClosed) {
       return;
@@ -195,9 +255,27 @@ final class ControllableVideoBackend extends VideoPlayerPlatform {
     );
   }
 
+  void _onFirstListen(int id) {
+    if (gatedIds.contains(id)) {
+      return;
+    }
+    if (_pendingEmitOnListenIds.remove(id)) {
+      _emitInitialized(id);
+      return;
+    }
+    _emitInitialized(id);
+  }
+
   void releaseInit(int id) {
     if (gatedIds.remove(id)) {
-      _emitInitialized(id);
+      final controller = _events[id];
+      if (controller != null &&
+          !controller.isClosed &&
+          controller.hasListener) {
+        _emitInitialized(id);
+      } else {
+        _pendingEmitOnListenIds.add(id);
+      }
     }
   }
 
@@ -236,11 +314,12 @@ final class ControllableVideoBackend extends VideoPlayerPlatform {
     final id = ++_nextId;
     createdIds.add(id);
     creationsById[id] = options;
-    _events[id] = StreamController<VideoEvent>.broadcast();
+    _events[id] = StreamController<VideoEvent>.broadcast(
+      sync: true,
+      onListen: () => _onFirstListen(id),
+    );
     if (gateInit) {
       gatedIds.add(id);
-    } else {
-      scheduleMicrotask(() => _emitInitialized(id));
     }
     return id;
   }
@@ -297,6 +376,8 @@ final class ControllableVideoBackend extends VideoPlayerPlatform {
 
   @override
   Future<void> setPlaybackSpeed(int playerId, double speed) async {
+    // ignore: avoid_print
+    print('FAKE setSpeed($playerId, $speed)');
     speedCalls.putIfAbsent(playerId, () => <double>[]).add(speed);
     if (failSpeeds.contains(speed)) {
       throw Exception('backend speed $speed unsupported');

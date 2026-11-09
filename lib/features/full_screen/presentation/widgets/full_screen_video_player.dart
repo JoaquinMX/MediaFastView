@@ -3,6 +3,12 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:video_player/video_player.dart';
+// Direct platform-interface import: video_player re-exports only a subset of
+// this package. Needed to release a superseded native player without awaiting
+// the controller's own teardown, which can stall indefinitely. Adding the
+// package to pubspec.yaml is out of scope for this partition.
+// ignore: depend_on_referenced_packages
+import 'package:video_player_platform_interface/video_player_platform_interface.dart';
 
 import '../../../../core/services/logging_service.dart';
 import '../../../../shared/utils/playback_speed_applier.dart';
@@ -52,6 +58,11 @@ class FullScreenVideoPlayerState extends State<FullScreenVideoPlayer>
     with WidgetsBindingObserver {
   VideoPlayerController? _controller;
   VoidCallback? _controllerListener;
+
+  /// Controllers whose native player was already released directly.
+  /// An [Expando] (weak keys) is used so bookkeeping never pins dropped
+  /// controllers in memory during long viewing sessions.
+  final Expando<bool> _releasedPlatformPlayers = Expando<bool>();
   PlaybackSpeedApplier? _playbackSpeedApplier;
 
   // Generation-guarded init ownership with bounded coalescing.
@@ -337,23 +348,10 @@ class FullScreenVideoPlayerState extends State<FullScreenVideoPlayer>
         void listener() => _handleUpdate(controller, generation);
         controller.addListener(listener);
 
-        if (widget.isPlaying &&
-            _shouldDrive(media) &&
-            _appActive &&
-            !_stopRequestedFor(media)) {
-          await _guardedPlay(controller);
-          if (!_attemptCurrent(generation, media)) {
-            _forgetInitializing(controller);
-            try {
-              controller.removeListener(listener);
-            } catch (_) {
-              // Listener removal is best-effort during teardown.
-            }
-            _releaseControllerInstance(controller, null);
-            return;
-          }
-        }
-
+        // No pre-install playback: playing here would fire on controllers
+        // that are about to be discarded as obsolete, and the post-install
+        // reconcile below already applies the latest play intent exactly
+        // once. Skipping it also keeps superseded attempts silent.
         if (!_attemptCurrent(generation, media)) {
           _forgetInitializing(controller);
           try {
@@ -379,8 +377,13 @@ class FullScreenVideoPlayerState extends State<FullScreenVideoPlayer>
         if (mounted && !_disposed) {
           setState(() {});
         }
-        _publishCurrentValues(controller, generation);
+        // Reconcile before the first publish: applying the latest play
+        // intent first (play() flips isPlaying synchronously) means the
+        // initial notification already reflects the playing state, so
+        // observers see exactly one coherent update instead of a
+        // not-playing snapshot followed by a playing tick.
         _reconcileLatestIntent(controller, generation, media);
+        _publishCurrentValues(controller, generation);
 
         if (!initialPlaybackSpeed.wasRejected &&
             widget.playbackSpeed != initialPlaybackSpeed.speed &&
@@ -483,11 +486,28 @@ class FullScreenVideoPlayerState extends State<FullScreenVideoPlayer>
     final requestedSpeed = widget.playbackSpeed;
     const fallbackSpeed = 1.0;
 
+    // Probe the platform directly instead of going through
+    // controller.setPlaybackSpeed: the controller deliberately skips the
+    // platform call while paused (setting speed on iOS can trigger
+    // playback), which would hide an unsupported speed until the first
+    // play. Probing here surfaces rejection immediately so the fallback
+    // speed is seeded before any playback. The runtime applier keeps using
+    // the controller API where paused-state semantics apply.
+    // ignore: invalid_use_of_visible_for_testing_member
+    final int playerId = controller.playerId;
     try {
-      await controller.setPlaybackSpeed(requestedSpeed);
+      // kUninitializedPlayerId is visible-for-testing; its documented
+      // value is -1 (no platform player exists before platform creation).
+      if (playerId == -1) {
+        throw StateError('no platform player');
+      }
+      await VideoPlayerPlatform.instance.setPlaybackSpeed(
+        playerId,
+        requestedSpeed,
+      );
       return (speed: requestedSpeed, wasRejected: false);
     } catch (error, stackTrace) {
-      await _restoreInitialPlaybackSpeed(controller, fallbackSpeed);
+      await _restoreInitialPlaybackSpeed(playerId, fallbackSpeed);
       if (_attemptCurrent(generation, media)) {
         _reportPlaybackSpeedRejection(
           requestedSpeed,
@@ -501,19 +521,23 @@ class FullScreenVideoPlayerState extends State<FullScreenVideoPlayer>
   }
 
   Future<void> _restoreInitialPlaybackSpeed(
-    VideoPlayerController controller,
+    int playerId,
     double fallbackSpeed,
   ) async {
     try {
-      await controller.setPlaybackSpeed(fallbackSpeed);
+      if (playerId == -1) {
+        return;
+      }
+      await VideoPlayerPlatform.instance.setPlaybackSpeed(
+        playerId,
+        fallbackSpeed,
+      );
     } catch (error, stackTrace) {
       LoggingService.instance.error(
         'Failed to restore full-screen playback speed to '
         '${PlaybackSpeedPolicy.format(fallbackSpeed)}x: $error',
       );
-      LoggingService.instance.debug(
-        'Playback speed restore stack trace: $stackTrace',
-      );
+      LoggingService.instance.debug('Playback speed stack trace: $stackTrace');
     }
   }
 
@@ -591,9 +615,11 @@ class FullScreenVideoPlayerState extends State<FullScreenVideoPlayer>
     }
     _stopRequested = true;
     _stopRequestedMediaKey = _mediaKey(widget.media);
-    // Invalidate any in-flight autoplay decision without cancelling the
-    // coalesced init loop itself.
-    _initGeneration++;
+    // Do NOT bump the init generation here: every play site already honors
+    // the stop request via _stopRequestedFor, and invalidating the in-flight
+    // init would prevent this media from ever installing (it must still
+    // install paused/silent so position/duration publish). Newer media
+    // invalidate stale attempts through their own generation bumps.
     final installed = _controller;
     final initializing = _initializingController;
     if (installed != null) {
@@ -755,6 +781,26 @@ class FullScreenVideoPlayerState extends State<FullScreenVideoPlayer>
         controller.removeListener(listener);
       } catch (_) {
         // Listener removal is best-effort during teardown.
+      }
+    }
+    if (_releasedPlatformPlayers[controller] != true) {
+      _releasedPlatformPlayers[controller] = true;
+      // Release the native player directly instead of awaiting the
+      // controller's own teardown: awaiting initialize()/dispose() on a
+      // superseded or half-initialized controller can stall indefinitely
+      // (its async work may never complete), which would leak the player.
+      // The controller object's own dispose runs best-effort below.
+      // ignore: invalid_use_of_visible_for_testing_member
+      final int playerId = controller.playerId;
+      try {
+        // kUninitializedPlayerId is visible-for-testing, so compare against
+        // its documented value (-1): no platform player exists before the
+        // controller's platform creation runs.
+        if (playerId != -1) {
+          unawaited(VideoPlayerPlatform.instance.dispose(playerId));
+        }
+      } catch (_) {
+        // Best effort only; the controller object is dropped regardless.
       }
     }
     unawaited(_quietDispose(controller));

@@ -109,8 +109,12 @@ void main() {
     () async {
       final viewModel = _viewModel(MockLoadMediaForViewingUseCase());
       final source = _DeferredSource();
+      final emitted = <FullScreenState>[];
+      viewModel.addListener(emitted.add, fireImmediately: false);
       final initializing = viewModel.initializePaged(source, 'asset');
       await Future<void>.delayed(Duration.zero);
+      expect(emitted, hasLength(1));
+      expect(emitted.single, isA<FullScreenLoading>());
       viewModel.dispose();
       source.result.complete(
         PagedMediaViewerWindow(
@@ -121,7 +125,11 @@ void main() {
         ),
       );
       await initializing;
-      expect(viewModel.state, isA<FullScreenLoading>());
+      // No Loaded (or any other) state was published after disposal; the
+      // late window was discarded by the generation/mounted guards. The
+      // state itself is never read after dispose (StateNotifier forbids it).
+      expect(emitted, hasLength(1));
+      expect(emitted.whereType<FullScreenLoaded>(), isEmpty);
     },
   );
 

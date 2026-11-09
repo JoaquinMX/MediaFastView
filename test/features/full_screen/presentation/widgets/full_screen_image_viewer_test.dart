@@ -12,24 +12,31 @@ import '../../support/full_screen_test_fakes.dart';
 void main() {
   late Directory tempDir;
 
-  setUp(() async {
+  // setUpAll runs in the real-async zone; a testWidgets setUp runs in the
+  // FakeAsync zone where Directory.systemTemp.createTemp never completes.
+  setUpAll(() async {
     tempDir = await Directory.systemTemp.createTemp('fs_image_viewer');
-    addTearDown(() async {
-      if (await tempDir.exists()) {
-        await tempDir.delete(recursive: true);
-      }
-    });
+  });
+  tearDownAll(() async {
+    if (await tempDir.exists()) {
+      await tempDir.delete(recursive: true);
+    }
+  });
+
+  setUp(() {
     addTearDown(() {
       imageCache.clear();
       imageCache.clearLiveImages();
     });
   });
 
-  Future<MediaEntity> fileMedia(String name) async {
-    final file = await writeFixtureImage(tempDir, name);
+  // Real file write: must run inside tester.runAsync, never directly in a
+  // testWidgets body (FakeAsync zone).
+  Future<MediaEntity> fileMedia(WidgetTester tester, String name) async {
+    final file = await tester.runAsync(() => writeFixtureImage(tempDir, name));
     return MediaEntity(
       id: name,
-      path: file.path,
+      path: file!.path,
       name: name,
       type: MediaType.image,
       size: 10,
@@ -47,27 +54,30 @@ void main() {
     int? cacheWidthOverride,
     double viewportHeight = 600,
   }) async {
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: MediaQuery(
-            data: MediaQueryData(
-              size: Size(viewportWidth, viewportHeight),
-              devicePixelRatio: devicePixelRatio,
-            ),
-            child: SizedBox(
-              width: viewportWidth,
-              height: viewportHeight,
-              child: FullScreenImageViewer(
-                media: media,
-                cacheWidthOverride: cacheWidthOverride,
+    // Real FileImage decode runs here, so the pumps live in runAsync.
+    await tester.runAsync(() async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: MediaQuery(
+              data: MediaQueryData(
+                size: Size(viewportWidth, viewportHeight),
+                devicePixelRatio: devicePixelRatio,
+              ),
+              child: SizedBox(
+                width: viewportWidth,
+                height: viewportHeight,
+                child: FullScreenImageViewer(
+                  media: media,
+                  cacheWidthOverride: cacheWidthOverride,
+                ),
               ),
             ),
           ),
         ),
-      ),
-    );
-    await tester.pump();
+      );
+      await pumpRealSettle(tester);
+    });
     final image = tester.widget<Image>(find.byType(Image));
     final provider = image.image;
     if (provider is ResizeImage) {
@@ -100,7 +110,7 @@ void main() {
   });
 
   testWidgets('viewer bounds decode width by viewport and DPR', (tester) async {
-    final media = await fileMedia('a.png');
+    final media = await fileMedia(tester, 'a.png');
 
     expect(
       await displayedWidth(
@@ -128,7 +138,7 @@ void main() {
   });
 
   testWidgets('display and precache share one image key', (tester) async {
-    final media = await fileMedia('key.png');
+    final media = await fileMedia(tester, 'key.png');
     const cacheWidth = 1600;
 
     final display = fullScreenImageProvider(media, cacheWidth: cacheWidth);
@@ -136,21 +146,23 @@ void main() {
     expect(display, isA<ResizeImage>());
     expect(display, equals(precache));
 
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: SizedBox(
-            width: 800,
-            height: 600,
-            child: FullScreenImageViewer(
-              media: media,
-              cacheWidthOverride: cacheWidth,
+    await tester.runAsync(() async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 800,
+              height: 600,
+              child: FullScreenImageViewer(
+                media: media,
+                cacheWidthOverride: cacheWidth,
+              ),
             ),
           ),
         ),
-      ),
-    );
-    await tester.pumpAndSettle();
+      );
+      await pumpRealSettle(tester);
+    });
     final image = tester.widget<Image>(find.byType(Image));
     expect(image.image, equals(display));
 
@@ -158,8 +170,8 @@ void main() {
   });
 
   testWidgets('warm navigation reuses the identical provider', (tester) async {
-    final first = await fileMedia('warm-a.png');
-    final second = await fileMedia('warm-b.png');
+    final first = await fileMedia(tester, 'warm-a.png');
+    final second = await fileMedia(tester, 'warm-b.png');
     const cacheWidth = 1200;
 
     Widget viewerFor(MediaEntity media) {
@@ -177,14 +189,18 @@ void main() {
       );
     }
 
-    await tester.pumpWidget(viewerFor(first));
-    await tester.pumpAndSettle();
+    await tester.runAsync(() async {
+      await tester.pumpWidget(viewerFor(first));
+      await pumpRealSettle(tester);
+    });
     final firstProvider = tester.widget<Image>(find.byType(Image)).image;
 
-    await tester.pumpWidget(viewerFor(second));
-    await tester.pumpAndSettle();
-    await tester.pumpWidget(viewerFor(first));
-    await tester.pumpAndSettle();
+    await tester.runAsync(() async {
+      await tester.pumpWidget(viewerFor(second));
+      await pumpRealSettle(tester);
+      await tester.pumpWidget(viewerFor(first));
+      await pumpRealSettle(tester);
+    });
     final warmProvider = tester.widget<Image>(find.byType(Image)).image;
 
     expect(warmProvider, equals(firstProvider));
@@ -281,38 +297,45 @@ void main() {
       directoryId: 'dir-1',
     );
 
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: SizedBox(
-            width: 400,
-            height: 400,
-            child: FullScreenImageViewer(media: missing),
+    // The load failure itself is real async IO: the pumps must run in
+    // runAsync with real delays (pumpRealSettle) or the error future never
+    // delivers and no error surface appears.
+    await tester.runAsync(() async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 400,
+              height: 400,
+              child: FullScreenImageViewer(media: missing),
+            ),
           ),
         ),
-      ),
-    );
-    await tester.pumpAndSettle();
+      );
+      await pumpRealSettle(tester);
+    });
 
     expect(find.text('Failed to load image'), findsOneWidget);
 
     await tester.pumpWidget(const SizedBox());
     await tester.pump();
 
-    final present = await fileMedia('unmount.png');
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: SizedBox(
-            width: 400,
-            height: 400,
-            child: FullScreenImageViewer(media: present),
+    final present = await fileMedia(tester, 'unmount.png');
+    await tester.runAsync(() async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 400,
+              height: 400,
+              child: FullScreenImageViewer(media: present),
+            ),
           ),
         ),
-      ),
-    );
-    await tester.pump();
-    await tester.pumpWidget(const SizedBox());
-    await tester.pump();
+      );
+      await pumpRealSettle(tester);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+    });
   });
 }
