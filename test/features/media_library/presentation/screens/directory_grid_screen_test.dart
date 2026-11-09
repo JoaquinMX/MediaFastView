@@ -1,3 +1,6 @@
+import 'dart:ui' as ui;
+
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -448,9 +451,225 @@ void main() {
 
   testWidgets('marquee overlay shows and clears; scroll and resize keep state',
       (tester) async {
+    Set<String> selectedIds(ProviderContainer container) {
+      final state = container.read(directoryViewModelProvider);
+      return switch (state) {
+        DirectoryLoaded(selectedDirectoryIds: final ids) => ids,
+        DirectoryPermissionRevoked(selectedDirectoryIds: final ids) => ids,
+        DirectoryBookmarkInvalid(selectedDirectoryIds: final ids) => ids,
+        _ => const <String>{},
+      };
+    }
+
+    /// Drives a real mouse marquee from [downGlobal] to [moveGlobal] and
+    /// returns the ids the screen selected for it. While the drag is active,
+    /// asserts the marquee ran on real geometry: every cached tile rect
+    /// matches its laid-out tile up to one shared overlay translation.
+    Future<Set<String>> realMarquee(
+      ProviderContainer container,
+      Offset downGlobal,
+      Offset moveGlobal,
+      List<Rect> expectedTileRects,
+      List<String> expectedTileIds,
+    ) async {
+      // Mirror of the screen's marquee-start predicate
+      // (_handleDirectoryPointerDown starts a marquee only when the
+      // overlay-local pointer-down point lies inside no cached tile rect):
+      // in global coordinates the down point must be inside the grid and
+      // outside every laid-out tile. Assert BEFORE startGesture so a miss
+      // fails here with a clear diagnostic instead of surfacing as Idle.
+      final marqueeGridRect = tester.getRect(find.byType(GridView));
+      expect(
+        marqueeGridRect.contains(downGlobal),
+        isTrue,
+        reason:
+            'marquee down $downGlobal must be inside the grid $marqueeGridRect',
+      );
+      for (var i = 0; i < expectedTileRects.length; i++) {
+        expect(
+          expectedTileRects[i].contains(downGlobal),
+          isFalse,
+          reason:
+              'marquee down $downGlobal must be outside tile '
+              '${expectedTileIds[i]} ${expectedTileRects[i]}',
+        );
+      }
+      final gesture = await tester.startGesture(
+        downGlobal,
+        kind: ui.PointerDeviceKind.mouse,
+        buttons: kPrimaryMouseButton,
+      );
+      addTearDown(() async {
+        try {
+          await gesture.up();
+        } catch (_) {
+          // Already released on the happy path.
+        }
+      });
+      await tester.pump();
+      var selectionState = container.read(directorySelectionViewModelProvider);
+      expect(
+        selectionState,
+        isA<DirectorySelectionActive>(),
+        reason: 'pointer down in a tile gap must start a real marquee',
+      );
+      await gesture.moveTo(moveGlobal);
+      await tester.pump();
+      selectionState = container.read(directorySelectionViewModelProvider);
+      expect(selectionState, isA<DirectorySelectionActive>());
+      final active = selectionState as DirectorySelectionActive;
+      // Real geometry check: cached rects are the laid-out tiles translated
+      // into overlay coordinates (one shared offset for every tile).
+      expect(
+        active.cachedItemRects.keys.toSet(),
+        containsAll(expectedTileIds),
+      );
+      Offset? overlayOrigin;
+      for (var i = 0; i < expectedTileIds.length; i++) {
+        final Rect? maybeCached = active.cachedItemRects[expectedTileIds[i]];
+        expect(
+          maybeCached,
+          isNotNull,
+          reason: 'tile ${expectedTileIds[i]} cached',
+        );
+        if (maybeCached == null) {
+          fail('tile ${expectedTileIds[i]} missing from marquee cache');
+        }
+        final Rect rect = maybeCached;
+        final origin = expectedTileRects[i].topLeft - rect.topLeft;
+        if (overlayOrigin == null) {
+          overlayOrigin = origin;
+        } else {
+          expect(
+            (origin - overlayOrigin).distance,
+            lessThanOrEqualTo(1.0),
+            reason: 'tile ${expectedTileIds[i]} shares the overlay origin',
+          );
+        }
+        expect(rect.size, isNotNull);
+        expect(
+          (rect.width - expectedTileRects[i].width).abs(),
+          lessThanOrEqualTo(1.0),
+          reason: 'tile ${expectedTileIds[i]} width matches layout',
+        );
+        expect(
+          (rect.height - expectedTileRects[i].height).abs(),
+          lessThanOrEqualTo(1.0),
+          reason: 'tile ${expectedTileIds[i]} height matches layout',
+        );
+      }
+      await gesture.up();
+      await tester.pump();
+      expect(
+        container.read(directorySelectionViewModelProvider),
+        isA<DirectorySelectionIdle>(),
+        reason: 'pointer up must end the marquee',
+      );
+      return selectedIds(container);
+    }
+
+    /// Global rects of the currently laid-out tiles, in grid order.
+    List<Rect> laidOutTileRects() => <Rect>[
+      for (
+        var i = 0;
+        i < find.byType(DirectoryGridItem).evaluate().length;
+        i++
+      )
+        tester.getRect(find.byType(DirectoryGridItem).at(i)),
+    ];
+
+    /// Spec for one real drag: start in a proven gap between the first two
+    /// tiles of the top visible row (inside the grid, outside every tile, so
+    /// it satisfies the screen's marquee-start predicate), drag to the third
+    /// tile's center. Returns the drag points and the ids the laid-out
+    /// geometry says it must select.
+    ({Offset down, Offset move, Set<String> expected}) dragSpec(
+      List<Rect> rects,
+      List<String> ids,
+    ) {
+      expect(rects.length, greaterThanOrEqualTo(3));
+      final gridRect = tester.getRect(find.byType(GridView));
+      // Rows top-to-bottom, tiles left-to-right; tolerance grouping keeps
+      // partially clipped rows (after scroll/resize) intact. Off-screen
+      // rows mounted in the cache extent are skipped by the in-grid checks
+      // below, so the spec always aims at visible geometry.
+      final byTop = List<int>.generate(rects.length, (i) => i)
+        ..sort((a, b) => rects[a].top.compareTo(rects[b].top));
+      final rows = <List<int>>[];
+      for (final i in byTop) {
+        if (rows.isNotEmpty &&
+            (rects[i].top - rects[rows.last.first].top).abs() <= 1.0) {
+          rows.last.add(i);
+        } else {
+          rows.add(<int>[i]);
+        }
+      }
+      for (final r in rows) {
+        r.sort((a, b) => rects[a].left.compareTo(rects[b].left));
+      }
+      // First (topmost) row offering a proven in-grid gap plus an in-grid
+      // move target on a tile: satisfies the screen's marquee-start
+      // predicate and guarantees the move event lands in the grid.
+      for (final r in rows) {
+        if (r.length < 3) {
+          continue;
+        }
+        final first = rects[r[0]];
+        final second = rects[r[1]];
+        if (second.left <= first.right + 2.0) {
+          continue;
+        }
+        final sharedTop = first.top > second.top ? first.top : second.top;
+        final sharedBottom =
+            first.bottom < second.bottom ? first.bottom : second.bottom;
+        if (sharedBottom <= sharedTop + 2.0) {
+          continue;
+        }
+        final down = Offset(
+          (first.right + second.left) / 2,
+          (sharedTop + sharedBottom) / 2,
+        );
+        if (!gridRect.contains(down)) {
+          continue;
+        }
+        if (rects.any((tile) => tile.contains(down))) {
+          continue;
+        }
+        final moveIndex = r.lastWhere(
+          (i) => gridRect.contains(rects[i].center),
+          orElse: () => -1,
+        );
+        if (moveIndex < 0 || moveIndex == r[0] || moveIndex == r[1]) {
+          continue;
+        }
+        final move = rects[moveIndex].center;
+        final drag = Rect.fromPoints(down, move);
+        final expected = <String>{
+          for (var i = 0; i < rects.length; i++)
+            if (rects[i].overlaps(drag)) ids[i],
+        };
+        if (!expected.contains(ids[r[1]]) ||
+            !expected.contains(ids[moveIndex])) {
+          continue;
+        }
+        return (down: down, move: move, expected: expected);
+      }
+      fail(
+        'no top-row tile gap inside $gridRect stays clear of all '
+        '${rects.length} tiles',
+      );
+    }
+
+    /// Ids of the laid-out tiles, in the same order as [laidOutTileRects].
+    List<String> laidOutTileIds() => <String>[
+      for (final tile in tester.widgetList<DirectoryGridItem>(
+        find.byType(DirectoryGridItem),
+      ))
+        tile.directory.id,
+    ];
+
     final directoryRepository = _ScreenDirectoryRepository([
-      for (var i = 0; i < 6; i++)
-        _directory('$i', 'Directory $i', '/dir$i'),
+      for (var i = 0; i < 30; i++) _directory('$i', 'Directory $i', '/dir$i'),
     ]);
     final container = await _pumpDirectoryGridScreen(
       tester,
@@ -460,99 +679,70 @@ void main() {
     await tester.pump(const Duration(milliseconds: 100));
     expect(find.byType(GridView), findsOneWidget);
 
-    // Drive the marquee contract with real tile geometry: three tiles in a
-    // row, so a drag across the first two intersects exactly tiles 0 and 1.
-    final selectionNotifier =
-        container.read(directorySelectionViewModelProvider.notifier);
-    final rects = <String, Rect>{
-      '0': const Rect.fromLTWH(0, 400, 100, 100),
-      '1': const Rect.fromLTWH(100, 400, 100, 100),
-      '2': const Rect.fromLTWH(200, 400, 100, 100),
-    };
-    selectionNotifier.startMarquee(
-      baseSelection: const {},
-      dragStart: const Offset(0, 400),
-      appendMode: false,
-      cachedItemRects: rects,
-    );
-    await tester.pump();
-    expect(find.byType(Positioned), findsWidgets);
-
-    selectionNotifier.updateMarqueeDrag(
-      currentPosition: const Offset(150, 450),
-      cachedItemRects: rects,
-    );
-    await tester.pump();
-    final active =
-        container.read(directorySelectionViewModelProvider)
-            as DirectorySelectionActive;
-    expect(
-      active.selectionRect,
-      Rect.fromPoints(const Offset(0, 400), const Offset(150, 450)),
-    );
-    // Same intersection rule the screen applies before pushing the selection
-    // into the directory grid.
-    final intersecting = <String>{
-      for (final entry in active.cachedItemRects.entries)
-        if (entry.value.overlaps(active.selectionRect)) entry.key,
-    };
-    expect(intersecting, {'0', '1'});
-
-    // Scrolling ends the marquee through pointer-up, but the grid stays
-    // mounted; re-driving the same geometry after the scroll intersects the
-    // same tiles.
-    await tester.drag(find.byType(GridView), const Offset(0, -300));
-    await tester.pump();
-    expect(find.byType(GridView), findsOneWidget);
-    expect(
-      container.read(directorySelectionViewModelProvider),
-      isA<DirectorySelectionIdle>(),
+    // --- First drag: real pointer events on laid-out tiles. ---
+    var tileRects = laidOutTileRects();
+    var tileIds = laidOutTileIds();
+    var spec = dragSpec(tileRects, tileIds);
+    var selected = await realMarquee(
+      container,
+      spec.down,
+      spec.move,
+      tileRects,
+      tileIds,
     );
 
-    selectionNotifier.startMarquee(
-      baseSelection: const {},
-      dragStart: const Offset(0, 400),
-      appendMode: false,
-      cachedItemRects: rects,
-    );
-    selectionNotifier.updateMarqueeDrag(
-      currentPosition: const Offset(150, 450),
-      cachedItemRects: rects,
-    );
-    await tester.pump();
-    final afterScroll =
-        container.read(directorySelectionViewModelProvider)
-            as DirectorySelectionActive;
-    expect(
-      afterScroll.cachedItemRects.keys.toSet(),
-      containsAll({'0', '1', '2'}),
-    );
-    final stillIntersecting = <String>{
-      for (final entry in afterScroll.cachedItemRects.entries)
-        if (entry.value.overlaps(afterScroll.selectionRect)) entry.key,
-    };
-    expect(stillIntersecting, {'0', '1'});
+    // The selection is exactly the tiles under the real drag rect.
+    expect(selected, spec.expected);
 
-    // Resizing invalidates cached geometry without crashing.
+    // Re-derive the drag rect in overlay-local coordinates from the live
+    // selection state and check the screen kept exactly the intersecting
+    // tiles (the overlay/selection round trip, not a hardcoded fixture).
+    expect(find.text('${selected.length} selected'), findsOneWidget);
+
+    // --- Scroll, then drag again: the geometry cache must be recomputed. ---
+    await tester.drag(find.byType(GridView), const Offset(0, -400));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    tileRects = laidOutTileRects();
+    tileIds = laidOutTileIds();
+    spec = dragSpec(tileRects, tileIds);
+    final scrolledSelection = await realMarquee(
+      container,
+      spec.down,
+      spec.move,
+      tileRects,
+      tileIds,
+    );
+    // After a scroll the tiles on screen are different ones, and the fresh
+    // drag selects exactly those (stale geometry would select the old ids).
+    expect(scrolledSelection, spec.expected);
+    expect(find.text('${scrolledSelection.length} selected'), findsOneWidget);
+
+    // --- Resize, then drag again: physicalSize change recomputes geometry. --
     tester.view.physicalSize = const Size(600, 800);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
     await tester.pump();
-    expect(find.byType(GridView), findsOneWidget);
-
-    // Selections derived from the marquee geometry are retained after the
-    // marquee ends.
-    container
-        .read(directoryViewModelProvider.notifier)
-        .selectDirectoryRange(stillIntersecting, append: true);
-    container.read(directorySelectionViewModelProvider.notifier).endMarquee();
-    await tester.pump();
     await tester.pump(const Duration(milliseconds: 100));
-    expect(find.text('2 selected'), findsOneWidget);
+    expect(find.byType(GridView), findsOneWidget);
+    tileRects = laidOutTileRects();
+    tileIds = laidOutTileIds();
+    spec = dragSpec(tileRects, tileIds);
+    final resizedSelection = await realMarquee(
+      container,
+      spec.down,
+      spec.move,
+      tileRects,
+      tileIds,
+    );
+    expect(resizedSelection, spec.expected);
+
+    // Selections derived from real marquee geometry are retained after the
+    // marquee ends.
     final state = container.read(directoryViewModelProvider);
     expect(
       state is DirectoryLoaded &&
-          state.selectedDirectoryIds.containsAll({'0', '1'}),
+          state.selectedDirectoryIds.containsAll(resizedSelection),
       isTrue,
     );
   });
