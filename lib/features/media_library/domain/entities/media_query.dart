@@ -213,6 +213,10 @@ bool _setEquals<T>(Set<T>? first, Set<T>? second) {
 /// large single-directory scopes (> [PagedMediaRepository.maxGeneralCandidates]
 /// rows) also fall back to the general path and report truncation instead of
 /// truncating silently.
+///
+/// Paging-contract exception (view-model side): the tagged-percentage sorts
+/// are not served by this paging at all — they need whole-result directory
+/// counts, so the grid uses full retention instead of resident pages.
 class MediaPage {
   const MediaPage({
     required this.items,

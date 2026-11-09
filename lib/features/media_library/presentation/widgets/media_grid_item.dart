@@ -222,10 +222,16 @@ class _MediaGridItemState extends State<MediaGridItem>
     _videoController = null;
     _activeVideoBookmark = null;
     // Release the security scope before awaiting player teardown: a hanging
-    // pause/dispose must not strand the scope. stopAccessingBookmark never
-    // throws, so teardown below still runs.
+    // pause/dispose must not strand the scope. A scope-release failure is
+    // logged and never blocks player teardown below.
     if (bookmark != null) {
-      await BookmarkService.instance.stopAccessingBookmark(bookmark);
+      try {
+        await BookmarkService.instance.stopAccessingBookmark(bookmark);
+      } catch (e) {
+        if (kDebugMode) {
+          debugPrint('Failed to release video bookmark scope: $e');
+        }
+      }
     }
     if (controller != null) {
       try {
@@ -668,6 +674,15 @@ class _MediaGridItemState extends State<MediaGridItem>
     );
   }
 
+  /// Loads a bounded text preview for [widget.media].
+  ///
+  /// Scope resolution intentionally uses [widget.media.path] directly rather
+  /// than `resolveScanTarget`: that helper remaps a *directory* scan target
+  /// when a stale stored path disagrees with a moved bookmark scope, but a
+  /// preview reads one *file* whose row path is kept current by
+  /// relocate/replace on moves. Holding this file's own bookmark scope open
+  /// while reading the stored path is therefore the correct scope; remapping
+  /// it through the directory helper would point at the wrong file.
   Future<String> _loadTextPreview() async {
     final bookmark = widget.bookmarkData ?? widget.media.bookmarkData;
     String? acquiredBookmark;
@@ -712,7 +727,15 @@ class _MediaGridItemState extends State<MediaGridItem>
       throw Exception('Failed to load text file');
     } finally {
       if (acquiredBookmark != null) {
-        await BookmarkService.instance.stopAccessingBookmark(acquiredBookmark);
+        try {
+          await BookmarkService.instance.stopAccessingBookmark(acquiredBookmark);
+        } catch (e) {
+          // Scope-release failures must not fail the preview itself; the
+          // bytes are already decoded.
+          if (kDebugMode) {
+            debugPrint('Failed to release text preview scope: $e');
+          }
+        }
       }
     }
   }

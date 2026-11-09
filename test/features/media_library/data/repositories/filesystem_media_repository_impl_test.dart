@@ -62,6 +62,9 @@ void main() {
       isarMediaDataSource.removeMediaForDirectory(any),
     ).thenAnswer((_) async {});
     when(
+      isarMediaDataSource.replaceDirectoryCache(any, any),
+    ).thenAnswer((_) async {});
+    when(
       isarMediaDataSource.migrateDirectoryId(any, any),
     ).thenAnswer((_) async {});
     when(
@@ -183,14 +186,18 @@ void main() {
           containsAll(const ['from-scan', 'from-cache']),
         );
         verify(isarMediaDataSource.getMediaForDirectory(directoryId)).called(1);
-        verify(
-          isarMediaDataSource.removeMediaForDirectory(directoryId),
-        ).called(1);
+        // Atomic single-call refresh: one replace, never a remove-then-add
+        // split that could strand deleted-but-not-rewritten rows.
         final captured = verify(
-          isarMediaDataSource.addMedia(captureAny),
+          isarMediaDataSource.replaceDirectoryCache(
+            directoryId,
+            captureAny,
+          ),
         ).captured;
         final persisted = captured.single as List<MediaModel>;
         expect(persisted.map((model) => model.id), equals(const ['media-1']));
+        verifyNever(isarMediaDataSource.removeMediaForDirectory(any));
+        verifyNever(isarMediaDataSource.addMedia(any));
         verifyNever(isarMediaDataSource.getMedia());
       },
     );
@@ -249,17 +256,19 @@ void main() {
           containsAll(const ['from-scan', 'from-cache']),
         );
         verify(isarMediaDataSource.getMediaForDirectory(directoryId)).called(1);
-        verify(
-          isarMediaDataSource.removeMediaForDirectory(directoryId),
-        ).called(1);
         final captured = verify(
-          isarMediaDataSource.addMedia(captureAny),
+          isarMediaDataSource.replaceDirectoryCache(
+            directoryId,
+            captureAny,
+          ),
         ).captured;
         final persisted = captured.single as List<MediaModel>;
         expect(
           persisted.map((model) => model.id),
           equals(const ['media-filter']),
         );
+        verifyNever(isarMediaDataSource.removeMediaForDirectory(any));
+        verifyNever(isarMediaDataSource.addMedia(any));
         verifyNever(isarMediaDataSource.getMedia());
       },
     );
@@ -314,19 +323,24 @@ void main() {
           containsAll(const ['from-scan', 'from-cache']),
         );
         verify(isarMediaDataSource.getMediaForDirectory(directoryId)).called(1);
-        verify(
-          isarMediaDataSource.removeMediaForDirectory(directoryId),
-        ).called(1);
         final captured = verify(
-          isarMediaDataSource.addMedia(captureAny),
+          isarMediaDataSource.replaceDirectoryCache(
+            directoryId,
+            captureAny,
+          ),
         ).captured;
         final persisted = captured.single as List<MediaModel>;
         expect(
           persisted.map((model) => model.id),
           equals(const ['media-filter-directory']),
         );
+        verifyNever(isarMediaDataSource.removeMediaForDirectory(any));
+        verifyNever(isarMediaDataSource.addMedia(any));
         verifyNever(
-          isarMediaDataSource.removeMediaForDirectory('other-directory'),
+          isarMediaDataSource.replaceDirectoryCache(
+            'other-directory',
+            any,
+          ),
         );
       },
     );
@@ -490,8 +504,46 @@ void main() {
         repository.getMediaForDirectoryPath('/test/failing'),
         throwsA(isA<DirectoryScanError>()),
       );
+      verifyNever(isarMediaDataSource.replaceDirectoryCache(any, any));
       verifyNever(isarMediaDataSource.removeMediaForDirectory(any));
       verifyNever(isarMediaDataSource.addMedia(any));
+    });
+
+    test('a failing replace surfaces loudly without silent tag loss',
+        () async {
+      const directoryPath = '/test/loud-failure';
+      final directoryId = generateDirectoryId(directoryPath);
+      final scannedModel = MediaModel(
+        id: 'media-loud',
+        path: '$directoryPath/file.jpg',
+        name: 'file.jpg',
+        type: MediaType.image,
+        size: 128,
+        lastModified: DateTime(2024),
+        tagIds: const [],
+        directoryId: directoryId,
+      );
+      when(
+        filesystemDataSource.scanMediaForDirectory(
+          any,
+          any,
+          bookmarkData: anyNamed('bookmarkData'),
+        ),
+      ).thenAnswer((_) async => <MediaModel>[scannedModel]);
+      when(
+        isarMediaDataSource.getMediaForDirectory(directoryId),
+      ).thenAnswer((_) async => <MediaModel>[]);
+      when(
+        isarMediaDataSource.replaceDirectoryCache(any, any),
+      ).thenThrow(Exception('injected replace failure'));
+
+      await expectLater(
+        repository.getMediaForDirectoryPath(directoryPath),
+        throwsA(isA<DirectoryScanError>()),
+      );
+      verify(
+        isarMediaDataSource.replaceDirectoryCache(directoryId, any),
+      ).called(1);
     });
   });
 

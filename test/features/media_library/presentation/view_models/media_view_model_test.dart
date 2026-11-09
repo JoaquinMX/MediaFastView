@@ -16,6 +16,7 @@ import 'package:media_fast_view/features/media_library/domain/entities/media_que
 import 'package:media_fast_view/features/media_library/domain/repositories/paged_media_repository.dart';
 import 'package:media_fast_view/features/media_library/domain/use_cases/get_media_use_case.dart';
 import 'package:media_fast_view/features/media_library/domain/use_cases/update_directory_access_use_case.dart';
+import 'package:media_fast_view/features/tagging/domain/use_cases/assign_tag_use_case.dart';
 import 'package:media_fast_view/features/media_library/presentation/view_models/media_grid_view_model.dart';
 import 'package:media_fast_view/shared/providers/media_mutation_bus.dart';
 import 'package:media_fast_view/shared/providers/repository_providers.dart';
@@ -1211,8 +1212,9 @@ void main() {
       PagedInMemoryMediaRepository repo,
       MockIsarMediaDataSource cache,
       InMemoryFavoritesRepository favs,
-      UpdateDirectoryAccessUseCase updateUseCase,
-    ) {
+      UpdateDirectoryAccessUseCase updateUseCase, {
+      AssignTagUseCase? assignTagUseCase,
+    }) {
       final useCase = GetMediaUseCase(repo);
       return ProviderContainer(
         overrides: [
@@ -1222,6 +1224,8 @@ void main() {
           mediaRepositoryProvider.overrideWith((ref) {
             return MediaRepositoryNotifier(repo);
           }),
+          if (assignTagUseCase != null)
+            assignTagUseCaseProvider.overrideWith((ref) => assignTagUseCase),
           mediaViewModelProvider.overrideWithProvider((params) {
             return StateNotifierProvider.autoDispose<MediaViewModel, MediaState>(
               (ref) => MediaViewModel(
@@ -1731,7 +1735,6 @@ void main() {
         for (var i = 0; i < 300; i++) pagedEntity('o-$i', '/dir1'),
       ];
       final repo = PerPageGenerationRepository(media, const <int, int>{
-        1: 5,
         2: 3,
       });
       final container = pagedContainer(
@@ -1747,7 +1750,7 @@ void main() {
       expect(vm.currentGeneration, 0);
 
       await vm.ensurePage(1);
-      expect(vm.currentGeneration, 5);
+      expect(vm.currentGeneration, 0);
       final committed =
           (container.read(mediaViewModelProvider(params)) as MediaLoaded)
               .media
@@ -1757,7 +1760,7 @@ void main() {
       // Page 2 arrives from an older generation: it must be dropped, not
       // adopted, so the newer commit survives.
       await vm.ensurePage(2);
-      expect(vm.currentGeneration, 5);
+      expect(vm.currentGeneration, 0);
       final state = container.read(mediaViewModelProvider(params));
       expect(state, isA<MediaLoaded>());
       expect(
@@ -1765,6 +1768,264 @@ void main() {
         committed,
       );
       expect(committed, isNotEmpty);
+    });
+
+    test('a newer generation preserves the window instead of collapsing it',
+        () async {
+      final media = <MediaEntity>[
+        for (var i = 0; i < 250; i++)
+          pagedEntity('n-${i.toString().padLeft(3, '0')}', '/dir1'),
+      ];
+      final repo = pagedRepo(media);
+      final container = pagedContainer(
+        repo,
+        mediaCache,
+        favoritesRepository,
+        updateDirectoryAccessUseCase,
+      );
+      addTearDown(container.dispose);
+      container.listen(mediaViewModelProvider(params), (_, __) {});
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+      await vm.loadMedia();
+      expect(vm.currentGeneration, 0);
+      expect(vm.residentCount, MediaViewModel.gridPageSize);
+
+      // An external write bumps the cache generation (the tag-batch, delete,
+      // transfer or rescan scenario).
+      await repo.updateMediaTags('n-000', const <String>['touched']);
+      final live =
+          (await repo.queryMediaPage(
+            MediaQuery(
+              directoryIds: <String>[generateDirectoryId('/dir1')],
+              targetDirectoryPath: '/dir1',
+              pageSize: 1,
+            ),
+          )).generation;
+      expect(live, greaterThan(vm.currentGeneration));
+
+      // Scrolling after the bump re-fetches the resident window at the live
+      // generation and swaps atomically: page 0 survives alongside page 1
+      // instead of collapsing to the single just-fetched page.
+      await vm.ensurePage(1);
+      expect(vm.currentGeneration, live);
+      final state = container.read(mediaViewModelProvider(params));
+      expect(state, isA<MediaLoaded>());
+      final ids = (state as MediaLoaded).media.map((m) => m.id).toList();
+      expect(ids.length, 2 * MediaViewModel.gridPageSize);
+      expect(
+        ids.take(MediaViewModel.gridPageSize).toList(),
+        <String>[
+          for (var i = 0; i < 100; i++)
+            'n-${i.toString().padLeft(3, '0')}',
+        ],
+      );
+    });
+
+    test('a tag batch followed by a scroll keeps the window (generation sync)',
+        () async {
+      final media = <MediaEntity>[
+        for (var i = 0; i < 250; i++)
+          pagedEntity('t-${i.toString().padLeft(3, '0')}', '/dir1'),
+      ];
+      final repo = pagedRepo(media);
+      final container = pagedContainer(
+        repo,
+        mediaCache,
+        favoritesRepository,
+        updateDirectoryAccessUseCase,
+        assignTagUseCase: AssignTagUseCase(
+          directoryRepository: directoryRepository,
+          mediaRepository: repo,
+        ),
+      );
+      addTearDown(container.dispose);
+      container.listen(mediaViewModelProvider(params), (_, __) {});
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+      await vm.loadMedia();
+
+      // Tag two resident rows through the real assign-tag path: the
+      // repository bumps its generation and the VM adopts it locally.
+      vm.selectMediaRange(const ['t-000', 't-001']);
+      await vm.applyTagsToSelection(const ['applied']);
+      final live =
+          (await repo.queryMediaPage(
+            MediaQuery(
+              directoryIds: <String>[generateDirectoryId('/dir1')],
+              targetDirectoryPath: '/dir1',
+              pageSize: 1,
+            ),
+          )).generation;
+      expect(vm.currentGeneration, live);
+
+      // The next scroll loads the next page without discarding the first:
+      // the window survives the tag write.
+      await vm.loadMore();
+      final state = container.read(mediaViewModelProvider(params));
+      expect(state, isA<MediaLoaded>());
+      final loaded = state as MediaLoaded;
+      final ids = loaded.media.map((m) => m.id).toList();
+      expect(ids.length, 2 * MediaViewModel.gridPageSize);
+      expect(ids.take(2).toList(), <String>['t-000', 't-001']);
+      final byId = {for (final m in loaded.media) m.id: m};
+      expect(byId['t-000']!.tagIds, contains('applied'));
+    });
+
+    test('a mid-walk generation change aborts the viewer walk as truncated',
+        () async {
+      final media = <MediaEntity>[
+        for (var i = 0; i < 250; i++)
+          pagedEntity('w-${i.toString().padLeft(3, '0')}', '/dir1'),
+      ];
+      // Page 1+ serves a newer generation: a write landed mid-walk.
+      final repo = PerPageGenerationRepository(media, const <int, int>{
+        1: 7,
+        2: 7,
+      });
+      final container = pagedContainer(
+        repo,
+        mediaCache,
+        favoritesRepository,
+        updateDirectoryAccessUseCase,
+      );
+      addTearDown(container.dispose);
+      container.listen(mediaViewModelProvider(params), (_, __) {});
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+      await vm.loadMedia();
+
+      final result = await vm.wholeResultForViewerResult(maxItems: 5000);
+      // No mixed-generation list: the walk stopped at the move and reports
+      // the partial result instead of concatenating two orderings.
+      expect(result.truncated, isTrue);
+      expect(result.items.length, MediaViewModel.gridPageSize);
+      expect(
+        result.items.map((m) => m.id).toList(),
+        <String>[
+          for (var i = 0; i < 100; i++)
+            'w-${i.toString().padLeft(3, '0')}',
+        ],
+      );
+    });
+
+    test('a mid-walk generation change aborts selectAll as truncated',
+        () async {
+      final media = <MediaEntity>[
+        for (var i = 0; i < 250; i++)
+          pagedEntity('v-${i.toString().padLeft(3, '0')}', '/dir1'),
+      ];
+      final repo = PerPageGenerationRepository(media, const <int, int>{
+        1: 9,
+        2: 9,
+      });
+      final container = pagedContainer(
+        repo,
+        mediaCache,
+        favoritesRepository,
+        updateDirectoryAccessUseCase,
+      );
+      addTearDown(container.dispose);
+      container.listen(mediaViewModelProvider(params), (_, __) {});
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+      await vm.loadMedia();
+      final before =
+          (container.read(mediaViewModelProvider(params)) as MediaLoaded)
+              .media
+              .map((m) => m.id)
+              .toList();
+
+      await vm.selectAll();
+
+      expect(vm.lastSelectAllTruncated, isTrue);
+      // Only the first-generation page was collected; the window is
+      // unchanged by the aborted walk.
+      expect(vm.selectedMediaCount, MediaViewModel.gridPageSize);
+      final after =
+          (container.read(mediaViewModelProvider(params)) as MediaLoaded)
+              .media
+              .map((m) => m.id)
+              .toList();
+      expect(after, before);
+    });
+
+    test('an evicted-page delete recounts totalCount and prunes selection',
+        () async {
+      final media = <MediaEntity>[
+        for (var i = 0; i < 250; i++)
+          pagedEntity('x-${i.toString().padLeft(3, '0')}', '/dir1'),
+      ];
+      final repo = pagedRepo(media);
+      final container = pagedContainer(
+        repo,
+        mediaCache,
+        favoritesRepository,
+        updateDirectoryAccessUseCase,
+      );
+      addTearDown(container.dispose);
+      container.listen(mediaViewModelProvider(params), (_, __) {});
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+      await vm.loadMedia();
+      expect(vm.totalCount, 250);
+
+      // Select one resident row and one row on an evicted page (page 2).
+      vm.selectMediaRange(const ['x-000', 'x-200']);
+      expect(vm.selectedMediaCount, 2);
+
+      // The file operation already removed both rows from the repository.
+      repo._media.removeWhere(
+        (m) => m.id == 'x-000' || m.id == 'x-200',
+      );
+      MediaEntity removed(String id) => pagedEntity(id, '/dir1');
+      await vm.applyMutation(
+        MediaMutation(
+          sequence: 1,
+          kind: MediaMutationKind.deleted,
+          removed: [removed('x-000'), removed('x-200')],
+        ),
+      );
+
+      // Resident accounting alone would leave totalCount at 249 (only the
+      // resident removal seen); the recount converges to the true scope.
+      expect(vm.totalCount, 248);
+      // Both ids are pruned, including the evicted one whose path was only
+      // available via id resolution.
+      expect(vm.selectedMediaIds, isEmpty);
+      expect(vm.isSelectionMode, isFalse);
+
+      // Directory-contained evicted selection: the selected id was never
+      // listed as removed, but it resolves under a removed directory, so
+      // later bulk operations must not act on the dead id.
+      final deep = MediaEntity(
+        id: 'deep-1',
+        path: '/dir1/sub/deep.jpg',
+        name: 'deep.jpg',
+        type: MediaType.image,
+        size: 100,
+        lastModified: DateTime(2024, 1, 1),
+        tagIds: const [],
+        directoryId: generateDirectoryId('/dir1/sub'),
+      );
+      repo._media.add(deep);
+      vm.selectMediaRange(const ['deep-1']);
+      expect(vm.selectedMediaIds, contains('deep-1'));
+      await vm.applyMutation(
+        MediaMutation(
+          sequence: 2,
+          kind: MediaMutationKind.deleted,
+          removed: [
+            MediaEntity(
+              id: 'd-sub',
+              path: '/dir1/sub',
+              name: 'sub',
+              type: MediaType.directory,
+              size: 0,
+              lastModified: DateTime(2024, 1, 1),
+              tagIds: const [],
+              directoryId: generateDirectoryId('/dir1'),
+            ),
+          ],
+        ),
+      );
+      expect(vm.selectedMediaIds, isEmpty);
+      expect(vm.isSelectionMode, isFalse);
     });
 
     test('a failed load clears deferred mutations instead of leaking them',

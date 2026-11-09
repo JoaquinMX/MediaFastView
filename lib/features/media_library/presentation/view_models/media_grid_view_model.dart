@@ -207,6 +207,11 @@ class MediaPermissionRevoked extends MediaState {
 /// Selection is independent of resident pages: eviction never clears selected
 /// ids. Sorting/filtering are global (repository-ordered) rather than
 /// per-page.
+///
+/// Paging-contract exception: the tagged-percentage sorts need per-directory
+/// counts for the whole result, so they run through [_legacyMode] full
+/// retention instead of the resident-window paging every other sort uses
+/// (see [_isTaggedSort]).
 class MediaViewModel extends StateNotifier<MediaState> {
   MediaViewModel(
     this._ref,
@@ -312,7 +317,17 @@ class MediaViewModel extends StateNotifier<MediaState> {
   // Bounded paging state.
   String _searchQuery = '';
   List<String> _filterTagIds = const <String>[];
+  // Whole-result size for the active query. Maintained incrementally by
+  // [_applyDeltaToResident] (resident-only, so an estimate when deletes land
+  // on evicted pages) and converged by [_recountTotalAfterMutation]; every
+  // full load re-anchors it from page 0, so at minimum it is correct by the
+  // next load.
   int _totalCount = 0;
+  // Cache generation the resident pages were selected from. Per-VM-instance:
+  // the provider is auto-dispose, so a rebuild creates a new view model
+  // starting at 0 and re-anchors from its first page — generations must never
+  // be compared across view-model instances. Stale cross-instance pages are
+  // dropped by the request/epoch guards, not by generation comparison.
   int _generation = 0;
   int _requestGen = 0;
   int _queryEpoch = 0;
@@ -503,6 +518,9 @@ class MediaViewModel extends StateNotifier<MediaState> {
   void dispose() {
     _requestGen++;
     _queryEpoch++;
+    // A disposed grid never drains: drop pending deltas so a late bus event
+    // cannot apply to a dead window.
+    _deferredMutations.clear();
     _gridColumnsSubscription.close();
     _favoritesSubscription.close();
     _mutationSubscription.close();
@@ -566,6 +584,11 @@ class MediaViewModel extends StateNotifier<MediaState> {
     final ids = <String>{};
     var pageIndex = 0;
     var truncated = false;
+    // Generation observed by this walk. Pages are only combinable within one
+    // cache generation: page 0 at gen 5 plus page 1 at gen 6 (a concurrent
+    // write reordered rows between the two fetches) would concatenate two
+    // different orders into one mixed list with truncated=false.
+    int? walkGeneration;
     while (true) {
       if (!mounted || myRequest != _requestGen || epoch != _queryEpoch) {
         return;
@@ -590,8 +613,26 @@ class MediaViewModel extends StateNotifier<MediaState> {
       if (!mounted || myRequest != _requestGen || epoch != _queryEpoch) {
         return;
       }
-      if (page.generation != _generation) {
-        _releaseObsoleteGeneration(page.generation);
+      walkGeneration ??= page.generation;
+      if (page.generation != walkGeneration || page.generation != _generation) {
+        // Cache moved mid-walk (or since the grid loaded): the ids collected
+        // so far belong to a different ordering and must not be mixed with
+        // this page. Apply the partial selection and report it instead.
+        truncated = true;
+        _lastSelectAllTruncated = true;
+        LoggingService.instance.warning(
+          'selectAll aborted: cache generation moved mid-walk '
+          '(walk $walkGeneration vs page ${page.generation} vs grid '
+          '$_generation); selection holds ${ids.length} ids (partial)',
+        );
+        _applySelectionUpdate(ids);
+        _restoreResidentWindow(
+          pagesBefore,
+          lruBefore,
+          generationBefore,
+          totalBefore,
+        );
+        return;
       }
       if (page.isTruncated) {
         // Consistent with wholeResultForViewerResult: a truncated evaluation
@@ -709,6 +750,14 @@ class MediaViewModel extends StateNotifier<MediaState> {
         return;
       }
       _reSortResident();
+      // The tag write bumped the cache generation; the resident window
+      // already reflects it, so adopt the live generation instead of leaving
+      // the window stale (the next scroll would otherwise see a mismatch and
+      // needlessly refetch the window).
+      await _syncGenerationAfterLocalWrite();
+      if (!mounted) {
+        return;
+      }
     }
 
     if (result.hasFailures) {
@@ -760,6 +809,12 @@ class MediaViewModel extends StateNotifier<MediaState> {
       return;
     }
     _reSortResident();
+    // Same generation adoption as [applyTagsToSelection]: the per-item tag
+    // writes bumped the cache, and the resident window already reflects them.
+    await _syncGenerationAfterLocalWrite();
+    if (!mounted) {
+      return;
+    }
     _emitTagsOnly();
   }
 
@@ -1096,6 +1151,12 @@ class MediaViewModel extends StateNotifier<MediaState> {
   }
 
   /// Loads the next sequential page, if any.
+  ///
+  /// A generation change mid-scroll never clears-then-stores-one (which used
+  /// to leave the grid showing a single page with no way back). Instead the
+  /// full resident window is re-fetched at the live generation and swapped
+  /// atomically; the scroll position is preserved because the window still
+  /// covers the same pages, just re-selected at the new generation.
   Future<void> loadMore() async {
     if (_legacyMode || _isLoadingMore) {
       return;
@@ -1108,11 +1169,12 @@ class MediaViewModel extends StateNotifier<MediaState> {
       return;
     }
     final epoch = _queryEpoch;
+    final request = _requestGen;
     _isLoadingMore = true;
     _emitLoadedFromResident(isLoadingMore: true);
     try {
       final page = await _getMediaUseCase.page(_buildQuery(pageIndex: next));
-      if (!mounted || epoch != _queryEpoch) {
+      if (!mounted || epoch != _queryEpoch || request != _requestGen) {
         return;
       }
       if (page.isTruncated && !_isTruncated) {
@@ -1123,13 +1185,18 @@ class MediaViewModel extends StateNotifier<MediaState> {
         );
       }
       if (page.generation != _generation) {
-        _releaseObsoleteGeneration(page.generation);
-        _totalCount = page.totalCount;
-        _storePage(next, page.items, page.generation);
-      } else {
-        _totalCount = page.totalCount;
-        _storePage(next, page.items, page.generation);
+        // Non-destructive: re-fetch the whole resident window (plus the
+        // requested page) at the live generation and swap atomically.
+        await _reconcileToLiveGeneration(
+          page.generation,
+          requestedPage: next,
+          epoch: epoch,
+          request: request,
+        );
+        return;
       }
+      _totalCount = page.totalCount;
+      _storePage(next, page.items, page.generation);
       if (!mounted || epoch != _queryEpoch) {
         return;
       }
@@ -1154,6 +1221,10 @@ class MediaViewModel extends StateNotifier<MediaState> {
   }
 
   /// Ensures [pageIndex] is resident, fetching it when missing.
+  ///
+  /// Same non-destructive generation policy as [loadMore]: a live-generation
+  /// mismatch re-fetches the resident window atomically instead of dropping
+  /// it down to the single requested page.
   Future<void> ensurePage(int pageIndex) async {
     if (_legacyMode || pageIndex < 0) {
       return;
@@ -1166,15 +1237,22 @@ class MediaViewModel extends StateNotifier<MediaState> {
       return;
     }
     final epoch = _queryEpoch;
+    final request = _requestGen;
     try {
       final page = await _getMediaUseCase.page(
         _buildQuery(pageIndex: pageIndex),
       );
-      if (!mounted || epoch != _queryEpoch) {
+      if (!mounted || epoch != _queryEpoch || request != _requestGen) {
         return;
       }
       if (page.generation != _generation) {
-        _releaseObsoleteGeneration(page.generation);
+        await _reconcileToLiveGeneration(
+          page.generation,
+          requestedPage: pageIndex,
+          epoch: epoch,
+          request: request,
+        );
+        return;
       }
       _totalCount = page.totalCount;
       _storePage(pageIndex, page.items, page.generation);
@@ -1191,6 +1269,78 @@ class MediaViewModel extends StateNotifier<MediaState> {
       LoggingService.instance.error('ensurePage($pageIndex) failed: $e');
       return;
     }
+  }
+
+  /// Re-fetches the resident window (plus [requestedPage]) at
+  /// [liveGeneration] and swaps it atomically.
+  ///
+  /// Used when a scroll fetch observes a newer cache generation: the old
+  /// clear-then-store-one policy destroyed the window (a tag batch, delete,
+  /// transfer or rescan followed by one scroll left a single page with no
+  /// way back). This keeps every resident page index, re-selects each at
+  /// the live generation, and only then replaces the window, so the scroll
+  /// position survives the generation change. When the generation moves
+  /// again mid-reconcile (or the filter/request moves), falls back to
+  /// [_reloadPagedPreservingState]. Returns true when the window was swapped.
+  Future<bool> _reconcileToLiveGeneration(
+    int liveGeneration, {
+    required int requestedPage,
+    required int epoch,
+    required int request,
+  }) async {
+    if (liveGeneration <= _generation) {
+      return false;
+    }
+    final keys = <int>{..._residentPages.keys, requestedPage}.toList()..sort();
+    final fresh = <int, List<MediaEntity>>{};
+    int? total;
+    var truncated = false;
+    for (final key in keys) {
+      late final MediaPage fetched;
+      try {
+        fetched = await _getMediaUseCase.page(_buildQuery(pageIndex: key));
+      } on UnsupportedError {
+        return false;
+      } catch (e) {
+        LoggingService.instance.error(
+          '_reconcileToLiveGeneration page $key failed: $e',
+        );
+        return false;
+      }
+      if (!mounted || epoch != _queryEpoch || request != _requestGen) {
+        return false;
+      }
+      if (fetched.generation != liveGeneration) {
+        // Moved again mid-reconcile: fall back to a full reload at whatever
+        // is now live rather than swapping a mixed window.
+        LoggingService.instance.warning(
+          '_reconcileToLiveGeneration aborted: generation moved again '
+          '($liveGeneration vs ${fetched.generation}); reloading',
+        );
+        unawaited(_reloadPagedPreservingState());
+        return false;
+      }
+      fresh[key] = fetched.items;
+      total ??= fetched.totalCount;
+      if (fetched.isTruncated) {
+        truncated = true;
+      }
+    }
+    if (!mounted || epoch != _queryEpoch || request != _requestGen) {
+      return false;
+    }
+    _releaseObsoleteGeneration(liveGeneration);
+    _residentPages.addAll(fresh);
+    _lru
+      ..clear()
+      ..addAll(keys);
+    if (total != null) {
+      _totalCount = total;
+    }
+    _isTruncated = truncated;
+    _rebuildResidentById();
+    _emitLoadedFromResident();
+    return true;
   }
 
   /// Loads pages covering the global index range [startIndex]..[endIndex].
@@ -1251,11 +1401,14 @@ class MediaViewModel extends StateNotifier<MediaState> {
     }
     // Sequential bounded scan; eviction keeps residence bounded. The filter
     // is snapshotted once (same epoch guard as the viewer walk) so a
-    // mid-walk filter change aborts instead of mixing query generations.
+    // mid-walk filter change aborts instead of mixing query generations. The
+    // cache generation is threaded the same way: a write mid-walk aborts
+    // (returning null) instead of mixing two orderings into one index.
     final epoch = _queryEpoch;
     final request = _requestGen;
     final baseQuery = _buildQuery(pageIndex: 0);
     final totalPages = (_totalCount + gridPageSize - 1) ~/ gridPageSize;
+    int? walkGeneration;
     for (var page = 0; page < totalPages; page++) {
       if (_residentPages.containsKey(page)) {
         continue;
@@ -1274,16 +1427,29 @@ class MediaViewModel extends StateNotifier<MediaState> {
       if (!mounted || request != _requestGen || epoch != _queryEpoch) {
         return null;
       }
+      walkGeneration ??= fetched.generation;
+      if (fetched.generation != walkGeneration ||
+          fetched.generation != _generation) {
+        // Cache moved mid-walk (or since the grid loaded): the index being
+        // computed would mix two orderings. Abort instead of returning a
+        // mixed-generation position.
+        if (!_isTruncated) {
+          _isTruncated = true;
+        }
+        LoggingService.instance.warning(
+          'indexOfMedia aborted: cache generation moved mid-walk '
+          '(walk $walkGeneration vs page ${fetched.generation} vs grid '
+          '$_generation)',
+        );
+        _emitLoadedFromResident();
+        return null;
+      }
       if (fetched.isTruncated && !_isTruncated) {
         _isTruncated = true;
         LoggingService.instance.warning(
           'indexOfMedia observed a truncated evaluation window '
           '(at least ${fetched.totalCount} matches)',
         );
-      }
-      if (fetched.generation != _generation) {
-        _releaseObsoleteGeneration(fetched.generation);
-        _totalCount = fetched.totalCount;
       }
       _storePage(page, fetched.items, fetched.generation);
       final local = fetched.items.indexWhere((item) => item.id == mediaId);
@@ -1361,7 +1527,10 @@ class MediaViewModel extends StateNotifier<MediaState> {
   /// instead of silently operating on a subset. The filter is snapshotted once
   /// at walk start and every page threads that same immutable query: a filter
   /// change mid-walk aborts (reported as truncated) rather than mixing Q1
-  /// page 0 with Q2 pages 1..N.
+  /// page 0 with Q2 pages 1..N. The cache generation is threaded the same
+  /// way: a write that lands mid-walk (page 0 at gen 5, page 1 at gen 6 with
+  /// a different order) aborts with truncated=true instead of concatenating
+  /// two generations into one mixed list.
   Future<WholeViewerResult> wholeResultForViewerResult({
     int maxItems = 2000,
   }) async {
@@ -1382,6 +1551,7 @@ class MediaViewModel extends StateNotifier<MediaState> {
     var pageIndex = 0;
     var truncated = false;
     var failed = false;
+    int? walkGeneration;
     while (out.length < maxItems) {
       late final MediaPage page;
       try {
@@ -1400,6 +1570,17 @@ class MediaViewModel extends StateNotifier<MediaState> {
         // two queries, so report the walk as truncated rather than returning
         // a mixed-query list as whole.
         truncated = true;
+        break;
+      }
+      walkGeneration ??= page.generation;
+      if (page.generation != walkGeneration) {
+        // Cache moved mid-walk: pages collected so far belong to a different
+        // ordering and must not be concatenated with this page.
+        truncated = true;
+        LoggingService.instance.warning(
+          'wholeResultForViewer aborted: cache generation moved mid-walk '
+          '(walk $walkGeneration vs page ${page.generation})',
+        );
         break;
       }
       if (page.isTruncated) {
@@ -1750,16 +1931,44 @@ class MediaViewModel extends StateNotifier<MediaState> {
         _legacyCache,
         _searchQuery,
       ).length;
-      _pruneSelectionForMutation(mutation);
+      await _pruneSelectionForMutation(mutation);
       _emitStateFromLegacyCache();
       return;
     }
 
     final changed = _applyDeltaToResident(mutation);
     if (!changed) {
+      // Even when the window is untouched, an evicted-page delete still
+      // leaves totalCount high and a dead id selected: prune and recount.
+      if (mutation.removed.isNotEmpty && _selectedMediaIds.isNotEmpty) {
+        await _pruneSelectionForMutation(mutation);
+      }
+      if (mutation.removed.isNotEmpty) {
+        await _recountTotalAfterMutation();
+        if (mounted) {
+          _emitLoadedFromResident();
+        }
+      }
       return;
     }
-    _pruneSelectionForMutation(mutation);
+    await _pruneSelectionForMutation(mutation);
+    if (mutation.removed.isNotEmpty) {
+      // Resident-only accounting above cannot see evicted pages: a delete
+      // that landed off-window would otherwise leave totalCount permanently
+      // high. Re-count the affected scope so the badge converges; until the
+      // recount lands totalCount is an estimate (documented on [_totalCount]).
+      await _recountTotalAfterMutation();
+      if (!mounted) {
+        return;
+      }
+    }
+    // The file-operation writes bumped the cache generation; the delta above
+    // already applied them locally, so adopt the live generation instead of
+    // invalidating the window the next scroll would then refetch.
+    await _syncGenerationAfterLocalWrite();
+    if (!mounted) {
+      return;
+    }
     _emitLoadedFromResident();
   }
 
@@ -1768,6 +1977,12 @@ class MediaViewModel extends StateNotifier<MediaState> {
   /// Without this, deleting from a viewer opened over a still-loading grid would
   /// be lost: the scan would finish and re-list the item it had already read
   /// from disk before the delete happened.
+  ///
+  /// Deferred policy: the success path drains here; [_handleLoadError] clears
+  /// (a failed load has no window to apply to); stale request/epoch bail-outs
+  /// deliberately preserve the list so the superseding live load — the one the
+  /// guards let through — still drains it. [dispose] clears for the same
+  /// reason a failed load does.
   Future<void> _drainDeferredMutations() async {
     if (_deferredMutations.isEmpty) {
       return;
@@ -1824,6 +2039,11 @@ class MediaViewModel extends StateNotifier<MediaState> {
   }
 
   /// Applies [mutation] to resident pages. Returns false when unaffected.
+  ///
+  /// [totalCount] accounting here is resident-only and therefore an estimate
+  /// when deletes land on evicted pages: callers re-count the affected scope
+  /// afterwards (see [_recountTotalAfterMutation]) so the badge converges on
+  /// the next load at the latest.
   bool _applyDeltaToResident(MediaMutation mutation) {
     var changed = false;
     var removedCount = 0;
@@ -1896,7 +2116,15 @@ class MediaViewModel extends StateNotifier<MediaState> {
     return changed;
   }
 
-  void _pruneSelectionForMutation(MediaMutation mutation) {
+  /// Drops selections that [mutation] deleted, including evicted ones.
+  ///
+  /// Resident matches use id or path containment (a deleted folder drops
+  /// every descendant, and id-divergent directory tiles match by path).
+  /// Evicted selections carry no path locally, so ids still selected but not
+  /// resident are resolved through bounded primary-key lookups: ids that no
+  /// longer resolve — or that resolve under a removed directory — are
+  /// dropped, so later bulk operations never act on dead ids.
+  Future<void> _pruneSelectionForMutation(MediaMutation mutation) async {
     if (_selectedMediaIds.isEmpty) {
       return;
     }
@@ -1919,18 +2147,127 @@ class MediaViewModel extends StateNotifier<MediaState> {
         }
       }
     }
-    // Also drop ids matching removed paths even when the entity is evicted:
-    // match by resolving? For evicted ids we cannot match paths, so also
-    // drop direct id hits.
+    // Direct id hits cover evicted rows whose paths are unavailable locally.
     final directHits = _selectedMediaIds.intersection(
       {for (final item in mutation.removed) item.id},
     );
     removedIds.addAll(directHits);
+    // Resolve the remaining evicted selections: anything that no longer
+    // resolves (deleted) or that resolves under a removed directory subtree
+    // is dead and must not survive for later bulk operations.
+    final evicted = <String>[
+      for (final id in _selectedMediaIds)
+        if (!removedIds.contains(id) && _entityForId(id) == null) id,
+    ];
+    if (evicted.isNotEmpty) {
+      final removedDirs = <String>[
+        for (final removed in mutation.removed)
+          if (removed.type == MediaType.directory) removed.path,
+      ];
+      for (var i = 0; i < evicted.length; i += PagedMediaRepository.maxResolvedIds) {
+        final end = (i + PagedMediaRepository.maxResolvedIds).clamp(
+          0,
+          evicted.length,
+        );
+        final chunk = evicted.sublist(i, end);
+        List<MediaEntity> resolved;
+        try {
+          resolved = await _getMediaUseCase.resolveIds(chunk);
+        } on UnsupportedError {
+          break;
+        } catch (e) {
+          LoggingService.instance.error(
+            '_pruneSelectionForMutation resolve failed: $e',
+          );
+          break;
+        }
+        if (!mounted) {
+          return;
+        }
+        final found = <String>{for (final entity in resolved) entity.id};
+        for (final id in chunk) {
+          if (!found.contains(id)) {
+            removedIds.add(id);
+          }
+        }
+        if (removedDirs.isNotEmpty) {
+          for (final entity in resolved) {
+            for (final dir in removedDirs) {
+              if (p.equals(dir, entity.path) ||
+                  p.isWithin(dir, entity.path)) {
+                removedIds.add(entity.id);
+              }
+            }
+          }
+        }
+      }
+    }
     if (removedIds.isEmpty) {
       return;
     }
     _selectedMediaIds = _selectedMediaIds.difference(removedIds);
     _isSelectionMode = _selectedMediaIds.isNotEmpty;
+  }
+
+  /// Re-counts the active scope after a removal-heavy mutation.
+  ///
+  /// Resident-only accounting in [_applyDeltaToResident] cannot see evicted
+  /// pages, so without this a delete that landed off-window leaves
+  /// [totalCount] permanently high. The recount converges the badge; the
+  /// next full load re-counts anyway, so at minimum the value is correct by
+  /// then.
+  Future<void> _recountTotalAfterMutation() async {
+    if (_legacyMode) {
+      return;
+    }
+    try {
+      final count = await _getMediaUseCase.count(_buildQuery(pageIndex: 0));
+      if (!mounted) {
+        return;
+      }
+      _totalCount = count;
+    } on UnsupportedError {
+      return;
+    } catch (e) {
+      LoggingService.instance.error('_recountTotalAfterMutation failed: $e');
+    }
+  }
+
+  /// Adopts the live cache generation after a locally-applied write.
+  ///
+  /// Tag batches, toggles and file-operation deltas already updated the
+  /// resident window in place, so the window is consistent with the new
+  /// generation. Probing page 0 learns the live generation (and total) and
+  /// adopts it without clearing, so the next scroll does not observe a
+  /// spurious mismatch and needlessly refetch the window. Failures keep the
+  /// old generation: the next scroll then reconciles via
+  /// [_reconcileToLiveGeneration].
+  Future<void> _syncGenerationAfterLocalWrite() async {
+    if (_legacyMode) {
+      return;
+    }
+    try {
+      final probe = await _getMediaUseCase.page(_buildQuery(pageIndex: 0));
+      if (!mounted) {
+        return;
+      }
+      if (probe.generation > _generation) {
+        _generation = probe.generation;
+        // Tags do not change membership, but file-operation deltas estimated
+        // it; the probe total is authoritative for the live generation.
+        // Keep the locally-merged resident pages (they already reflect the
+        // write) and only adopt the generation + total here; a truncated
+        // probe additionally marks the window so the banner stays honest.
+        _totalCount = probe.totalCount;
+        if (probe.isTruncated) {
+          _isTruncated = true;
+        }
+      }
+    } on UnsupportedError {
+      return;
+    } catch (e) {
+      LoggingService.instance.error('_syncGenerationAfterLocalWrite failed: $e');
+    }
   }
 
   bool _belongsInThisDirectory(MediaEntity item) {
@@ -2037,14 +2374,13 @@ class MediaViewModel extends StateNotifier<MediaState> {
   }
 
   void _storePage(int pageIndex, List<MediaEntity> items, int generation) {
-    // Monotonic adoption: an out-of-order page from an older generation must
-    // never overwrite a newer commit. Stale pages are dropped; only newer
-    // generations replace the resident window.
-    if (generation < _generation) {
-      return;
-    }
+    // Monotonic adoption without destruction: an out-of-order page from a
+    // different generation must never overwrite — or clear — the resident
+    // window. Stale pages are dropped; a newer generation is only adopted via
+    // [_reconcileToLiveGeneration] (which re-fetches the whole window) or a
+    // full reload, never by storing a single page into an emptied window.
     if (generation != _generation) {
-      _releaseObsoleteGeneration(generation);
+      return;
     }
     _residentPages[pageIndex] = List<MediaEntity>.unmodifiable(items);
     for (final item in items) {

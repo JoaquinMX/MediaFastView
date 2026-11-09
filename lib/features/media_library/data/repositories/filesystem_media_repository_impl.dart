@@ -22,12 +22,6 @@ import '../data_sources/filesystem_media_data_source.dart';
 import '../isar/isar_media_data_source.dart';
 import '../models/media_model.dart';
 
-/// Maximum rows written per persistence batch during cache refreshes.
-///
-/// Stays far below any transaction size concern while keeping small refreshes
-/// (the common case) to a single write, preserving existing call shapes.
-const int _persistenceBatchSize = 500;
-
 /// Implementation of MediaRepository using filesystem scanning.
 class FilesystemMediaRepositoryImpl
     implements MediaRepository, PagedMediaRepository {
@@ -374,11 +368,18 @@ class FilesystemMediaRepositoryImpl
 
   /// Replaces a directory cache with a merged filesystem scan result.
   ///
-  /// Tags merge incrementally per persistence batch: rows that survived the
-  /// scan keep every cached tag id alongside the scanned ones. Stale rows are
-  /// removed only after the scan enumerated successfully — a scan that throws
-  /// leaves the previous cache untouched, which is what makes a failed
-  /// refresh failure-safe instead of data loss.
+  /// Tags merge incrementally per row: rows that survived the scan keep every
+  /// cached tag id alongside the scanned ones. Stale rows are removed only
+  /// after the scan enumerated successfully — a scan that throws leaves the
+  /// previous cache untouched. The write itself goes through
+  /// [IsarMediaDataSource.replaceDirectoryCache]: the common small-directory
+  /// case is a single atomic transaction (clear + write together), while
+  /// larger refreshes write new rows before deleting stale ones so a failure
+  /// between batches can never leave deleted-but-not-rewritten rows (and
+  /// their merged tags) behind. A mid-refresh failure therefore surfaces as
+  /// a loud error with the old rows still present or the new rows already
+  /// present — never as silent tag loss — and the documented recovery is to
+  /// re-run the refresh.
   Future<List<MediaModel>> _replaceDirectoryCacheWithMergedScan(
     String directoryId,
     List<MediaModel> scannedMedia,
@@ -409,12 +410,7 @@ class FilesystemMediaRepositoryImpl
         bookmarkData: entity.bookmarkData,
       );
     }).toList();
-    await _mediaDataSource.removeMediaForDirectory(directoryId);
-    for (var index = 0; index < mergedModels.length; index += _persistenceBatchSize) {
-      final end =
-          (index + _persistenceBatchSize).clamp(0, mergedModels.length);
-      await _mediaDataSource.addMedia(mergedModels.sublist(index, end));
-    }
+    await _mediaDataSource.replaceDirectoryCache(directoryId, mergedModels);
     return mergedModels;
   }
 
@@ -545,7 +541,13 @@ class FilesystemMediaRepositoryImpl
         }
       }
     } finally {
-      await _bookmarkService.stopAccessingBookmark(bookmark);
+      try {
+        await _bookmarkService.stopAccessingBookmark(bookmark);
+      } catch (error) {
+        LoggingService.instance.warning(
+          '[MediaCache] Failed to release prune scope: $error',
+        );
+      }
     }
   }
 
@@ -684,7 +686,14 @@ class FilesystemMediaRepositoryImpl
           }
         }
       } finally {
-        await _bookmarkService.stopAccessingBookmark(bookmark);
+        try {
+          await _bookmarkService.stopAccessingBookmark(bookmark);
+        } catch (error) {
+          LoggingService.instance.warning(
+            '[MediaCache] Failed to release enumerate scope '
+            'for "${root.path}": $error',
+          );
+        }
       }
     }
     return folders;

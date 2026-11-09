@@ -160,11 +160,6 @@ class IsarMediaDataSource {
           }
         });
       }
-      if (collections.isEmpty) {
-        await _mediaStore.writeTxn(() async {
-          await _mediaStore.clear();
-        });
-      }
     }, 'Failed to save media');
     _bumpGeneration();
   }
@@ -458,97 +453,33 @@ class IsarMediaDataSource {
       return null;
     }
     final roots = await _profileRoots();
-    final offset = query.pageIndex * pageSize;
-    if (offset >= total) {
-      return MediaPage(
-        items: const <MediaEntity>[],
-        totalCount: await _visibleDirectoryCount(store, directoryId, roots),
-        pageIndex: query.pageIndex,
-        pageSize: pageSize,
-        generation: startGeneration,
-      );
-    }
-    final rows = await store.whereDirectoryPage(
-      directoryId,
-      offset: offset,
-      limit: pageSize,
-      sortField: query.sortField,
-      ascending: query.ascending,
-    );
-    // Same visibility rule as the general path: directory-record membership
-    // alone must not surface rows living outside this profile's roots.
-    final visible = rows
+    // Visibility is applied BEFORE slicing: the native index is keyed by
+    // directory id while visibility is path containment, and transfer rows
+    // can carry this directory's id while living outside every root. Slicing
+    // the unfiltered index first would spend page slots on invisible rows,
+    // so the filtered general path and the native path would disagree on
+    // both items and totalCount whenever invisible rows interleave. Fetch
+    // the bounded directory (callers pre-checked the candidate cap), filter,
+    // then sort and slice — the same filter-then-sort-then-slice order the
+    // general path uses.
+    final allRows = await store.getByDirectoryId(directoryId);
+    final visible = allRows
         .where((row) => _isUnderRoots(row.path, roots))
         .toList(growable: false);
-    var visibleTotal = total;
-    if (visible.length != rows.length) {
-      // Some rows in this directory live outside this profile's roots
-      // (transfer paths carry the destination folder's id). Count the visible
-      // slice so totalCount matches the general path; bounded because this
-      // branch only runs for directories within the candidate cap.
-      var count = 0;
-      var chunkOffset = 0;
-      while (true) {
-        final chunk = await store.fetchByDirectoryId(
-          directoryId,
-          offset: chunkOffset,
-          limit: 256,
-        );
-        if (chunk.isEmpty) {
-          break;
-        }
-        for (final row in chunk) {
-          if (_isUnderRoots(row.path, roots)) {
-            count++;
-          }
-        }
-        chunkOffset += chunk.length;
-        if (chunk.length < 256) {
-          break;
-        }
-      }
-      visibleTotal = count;
-    }
     final scoped = await _toScopedModels(visible);
+    final ordered = <MediaModel>[...scoped];
+    _queryExecutor.sortOrdered(ordered, query);
+    final page = _queryExecutor.slicePage(
+      ordered,
+      query.copyWith(pageSize: pageSize),
+    );
     return MediaPage(
-      items: <MediaEntity>[for (final model in scoped) _modelToEntity(model)],
-      totalCount: visibleTotal,
+      items: <MediaEntity>[for (final model in page) _modelToEntity(model)],
+      totalCount: ordered.length,
       pageIndex: query.pageIndex,
       pageSize: pageSize,
       generation: startGeneration,
     );
-  }
-
-  /// Counts the rows of [directoryId] visible under [roots] in bounded
-  /// chunks. Only used on the native path when membership alone overstates
-  /// visibility; bounded because callers pre-check the candidate cap.
-  Future<int> _visibleDirectoryCount(
-    IsarMediaCollectionStore store,
-    String directoryId,
-    List<String> roots,
-  ) async {
-    var count = 0;
-    var chunkOffset = 0;
-    while (true) {
-      final chunk = await store.fetchByDirectoryId(
-        directoryId,
-        offset: chunkOffset,
-        limit: 256,
-      );
-      if (chunk.isEmpty) {
-        break;
-      }
-      for (final row in chunk) {
-        if (_isUnderRoots(row.path, roots)) {
-          count++;
-        }
-      }
-      chunkOffset += chunk.length;
-      if (chunk.length < 256) {
-        break;
-      }
-    }
-    return count;
   }
 
   /// Streams candidate rows for [query] in bounded chunks.
@@ -776,19 +707,100 @@ class IsarMediaDataSource {
   /// directory after an operation any more, so a row left behind would linger
   /// indefinitely — still counted by the directory badges, still matched by tag
   /// filters, still listed on the tags screen.
+  ///
+  /// The generation only moves when at least one row was actually removed:
+  /// pruning an already-absent id is a no-op and must not invalidate paged
+  /// windows.
   Future<void> removeMediaByIds(List<String> mediaIds) async {
     if (mediaIds.isEmpty) {
       return;
     }
 
+    var removedAny = false;
     await _executeSafely(() async {
       final ids = mediaIds
           .map(mediaCollectionIdFromMediaId)
           .toList(growable: false);
+      // Probe first so a delete of nothing stays generation-neutral. The
+      // probe-then-delete pair is not atomic, but the cost of a spurious
+      // generation bump (a needless window refetch) outweighs the race here:
+      // at worst a concurrent insert of the same id is deleted anyway.
+      final existing = <Id>[];
+      for (final id in ids.toSet()) {
+        if (await _mediaStore.getById(id) != null) {
+          existing.add(id);
+        }
+      }
+      if (existing.isEmpty) {
+        return;
+      }
       await _mediaStore.writeTxn(() async {
-        await _mediaStore.deleteByIds(ids);
+        await _mediaStore.deleteByIds(existing);
       });
+      removedAny = true;
     }, 'Failed to remove media by id');
+    if (removedAny) {
+      _bumpGeneration();
+    }
+  }
+
+  /// Atomically replaces the cached rows of [directoryId] with [mergedModels].
+  ///
+  /// This is the write side of a directory refresh: the caller already merged
+  /// surviving tags onto the scan result. The common case (at most
+  /// [writeBatchSize] rows) completes in a single write transaction that
+  /// deletes stale rows and writes the merged set together, so a failure
+  /// leaves the previous cache untouched. Larger refreshes cannot hold one
+  /// transaction open: new rows are written first in bounded batches and
+  /// stale rows are deleted afterwards, so a mid-refresh failure leaves the
+  /// old rows plus a prefix of the new ones — never a hole where deleted
+  /// rows vanish before their replacements land with their merged tags.
+  /// Callers must treat any thrown [PersistenceError] as "cache may be
+  /// partial, re-run the refresh" rather than as a silent no-op.
+  Future<void> replaceDirectoryCache(
+    String directoryId,
+    List<MediaModel> mergedModels,
+  ) async {
+    await _executeSafely(() async {
+      final collections = await _mapModels(mergedModels);
+      if (collections.length <= writeBatchSize) {
+        final existing = await _mediaStore.getByDirectoryId(directoryId);
+        final staleIds = <Id>[
+          for (final row in existing) row.id,
+        ];
+        await _mediaStore.writeTxn(() async {
+          if (staleIds.isNotEmpty) {
+            await _mediaStore.deleteByIds(staleIds);
+          }
+          if (collections.isNotEmpty) {
+            await _mediaStore.putAll(collections);
+          }
+        });
+        return;
+      }
+      // Multi-batch: new rows first, stale rows after. Snapshot the ids that
+      // predate the refresh so the trailing delete removes only rows the
+      // scan did not re-confirm (old id set minus new id set).
+      final before = await _mediaStore.getByDirectoryId(directoryId);
+      final beforeIds = <Id>{for (final row in before) row.id};
+      for (var index = 0; index < collections.length; index += writeBatchSize) {
+        final end = (index + writeBatchSize).clamp(0, collections.length);
+        final batch = collections.sublist(index, end);
+        await _mediaStore.writeTxn(() async {
+          await _mediaStore.putAll(batch);
+        });
+      }
+      final freshIds = <Id>{for (final row in collections) row.id};
+      final staleIds = <Id>[
+        for (final id in beforeIds)
+          if (!freshIds.contains(id)) id,
+      ];
+      if (staleIds.isNotEmpty) {
+        await _mediaStore.writeTxn(() async {
+          await _mediaStore.deleteByIds(staleIds);
+        });
+      }
+    }, 'Failed to replace directory cache');
     _bumpGeneration();
   }
 

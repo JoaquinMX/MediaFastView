@@ -128,9 +128,15 @@ class FilesystemMediaDataSource {
   /// Whether [directoryPath] must be skipped during rescan enumeration.
   ///
   /// Hidden folders (`.git`, caches, ...) are skipped by the scanner too, so
-  /// walking into them would only cost time.
+  /// walking into them would only cost time. Uses the same predicate as the
+  /// scanner's subdirectory pass and the repository's rescan enumeration:
+  /// dot-directories plus the shared excluded-name prefixes.
   static bool isSkippedEnumerationDirectory(String directoryPath) {
-    return path.basename(directoryPath).startsWith('.');
+    final base = path.basename(directoryPath);
+    if (base.startsWith('.')) {
+      return true;
+    }
+    return excludedMediaFileNamePrefixes.contains(base);
   }
 
   /// Validates permissions for directory access before scanning
