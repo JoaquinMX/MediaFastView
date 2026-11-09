@@ -48,12 +48,14 @@ class IsarImageLookupHistoryDataSource
     String profileId,
   ) async {
     await _ensureReady();
-    final rows = await _collection.where().findAll();
-    final scoped = rows
-        .where((row) => row.profileId == profileId)
-        .toList(growable: false);
-    scoped.sort((first, second) => second.createdAt.compareTo(first.createdAt));
-    return scoped;
+    // Scoped index read: only rows for this profile leave the engine, already
+    // newest-first. The previous implementation hydrated every profile's
+    // payloads and filtered in memory.
+    return _collection
+        .where()
+        .profileIdEqualTo(profileId)
+        .sortByCreatedAtDesc()
+        .findAll();
   }
 
   @override
@@ -72,12 +74,17 @@ class IsarImageLookupHistoryDataSource
 
   @override
   Future<void> clearProfile(String profileId) async {
-    final rows = await getForProfile(profileId);
-    if (rows.isEmpty) {
+    await _ensureReady();
+    // Index-scoped id read: resolves only this profile's primary keys without
+    // hydrating history payloads, then deletes exactly those rows.
+    final ids = await _collection
+        .where()
+        .profileIdEqualTo(profileId)
+        .idProperty()
+        .findAll();
+    if (ids.isEmpty) {
       return;
     }
-    await _database.instance.writeTxn(
-      () => _collection.deleteAll(rows.map((row) => row.id).toList()),
-    );
+    await _database.instance.writeTxn(() => _collection.deleteAll(ids));
   }
 }
