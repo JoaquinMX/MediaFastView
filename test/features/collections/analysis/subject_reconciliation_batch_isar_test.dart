@@ -153,6 +153,11 @@ final class _PostBulkMutatingCatalog extends _CountingCatalog {
   final Isar _isar;
   final String _victimMediaId;
   var _mutated = false;
+  // One-shot arm: the staged mutation fires on the FIRST resolveMediaIds
+  // call regardless of how many ids it carries, so a future one-row page
+  // still arms the mutation instead of passing vacuously. Later single-row
+  // revalidations must not re-arm (guarded by _mutated).
+  var _sawFirstResolve = false;
   var _hideNextGenerationRead = false;
   int? _preGeneration;
 
@@ -176,13 +181,17 @@ final class _PostBulkMutatingCatalog extends _CountingCatalog {
     required Iterable<String> mediaIds,
     List<String> rootDirectoryIds = const <String>[],
   }) async {
-    final isBulk = mediaIds.length > 1;
+    // Stage on the first resolve call, not on id count: the engine always
+    // issues the page-level bulk read first, and every later single-row
+    // revalidation must observe (not re-arm) the staged mutation.
+    final isFirstResolve = !_sawFirstResolve;
+    _sawFirstResolve = true;
     final result = await super.resolveMediaIds(
       profileId: profileId,
       mediaIds: mediaIds,
       rootDirectoryIds: rootDirectoryIds,
     );
-    if (isBulk && !_mutated) {
+    if (isFirstResolve && !_mutated) {
       _mutated = true;
       _preGeneration = super.generation;
       // Hide the engine's immediate post-bulk generation check so the
@@ -194,6 +203,79 @@ final class _PostBulkMutatingCatalog extends _CountingCatalog {
       });
     }
     return result;
+  }
+}
+
+/// Forces BOTH generation revalidation paths in one run: the first bulk read
+/// stages a bump that the engine's pre-second-resolve check observes (forcing
+/// a second bulk read), and the second bulk read deletes the victim AFTER its
+/// map snapshot while bumping again, so only per-row revalidation can catch
+/// the stale victim entry. Phases are keyed on resolve call index (the engine
+/// always issues the page bulk first, then at most one second bulk, then
+/// per-row singles), never on id count. Delegates every read to the real
+/// catalog; only mutation timing and the generation signal are staged.
+final class _SecondResolveMutatingCatalog extends _CountingCatalog {
+  _SecondResolveMutatingCatalog(super.inner, this._isar, this._victimMediaId);
+
+  final Isar _isar;
+  final String _victimMediaId;
+  var _resolvesSeen = 0;
+  var _bulksCompleted = 0;
+  int? _baseGeneration;
+
+  @override
+  int get generation {
+    final base = _baseGeneration ?? super.generation;
+    if (_bulksCompleted == 0) {
+      return base;
+    }
+    if (_bulksCompleted == 1) {
+      return base + 1;
+    }
+    return base + 2;
+  }
+
+  @override
+  Future<Map<String, LibraryCatalogAsset>> resolveMediaIds({
+    required String profileId,
+    required Iterable<String> mediaIds,
+    List<String> rootDirectoryIds = const <String>[],
+  }) async {
+    final callIndex = _resolvesSeen;
+    _resolvesSeen++;
+    if (callIndex == 0) {
+      _baseGeneration ??= super.generation;
+      final result = await super.resolveMediaIds(
+        profileId: profileId,
+        mediaIds: mediaIds,
+        rootDirectoryIds: rootDirectoryIds,
+      );
+      // Bump once without touching Isar state: the pre-second-resolve check
+      // observes the move and re-reads the page in bulk.
+      _bulksCompleted = 1;
+      return result;
+    }
+    if (callIndex == 1) {
+      final result = await super.resolveMediaIds(
+        profileId: profileId,
+        mediaIds: mediaIds,
+        rootDirectoryIds: rootDirectoryIds,
+      );
+      // Delete AFTER the second map snapshot so it goes stale, then bump
+      // again: the engine already absorbed the first bump into its observed
+      // generation, so only per-row revalidation observes this move.
+      await _isar.writeTxn(() async {
+        final id = mediaCollectionIdFromMediaId(_victimMediaId);
+        await _isar.collection<MediaCollection>().delete(id);
+      });
+      _bulksCompleted = 2;
+      return result;
+    }
+    return super.resolveMediaIds(
+      profileId: profileId,
+      mediaIds: mediaIds,
+      rootDirectoryIds: rootDirectoryIds,
+    );
   }
 }
 
@@ -553,6 +635,59 @@ void main() {
         visionLabel: 'tree',
       );
       expect(tally.strongFiles, 4);
+    },
+    skip: canRun ? false : 'Requires the bundled macOS Isar core.',
+  );
+
+  test(
+    'second resolve observes a newer generation and revalidates every row',
+    () async {
+      final fixture = await _Fixture.open(count: 4);
+      addTearDown(fixture.close);
+      // First bulk stages a generation bump (forcing the engine's second bulk
+      // read); the second bulk deletes media-2 after its map snapshot and
+      // bumps again, so only per-row single-row revalidation can prune the
+      // stale victim entry.
+      final mutating = _SecondResolveMutatingCatalog(
+        fixture.catalog,
+        fixture.isar,
+        'media-2',
+      );
+      final engine = fixture.engine(mutating);
+
+      final result = await engine.reconcilePage(
+        profileId: 'profile-a',
+        rootDirectoryIds: const <String>[],
+      );
+
+      expect(result.failed, 0);
+      expect(result.processed, 4);
+      // Two page-level bulk reads plus one single-row revalidation per
+      // persist-candidate row once the second move is observed.
+      expect(mutating.resolveCalls, 6);
+      expect(mutating.distinctIdCounts.take(2), everyElement(4));
+      expect(mutating.distinctIdCounts.skip(2), everyElement(1));
+      final page = await fixture.evidenceIndex.pageAssetsForLabel(
+        profileId: 'profile-a',
+        recipe: _recipe,
+        rootScopeKey: 'all',
+        visionLabel: 'tree',
+        minimumConfidence: 0.20,
+      );
+      expect(
+        page.evidence.map((item) => item.assetId),
+        isNot(contains('stable-2')),
+      );
+      expect(page.evidence, hasLength(3));
+      // The victim's subject candidates must not be reconciled either.
+      final victimEvidence = await fixture.evidenceIndex.getAssetForLabel(
+        profileId: 'profile-a',
+        assetId: 'stable-2',
+        recipe: _recipe,
+        rootScopeKey: 'all',
+        visionLabel: 'tree',
+      );
+      expect(victimEvidence, isNull);
     },
     skip: canRun ? false : 'Requires the bundled macOS Isar core.',
   );
