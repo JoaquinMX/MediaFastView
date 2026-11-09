@@ -220,23 +220,23 @@ class _MediaGridItemState extends State<MediaGridItem>
     final bookmark = _activeVideoBookmark;
     _videoController = null;
     _activeVideoBookmark = null;
-    try {
-      if (controller != null) {
-        try {
-          await controller.pause();
-        } catch (_) {
-          // A failed or never-initialized player has nothing to pause.
-        }
-        try {
-          await controller.dispose();
-        } catch (_) {
-          // Teardown races (backgrounding, unmount, failed init) must not
-          // throw out of disposal.
-        }
+    // Release the security scope before awaiting player teardown: a hanging
+    // pause/dispose must not strand the scope. stopAccessingBookmark never
+    // throws, so teardown below still runs.
+    if (bookmark != null) {
+      await BookmarkService.instance.stopAccessingBookmark(bookmark);
+    }
+    if (controller != null) {
+      try {
+        await controller.pause();
+      } catch (_) {
+        // A failed or never-initialized player has nothing to pause.
       }
-    } finally {
-      if (bookmark != null) {
-        await BookmarkService.instance.stopAccessingBookmark(bookmark);
+      try {
+        await controller.dispose();
+      } catch (_) {
+        // Teardown races (backgrounding, unmount, failed init) must not
+        // throw out of disposal.
       }
     }
   }

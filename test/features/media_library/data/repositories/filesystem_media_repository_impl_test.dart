@@ -625,36 +625,56 @@ void main() {
     test(
       'prune removes confirmed-missing rows, retains unverifiable ones',
       () async {
-        File('${tempRoot.path}/stay.jpg').writeAsBytesSync(const <int>[1]);
-        File('${tempRoot.path}/doomed.jpg').writeAsBytesSync(const <int>[1]);
+        final verifiedDir = Directory('${tempRoot.path}/verified')
+          ..createSync();
+        // Tracked root with a null bookmark: rows beneath it resolve to a
+        // null bookmark, so prune must retain them as unverifiable via the
+        // bookmark==null branch (not the outside-every-root filter).
+        final unverifiableDir = Directory('${tempRoot.path}/unverifiable')
+          ..createSync();
+        File('${verifiedDir.path}/stay.jpg').writeAsBytesSync(const <int>[1]);
+        File('${verifiedDir.path}/doomed.jpg').writeAsBytesSync(const <int>[1]);
 
-        staticDirectories.directories.add(rootEntity(tempRoot.path));
-        await seedDirectoryRow(tempRoot.path);
+        staticDirectories.directories.add(rootEntity(verifiedDir.path));
+        staticDirectories.directories.add(
+          DirectoryEntity(
+            id: generateDirectoryId(unverifiableDir.path),
+            path: unverifiableDir.path,
+            name: 'unverifiable',
+            thumbnailPath: null,
+            tagIds: const [],
+            profileIds: const ['repo-profile'],
+            lastModified: DateTime(2024),
+            bookmarkData: null,
+          ),
+        );
+        await seedDirectoryRow(verifiedDir.path);
+        await seedDirectoryRow(unverifiableDir.path);
         final realRepository = buildRepository();
 
-        await realRepository.getMediaForDirectoryPath(tempRoot.path);
+        await realRepository.getMediaForDirectoryPath(verifiedDir.path);
         final cached = await realMediaDataSource.getMedia();
         final stay = cached.firstWhere((item) => item.name == 'stay.jpg');
         final doomed = cached.firstWhere((item) => item.name == 'doomed.jpg');
         await realMediaDataSource.updateMediaTags(stay.id, const <String>[
           'kept-tag',
         ]);
-        // Cached but outside every bookmarked root: missing on disk, yet
+        // Cached but under a null-bookmark root: missing on disk, yet
         // unverifiable, so it must be retained with its tags.
         await realMediaStore.put(
           MediaModel(
             id: 'ghost-1',
-            path: '/elsewhere/ghost.jpg',
+            path: '${unverifiableDir.path}/ghost.jpg',
             name: 'ghost.jpg',
             type: MediaType.image,
             size: 1,
             lastModified: DateTime(2024),
             tagIds: const <String>['ghost-tag'],
-            directoryId: 'dir-elsewhere',
+            directoryId: generateDirectoryId(unverifiableDir.path),
           ).toCollection(),
         );
 
-        File('${tempRoot.path}/doomed.jpg').deleteSync();
+        File('${verifiedDir.path}/doomed.jpg').deleteSync();
 
         final pruned = await realRepository.pruneMissingMedia();
         expect(pruned, 1);

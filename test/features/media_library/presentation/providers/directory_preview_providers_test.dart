@@ -990,13 +990,20 @@ void main() {
           ).future,
         ),
     ];
-    // Let every build reach the scan gate.
-    for (var pump = 0; pump < 20 && currentScans == 0; pump += 1) {
+    // Wait until the provider gate saturates: the first
+    // [directoryPreviewCatalogMaxConcurrency] builds block in the scan gate
+    // while the rest queue on the provider gate. Polling (instead of a fixed
+    // sleep plus a single sample) keeps slow CI from missing the window and
+    // keeps fast scheduling from sampling before every build has arrived.
+    final target = min(8, directoryPreviewCatalogMaxConcurrency);
+    final deadline = DateTime.now().add(const Duration(seconds: 10));
+    while (currentScans < target && DateTime.now().isBefore(deadline)) {
       await Future<void>.delayed(const Duration(milliseconds: 10));
     }
-    await Future<void>.delayed(const Duration(milliseconds: 50));
 
-    expect(currentScans, greaterThan(0));
+    // Saturation must actually be observed: without it the bound below would
+    // pass vacuously on a serialized schedule instead of proving the limit.
+    expect(currentScans, equals(target));
     expect(
       currentScans,
       lessThanOrEqualTo(directoryPreviewCatalogMaxConcurrency),
