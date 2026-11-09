@@ -34,11 +34,22 @@ class ProfileBootstrap {
   final Uuid _uuid;
 
   /// Opens the database — which runs the migrations — and resolves the profile.
+  ///
+  /// The profile load and the stored-id read touch independent backends (Isar
+  /// versus SharedPreferences), so they run together once the migration
+  /// barrier above has passed. [Future.wait] joins both outcomes: a failure in
+  /// either operation throws, and both are always observed — never abandoned
+  /// or left to surface as an unhandled async error. When both fail, the first
+  /// failure in time is the one that surfaces.
   Future<String> resolve() async {
     await _database.open();
 
-    final profiles = await _ensureAtLeastOneProfile();
-    final stored = await _store.read();
+    final results = await Future.wait(<Future<Object?>>[
+      _ensureAtLeastOneProfile(),
+      _store.read(),
+    ]);
+    final profiles = results[0] as List<ProfileModel>;
+    final stored = results[1] as String?;
 
     // `getProfiles` is sorted by switcher order, so `first` is a stable choice.
     final resolved =
