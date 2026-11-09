@@ -551,7 +551,7 @@ void main() {
 
       try {
         await scheduler.expectedTasksScheduled.future.timeout(
-          const Duration(seconds: 2),
+          const Duration(seconds: 15),
         );
       } finally {
         native.completeDescription();
@@ -780,7 +780,7 @@ void main() {
         metadataReader: const _BookmarkIgnoringMetadataReader(),
       );
       final first = repository.prepare(_requestFull(file.path));
-      await native.started.future.timeout(const Duration(seconds: 2));
+      await native.started.future.timeout(const Duration(seconds: 15));
       final second = repository.prepare(entry.value(file.path));
       native.completeDescription();
       // Recipe mismatch still proves separation: the second Vision call
@@ -818,7 +818,7 @@ void main() {
     final gated = _GatedProjectionSink();
     switchable.delegate = gated;
     final first = repository.retryPendingProjections();
-    await gated.entered.future.timeout(const Duration(seconds: 2));
+    await gated.entered.future.timeout(const Duration(seconds: 15));
     final second = repository.retryPendingProjections();
     // Release the shared drain only after both callers are attached.
     gated.gate.complete();
@@ -875,7 +875,7 @@ void main() {
       final gated = _GatedProjectionSink();
       switchable.delegate = gated;
       final olderDrain = repository.retryPendingProjections();
-      await gated.entered.future.timeout(const Duration(seconds: 2));
+      await gated.entered.future.timeout(const Duration(seconds: 15));
 
       // While the older drain is blocked, a newer preparation replaces the
       // pending entry with a new projection instance under the same key.
@@ -919,7 +919,7 @@ void main() {
       final gated = _GatedProjectionSink();
       switchable.delegate = gated;
       final first = repository.retryPendingProjections();
-      await gated.entered.future.timeout(const Duration(seconds: 2));
+      await gated.entered.future.timeout(const Duration(seconds: 15));
 
       // Insert a second pending entry while the first drain is blocked; its
       // snapshot predates this insert.

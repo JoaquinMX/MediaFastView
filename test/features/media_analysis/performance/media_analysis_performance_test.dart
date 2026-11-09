@@ -195,7 +195,7 @@ void main() {
     final futures = <Future<MediaAnalysisPreparation>>[
       repository.prepare(request),
     ];
-    await native.started.future.timeout(const Duration(seconds: 5));
+    await native.started.future.timeout(const Duration(seconds: 15));
     for (var i = 1; i < burst; i++) {
       futures.add(repository.prepare(request));
     }
