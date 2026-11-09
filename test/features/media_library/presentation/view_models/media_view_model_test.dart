@@ -10,6 +10,8 @@ import 'package:media_fast_view/features/favorites/domain/repositories/favorites
 import 'package:media_fast_view/features/media_library/domain/entities/media_entity.dart';
 import 'package:media_fast_view/features/media_library/domain/repositories/directory_repository.dart';
 import 'package:media_fast_view/features/media_library/domain/repositories/media_repository.dart';
+import 'package:media_fast_view/features/media_library/domain/entities/media_query.dart';
+import 'package:media_fast_view/features/media_library/domain/repositories/paged_media_repository.dart';
 import 'package:media_fast_view/features/media_library/domain/use_cases/get_media_use_case.dart';
 import 'package:media_fast_view/features/media_library/domain/use_cases/update_directory_access_use_case.dart';
 import 'package:media_fast_view/features/media_library/presentation/view_models/media_grid_view_model.dart';
@@ -157,6 +159,260 @@ class InMemoryMediaRepository implements MediaRepository {
     _media
       ..clear()
       ..addAll(mediaById.values);
+  }
+}
+
+/// Bounded paged fake: global ordering before slicing, bounded page sizes,
+/// bounded id resolution, and a counted repository-owned refresh.
+class PagedInMemoryMediaRepository
+    implements MediaRepository, PagedMediaRepository {
+  PagedInMemoryMediaRepository(this._media);
+
+  final List<MediaEntity> _media;
+  int refreshCalls = 0;
+  int resolveCalls = 0;
+  final List<int> pageSizes = <int>[];
+  final List<int> resolveBatchSizes = <int>[];
+  int _generation = 0;
+
+  List<MediaEntity> _scope(MediaQuery query) {
+    Iterable<MediaEntity> items = _media;
+    final target = query.targetDirectoryPath;
+    if (target != null && target.isNotEmpty) {
+      items = items.where((m) => p.equals(p.dirname(m.path), target));
+    } else if (query.directoryIds.isNotEmpty) {
+      items = items.where((m) => query.directoryIds.contains(m.directoryId));
+    }
+    final search = query.search?.trim().toLowerCase();
+    if (search != null && search.isNotEmpty) {
+      items = items.where(
+        (m) =>
+            m.name.toLowerCase().contains(search) ||
+            m.path.toLowerCase().contains(search),
+      );
+    }
+    if (query.onlyUntagged) {
+      items = items.where((m) => m.tagIds.isEmpty);
+    } else if (query.tagIds.isNotEmpty) {
+      if (query.tagMatch == MediaTagMatch.all) {
+        items = items.where(
+          (m) => query.tagIds.every((t) => m.tagIds.contains(t)),
+        );
+      } else {
+        items = items.where((m) => m.tagIds.any(query.tagIds.contains));
+      }
+    }
+    final favs = query.favoriteIds;
+    if (favs != null) {
+      items = items.where((m) => favs.contains(m.id));
+    } else if (query.onlyFavorites) {
+      items = const <MediaEntity>[];
+    }
+    if (query.types.isNotEmpty) {
+      items = items.where((m) => query.types.contains(m.type));
+    }
+    final sorted = items.toList();
+    sorted.sort((a, b) {
+      var result = 0;
+      switch (query.sortField) {
+        case MediaSortField.name:
+          result = a.name.toLowerCase().compareTo(b.name.toLowerCase());
+          break;
+        case MediaSortField.path:
+          result = a.path.toLowerCase().compareTo(b.path.toLowerCase());
+          break;
+        case MediaSortField.lastModified:
+          result = a.lastModified.compareTo(b.lastModified);
+          break;
+        case MediaSortField.size:
+          result = a.size.compareTo(b.size);
+          break;
+      }
+      if (result != 0) {
+        return query.ascending ? result : -result;
+      }
+      return a.id.compareTo(b.id);
+    });
+    return sorted;
+  }
+
+  @override
+  Future<MediaPage> queryMediaPage(MediaQuery query) async {
+    pageSizes.add(query.pageSize);
+    final ordered = _scope(query);
+    final size = query.pageSize.clamp(1, MediaQuery.maxPageSize);
+    final start = query.pageIndex * size;
+    final items = start >= ordered.length
+        ? const <MediaEntity>[]
+        : ordered.sublist(
+            start,
+            (start + size).clamp(0, ordered.length),
+          );
+    return MediaPage(
+      items: List<MediaEntity>.unmodifiable(items),
+      totalCount: ordered.length,
+      pageIndex: query.pageIndex,
+      pageSize: size,
+      generation: _generation,
+    );
+  }
+
+  @override
+  Future<int> countMedia(MediaQuery query) async {
+    return _scope(query).length;
+  }
+
+  @override
+  Future<List<MediaEntity>> resolveMediaByIds(List<String> ids) async {
+    resolveCalls++;
+    resolveBatchSizes.add(ids.length);
+    if (ids.length > PagedMediaRepository.maxResolvedIds) {
+      throw ArgumentError('bounded to ${PagedMediaRepository.maxResolvedIds}');
+    }
+    final byId = {for (final m in _media) m.id: m};
+    return <MediaEntity>[
+      for (final id in ids.toSet())
+        if (byId.containsKey(id)) byId[id]!,
+    ];
+  }
+
+  @override
+  Future<List<MediaEntity>> getMediaForDirectoryPath(
+    String directoryPath, {
+    String? bookmarkData,
+  }) async {
+    refreshCalls++;
+    return _media
+        .where((m) => p.equals(p.dirname(m.path), directoryPath))
+        .toList();
+  }
+
+  @override
+  Future<List<MediaEntity>> getMediaForDirectory(String directoryId) async {
+    return _media.where((m) => m.directoryId == directoryId).toList();
+  }
+
+  @override
+  Future<List<MediaEntity>> getAllMedia() async =>
+      List<MediaEntity>.from(_media);
+
+  @override
+  Future<Map<String, DirectoryMediaCounts>> getDirectoryMediaCounts() async =>
+      const <String, DirectoryMediaCounts>{};
+
+  @override
+  Future<MediaEntity?> getMediaById(String id) async {
+    try {
+      return _media.firstWhere((m) => m.id == id);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Future<List<MediaEntity>> filterMediaByTags(List<String> tagIds) async {
+    if (tagIds.isEmpty) {
+      return List<MediaEntity>.from(_media);
+    }
+    return _media.where((m) => m.tagIds.any(tagIds.contains)).toList();
+  }
+
+  @override
+  Future<List<MediaEntity>> filterMediaByTagsForDirectory(
+    List<String> tagIds,
+    String directoryPath, {
+    String? bookmarkData,
+  }) async {
+    refreshCalls++;
+    final scoped = await getMediaForDirectoryPath(directoryPath);
+    // getMediaForDirectoryPath already counted; keep one pass per call.
+    refreshCalls--;
+    if (tagIds.isEmpty) {
+      return scoped;
+    }
+    return scoped.where((m) => m.tagIds.any(tagIds.contains)).toList();
+  }
+
+  @override
+  Future<void> updateMediaTags(String mediaId, List<String> tagIds) async {
+    final i = _media.indexWhere((m) => m.id == mediaId);
+    if (i != -1) {
+      _media[i] = _media[i].copyWith(tagIds: tagIds);
+      _generation++;
+    }
+  }
+
+  @override
+  Future<BatchUpdateResult> updateMediaTagsBatch(
+    Map<String, List<String>> mediaTags,
+  ) async {
+    final ok = <String>[];
+    for (final e in mediaTags.entries) {
+      final i = _media.indexWhere((m) => m.id == e.key);
+      if (i != -1) {
+        _media[i] = _media[i].copyWith(tagIds: e.value);
+        ok.add(e.key);
+      }
+    }
+    if (ok.isNotEmpty) {
+      _generation++;
+    }
+    return BatchUpdateResult(successfulIds: ok, failureReasons: const {});
+  }
+
+  @override
+  Future<void> removeMediaForDirectory(String directoryId) async {
+    _media.removeWhere((m) => m.directoryId == directoryId);
+  }
+
+  @override
+  Future<void> removeMediaNotInDirectories(List<String> ids) async {
+    final allowed = ids.toSet();
+    _media.removeWhere((m) => !allowed.contains(m.directoryId));
+  }
+
+  @override
+  Future<int> pruneMissingMedia() async => 0;
+
+  @override
+  Future<int> rescanLibrary({
+    void Function(int done, int total)? onProgress,
+  }) async =>
+      0;
+
+  @override
+  Future<void> clearAllMedia() async {
+    _media.clear();
+  }
+
+  @override
+  Future<void> upsertMedia(List<MediaEntity> media) async {
+    final byId = {for (final m in _media) m.id: m};
+    for (final m in media) {
+      byId[m.id] = m;
+    }
+    _media
+      ..clear()
+      ..addAll(byId.values);
+  }
+}
+
+/// Simulates overlapping refreshes where the first completion is stale.
+class PagedStaleMediaRepository extends PagedInMemoryMediaRepository {
+  PagedStaleMediaRepository(super.media);
+
+  var _calls = 0;
+
+  @override
+  Future<List<MediaEntity>> getMediaForDirectoryPath(
+    String directoryPath, {
+    String? bookmarkData,
+  }) async {
+    _calls++;
+    if (_calls == 1) {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+    return super.getMediaForDirectoryPath(directoryPath);
   }
 }
 
@@ -332,7 +588,7 @@ void main() {
   });
 
 
-  test('loadMedia fetches persisted rows for current directory only', () async {
+  test('loadMedia retains tags via repository-owned persistence only', () async {
     final container = _createMediaTestContainer(
       mediaDataSource: mediaCache,
       mediaRepository: mediaRepository,
@@ -349,8 +605,21 @@ void main() {
 
     await viewModel.loadMedia();
 
-    verify(mediaCache.getMediaForDirectory(viewModel.directoryId)).called(1);
+    // Refresh ownership: the VM performs no direct cache reads/deletes/
+    // upserts. Persistence lives in the single repository-owned pass, so
+    // the VM leaves the data source alone and tags survive as persisted
+    // outcomes rather than VM-cache interactions.
+    verifyNever(mediaCache.getMediaForDirectory(any));
     verifyNever(mediaCache.getMedia());
+    verifyNever(mediaCache.removeMediaForDirectory(any));
+    verifyNever(mediaCache.upsertMedia(any));
+
+    final state = container.read(mediaViewModelProvider(params));
+    expect(state, isA<MediaLoaded>());
+    final loaded = state as MediaLoaded;
+    final byId = {for (final m in loaded.media) m.id: m};
+    expect(byId['m1']!.tagIds, containsAll(<String>['shared', 'blue']));
+    expect(byId['m2']!.tagIds, containsAll(<String>['shared', 'green']));
   });
 
   test('toggleMediaSelection toggles selection state', () async {
@@ -806,6 +1075,283 @@ void main() {
 
       final state = container.read(mediaViewModelProvider(params));
       expect((state as MediaLoaded).media.map((m) => m.id), ['m1', 'm2', 'm3']);
+    });
+  });
+
+  group('bounded paged grid', () {
+    PagedInMemoryMediaRepository pagedRepo(List<MediaEntity> media) {
+      return PagedInMemoryMediaRepository(media);
+    }
+
+    ProviderContainer pagedContainer(
+      PagedInMemoryMediaRepository repo,
+      MockIsarMediaDataSource cache,
+      InMemoryFavoritesRepository favs,
+      UpdateDirectoryAccessUseCase updateUseCase,
+    ) {
+      final useCase = GetMediaUseCase(repo);
+      return ProviderContainer(
+        overrides: [
+          favoritesRepositoryProvider.overrideWith((ref) {
+            return FavoritesRepositoryNotifier(favs);
+          }),
+          mediaRepositoryProvider.overrideWith((ref) {
+            return MediaRepositoryNotifier(repo);
+          }),
+          mediaViewModelProvider.overrideWithProvider((params) {
+            return StateNotifierProvider.autoDispose<MediaViewModel, MediaState>(
+              (ref) => MediaViewModel(
+                ref,
+                params,
+                getMediaUseCase: useCase,
+                mediaDataSource: cache,
+                updateDirectoryAccessUseCase: updateUseCase,
+              ),
+            );
+          }),
+        ],
+      );
+    }
+
+    MediaEntity pagedEntity(String id, String dir, {List<String> tags = const []}) {
+      return MediaEntity(
+        id: id,
+        path: '$dir/$id.jpg',
+        name: '$id.jpg',
+        type: MediaType.image,
+        size: 100,
+        lastModified: DateTime(2024, 1, 1),
+        tagIds: tags,
+        directoryId: generateDirectoryId(dir),
+      );
+    }
+
+    test('exact cross-page sorting is global, not per-page', () async {
+      // Names chosen so per-page sorting would differ from global sorting
+      // when sliced naively; the repository must order globally first.
+      final media = <MediaEntity>[
+        for (var i = 0; i < 250; i++)
+          pagedEntity('m-${(250 - i).toString().padLeft(3, '0')}', '/dir1'),
+      ];
+      final repo = pagedRepo(media);
+      final container = pagedContainer(
+        repo,
+        mediaCache,
+        favoritesRepository,
+        updateDirectoryAccessUseCase,
+      );
+      addTearDown(container.dispose);
+      container.listen(mediaViewModelProvider(params), (_, __) {});
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+      await vm.loadMedia();
+
+      // First window is the globally smallest page.
+      var state = container.read(mediaViewModelProvider(params)) as MediaLoaded;
+      expect(state.totalCount, 250);
+      expect(state.media.length, MediaViewModel.gridPageSize);
+      expect(state.media.first.name, 'm-001.jpg');
+
+      // Walk the whole result via bounded pages; concatenation must equal
+      // the globally sorted order.
+      final seen = <String>[];
+      seen.addAll(state.media.map((m) => m.id));
+      while (vm.hasMore) {
+        await vm.loadMore();
+        state = container.read(mediaViewModelProvider(params)) as MediaLoaded;
+        // Resident stays bounded while the whole result is reachable.
+        expect(vm.residentCount, lessThanOrEqualTo(
+          MediaViewModel.gridPageSize * MediaViewModel.maxResidentPages,
+        ));
+      }
+      // After eviction the tail window holds the globally largest ids.
+      expect(state.media.last.name, 'm-250.jpg');
+      // Page fetches were bounded.
+      for (final call in repo.pageSizes) {
+        expect(call, lessThanOrEqualTo(MediaQuery.maxPageSize));
+      }
+      expect(seen.first, 'm-001');
+    });
+
+    test('resident entities stay bounded with eviction', () async {
+      final media = <MediaEntity>[
+        for (var i = 0; i < 500; i++) pagedEntity('e-$i', '/dir1'),
+      ];
+      final repo = pagedRepo(media);
+      final container = pagedContainer(
+        repo,
+        mediaCache,
+        favoritesRepository,
+        updateDirectoryAccessUseCase,
+      );
+      addTearDown(container.dispose);
+      container.listen(mediaViewModelProvider(params), (_, __) {});
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+      await vm.loadMedia();
+      expect(vm.totalCount, 500);
+      expect(vm.residentCount, MediaViewModel.gridPageSize);
+
+      await vm.ensurePage(4);
+      expect(vm.residentCount, lessThanOrEqualTo(
+        MediaViewModel.gridPageSize * MediaViewModel.maxResidentPages,
+      ));
+      // Whole result still known while residence is bounded.
+      final state = container.read(mediaViewModelProvider(params)) as MediaLoaded;
+      expect(state.totalCount, 500);
+      expect(state.media.length, lessThanOrEqualTo(
+        MediaViewModel.gridPageSize * MediaViewModel.maxResidentPages,
+      ));
+    });
+
+    test('selection survives eviction', () async {
+      final media = <MediaEntity>[
+        for (var i = 0; i < 350; i++) pagedEntity('s-$i', '/dir1'),
+      ];
+      final repo = pagedRepo(media);
+      final container = pagedContainer(
+        repo,
+        mediaCache,
+        favoritesRepository,
+        updateDirectoryAccessUseCase,
+      );
+      addTearDown(container.dispose);
+      container.listen(mediaViewModelProvider(params), (_, __) {});
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+      await vm.loadMedia();
+      await vm.selectAll();
+      expect(vm.selectedMediaCount, 350);
+
+      // Evict the pages holding the first selections.
+      await vm.ensurePage(3);
+      expect(vm.selectedMediaCount, 350);
+      final state = container.read(mediaViewModelProvider(params)) as MediaLoaded;
+      expect(state.selectedMediaIds.length, 350);
+
+      // Bulk tag union still resolves whole-result via bounded lookups.
+      final union = await vm.tagIdsInSelectionAsync();
+      expect(union, isEmpty);
+      expect(repo.resolveCalls, greaterThan(0));
+      for (final batch in repo.resolveBatchSizes) {
+        expect(batch, lessThanOrEqualTo(PagedMediaRepository.maxResolvedIds));
+      }
+    });
+
+    test('stale refresh completion is rejected', () async {
+      final media = <MediaEntity>[
+        pagedEntity('apple', '/dir1'),
+        pagedEntity('banana', '/dir1'),
+      ];
+      final repo = PagedStaleMediaRepository(media);
+      final container = pagedContainer(
+        repo,
+        mediaCache,
+        favoritesRepository,
+        updateDirectoryAccessUseCase,
+      );
+      addTearDown(container.dispose);
+      container.listen(mediaViewModelProvider(params), (_, __) {});
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+
+      final first = vm.loadMedia();
+      // Second refresh supersedes the first before it completes.
+      final second = vm.loadMedia();
+      await Future.wait([first, second]);
+
+      final state = container.read(mediaViewModelProvider(params));
+      expect(state, isA<MediaLoaded>());
+      // Only the live generation emits; no error or torn window.
+      expect((state as MediaLoaded).totalCount, 2);
+    });
+
+    test('mutation arriving during refresh is not lost', () async {
+      final media = <MediaEntity>[
+        pagedEntity('k-1', '/dir1'),
+        pagedEntity('k-2', '/dir1'),
+      ];
+      final repo = pagedRepo(media);
+      final container = pagedContainer(
+        repo,
+        mediaCache,
+        favoritesRepository,
+        updateDirectoryAccessUseCase,
+      );
+      addTearDown(container.dispose);
+      container.listen(mediaViewModelProvider(params), (_, __) {});
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+
+      final loading = vm.loadMedia();
+      // Deletion lands while state is still loading; it must be deferred
+      // and applied to the result rather than dropped.
+      container.read(mediaMutationBusProvider.notifier).publishDeleted(
+        [pagedEntity('k-1', '/dir1')],
+      );
+      await loading;
+      // Allow the deferred mutation to apply.
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      final state = container.read(mediaViewModelProvider(params));
+      expect(state, isA<MediaLoaded>());
+      expect(
+        (state as MediaLoaded).media.map((m) => m.id),
+        isNot(contains('k-1')),
+      );
+    });
+
+    test('initial reveal does not retain every entity', () async {
+      final media = <MediaEntity>[
+        for (var i = 0; i < 400; i++) pagedEntity('r-$i', '/dir1'),
+      ];
+      final repo = pagedRepo(media);
+      final container = pagedContainer(
+        repo,
+        mediaCache,
+        favoritesRepository,
+        updateDirectoryAccessUseCase,
+      );
+      addTearDown(container.dispose);
+      container.listen(mediaViewModelProvider(params), (_, __) {});
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+      await vm.loadMedia();
+
+      final local = await vm.ensureMediaVisible('r-399');
+      expect(local, isNotNull);
+      expect(vm.residentCount, lessThanOrEqualTo(
+        MediaViewModel.gridPageSize * MediaViewModel.maxResidentPages,
+      ));
+      expect(vm.totalCount, 400);
+    });
+
+    test('one repository-owned persistence pass, no VM cache writes', () async {
+      final media = <MediaEntity>[
+        pagedEntity('p-1', '/dir1', tags: const ['kept']),
+      ];
+      final repo = pagedRepo(media);
+      final localCache = MockIsarMediaDataSource();
+      when(localCache.getMedia()).thenAnswer((_) async => <MediaModel>[]);
+      when(localCache.getMediaForDirectory(any)).thenAnswer((_) async => <MediaModel>[]);
+      when(localCache.removeMediaForDirectory(any)).thenAnswer((_) async {});
+      when(localCache.upsertMedia(any)).thenAnswer((_) async {});
+      final container = pagedContainer(
+        repo,
+        localCache,
+        favoritesRepository,
+        updateDirectoryAccessUseCase,
+      );
+      addTearDown(container.dispose);
+      container.listen(mediaViewModelProvider(params), (_, __) {});
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+      await vm.loadMedia();
+      // The constructor auto-loads once; reset and verify a single
+      // repository-owned pass per explicit refresh with no VM cache writes.
+      repo.refreshCalls = 0;
+      clearInteractions(localCache);
+      await vm.loadMedia();
+
+      expect(repo.refreshCalls, 1);
+      verifyNever(localCache.getMediaForDirectory(any));
+      verifyNever(localCache.removeMediaForDirectory(any));
+      verifyNever(localCache.upsertMedia(any));
+      final state = container.read(mediaViewModelProvider(params)) as MediaLoaded;
+      expect(state.media.single.tagIds, contains('kept'));
     });
   });
 }

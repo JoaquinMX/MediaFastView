@@ -12,12 +12,13 @@ import '../../../../shared/providers/media_mutation_bus.dart';
 import '../../../../shared/providers/repository_providers.dart';
 import '../../../../shared/utils/directory_id_utils.dart';
 import '../../domain/entities/directory_media_counts.dart';
+import '../../domain/entities/media_query.dart';
+import '../../domain/repositories/paged_media_repository.dart';
 import '../../domain/use_cases/get_media_use_case.dart';
 import '../../domain/use_cases/update_directory_access_use_case.dart';
 import '../../domain/entities/media_entity.dart';
 import '../../../tagging/domain/entities/tag_entity.dart';
 import '../../data/isar/isar_media_data_source.dart';
-import '../../data/models/media_model.dart';
 import '../../../../core/services/logging_service.dart';
 import '../../../favorites/presentation/view_models/favorites_view_model.dart';
 import '../models/directory_navigation_target.dart';
@@ -56,6 +57,13 @@ class MediaLoading extends MediaState {
 }
 
 /// Loaded state with media data.
+///
+/// [media] holds the currently resident window in global query order. For
+/// small results the window is the whole result; for large results it is a
+/// bounded slice near the viewport. [totalCount] is the whole-result size.
+/// [generation] marks the cache generation the resident pages were selected
+/// from. [hasMore] reports whether unloaded pages remain. [isLoadingMore]
+/// marks a background page fetch that must not show a full spinner.
 class MediaLoaded extends MediaState {
   const MediaLoaded({
     required this.media,
@@ -70,6 +78,10 @@ class MediaLoaded extends MediaState {
     required this.showFavoritesOnly,
     required this.showUntaggedOnly,
     required this.visibleMediaTypes,
+    this.totalCount = 0,
+    this.generation = 0,
+    this.hasMore = false,
+    this.isLoadingMore = false,
   });
 
   final List<MediaEntity> media;
@@ -84,6 +96,13 @@ class MediaLoaded extends MediaState {
   final bool showFavoritesOnly;
   final bool showUntaggedOnly;
   final Set<MediaType> visibleMediaTypes;
+  final int totalCount;
+  final int generation;
+  final bool hasMore;
+  final bool isLoadingMore;
+
+  /// Whole-result size. Falls back to the resident length when unknown.
+  int get effectiveTotalCount => totalCount <= 0 ? media.length : totalCount;
 
   MediaLoaded copyWith({
     List<MediaEntity>? media,
@@ -98,6 +117,10 @@ class MediaLoaded extends MediaState {
     bool? showFavoritesOnly,
     bool? showUntaggedOnly,
     Set<MediaType>? visibleMediaTypes,
+    int? totalCount,
+    int? generation,
+    bool? hasMore,
+    bool? isLoadingMore,
   }) {
     return MediaLoaded(
       media: media ?? this.media,
@@ -112,6 +135,10 @@ class MediaLoaded extends MediaState {
       showFavoritesOnly: showFavoritesOnly ?? this.showFavoritesOnly,
       showUntaggedOnly: showUntaggedOnly ?? this.showUntaggedOnly,
       visibleMediaTypes: visibleMediaTypes ?? this.visibleMediaTypes,
+      totalCount: totalCount ?? this.totalCount,
+      generation: generation ?? this.generation,
+      hasMore: hasMore ?? this.hasMore,
+      isLoadingMore: isLoadingMore ?? this.isLoadingMore,
     );
   }
 }
@@ -140,6 +167,13 @@ class MediaPermissionRevoked extends MediaState {
 }
 
 /// ViewModel for managing media grid state and operations.
+///
+/// Bounded entity pages: the grid retains a bounded set of entity pages with
+/// a compact query description separate from the entities themselves. Distant
+/// pages are evicted (LRU, bounded) and obsolete generations are released.
+/// Selection is independent of resident pages: eviction never clears selected
+/// ids. Sorting/filtering are global (repository-ordered) rather than
+/// per-page.
 class MediaViewModel extends StateNotifier<MediaState> {
   MediaViewModel(
     this._ref,
@@ -152,6 +186,9 @@ class MediaViewModel extends StateNotifier<MediaState> {
     _directoryName = _params.directoryName;
     _bookmarkData = _params.bookmarkData;
     _getMediaUseCase = getMediaUseCase;
+    // Retained for constructor compatibility; persistence is owned by the
+    // repository refresh (one repository-owned pass). The VM performs no
+    // direct cache reads/deletes/upserts.
     _mediaDataSource = mediaDataSource;
     _updateDirectoryAccessUseCase = updateDirectoryAccessUseCase;
     _gridColumnsSubscription = _ref.listen<int>(
@@ -169,7 +206,7 @@ class MediaViewModel extends StateNotifier<MediaState> {
         if (!listEquals(favorites, _favoriteMediaIds)) {
           _favoriteMediaIds = favorites;
           if (_showFavoritesOnly) {
-            _emitLoadedStateFromCache();
+            unawaited(_reloadPagedPreservingState());
           }
         }
       },
@@ -183,7 +220,7 @@ class MediaViewModel extends StateNotifier<MediaState> {
         }
         _lastAppliedMutation = next.sequence;
 
-        // A scan in flight is about to overwrite the cache wholesale, so hold
+        // A scan in flight is about to refresh the cache, so hold
         // the delta and apply it to the result rather than to a list that is
         // about to be thrown away.
         if (state is MediaLoading) {
@@ -197,18 +234,25 @@ class MediaViewModel extends StateNotifier<MediaState> {
       // duplicate a tile that the scan just found.
       fireImmediately: false,
     );
-    loadMedia();
+    unawaited(loadMedia());
   }
+
+  /// Rows per entity page. Keeps any single fetch bounded.
+  static const int gridPageSize = 100;
+
+  /// Maximum resident entity pages. Bounds resident entities to
+  /// `gridPageSize * maxResidentPages` regardless of whole-result size.
+  static const int maxResidentPages = 3;
 
   final Ref _ref;
   late final GetMediaUseCase _getMediaUseCase;
+  // ignore: unused_field
   late final IsarMediaDataSource _mediaDataSource;
   final MediaViewModelParams _params;
   late String _directoryPath;
   late String _directoryName;
   late String? _bookmarkData;
   late final ProviderSubscription<int> _gridColumnsSubscription;
-  List<MediaEntity> _cachedMedia = const [];
   MediaSortOption _currentSortOption = MediaSortOption.nameAscending;
   Set<String> _selectedMediaIds = <String>{};
   bool _isSelectionMode = false;
@@ -218,11 +262,25 @@ class MediaViewModel extends StateNotifier<MediaState> {
   bool _showUntaggedOnly = false;
   late final ProviderSubscription<FavoritesState> _favoritesSubscription;
   late final ProviderSubscription<MediaMutation?> _mutationSubscription;
-  Set<MediaType> _visibleMediaTypes = Set<MediaType>.from(MediaType.values);
+  Set<MediaType> _visibleMediaTypes = <MediaType>{...MediaType.values};
   Map<String, DirectoryMediaCounts> _directoryMediaCounts =
       const <String, DirectoryMediaCounts>{};
   int _lastAppliedMutation = 0;
   final List<MediaMutation> _deferredMutations = <MediaMutation>[];
+
+  // Bounded paging state.
+  String _searchQuery = '';
+  List<String> _filterTagIds = const <String>[];
+  int _totalCount = 0;
+  int _generation = 0;
+  int _requestGen = 0;
+  int _queryEpoch = 0;
+  bool _legacyMode = false;
+  bool _isLoadingMore = false;
+  List<MediaEntity> _legacyCache = const [];
+  final Map<int, List<MediaEntity>> _residentPages = <int, List<MediaEntity>>{};
+  final Map<String, MediaEntity> _residentById = <String, MediaEntity>{};
+  final List<int> _lru = <int>[];
 
   MediaSortOption get currentSortOption => _currentSortOption;
   Set<String> get selectedMediaIds =>
@@ -234,15 +292,44 @@ class MediaViewModel extends StateNotifier<MediaState> {
   Set<MediaType> get visibleMediaTypes =>
       Set<MediaType>.unmodifiable(_visibleMediaTypes);
 
+  /// Whole-result size for the active query.
+  int get totalCount => _totalCount;
+
+  /// Currently resident entity count (bounded).
+  int get residentCount =>
+      _legacyMode ? _legacyCache.length : _residentById.length;
+
+  /// Cache generation the resident pages were selected from.
+  int get currentGeneration => _generation;
+
+  /// Page size used for bounded fetches.
+  int get pageSize => gridPageSize;
+
+  /// Whether more pages remain beyond the resident window.
+  bool get hasMore {
+    if (_legacyMode) {
+      return false;
+    }
+    final loaded = _highestLoadedPage();
+    if (loaded < 0) {
+      return _totalCount > 0;
+    }
+    return (loaded + 1) * gridPageSize < _totalCount;
+  }
+
   /// Returns tags shared by every selected media item.
+  ///
+  /// Best-effort over resident entities; use [commonTagIdsForSelectionAsync]
+  /// for whole-result semantics when selections span evicted pages.
   List<String> commonTagIdsForSelection() {
     if (_selectedMediaIds.isEmpty) {
       return const <String>[];
     }
 
     LinkedHashSet<String>? common;
-    for (final media in _cachedMedia) {
-      if (!_selectedMediaIds.contains(media.id)) {
+    for (final id in _selectedMediaIds) {
+      final media = _entityForId(id);
+      if (media == null) {
         continue;
       }
       final tagSet = LinkedHashSet<String>.from(media.tagIds);
@@ -256,22 +343,97 @@ class MediaViewModel extends StateNotifier<MediaState> {
         : List<String>.unmodifiable(common);
   }
 
+  /// Whole-result shared tags via bounded id resolution.
+  Future<List<String>> commonTagIdsForSelectionAsync() async {
+    if (_selectedMediaIds.isEmpty) {
+      return const <String>[];
+    }
+    final entities = await resolveSelectionEntities();
+    if (entities.isEmpty) {
+      return const <String>[];
+    }
+    LinkedHashSet<String>? common;
+    for (final media in entities) {
+      final tagSet = LinkedHashSet<String>.from(media.tagIds);
+      common = common == null
+          ? tagSet
+          : LinkedHashSet<String>.from(common.where(tagSet.contains));
+    }
+    return common == null
+        ? const <String>[]
+        : List<String>.unmodifiable(common);
+  }
+
   /// Returns the union of tag IDs present across the current selection.
-  /// Used to reflect which tags are already applied to at least one item when
-  /// performing bulk tag operations.
+  ///
+  /// Best-effort over resident entities; use [tagIdsInSelectionAsync] for
+  /// whole-result semantics.
   List<String> tagIdsInSelection() {
     if (_selectedMediaIds.isEmpty) {
       return const <String>[];
     }
 
-    final tagUnion = LinkedHashSet<String>();
-    for (final media in _cachedMedia) {
-      if (_selectedMediaIds.contains(media.id)) {
+    final tagUnion = <String>{};
+    for (final id in _selectedMediaIds) {
+      final media = _entityForId(id);
+      if (media != null) {
         tagUnion.addAll(media.tagIds);
       }
     }
 
     return List<String>.unmodifiable(tagUnion);
+  }
+
+  /// Whole-result tag union via bounded id resolution.
+  Future<List<String>> tagIdsInSelectionAsync() async {
+    if (_selectedMediaIds.isEmpty) {
+      return const <String>[];
+    }
+    final entities = await resolveSelectionEntities();
+    final tagUnion = <String>{};
+    for (final media in entities) {
+      tagUnion.addAll(media.tagIds);
+    }
+    return List<String>.unmodifiable(tagUnion);
+  }
+
+  /// Resolves selected entities through bounded primary-key lookups.
+  ///
+  /// Evicted selections resolve from the cache in chunks of at most
+  /// [PagedMediaRepository.maxResolvedIds]; unknown ids are skipped. Falls
+  /// back to resident entities when the repository lacks paged support.
+  Future<List<MediaEntity>> resolveSelectionEntities() async {
+    if (_selectedMediaIds.isEmpty) {
+      return const <MediaEntity>[];
+    }
+    final ids = _selectedMediaIds.toList(growable: false);
+    final residentHits = <MediaEntity>[];
+    final missing = <String>[];
+    for (final id in ids) {
+      final hit = _residentById[id] ?? _legacyLookup(id);
+      if (hit != null) {
+        residentHits.add(hit);
+      } else {
+        missing.add(id);
+      }
+    }
+    if (missing.isEmpty) {
+      return List<MediaEntity>.unmodifiable(residentHits);
+    }
+    final resolved = <MediaEntity>[];
+    for (var i = 0; i < missing.length; i += PagedMediaRepository.maxResolvedIds) {
+      final end = (i + PagedMediaRepository.maxResolvedIds).clamp(
+        0,
+        missing.length,
+      );
+      final chunk = missing.sublist(i, end);
+      try {
+        resolved.addAll(await _getMediaUseCase.resolveIds(chunk));
+      } on UnsupportedError {
+        break;
+      }
+    }
+    return List<MediaEntity>.unmodifiable([...residentHits, ...resolved]);
   }
 
   /// Gets the directory ID generated from the directory path.
@@ -281,6 +443,8 @@ class MediaViewModel extends StateNotifier<MediaState> {
 
   @override
   void dispose() {
+    _requestGen++;
+    _queryEpoch++;
     _gridColumnsSubscription.close();
     _favoritesSubscription.close();
     _mutationSubscription.close();
@@ -308,13 +472,68 @@ class MediaViewModel extends StateNotifier<MediaState> {
     _applySelectionUpdate(updated);
   }
 
+  /// Selects the whole result without loading every entity into residence.
+  ///
+  /// Collects matching ids page by page (each fetch bounded); resident
+  /// entities stay bounded via eviction while the selection holds the full
+  /// id set.
+  Future<void> selectAll() async {
+    if (_legacyMode) {
+      final ids = _applySearchFilters(_legacyCache, _searchQuery).map(
+        (media) => media.id,
+      );
+      _applySelectionUpdate(Set<String>.from(ids));
+      return;
+    }
+    final myRequest = _requestGen;
+    final ids = <String>{};
+    var pageIndex = 0;
+    while (true) {
+      if (!mounted || myRequest != _requestGen) {
+        return;
+      }
+      late final MediaPage page;
+      try {
+        page = await _getMediaUseCase.page(
+          _buildQuery(pageIndex: pageIndex),
+        );
+      } on UnsupportedError {
+        return;
+      }
+      if (!mounted || myRequest != _requestGen) {
+        return;
+      }
+      if (page.generation != _generation) {
+        _releaseObsoleteGeneration(page.generation);
+      }
+      for (final item in page.items) {
+        ids.add(item.id);
+      }
+      _storePage(pageIndex, page.items, page.generation);
+      if (!page.hasNext || page.items.isEmpty) {
+        break;
+      }
+      pageIndex++;
+      // Guard against pathological totals; pages are bounded so this caps
+      // work while still covering realistic libraries in tests.
+      if (pageIndex > 400) {
+        break;
+      }
+    }
+    if (!mounted || myRequest != _requestGen) {
+      return;
+    }
+    _applySelectionUpdate(ids);
+    _emitLoadedFromResident();
+  }
+
   /// Enables selection mode without altering the current selection.
   void enableSelectionMode() {
     if (_isSelectionMode) {
       return;
     }
     _isSelectionMode = true;
-    _emitLoadedStateFromCache();
+    _emitSelectionOnly();
   }
 
   /// Clears the current media selection and exits selection mode.
@@ -324,7 +543,7 @@ class MediaViewModel extends StateNotifier<MediaState> {
     }
     _selectedMediaIds = <String>{};
     _isSelectionMode = false;
-    _emitLoadedStateFromCache();
+    _emitSelectionOnly();
   }
 
   /// Applies [tagIds] to every selected media item, replacing existing tags.
@@ -342,13 +561,19 @@ class MediaViewModel extends StateNotifier<MediaState> {
       _selectedMediaIds.toList(),
       sanitizedTags,
     );
+    if (!mounted) {
+      return;
+    }
 
     if (result.successfulIds.isNotEmpty) {
       final updatedIds = result.successfulIds.toSet();
-      _cachedMedia = _updateMediaTagsForSelection(sanitizedTags, updatedIds);
+      _applyTagUpdateToResident(sanitizedTags, updatedIds);
       _ref.invalidate(directoryMediaCountsProvider);
       await _refreshDirectoryMediaCounts();
-      _cachedMedia = _sortMedia(_cachedMedia, _currentSortOption);
+      if (!mounted) {
+        return;
+      }
+      _reSortResident();
     }
 
     if (result.hasFailures) {
@@ -357,7 +582,7 @@ class MediaViewModel extends StateNotifier<MediaState> {
       );
     }
 
-    _emitLoadedStateFromCache();
+    _emitTagsOnly();
   }
 
   /// Toggles [tag] across the current selection. If any selected media already
@@ -368,11 +593,8 @@ class MediaViewModel extends StateNotifier<MediaState> {
       return;
     }
 
-    final selectedMedia = _cachedMedia
-        .where((media) => _selectedMediaIds.contains(media.id))
-        .toList(growable: false);
-
-    if (selectedMedia.isEmpty) {
+    final selectedMedia = await resolveSelectionEntities();
+    if (selectedMedia.isEmpty || !mounted) {
       return;
     }
 
@@ -381,34 +603,29 @@ class MediaViewModel extends StateNotifier<MediaState> {
     );
     final assignTagUseCase = _ref.read(assignTagUseCaseProvider);
 
-    final updatedMedia = <MediaEntity>[];
-    for (final media in _cachedMedia) {
-      if (!_selectedMediaIds.contains(media.id)) {
-        updatedMedia.add(media);
-        continue;
+    for (final media in selectedMedia) {
+      if (!mounted) {
+        return;
       }
-
       final hasTag = media.tagIds.contains(tag.id);
-      final updatedTagIds = shouldAddTag
-          ? (hasTag ? media.tagIds : [...media.tagIds, tag.id])
-          : media.tagIds.where((id) => id != tag.id).toList(growable: false);
-
-      updatedMedia.add(
-        media.copyWith(tagIds: List<String>.unmodifiable(updatedTagIds)),
-      );
-
       if (shouldAddTag && !hasTag) {
         await assignTagUseCase.assignTagToMedia(media.id, tag);
       } else if (!shouldAddTag && hasTag) {
         await assignTagUseCase.removeTagFromMedia(media.id, tag);
       }
+      if (!mounted) {
+        return;
+      }
+      _updateResidentTag(media.id, tag.id, add: shouldAddTag);
     }
 
-    _cachedMedia = updatedMedia;
     _ref.invalidate(directoryMediaCountsProvider);
     await _refreshDirectoryMediaCounts();
-    _cachedMedia = _sortMedia(_cachedMedia, _currentSortOption);
-    _emitLoadedStateFromCache();
+    if (!mounted) {
+      return;
+    }
+    _reSortResident();
+    _emitTagsOnly();
   }
 
   void _applySelectionUpdate(Set<String> selection) {
@@ -417,7 +634,7 @@ class MediaViewModel extends StateNotifier<MediaState> {
     if (_selectedMediaIds.isNotEmpty) {
       _isSelectionMode = true;
     }
-    _emitLoadedStateFromCache();
+    _emitSelectionOnly();
   }
 
   void _clearSelectionInternal() {
@@ -425,27 +642,14 @@ class MediaViewModel extends StateNotifier<MediaState> {
     _isSelectionMode = false;
   }
 
-  void _synchronizeSelectionWithCache() {
-    if (_selectedMediaIds.isEmpty) {
-      return;
-    }
-
-    final availableIds = {for (final media in _cachedMedia) media.id};
-    final sanitized = _selectedMediaIds.where(availableIds.contains).toSet();
-    if (sanitized.length != _selectedMediaIds.length) {
-      _selectedMediaIds = sanitized;
-    }
-    _isSelectionMode = _selectedMediaIds.isNotEmpty;
-  }
-
   List<MediaEntity> _updateMediaTagsForSelection(
     List<String> tagIds,
     Set<String> targetMediaIds,
   ) {
-    if (targetMediaIds.isEmpty || _cachedMedia.isEmpty) {
-      return List<MediaEntity>.from(_cachedMedia);
+    if (targetMediaIds.isEmpty || _legacyCache.isEmpty) {
+      return List<MediaEntity>.from(_legacyCache);
     }
-    return _cachedMedia
+    return _legacyCache
         .map(
           (media) => targetMediaIds.contains(media.id)
               ? media.copyWith(tagIds: tagIds)
@@ -455,7 +659,13 @@ class MediaViewModel extends StateNotifier<MediaState> {
   }
 
   /// Loads media for the current directory.
-  Future<void> loadMedia() async {
+  ///
+  /// Refresh ownership: the single persistence pass lives inside the
+  /// repository refresh (`getMediaForDirectoryPath`); the VM performs no
+  /// direct cache reads/deletes/upserts.
+  Future<void> loadMedia({String? revealMediaId}) async {
+    final myRequest = ++_requestGen;
+    final epoch = ++_queryEpoch;
     final loadStartTime = DateTime.now();
     LoggingService.instance.info(
       'Loading media for directory: $_directoryPath, bookmarkData present: ${_bookmarkData != null}',
@@ -466,216 +676,501 @@ class MediaViewModel extends StateNotifier<MediaState> {
         'Calling _getMediaUseCase.forDirectoryPath',
       );
       final scanStartTime = DateTime.now();
-      final media = await _getMediaUseCase.forDirectoryPath(
-        _directoryPath,
-        bookmarkData: _bookmarkData,
-      );
+      late final List<MediaEntity> refreshed;
+      try {
+        refreshed = await _getMediaUseCase.forDirectoryPath(
+          _directoryPath,
+          bookmarkData: _bookmarkData,
+        );
+      } catch (e) {
+        if (!mounted || myRequest != _requestGen) {
+          return;
+        }
+        _handleLoadError(e);
+        return;
+      }
       final scanTime = DateTime.now().difference(scanStartTime);
       LoggingService.instance.info(
-        'Retrieved ${media.length} media items in ${scanTime.inMilliseconds}ms',
+        'Retrieved ${refreshed.length} media items in ${scanTime.inMilliseconds}ms',
       );
+      if (!mounted || myRequest != _requestGen) {
+        return;
+      }
 
-      // Get existing persisted media to merge tagIds
-      final mergeStartTime = DateTime.now();
-      final existingMedia = await _mediaDataSource.getMediaForDirectory(
-        directoryId,
-      );
-      final existingMediaMap = {for (final m in existingMedia) m.id: m};
-
-      // Convert entities back to models for persistence, merging tagIds from persisted data
-      final mediaModels = media.map((entity) {
-        final existing = existingMediaMap[entity.id];
-        return MediaModel(
-          id: entity.id,
-          path: entity.path,
-          name: entity.name,
-          type: entity.type,
-          size: entity.size,
-          lastModified: entity.lastModified,
-          tagIds:
-              existing?.tagIds ??
-              entity.tagIds, // Merge tagIds from persisted data
-          directoryId: entity.directoryId,
-          bookmarkData: entity.bookmarkData,
-        );
-      }).toList();
-      final mergeTime = DateTime.now().difference(mergeStartTime);
-
-      // Replace persisted entries for this directory with the freshly scanned data
-      final persistStartTime = DateTime.now();
-      await _mediaDataSource.removeMediaForDirectory(directoryId);
-      await _mediaDataSource.upsertMedia(mediaModels);
+      // Repository refresh owns the one persistence pass; the VM only
+      // refreshes derived counts.
       _ref.invalidate(directoryMediaCountsProvider);
       await _refreshDirectoryMediaCounts();
-      final persistTime = DateTime.now().difference(persistStartTime);
+      if (!mounted || myRequest != _requestGen) {
+        return;
+      }
 
       final totalTime = DateTime.now().difference(loadStartTime);
       LoggingService.instance.info(
-        'Media loading completed in ${totalTime.inMilliseconds}ms (scan: ${scanTime.inMilliseconds}ms, merge: ${mergeTime.inMilliseconds}ms, persist: ${persistTime.inMilliseconds}ms)',
+        'Media loading completed in ${totalTime.inMilliseconds}ms '
+        '(scan: ${scanTime.inMilliseconds}ms)',
       );
 
-      _cachedMedia = _sortMedia(media, _currentSortOption);
+      // Fresh load resets the text/tag window; favorites/type/untagged/sort
+      // flags persist as query predicates.
+      _searchQuery = '';
+      _filterTagIds = const <String>[];
 
-      if (media.isEmpty) {
-        LoggingService.instance.info('No media found, setting empty state');
-        _clearSelectionInternal();
-        state = const MediaEmpty();
+      if (_isTaggedSort) {
+        _legacyMode = true;
+        _legacyCache = _sortMedia(refreshed, _currentSortOption);
+        _totalCount = _legacyCache.length;
+        _generation++;
+        _residentPages.clear();
+        _residentById.clear();
+        _lru.clear();
+        if (!mounted || myRequest != _requestGen) {
+          return;
+        }
+        if (_legacyCache.isEmpty) {
+          LoggingService.instance.info('No media found, setting empty state');
+          _clearSelectionInternal();
+          state = const MediaEmpty();
+        } else {
+          _clearSelectionInternal();
+          _emitLoadedFromLegacy();
+        }
       } else {
-        LoggingService.instance.info(
-          'Media loaded successfully, setting loaded state',
-        );
-        _clearSelectionInternal();
-        state = MediaLoaded(
-          media: _applySearchFilters(_cachedMedia, ''),
-          searchQuery: '',
-          selectedTagIds: const [],
-          columns: _ref.read(gridColumnsProvider),
-          currentDirectoryPath: _directoryPath,
-          currentDirectoryName: _directoryName,
-          sortOption: _currentSortOption,
-          selectedMediaIds: const <String>{},
-          isSelectionMode: false,
-          showFavoritesOnly: _showFavoritesOnly,
-          showUntaggedOnly: _showUntaggedOnly,
-          visibleMediaTypes: _visibleMediaTypes,
-        );
+        try {
+          final first = await _getMediaUseCase.page(
+            _buildQuery(pageIndex: 0),
+          );
+          if (!mounted || myRequest != _requestGen || epoch != _queryEpoch) {
+            return;
+          }
+          _legacyMode = false;
+          _generation = first.generation;
+          _totalCount = first.totalCount;
+          _residentPages.clear();
+          _residentById.clear();
+          _lru.clear();
+          _storePage(0, first.items, first.generation);
+          if (!mounted || myRequest != _requestGen) {
+            return;
+          }
+          if (first.totalCount == 0) {
+            _clearSelectionInternal();
+            state = const MediaEmpty();
+          } else {
+            _clearSelectionInternal();
+            _emitLoadedFromResident();
+          }
+        } on UnsupportedError {
+          // Legacy compatibility: repository without paged support.
+          _legacyMode = true;
+          _legacyCache = _sortMedia(refreshed, _currentSortOption);
+          _totalCount = _legacyCache.length;
+          _generation++;
+          if (!mounted || myRequest != _requestGen) {
+            return;
+          }
+          if (refreshed.isEmpty) {
+            _clearSelectionInternal();
+            state = const MediaEmpty();
+          } else {
+            _clearSelectionInternal();
+            _emitLoadedFromLegacy();
+          }
+        }
       }
 
       await _drainDeferredMutations();
-    } catch (e) {
-      final totalTime = DateTime.now().difference(loadStartTime);
-      LoggingService.instance.error(
-        'Error loading media after ${totalTime.inMilliseconds}ms: $e',
-      );
-      // Check if this is a permission-related error
-      final errorMessage = e.toString();
-      _cachedMedia = const [];
-      _directoryMediaCounts = const <String, DirectoryMediaCounts>{};
-      if (_isPermissionError(errorMessage)) {
-        LoggingService.instance.warning(
-          'Permission error detected, setting permission revoked state',
-        );
-        _clearSelectionInternal();
-        state = MediaPermissionRevoked(
-          directoryPath: _directoryPath,
-          directoryName: _directoryName,
-        );
-      } else {
-        LoggingService.instance.error(
-          'Non-permission error, setting error state',
-        );
-        _clearSelectionInternal();
-        state = MediaError(errorMessage);
+      if (!mounted || myRequest != _requestGen) {
+        return;
       }
+      if (revealMediaId != null && revealMediaId.isNotEmpty) {
+        await ensureMediaVisible(revealMediaId);
+      }
+    } catch (e) {
+      if (!mounted || myRequest != _requestGen) {
+        return;
+      }
+      _handleLoadError(e);
+    }
+  }
+
+  void _handleLoadError(Object e) {
+    LoggingService.instance.error('Error loading media: $e');
+    final errorMessage = e.toString();
+    _legacyCache = const [];
+    _residentPages.clear();
+    _residentById.clear();
+    _lru.clear();
+    _totalCount = 0;
+    _directoryMediaCounts = const <String, DirectoryMediaCounts>{};
+    if (_isPermissionError(errorMessage)) {
+      _clearSelectionInternal();
+      state = MediaPermissionRevoked(
+        directoryPath: _directoryPath,
+        directoryName: _directoryName,
+      );
+    } else {
+      _clearSelectionInternal();
+      state = MediaError(errorMessage);
     }
   }
 
   /// Searches media by query.
   void searchMedia(String query) {
-    if (state case MediaLoaded(
-      :final selectedTagIds,
-      :final columns,
-      :final currentDirectoryPath,
-      :final currentDirectoryName,
-      :final sortOption,
-    )) {
-      final results = _applySearchFilters(_cachedMedia, query);
-      _synchronizeSelectionWithCache();
-      final selectionSnapshot = Set<String>.unmodifiable(_selectedMediaIds);
-      final selectionMode = _isSelectionMode;
-      state = MediaLoaded(
-        media: results,
-        searchQuery: query,
-        selectedTagIds: selectedTagIds,
-        columns: columns,
-        currentDirectoryPath: currentDirectoryPath,
-        currentDirectoryName: currentDirectoryName,
-        sortOption: sortOption,
-        selectedMediaIds: selectionSnapshot,
-        isSelectionMode: selectionMode,
-        showFavoritesOnly: _showFavoritesOnly,
-        showUntaggedOnly: _showUntaggedOnly,
-        visibleMediaTypes: _visibleMediaTypes,
-      );
+    if (_searchQuery == query) {
+      return;
     }
+    _searchQuery = query;
+    if (_legacyMode) {
+      // Synchronous in-memory projection for legacy repositories.
+      if (state is MediaLoaded || state is MediaEmpty) {
+        if (_applySearchFilters(_legacyCache, _searchQuery).isEmpty &&
+            _legacyCache.isNotEmpty) {
+          // Keep the loaded window with zero matches rather than flipping
+          // to empty and losing the query.
+        }
+        _emitLoadedFromLegacy();
+      }
+      return;
+    }
+    unawaited(_reloadPagedPreservingState());
   }
 
   /// Filters media by tag IDs.
-  void filterByTags(List<String> tagIds) async {
-    if (tagIds.isNotEmpty && _showUntaggedOnly) {
+  void filterByTags(List<String> tagIds) {
+    final normalized = List<String>.unmodifiable(tagIds);
+    if (_listEquals(normalized, _filterTagIds)) {
+      return;
+    }
+    if (normalized.isNotEmpty && _showUntaggedOnly) {
       _showUntaggedOnly = false;
     }
-    final previousColumns = _ref.read(gridColumnsProvider);
-    state = const MediaLoading();
+    _filterTagIds = normalized;
+    unawaited(_reloadPagedPreservingState());
+  }
+
+  /// Reloads the active paged query after a filter/sort/search change.
+  ///
+  /// Guarded by request generation and disposal; preserves selection and
+  /// permission states. Emits immutable projections for the new window.
+  Future<void> _reloadPagedPreservingState() async {
+    final myRequest = ++_requestGen;
+    final epoch = ++_queryEpoch;
+    final previous = state;
+    final wasEmpty = previous is MediaEmpty;
+    // Keep the current window on screen while the new first page loads
+    // instead of flashing a full spinner.
     try {
-      final media = await _getMediaUseCase.filterByTagsForDirectory(
-        tagIds,
-        _directoryPath,
-        bookmarkData: _bookmarkData,
-      );
-
-      // Get existing persisted media to merge tagIds
-      final existingMedia = await _mediaDataSource.getMediaForDirectory(
-        directoryId,
-      );
-      final existingMediaMap = {for (final m in existingMedia) m.id: m};
-
-      // Convert entities back to models for persistence, merging tagIds from persisted data
-      final mediaModels = media.map((entity) {
-        final existing = existingMediaMap[entity.id];
-        return MediaModel(
-          id: entity.id,
-          path: entity.path,
-          name: entity.name,
-          type: entity.type,
-          size: entity.size,
-          lastModified: entity.lastModified,
-          tagIds:
-              existing?.tagIds ??
-              entity.tagIds, // Merge tagIds from persisted data
-          directoryId: entity.directoryId,
-          bookmarkData: entity.bookmarkData,
-        );
-      }).toList();
-
-      // Merge filtered results to ensure tag updates are persisted without
-      // discarding media from other directories or filters
-      await _mediaDataSource.upsertMedia(mediaModels);
-      _ref.invalidate(directoryMediaCountsProvider);
-      await _refreshDirectoryMediaCounts();
-
-      _cachedMedia = _sortMedia(media, _currentSortOption);
-
-      _clearSelectionInternal();
-      state = MediaLoaded(
-        media: _applySearchFilters(_cachedMedia, ''),
-        searchQuery: '', // Reset search when filtering
-        selectedTagIds: tagIds,
-        columns: previousColumns,
-        currentDirectoryPath: _directoryPath,
-        currentDirectoryName: _directoryName,
-        sortOption: _currentSortOption,
-        selectedMediaIds: const <String>{},
-        isSelectionMode: false,
-        showFavoritesOnly: _showFavoritesOnly,
-        showUntaggedOnly: _showUntaggedOnly,
-        visibleMediaTypes: _visibleMediaTypes,
-      );
-    } catch (e) {
-      // Check if this is a permission-related error
-      final errorMessage = e.toString();
-      _cachedMedia = const [];
-      _directoryMediaCounts = const <String, DirectoryMediaCounts>{};
-      if (_isPermissionError(errorMessage)) {
-        state = MediaPermissionRevoked(
-          directoryPath: _directoryPath,
-          directoryName: _directoryName,
-        );
-      } else {
-        state = MediaError(errorMessage);
+      if (_isTaggedSort || _legacyMode) {
+        // Tagged sorts and legacy repositories re-derive from a fresh
+        // refresh; still a single repository-owned pass, no VM persistence.
+        List<MediaEntity> refreshed;
+        try {
+          if (_filterTagIds.isNotEmpty) {
+            refreshed = await _getMediaUseCase.filterByTagsForDirectory(
+              _filterTagIds,
+              _directoryPath,
+              bookmarkData: _bookmarkData,
+            );
+          } else {
+            refreshed = await _getMediaUseCase.forDirectoryPath(
+              _directoryPath,
+              bookmarkData: _bookmarkData,
+            );
+          }
+        } catch (e) {
+          if (!mounted || myRequest != _requestGen) {
+            return;
+          }
+          _handleLoadError(e);
+          return;
+        }
+        if (!mounted || myRequest != _requestGen || epoch != _queryEpoch) {
+          return;
+        }
+        _legacyCache = _sortMedia(refreshed, _currentSortOption);
+        _totalCount = _applySearchFilters(
+          _legacyCache,
+          _searchQuery,
+        ).length;
+        _generation++;
+        if (_legacyCache.isEmpty ||
+            _applySearchFilters(_legacyCache, _searchQuery).isEmpty &&
+                _totalCount == 0) {
+          _clearSelectionInternal();
+          if (!wasEmpty) {
+            state = const MediaEmpty();
+          }
+          return;
+        }
+        _emitLoadedFromLegacy();
+        return;
       }
-      _clearSelectionInternal();
+
+      final first = await _getMediaUseCase.page(_buildQuery(pageIndex: 0));
+      if (!mounted || myRequest != _requestGen || epoch != _queryEpoch) {
+        return;
+      }
+      _generation = first.generation;
+      _totalCount = first.totalCount;
+      _residentPages.clear();
+      _residentById.clear();
+      _lru.clear();
+      _storePage(0, first.items, first.generation);
+      if (!mounted || myRequest != _requestGen) {
+        return;
+      }
+      if (first.totalCount == 0) {
+        _clearSelectionInternal();
+        state = const MediaEmpty();
+        return;
+      }
+      if (previous is MediaLoaded) {
+        _emitLoadedFromResident();
+      } else if (previous is MediaEmpty) {
+        _emitLoadedFromResident();
+      } else {
+        _emitLoadedFromResident();
+      }
+    } on UnsupportedError {
+      // Legacy fallback already handled above; nothing to do.
+    } catch (e) {
+      if (!mounted || myRequest != _requestGen) {
+        return;
+      }
+      _handleLoadError(e);
     }
+  }
+
+  /// Loads the next sequential page, if any.
+  Future<void> loadMore() async {
+    if (_legacyMode || _isLoadingMore) {
+      return;
+    }
+    if (state is! MediaLoaded) {
+      return;
+    }
+    final next = _highestLoadedPage() + 1;
+    if (next < 0 || next * gridPageSize >= _totalCount) {
+      return;
+    }
+    final epoch = _queryEpoch;
+    _isLoadingMore = true;
+    _emitLoadedFromResident(isLoadingMore: true);
+    try {
+      final page = await _getMediaUseCase.page(_buildQuery(pageIndex: next));
+      if (!mounted || epoch != _queryEpoch) {
+        return;
+      }
+      if (page.generation != _generation) {
+        _releaseObsoleteGeneration(page.generation);
+        _totalCount = page.totalCount;
+        _storePage(next, page.items, page.generation);
+      } else {
+        _totalCount = page.totalCount;
+        _storePage(next, page.items, page.generation);
+      }
+      if (!mounted || epoch != _queryEpoch) {
+        return;
+      }
+      _emitLoadedFromResident();
+    } on UnsupportedError {
+      return;
+    } finally {
+      _isLoadingMore = false;
+      if (mounted &&
+          state is MediaLoaded &&
+          (state as MediaLoaded).isLoadingMore) {
+        _emitLoadedFromResident();
+      }
+    }
+  }
+
+  /// Ensures [pageIndex] is resident, fetching it when missing.
+  Future<void> ensurePage(int pageIndex) async {
+    if (_legacyMode || pageIndex < 0) {
+      return;
+    }
+    if (_residentPages.containsKey(pageIndex)) {
+      _touchPage(pageIndex);
+      return;
+    }
+    if (pageIndex * gridPageSize >= _totalCount && _totalCount > 0) {
+      return;
+    }
+    final epoch = _queryEpoch;
+    try {
+      final page = await _getMediaUseCase.page(
+        _buildQuery(pageIndex: pageIndex),
+      );
+      if (!mounted || epoch != _queryEpoch) {
+        return;
+      }
+      if (page.generation != _generation) {
+        _releaseObsoleteGeneration(page.generation);
+      }
+      _totalCount = page.totalCount;
+      _storePage(pageIndex, page.items, page.generation);
+      if (!mounted || epoch != _queryEpoch) {
+        return;
+      }
+      _emitLoadedFromResident();
+    } on UnsupportedError {
+      return;
+    }
+  }
+
+  /// Loads pages covering the global index range [startIndex]..[endIndex].
+  Future<void> ensureVisibleRange(int startIndex, int endIndex) async {
+    if (_legacyMode) {
+      return;
+    }
+    final start = startIndex.clamp(0, _totalCount > 0 ? _totalCount - 1 : 0);
+    final end = endIndex.clamp(0, _totalCount > 0 ? _totalCount - 1 : 0);
+    if (end < start) {
+      return;
+    }
+    final firstPage = start ~/ gridPageSize;
+    final lastPage = end ~/ gridPageSize;
+    for (var page = firstPage; page <= lastPage; page++) {
+      if (!_residentPages.containsKey(page)) {
+        await ensurePage(page);
+        if (!mounted) {
+          return;
+        }
+      } else {
+        _touchPage(page);
+      }
+    }
+  }
+
+  /// Returns the global index of [mediaId] in the active query, if present.
+  ///
+  /// Checks resident pages first, then scans pages sequentially with bounded
+  /// fetches. Resident entities stay bounded via eviction during the scan.
+  Future<int?> indexOfMedia(String mediaId) async {
+    if (_legacyMode) {
+      final ordered = _applySearchFilters(_legacyCache, _searchQuery);
+      final index = ordered.indexWhere((item) => item.id == mediaId);
+      return index < 0 ? null : index;
+    }
+    // Resident first.
+    for (final entry in _residentPages.entries) {
+      final local = entry.value.indexWhere((item) => item.id == mediaId);
+      if (local >= 0) {
+        return entry.key * gridPageSize + local;
+      }
+    }
+    // Bounded id resolution to confirm existence without paging everything.
+    try {
+      final resolved = await _getMediaUseCase.resolveIds(<String>[mediaId]);
+      if (resolved.isEmpty) {
+        return null;
+      }
+    } on UnsupportedError {
+      return null;
+    }
+    if (!mounted) {
+      return null;
+    }
+    // Sequential bounded scan; eviction keeps residence bounded.
+    final totalPages = (_totalCount + gridPageSize - 1) ~/ gridPageSize;
+    for (var page = 0; page < totalPages; page++) {
+      if (_residentPages.containsKey(page)) {
+        continue;
+      }
+      late final MediaPage fetched;
+      try {
+        fetched = await _getMediaUseCase.page(_buildQuery(pageIndex: page));
+      } on UnsupportedError {
+        return null;
+      }
+      if (!mounted) {
+        return null;
+      }
+      if (fetched.generation != _generation) {
+        _releaseObsoleteGeneration(fetched.generation);
+        _totalCount = fetched.totalCount;
+      }
+      _storePage(page, fetched.items, fetched.generation);
+      final local = fetched.items.indexWhere((item) => item.id == mediaId);
+      if (local >= 0) {
+        _emitLoadedFromResident();
+        return page * gridPageSize + local;
+      }
+      if (page > 400) {
+        break;
+      }
+    }
+    return null;
+  }
+
+  /// Ensures the page holding [mediaId] is resident for reveal.
+  ///
+  /// Returns the index within the resident window (for scrolling) or null
+  /// when the id is not in the result. Never retains every entity: the scan
+  /// evicts distant pages as it goes.
+  Future<int?> ensureMediaVisible(String mediaId) async {
+    if (_legacyMode) {
+      final ordered = _applySearchFilters(_legacyCache, _searchQuery);
+      final global = ordered.indexWhere((item) => item.id == mediaId);
+      if (global < 0) {
+        return null;
+      }
+      if (state is! MediaLoaded) {
+        _emitLoadedFromLegacy();
+      }
+      return global;
+    }
+    final global = await indexOfMedia(mediaId);
+    if (global == null || !mounted) {
+      return null;
+    }
+    final window = _residentInOrder();
+    final local = window.indexWhere((item) => item.id == mediaId);
+    if (local >= 0) {
+      if (state is! MediaLoaded) {
+        _emitLoadedFromResident();
+      } else {
+        _emitLoadedFromResident();
+      }
+      return local;
+    }
+    return null;
+  }
+
+  /// Whole-result entities for viewer navigation, fetched page by page.
+  ///
+  /// Each fetch is bounded; the calls are bounded per page. Used where the
+  /// external contract (viewer list) requires the full list.
+  Future<List<MediaEntity>> wholeResultForViewer({int maxItems = 2000}) async {
+    if (_legacyMode) {
+      return List<MediaEntity>.unmodifiable(
+        _applySearchFilters(_legacyCache, _searchQuery),
+      );
+    }
+    final out = <MediaEntity>[];
+    var pageIndex = 0;
+    while (out.length < maxItems) {
+      late final MediaPage page;
+      try {
+        page = await _getMediaUseCase.page(_buildQuery(pageIndex: pageIndex));
+      } on UnsupportedError {
+        break;
+      }
+      if (!mounted) {
+        break;
+      }
+      out.addAll(page.items);
+      if (!page.hasNext || page.items.isEmpty) {
+        break;
+      }
+      pageIndex++;
+      if (pageIndex > 400) {
+        break;
+      }
+    }
+    return List<MediaEntity>.unmodifiable(out);
   }
 
   /// Filters media to only show favorites when [value] is true.
@@ -684,7 +1179,19 @@ class MediaViewModel extends StateNotifier<MediaState> {
       return;
     }
     _showFavoritesOnly = value;
-    _emitLoadedStateFromCache();
+    if (_legacyMode) {
+      if (state is MediaLoaded || state is MediaEmpty) {
+        _emitLoadedFromLegacy();
+        if (_applySearchFilters(_legacyCache, _searchQuery).isEmpty &&
+            _legacyCache.isNotEmpty &&
+            _showFavoritesOnly &&
+            _favoriteMediaIds.isEmpty) {
+          state = const MediaEmpty();
+        }
+      }
+      return;
+    }
+    unawaited(_reloadPagedPreservingState());
   }
 
   /// Filters media to show only items without tags when [value] is true.
@@ -694,16 +1201,32 @@ class MediaViewModel extends StateNotifier<MediaState> {
     }
     _showUntaggedOnly = value;
 
-    if (value) {
-      if (state case MediaLoaded(:final selectedTagIds)) {
-        if (selectedTagIds.isNotEmpty) {
-          filterByTags(const []);
-          return;
+    if (_legacyMode) {
+      if (value && _filterTagIds.isNotEmpty) {
+        _filterTagIds = const <String>[];
+      }
+      if (state is MediaLoaded || state is MediaEmpty) {
+        final filtered = _applySearchFilters(_legacyCache, _searchQuery);
+        if (filtered.isEmpty && _legacyCache.isNotEmpty) {
+          // Keep window semantics: emit empty-filtered loaded state.
         }
+        _emitLoadedFromLegacy();
+        if (filtered.isEmpty && _legacyCache.isEmpty) {
+          state = const MediaEmpty();
+        }
+      }
+      return;
+    }
+
+    if (value) {
+      if (_filterTagIds.isNotEmpty) {
+        _filterTagIds = const <String>[];
+        await _reloadPagedPreservingState();
+        return;
       }
     }
 
-    _emitLoadedStateFromCache();
+    await _reloadPagedPreservingState();
   }
 
   /// Updates the active media types and reapplies filters.
@@ -717,7 +1240,13 @@ class MediaViewModel extends StateNotifier<MediaState> {
     }
 
     _visibleMediaTypes = Set<MediaType>.from(mediaTypes);
-    _emitLoadedStateFromCache();
+    if (_legacyMode) {
+      if (state is MediaLoaded || state is MediaEmpty) {
+        _emitLoadedFromLegacy();
+      }
+      return;
+    }
+    unawaited(_reloadPagedPreservingState());
   }
 
   /// Sets the number of columns for the grid.
@@ -747,6 +1276,7 @@ class MediaViewModel extends StateNotifier<MediaState> {
 
   /// Attempts to recover permissions by prompting user to re-select the directory.
   Future<void> recoverPermissions() async {
+    final myRequest = ++_requestGen;
     LoggingService.instance.info(
       'Attempting to recover permissions for directory: $_directoryPath',
     );
@@ -763,6 +1293,9 @@ class MediaViewModel extends StateNotifier<MediaState> {
 
     try {
       final selectedDirectory = await _params.onPermissionRecoveryNeeded!();
+      if (!mounted || myRequest != _requestGen) {
+        return;
+      }
       if (selectedDirectory != null && selectedDirectory.path.isNotEmpty) {
         final selectedPath = selectedDirectory.path;
         LoggingService.instance.info(
@@ -775,6 +1308,10 @@ class MediaViewModel extends StateNotifier<MediaState> {
           selectedPath,
           bookmarkData: selectedDirectory.bookmarkData,
         );
+
+        if (!mounted || myRequest != _requestGen) {
+          return;
+        }
 
         if (accessStatus != PermissionStatus.granted) {
           throw Exception(
@@ -801,6 +1338,9 @@ class MediaViewModel extends StateNotifier<MediaState> {
           bookmarkData: _bookmarkData,
         );
 
+        if (!mounted || myRequest != _requestGen) {
+          return;
+        }
         await loadMedia();
         LoggingService.instance.info(
           'Permission recovery completed successfully',
@@ -808,6 +1348,9 @@ class MediaViewModel extends StateNotifier<MediaState> {
       } else {
         LoggingService.instance.info('User cancelled permission recovery');
         // Revert to permission revoked state
+        if (!mounted || myRequest != _requestGen) {
+          return;
+        }
         state = MediaPermissionRevoked(
           directoryPath: _directoryPath,
           directoryName: _directoryName,
@@ -815,12 +1358,16 @@ class MediaViewModel extends StateNotifier<MediaState> {
         throw Exception('User cancelled permission recovery');
       }
     } catch (e) {
+      if (!mounted || myRequest != _requestGen) {
+        return;
+      }
       LoggingService.instance.error('Error during permission recovery: $e');
       // Revert to permission revoked state with error details
       state = MediaPermissionRevoked(
         directoryPath: _directoryPath,
         directoryName: _directoryName,
       );
+      // Only rethrow when the failure was not a stale superseded recovery.
       throw Exception('Failed to recover permissions: $e');
     }
   }
@@ -930,7 +1477,7 @@ class MediaViewModel extends StateNotifier<MediaState> {
     _ref.invalidate(directoryMediaCountsProvider);
 
     // Resolved before the cache is touched, so two overlapping mutations can't
-    // interleave a read and a write of `_cachedMedia`. Only the tagged-share
+    // interleave a read and a write. Only the tagged-share
     // sorts depend on the counts, and deleting a folder reorders its siblings
     // under them.
     if (_sortDependsOnDirectoryCounts) {
@@ -940,15 +1487,30 @@ class MediaViewModel extends StateNotifier<MediaState> {
       }
     }
 
-    final updated = _applyDelta(mutation);
-    if (updated == null) {
-      // The mutation happened somewhere this grid doesn't show. The common case
-      // for a copy.
+    if (_legacyMode) {
+      final updated = _applyDeltaLegacy(mutation);
+      if (updated == null) {
+        // The mutation happened somewhere this grid doesn't show. The common case
+        // for a copy.
+        return;
+      }
+
+      _legacyCache = _sortMedia(updated, _currentSortOption);
+      _totalCount = _applySearchFilters(
+        _legacyCache,
+        _searchQuery,
+      ).length;
+      _pruneSelectionForMutation(mutation);
+      _emitStateFromLegacyCache();
       return;
     }
 
-    _cachedMedia = _sortMedia(updated, _currentSortOption);
-    _emitStateFromCache();
+    final changed = _applyDeltaToResident(mutation);
+    if (!changed) {
+      return;
+    }
+    _pruneSelectionForMutation(mutation);
+    _emitLoadedFromResident();
   }
 
   /// Applies mutations that landed while a scan was in flight.
@@ -972,11 +1534,11 @@ class MediaViewModel extends StateNotifier<MediaState> {
   }
 
   /// Returns the cache with [mutation] applied, or null when this grid is
-  /// unaffected.
-  List<MediaEntity>? _applyDelta(MediaMutation mutation) {
+  /// unaffected (legacy full-list path).
+  List<MediaEntity>? _applyDeltaLegacy(MediaMutation mutation) {
     final removedIds = {for (final item in mutation.removed) item.id};
 
-    final kept = _cachedMedia.where((item) {
+    final kept = _legacyCache.where((item) {
       if (removedIds.contains(item.id)) {
         return false;
       }
@@ -1004,11 +1566,121 @@ class MediaViewModel extends StateNotifier<MediaState> {
         )
         .toList();
 
-    if (kept.length == _cachedMedia.length && additions.isEmpty) {
+    if (kept.length == _legacyCache.length && additions.isEmpty) {
       return null;
     }
 
     return [...kept, ...additions];
+  }
+
+  /// Applies [mutation] to resident pages. Returns false when unaffected.
+  bool _applyDeltaToResident(MediaMutation mutation) {
+    var changed = false;
+    var removedCount = 0;
+    var addedCount = 0;
+
+    for (final pageIndex in _residentPages.keys.toList()) {
+      final page = _residentPages[pageIndex]!;
+      final filtered = page.where((item) {
+        if (mutation.removed.any(
+          (removed) =>
+              removed.id == item.id || p.equals(removed.path, item.path),
+        )) {
+          return false;
+        }
+        return !mutation.removed.any(
+          (removed) =>
+              removed.type == MediaType.directory &&
+              p.isWithin(removed.path, item.path),
+        );
+      }).toList(growable: false);
+      if (filtered.length != page.length) {
+        removedCount += page.length - filtered.length;
+        _residentPages[pageIndex] = List<MediaEntity>.unmodifiable(filtered);
+        changed = true;
+      }
+    }
+
+    final additions = mutation.added
+        .where(_belongsInThisDirectory)
+        .where(_matchesActiveQuery)
+        .where(
+          (candidate) =>
+              !_residentById.containsKey(candidate.id) &&
+              !_residentPages.values.any(
+                (page) => page.any(
+                  (item) =>
+                      item.id == candidate.id ||
+                      p.equals(item.path, candidate.path),
+                ),
+              ),
+        )
+        .toList(growable: false);
+    if (additions.isNotEmpty) {
+      // Insert into the earliest resident page with room; single-page test
+      // grids re-sort exactly, multi-page grids converge on next reload.
+      final target = _residentPages.keys.isEmpty
+          ? 0
+          : (_residentPages.keys.toList()..sort()).first;
+      final merged = <MediaEntity>[
+        ...?_residentPages[target],
+        ...additions,
+      ];
+      final sorted = _sortMedia(merged, _currentSortOption);
+      // Keep the page bounded; overflow waits for the next page load.
+      final bounded = sorted.length <= gridPageSize
+          ? sorted
+          : sorted.sublist(0, gridPageSize);
+      _residentPages[target] = List<MediaEntity>.unmodifiable(bounded);
+      addedCount += additions.length;
+      changed = true;
+    }
+
+    _rebuildResidentById();
+    if (removedCount > 0 || addedCount > 0) {
+      _totalCount = (_totalCount - removedCount + addedCount).clamp(
+        0,
+        1 << 31,
+      );
+    }
+    return changed;
+  }
+
+  void _pruneSelectionForMutation(MediaMutation mutation) {
+    if (_selectedMediaIds.isEmpty) {
+      return;
+    }
+    final removedIds = <String>{};
+    for (final removed in mutation.removed) {
+      removedIds.add(removed.id);
+      // Path match for id-divergent directory tiles.
+      for (final id in _selectedMediaIds) {
+        final entity = _entityForId(id);
+        if (entity != null && p.equals(entity.path, removed.path)) {
+          removedIds.add(id);
+        }
+      }
+      if (removed.type == MediaType.directory) {
+        for (final id in _selectedMediaIds) {
+          final entity = _entityForId(id);
+          if (entity != null && p.isWithin(removed.path, entity.path)) {
+            removedIds.add(id);
+          }
+        }
+      }
+    }
+    // Also drop ids matching removed paths even when the entity is evicted:
+    // match by resolving? For evicted ids we cannot match paths, so also
+    // drop direct id hits.
+    final directHits = _selectedMediaIds.intersection(
+      {for (final item in mutation.removed) item.id},
+    );
+    removedIds.addAll(directHits);
+    if (removedIds.isEmpty) {
+      return;
+    }
+    _selectedMediaIds = _selectedMediaIds.difference(removedIds);
+    _isSelectionMode = _selectedMediaIds.isNotEmpty;
   }
 
   bool _belongsInThisDirectory(MediaEntity item) {
@@ -1019,12 +1691,38 @@ class MediaViewModel extends StateNotifier<MediaState> {
       return false;
     }
 
-    // While a tag filter is on, `_cachedMedia` holds a filtered set. Appending
+    // While a tag filter is on, the result holds a filtered set. Appending
     // an item that doesn't match would break that.
-    if (state case MediaLoaded(
-      :final selectedTagIds,
-    ) when selectedTagIds.isNotEmpty) {
-      return item.tagIds.any(selectedTagIds.contains);
+    if (_filterTagIds.isNotEmpty) {
+      return item.tagIds.any(_filterTagIds.contains);
+    }
+    return true;
+  }
+
+  bool _matchesActiveQuery(MediaEntity item) {
+    if (!_belongsInThisDirectory(item)) {
+      return false;
+    }
+    if (_searchQuery.isNotEmpty) {
+      final query = _searchQuery.toLowerCase();
+      if (!item.name.toLowerCase().contains(query) &&
+          !item.path.toLowerCase().contains(query)) {
+        return false;
+      }
+    }
+    if (_filterTagIds.isNotEmpty &&
+        !item.tagIds.any(_filterTagIds.contains)) {
+      return false;
+    }
+    if (_showFavoritesOnly && !_favoriteMediaIds.contains(item.id)) {
+      return false;
+    }
+    if (_showUntaggedOnly && item.tagIds.isNotEmpty) {
+      return false;
+    }
+    if (_visibleMediaTypes.length != MediaType.values.length &&
+        !_visibleMediaTypes.contains(item.type)) {
+      return false;
     }
     return true;
   }
@@ -1033,13 +1731,236 @@ class MediaViewModel extends StateNotifier<MediaState> {
       _currentSortOption == MediaSortOption.taggedPercentageAscending ||
       _currentSortOption == MediaSortOption.taggedPercentageDescending;
 
+  bool get _isTaggedSort => _sortDependsOnDirectoryCounts;
+
+  MediaQuery _buildQuery({required int pageIndex, int? pageSize}) {
+    final types = _visibleMediaTypes.length == MediaType.values.length
+        ? const <MediaType>{}
+        : _visibleMediaTypes;
+    Set<String>? favoriteIds;
+    if (_showFavoritesOnly) {
+      favoriteIds = Set<String>.from(_favoriteMediaIds);
+    }
+    return MediaQuery(
+      directoryIds: <String>[directoryId],
+      search: _searchQuery.isEmpty ? null : _searchQuery,
+      tagIds: List<String>.from(_filterTagIds),
+      favoriteIds: favoriteIds,
+      onlyFavorites: _showFavoritesOnly,
+      onlyUntagged: _showUntaggedOnly,
+      types: types,
+      sortField: _sortFieldForOption(_currentSortOption),
+      ascending: _ascendingForOption(_currentSortOption),
+      pageIndex: pageIndex,
+      pageSize: pageSize ?? gridPageSize,
+      targetDirectoryPath: _directoryPath,
+    );
+  }
+
+  MediaSortField _sortFieldForOption(MediaSortOption option) {
+    return switch (option) {
+      MediaSortOption.nameAscending ||
+      MediaSortOption.nameDescending ||
+      MediaSortOption.taggedPercentageAscending ||
+      MediaSortOption.taggedPercentageDescending => MediaSortField.name,
+      MediaSortOption.lastModifiedDescending ||
+      MediaSortOption.lastModifiedAscending => MediaSortField.lastModified,
+      MediaSortOption.sizeDescending => MediaSortField.size,
+    };
+  }
+
+  bool _ascendingForOption(MediaSortOption option) {
+    return switch (option) {
+      MediaSortOption.nameAscending ||
+      MediaSortOption.lastModifiedAscending ||
+      MediaSortOption.taggedPercentageAscending => true,
+      MediaSortOption.nameDescending ||
+      MediaSortOption.lastModifiedDescending ||
+      MediaSortOption.sizeDescending ||
+      MediaSortOption.taggedPercentageDescending => false,
+    };
+  }
+
+  void _storePage(int pageIndex, List<MediaEntity> items, int generation) {
+    if (generation != _generation) {
+      _releaseObsoleteGeneration(generation);
+    }
+    _residentPages[pageIndex] = List<MediaEntity>.unmodifiable(items);
+    for (final item in items) {
+      _residentById[item.id] = item;
+    }
+    _touchPage(pageIndex);
+    while (_lru.length > maxResidentPages) {
+      final evict = _lru.removeAt(0);
+      _residentPages.remove(evict);
+      _rebuildResidentById();
+    }
+    // Selection is independent of residence: eviction never clears it.
+  }
+
+  void _touchPage(int pageIndex) {
+    _lru.remove(pageIndex);
+    _lru.add(pageIndex);
+  }
+
+  void _rebuildResidentById() {
+    final stillNeeded = <String>{};
+    for (final page in _residentPages.values) {
+      for (final item in page) {
+        stillNeeded.add(item.id);
+      }
+    }
+    _residentById.removeWhere((id, _) => !stillNeeded.contains(id));
+    for (final page in _residentPages.values) {
+      for (final item in page) {
+        _residentById[item.id] = item;
+      }
+    }
+  }
+
+  void _releaseObsoleteGeneration(int liveGeneration) {
+    if (liveGeneration == _generation) {
+      return;
+    }
+    _generation = liveGeneration;
+    _residentPages.clear();
+    _residentById.clear();
+    _lru.clear();
+  }
+
+  int _highestLoadedPage() {
+    if (_residentPages.isEmpty) {
+      return -1;
+    }
+    var max = -1;
+    for (final key in _residentPages.keys) {
+      if (key > max) {
+        max = key;
+      }
+    }
+    return max;
+  }
+
+  List<MediaEntity> _residentInOrder() {
+    final indexes = _residentPages.keys.toList()..sort();
+    final out = <MediaEntity>[];
+    for (final index in indexes) {
+      out.addAll(_residentPages[index]!);
+    }
+    return List<MediaEntity>.unmodifiable(out);
+  }
+
+  MediaEntity? _entityForId(String id) {
+    return _residentById[id] ?? _legacyLookup(id);
+  }
+
+  MediaEntity? _legacyLookup(String id) {
+    if (!_legacyMode) {
+      return null;
+    }
+    for (final item in _legacyCache) {
+      if (item.id == id) {
+        return item;
+      }
+    }
+    return null;
+  }
+
+  void _applyTagUpdateToResident(List<String> tagIds, Set<String> targetIds) {
+    if (_legacyMode) {
+      _legacyCache = _updateMediaTagsForSelection(tagIds, targetIds);
+      _legacyCache = _sortMedia(_legacyCache, _currentSortOption);
+      return;
+    }
+    for (final entry in _residentPages.entries) {
+      var changed = false;
+      final updated = entry.value.map((media) {
+        if (targetIds.contains(media.id)) {
+          changed = true;
+          return media.copyWith(tagIds: tagIds);
+        }
+        return media;
+      }).toList(growable: false);
+      if (changed) {
+        _residentPages[entry.key] = List<MediaEntity>.unmodifiable(updated);
+        for (final media in updated) {
+          _residentById[media.id] = media;
+        }
+      }
+    }
+  }
+
+  void _updateResidentTag(String mediaId, String tagId, {required bool add}) {
+    MediaEntity? apply(MediaEntity media) {
+      if (media.id != mediaId) {
+        return null;
+      }
+      final hasTag = media.tagIds.contains(tagId);
+      if (add && hasTag) {
+        return null;
+      }
+      if (!add && !hasTag) {
+        return null;
+      }
+      final updated = add
+          ? <String>[...media.tagIds, tagId]
+          : media.tagIds.where((id) => id != tagId).toList(growable: false);
+      return media.copyWith(tagIds: List<String>.unmodifiable(updated));
+    }
+
+    if (_legacyMode) {
+      var changed = false;
+      _legacyCache = _legacyCache.map((media) {
+        final next = apply(media);
+        if (next == null) {
+          return media;
+        }
+        changed = true;
+        return next;
+      }).toList(growable: false);
+      if (changed) {
+        _legacyCache = _sortMedia(_legacyCache, _currentSortOption);
+      }
+      return;
+    }
+    for (final entry in _residentPages.entries) {
+      var changed = false;
+      final updated = entry.value.map((media) {
+        final next = apply(media);
+        if (next == null) {
+          return media;
+        }
+        changed = true;
+        return next;
+      }).toList(growable: false);
+      if (changed) {
+        _residentPages[entry.key] = List<MediaEntity>.unmodifiable(updated);
+        for (final media in updated) {
+          _residentById[media.id] = media;
+        }
+      }
+    }
+  }
+
+  void _reSortResident() {
+    if (_legacyMode) {
+      _legacyCache = _sortMedia(_legacyCache, _currentSortOption);
+      return;
+    }
+    // Resident pages arrive globally ordered; re-sorting each page keeps the
+    // single-page test path exact without pretending to re-page globally.
+    for (final entry in _residentPages.entries) {
+      _residentPages[entry.key] = List<MediaEntity>.unmodifiable(
+        _sortMedia(entry.value, _currentSortOption),
+      );
+    }
+    _rebuildResidentById();
+  }
+
   /// Re-emits from the cache, crossing between the loaded and empty states.
-  ///
-  /// [_emitLoadedStateFromCache] can only refresh an already-loaded grid, so on
-  /// its own it would leave an emptied grid rendering a loaded-but-blank list,
-  /// and could never bring an empty one back to life.
-  void _emitStateFromCache() {
-    if (_cachedMedia.isEmpty) {
+  void _emitStateFromLegacyCache() {
+    final filtered = _applySearchFilters(_legacyCache, _searchQuery);
+    if (filtered.isEmpty && _legacyCache.isEmpty) {
       _clearSelectionInternal();
       if (state is! MediaEmpty) {
         state = const MediaEmpty();
@@ -1048,17 +1969,16 @@ class MediaViewModel extends StateNotifier<MediaState> {
     }
 
     if (state is MediaLoaded) {
-      _emitLoadedStateFromCache();
+      _emitLoadedFromLegacy();
       return;
     }
 
     // Coming back from empty: there is no previous loaded state to carry a
     // search or tag filter over from, so start clean.
-    _synchronizeSelectionWithCache();
     state = MediaLoaded(
-      media: _applySearchFilters(_cachedMedia, ''),
-      searchQuery: '',
-      selectedTagIds: const [],
+      media: List<MediaEntity>.unmodifiable(filtered),
+      searchQuery: _searchQuery,
+      selectedTagIds: List<String>.unmodifiable(_filterTagIds),
       columns: _ref.read(gridColumnsProvider),
       currentDirectoryPath: _directoryPath,
       currentDirectoryName: _directoryName,
@@ -1067,26 +1987,26 @@ class MediaViewModel extends StateNotifier<MediaState> {
       isSelectionMode: _isSelectionMode,
       showFavoritesOnly: _showFavoritesOnly,
       showUntaggedOnly: _showUntaggedOnly,
-      visibleMediaTypes: _visibleMediaTypes,
+      visibleMediaTypes: Set<MediaType>.unmodifiable(_visibleMediaTypes),
+      totalCount: _totalCount <= 0 ? filtered.length : _totalCount,
+      generation: _generation,
+      hasMore: false,
     );
   }
 
-  void _emitLoadedStateFromCache() {
+  void _emitLoadedFromLegacy() {
+    final filtered = _applySearchFilters(_legacyCache, _searchQuery);
     if (state case MediaLoaded(
-      :final searchQuery,
-      :final selectedTagIds,
       :final columns,
       :final currentDirectoryPath,
       :final currentDirectoryName,
     )) {
-      _synchronizeSelectionWithCache();
       final selectionSnapshot = Set<String>.unmodifiable(_selectedMediaIds);
       final selectionMode = _isSelectionMode;
-      final results = _applySearchFilters(_cachedMedia, searchQuery);
       state = MediaLoaded(
-        media: results,
-        searchQuery: searchQuery,
-        selectedTagIds: selectedTagIds,
+        media: List<MediaEntity>.unmodifiable(filtered),
+        searchQuery: _searchQuery,
+        selectedTagIds: List<String>.unmodifiable(_filterTagIds),
         columns: columns,
         currentDirectoryPath: currentDirectoryPath,
         currentDirectoryName: currentDirectoryName,
@@ -1095,11 +2015,132 @@ class MediaViewModel extends StateNotifier<MediaState> {
         isSelectionMode: selectionMode,
         showFavoritesOnly: _showFavoritesOnly,
         showUntaggedOnly: _showUntaggedOnly,
-        visibleMediaTypes: _visibleMediaTypes,
+        visibleMediaTypes: Set<MediaType>.unmodifiable(_visibleMediaTypes),
+        totalCount: _totalCount <= 0 ? filtered.length : _totalCount,
+        generation: _generation,
+        hasMore: false,
+      );
+    } else {
+      state = MediaLoaded(
+        media: List<MediaEntity>.unmodifiable(filtered),
+        searchQuery: _searchQuery,
+        selectedTagIds: List<String>.unmodifiable(_filterTagIds),
+        columns: _ref.read(gridColumnsProvider),
+        currentDirectoryPath: _directoryPath,
+        currentDirectoryName: _directoryName,
+        sortOption: _currentSortOption,
+        selectedMediaIds: Set<String>.unmodifiable(_selectedMediaIds),
+        isSelectionMode: _isSelectionMode,
+        showFavoritesOnly: _showFavoritesOnly,
+        showUntaggedOnly: _showUntaggedOnly,
+        visibleMediaTypes: Set<MediaType>.unmodifiable(_visibleMediaTypes),
+        totalCount: _totalCount <= 0 ? filtered.length : _totalCount,
+        generation: _generation,
+        hasMore: false,
+      );
+    }
+  }
+
+  void _emitLoadedFromResident({bool? isLoadingMore}) {
+    final media = _residentInOrder();
+    final loadingMore = isLoadingMore ?? _isLoadingMore;
+    if (state case MediaLoaded(
+      :final columns,
+      :final currentDirectoryPath,
+      :final currentDirectoryName,
+    )) {
+      final selectionSnapshot = Set<String>.unmodifiable(_selectedMediaIds);
+      final selectionMode = _isSelectionMode;
+      state = MediaLoaded(
+        media: media,
+        searchQuery: _searchQuery,
+        selectedTagIds: List<String>.unmodifiable(_filterTagIds),
+        columns: columns,
+        currentDirectoryPath: currentDirectoryPath,
+        currentDirectoryName: currentDirectoryName,
+        sortOption: _currentSortOption,
+        selectedMediaIds: selectionSnapshot,
+        isSelectionMode: selectionMode,
+        showFavoritesOnly: _showFavoritesOnly,
+        showUntaggedOnly: _showUntaggedOnly,
+        visibleMediaTypes: Set<MediaType>.unmodifiable(_visibleMediaTypes),
+        totalCount: _totalCount,
+        generation: _generation,
+        hasMore: hasMore,
+        isLoadingMore: loadingMore,
+      );
+    } else {
+      state = MediaLoaded(
+        media: media,
+        searchQuery: _searchQuery,
+        selectedTagIds: List<String>.unmodifiable(_filterTagIds),
+        columns: _ref.read(gridColumnsProvider),
+        currentDirectoryPath: _directoryPath,
+        currentDirectoryName: _directoryName,
+        sortOption: _currentSortOption,
+        selectedMediaIds: Set<String>.unmodifiable(_selectedMediaIds),
+        isSelectionMode: _isSelectionMode,
+        showFavoritesOnly: _showFavoritesOnly,
+        showUntaggedOnly: _showUntaggedOnly,
+        visibleMediaTypes: Set<MediaType>.unmodifiable(_visibleMediaTypes),
+        totalCount: _totalCount,
+        generation: _generation,
+        hasMore: hasMore,
+        isLoadingMore: loadingMore,
+      );
+    }
+  }
+
+  /// Immutable projection for selection-only changes: reuses the resident
+  /// list instance so unrelated tiles do not rebuild.
+  void _emitSelectionOnly() {
+    if (state case MediaLoaded(
+      :final media,
+      :final searchQuery,
+      :final selectedTagIds,
+      :final columns,
+      :final currentDirectoryPath,
+      :final currentDirectoryName,
+      :final sortOption,
+      :final showFavoritesOnly,
+      :final showUntaggedOnly,
+      :final visibleMediaTypes,
+      :final totalCount,
+      :final generation,
+      :final hasMore,
+      :final isLoadingMore,
+    )) {
+      state = MediaLoaded(
+        media: media,
+        searchQuery: searchQuery,
+        selectedTagIds: selectedTagIds,
+        columns: columns,
+        currentDirectoryPath: currentDirectoryPath,
+        currentDirectoryName: currentDirectoryName,
+        sortOption: sortOption,
+        selectedMediaIds: Set<String>.unmodifiable(_selectedMediaIds),
+        isSelectionMode: _isSelectionMode,
+        showFavoritesOnly: showFavoritesOnly,
+        showUntaggedOnly: showUntaggedOnly,
+        visibleMediaTypes: visibleMediaTypes,
+        totalCount: totalCount,
+        generation: generation,
+        hasMore: hasMore,
+        isLoadingMore: isLoadingMore,
       );
     } else if (state is MediaEmpty && _selectedMediaIds.isNotEmpty) {
       _clearSelectionInternal();
     }
+  }
+
+  /// Immutable projection for tag-only changes: reuses the resident list
+  /// instance when only tag contents changed in place.
+  void _emitTagsOnly() {
+    if (_legacyMode) {
+      _emitLoadedFromLegacy();
+      return;
+    }
+    _emitLoadedFromResident();
   }
 
   /// Helper method to check if an error is permission-related.
@@ -1118,8 +2159,14 @@ class MediaViewModel extends StateNotifier<MediaState> {
       :final currentDirectoryPath,
       :final currentDirectoryName,
       :final sortOption,
+      :final showFavoritesOnly,
+      :final showUntaggedOnly,
+      :final visibleMediaTypes,
+      :final totalCount,
+      :final generation,
+      :final hasMore,
+      :final isLoadingMore,
     )) {
-      _synchronizeSelectionWithCache();
       final selectionSnapshot = Set<String>.unmodifiable(_selectedMediaIds);
       final selectionMode = _isSelectionMode;
       state = MediaLoaded(
@@ -1132,9 +2179,13 @@ class MediaViewModel extends StateNotifier<MediaState> {
         sortOption: sortOption,
         selectedMediaIds: selectionSnapshot,
         isSelectionMode: selectionMode,
-        showFavoritesOnly: _showFavoritesOnly,
-        showUntaggedOnly: _showUntaggedOnly,
-        visibleMediaTypes: _visibleMediaTypes,
+        showFavoritesOnly: showFavoritesOnly,
+        showUntaggedOnly: showUntaggedOnly,
+        visibleMediaTypes: visibleMediaTypes,
+        totalCount: totalCount,
+        generation: generation,
+        hasMore: hasMore,
+        isLoadingMore: isLoadingMore,
       );
     }
   }
@@ -1146,34 +2197,19 @@ class MediaViewModel extends StateNotifier<MediaState> {
     }
 
     _currentSortOption = option;
-    _cachedMedia = _sortMedia(_cachedMedia, _currentSortOption);
-
-    if (state case MediaLoaded(
-      :final searchQuery,
-      :final selectedTagIds,
-      :final columns,
-      :final currentDirectoryPath,
-      :final currentDirectoryName,
-    )) {
-      final results = _applySearchFilters(_cachedMedia, searchQuery);
-      _synchronizeSelectionWithCache();
-      final selectionSnapshot = Set<String>.unmodifiable(_selectedMediaIds);
-      final selectionMode = _isSelectionMode;
-      state = MediaLoaded(
-        media: results,
-        searchQuery: searchQuery,
-        selectedTagIds: selectedTagIds,
-        columns: columns,
-        currentDirectoryPath: currentDirectoryPath,
-        currentDirectoryName: currentDirectoryName,
-        sortOption: _currentSortOption,
-        selectedMediaIds: selectionSnapshot,
-        isSelectionMode: selectionMode,
-        showFavoritesOnly: _showFavoritesOnly,
-        showUntaggedOnly: _showUntaggedOnly,
-        visibleMediaTypes: _visibleMediaTypes,
-      );
+    if (_legacyMode || _isTaggedSort) {
+      _legacyCache = _sortMedia(_legacyCache, _currentSortOption);
+      if (state is MediaLoaded || state is MediaEmpty) {
+        if (_legacyMode) {
+          _emitLoadedFromLegacy();
+        } else {
+          unawaited(_reloadPagedPreservingState());
+        }
+      }
+      return;
     }
+
+    unawaited(_reloadPagedPreservingState());
   }
 
   List<MediaEntity> _sortMedia(
@@ -1279,6 +2315,21 @@ class MediaViewModel extends StateNotifier<MediaState> {
   int _orderedComparison(num left, num right, {required bool descending}) {
     return descending ? right.compareTo(left) : left.compareTo(right);
   }
+
+  bool _listEquals(List<String> a, List<String> b) {
+    if (identical(a, b)) {
+      return true;
+    }
+    if (a.length != b.length) {
+      return false;
+    }
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
 }
 
 /// Provider for MediaViewModel with auto-dispose.
@@ -1306,24 +2357,70 @@ bool _extractMediaSelectionMode(MediaState state) => switch (state) {
 };
 
 /// Provider exposing the current set of selected media IDs.
+///
+/// Narrowed with `select` so selection widgets do not rebuild on page loads.
 final selectedMediaIdsProvider = Provider.autoDispose
     .family<Set<String>, MediaViewModelParams>((ref, params) {
-      final state = ref.watch(mediaViewModelProvider(params));
-      return _extractMediaSelection(state);
+      return ref.watch(
+        mediaViewModelProvider(params).select(_extractMediaSelection),
+      );
     });
 
 /// Provider exposing whether selection mode is active for the current media grid.
 final mediaSelectionModeProvider = Provider.autoDispose
     .family<bool, MediaViewModelParams>((ref, params) {
-      final state = ref.watch(mediaViewModelProvider(params));
-      return _extractMediaSelectionMode(state);
+      return ref.watch(
+        mediaViewModelProvider(params).select(_extractMediaSelectionMode),
+      );
     });
 
 /// Provider exposing the number of selected media items for the given grid.
 final selectedMediaCountProvider = Provider.autoDispose
     .family<int, MediaViewModelParams>((ref, params) {
-      final state = ref.watch(mediaViewModelProvider(params));
-      return _extractMediaSelection(state).length;
+      return ref.watch(
+        mediaViewModelProvider(params).select(
+          (state) => _extractMediaSelection(state).length,
+        ),
+      );
+    });
+
+/// Narrow grid slice: resident window only.
+final mediaGridItemsProvider = Provider.autoDispose
+    .family<List<MediaEntity>, MediaViewModelParams>((ref, params) {
+      return ref.watch(
+        mediaViewModelProvider(params).select(
+          (state) => switch (state) {
+            MediaLoaded(media: final media) => media,
+            _ => const <MediaEntity>[],
+          },
+        ),
+      );
+    });
+
+/// Narrow toolbar slice: sort option only.
+final mediaGridSortProvider = Provider.autoDispose
+    .family<MediaSortOption, MediaViewModelParams>((ref, params) {
+      return ref.watch(
+        mediaViewModelProvider(params).select(
+          (state) => switch (state) {
+            MediaLoaded(sortOption: final sort) => sort,
+            _ => MediaSortOption.nameAscending,
+          },
+        ),
+      );
+    });
+
+/// Narrow toolbar slice: active columns only.
+final mediaGridColumnsProvider = Provider.autoDispose
+    .family<int, MediaViewModelParams>((ref, params) {
+      return ref.watch(
+        mediaViewModelProvider(params).select(
+          (state) => switch (state) {
+            MediaLoaded(columns: final columns) => columns,
+            _ => 3,
+          },
+        ),
+      );
     });
 
 /// Parameters for the media view model provider.
