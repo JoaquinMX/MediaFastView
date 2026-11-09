@@ -508,6 +508,36 @@ void main() {
       expect((viewModel.state as FullScreenLoaded).currentMedia.id, 'b');
       expect(await viewModel.removeCurrentMedia(), isFalse);
     });
+
+    test(
+      'removal overlapped by initialization keeps the newer state',
+      () async {
+        stubImmediateMetadata();
+        await viewModel.initialize('/dir', mediaList: [media('a'), media('b')]);
+
+        // Hold the removal's metadata read open, then install a newer list.
+        final favoriteGate = Completer<bool>();
+        final tagGate = Completer<List<TagEntity>>();
+        when(
+          favoritesRepository.isFavorite(any),
+        ).thenAnswer((_) => favoriteGate.future);
+        when(tagLookup.getAllTags()).thenAnswer((_) => tagGate.future);
+
+        final removal = viewModel.removeCurrentMedia();
+        await Future<void>.delayed(Duration.zero);
+        stubImmediateMetadata();
+        await viewModel.initialize('/other', mediaList: [media('x')]);
+
+        favoriteGate.complete(false);
+        tagGate.complete(const <TagEntity>[]);
+        // The stale removal commits nothing (and never proves the newer list
+        // empty), so the viewer stays open on the initialized state.
+        expect(await removal, isTrue);
+        final state = viewModel.state as FullScreenLoaded;
+        expect(state.mediaList.map((m) => m.id), ['x']);
+        expect(state.currentMedia.id, 'x');
+      },
+    );
   });
 
   group('audio playback controls', () {

@@ -86,7 +86,7 @@ void main() {
     return null;
   }
 
-  test('decode width follows viewport x DPR', () async {
+  test('decode width follows viewport x DPR', () {
     expect(
       fullScreenDecodeWidth(viewportWidth: 800, devicePixelRatio: 2.0),
       1600,

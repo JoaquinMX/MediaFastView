@@ -32,10 +32,15 @@ import '../../../../core/services/logging_service.dart';
 ///   and derived caches, and resets the navigation lane. Async completions
 ///   commit state only when `mounted` and their captured generation still
 ///   matches; stale completions are discarded, so an older load can never
-///   restore an older selection or overwrite newer playback state. All state
-///   writes are direct, guarded, and awaited — never detached `Future(() {})`
-///   callbacks — so each init entry finishes after its observable terminal
-///   state.
+///   restore an older selection or overwrite newer playback state. Terminal
+///   writes are direct, guarded, and awaited so each init entry finishes
+///   after its observable terminal state; ONLY the initial `Loading` write is
+///   deferred behind a guarded microtask (the screen calls these entries from
+///   `initState`, so a synchronous write would execute while the widget tree
+///   is building, which Riverpod asserts against in debug). The deferred
+///   `Loading` additionally requires the state to be untouched since entry,
+///   so a same-tick terminal write (e.g. an empty-list error with supplied
+///   media) is never overwritten by it.
 /// * Directory-lane commands (`next`/`previous`/`goTo`) serialize FIFO behind
 ///   [_navigationLane]. Each command re-reads state when it reaches the front
 ///   of the lane, so no step is lost and no stale read commits.
@@ -196,9 +201,10 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
   /// Opens a collection source without creating a filesystem navigation target.
   ///
   /// Guarded init entry: bumps [_viewerGeneration], clears paged and derived
-  /// caches, publishes `Loading` directly, and only commits a terminal state
-  /// when still `mounted` on the captured generation. Awaits the terminal
-  /// write before returning; stale completions are discarded.
+  /// caches, schedules `Loading` via a guarded microtask (never a synchronous
+  /// build-phase write), and only commits a terminal state when still
+  /// `mounted` on the captured generation. Awaits the terminal write before
+  /// returning; stale completions are discarded.
   Future<void> initializePaged(
     PagedMediaViewerSource source,
     String anchorAssetId,
@@ -212,9 +218,21 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
     _navigationLane = Future<void>.value();
     _currentDirectory = null;
     _siblingDirectories = const <DirectoryNavigationTarget>[];
-    if (mounted && generation == _viewerGeneration) {
-      state = const FullScreenLoading();
-    }
+    // Defer ONLY the initial Loading write: the screen calls this entry from
+    // initState, so a synchronous write would execute while the widget tree
+    // is building (Riverpod asserts in debug). The identical-state guard
+    // keeps a same-tick terminal write (e.g. an empty-window error) from
+    // being overwritten by the deferred Loading.
+    final previousState = state;
+    unawaited(
+      Future(() {
+        if (mounted &&
+            generation == _viewerGeneration &&
+            identical(state, previousState)) {
+          state = const FullScreenLoading();
+        }
+      }),
+    );
     try {
       final window = await source.loadWindow(anchorAssetId);
       await _installPagedWindow(window, generation);
@@ -530,12 +548,32 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
     if (!mounted || generation != _viewerGeneration) {
       return false;
     }
+    // Shortcut tags follow the committed window: reuse the cache only while
+    // window membership is unchanged (the local-step case); a refilled window
+    // with different membership recomputes from this snapshot's ranking —
+    // mirroring [_installRefilledWindow] — so tags never go stale across a
+    // boundary refill.
+    final sameMembership =
+        _pagedWindow != null && _samePagedMembership(_pagedWindow!, window);
+    final windowMediaList = window.items
+        .map((item) => item.media)
+        .toList(growable: false);
+    final List<TagEntity> shortcutTags;
+    if (sameMembership && _cachedShortcutTags != null) {
+      shortcutTags = _cachedShortcutTags!;
+    } else {
+      shortcutTags = snapshot.resolveRanked(windowMediaList, _tagUsageRanker);
+      _storeShortcutCache(windowMediaList, shortcutTags);
+    }
+    if (!mounted || generation != _viewerGeneration) {
+      return false;
+    }
     _pagedWindow = window;
     _loopOverridden = false;
     final carryPlayback =
         preservePlaybackOnSameAsset && latest.currentMedia.id == targetMedia.id;
     state = latest.copyWith(
-      mediaList: window.items.map((item) => item.media).toList(growable: false),
+      mediaList: windowMediaList,
       currentIndex: targetIndex,
       isFavorite: resolved[0] as bool,
       currentPosition: carryPlayback ? latest.currentPosition : Duration.zero,
@@ -553,7 +591,7 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
           : targetMedia.type.isTimeBased && _playbackSettings.loopVideos,
       currentMediaTags: targetTags,
       allTags: snapshot.allTags,
-      shortcutTags: _cachedShortcutTags ?? latest.shortcutTags,
+      shortcutTags: shortcutTags,
     );
     return true;
   }
@@ -746,10 +784,11 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
   /// Guarded init entry: bumps [_viewerGeneration] (capturing the requested
   /// selection for this generation), clears paged and derived caches, keeps
   /// the supplied-media fast path (no scan when [mediaList] is provided, no
-  /// scan for paged sources anywhere here), and commits every terminal state
-  /// directly under `mounted` + generation guards. Returns only after the
-  /// terminal state is observable; stale completions never restore an older
-  /// selection or overwrite newer playback state.
+  /// scan for paged sources anywhere here), schedules `Loading` via a
+  /// guarded microtask (never a synchronous build-phase write), and commits
+  /// every terminal state directly under `mounted` + generation guards.
+  /// Returns only after the terminal state is observable; stale completions
+  /// never restore an older selection or overwrite newer playback state.
   Future<void> initialize(
     String directoryPath, {
     String? directoryName,
@@ -771,9 +810,21 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
     LoggingService.instance.info(
       'Initializing with directoryPath: $directoryPath, initialMediaId: $initialMediaId, mediaList provided: ${mediaList != null}',
     );
-    if (mounted && generation == _viewerGeneration) {
-      state = const FullScreenLoading();
-    }
+    // Defer ONLY the initial Loading write: the screen calls this entry from
+    // initState, so a synchronous write would execute while the widget tree
+    // is building (Riverpod asserts in debug). The identical-state guard
+    // keeps a same-tick terminal write (e.g. an empty-list error with
+    // supplied media) from being overwritten by the deferred Loading.
+    final previousState = state;
+    unawaited(
+      Future(() {
+        if (mounted &&
+            generation == _viewerGeneration &&
+            identical(state, previousState)) {
+          state = const FullScreenLoading();
+        }
+      }),
+    );
 
     try {
       final List<MediaEntity> finalMediaList;
@@ -1439,13 +1490,25 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
 
     final newIndex = currentState.currentIndex.clamp(0, updatedList.length - 1);
     final newMedia = updatedList[newIndex];
+    final generation = _viewerGeneration;
     final favoriteFuture = _favoritesRepository.isFavorite(newMedia.id);
     final snapshotFuture = _loadTagSnapshot();
     final List<Object> resolved = await Future.wait<Object>([
       favoriteFuture,
       snapshotFuture,
     ]);
-    if (!mounted) {
+    // Generation + selection guards (mirroring [_commitDirectoryIndex]): a
+    // concurrent initialize installs the newer list, so this stale completion
+    // must not restore the removed-from media or clobber newer ticks with an
+    // older snapshot. Returning true keeps the viewer open on the newer
+    // state — a stale removal never proved the newer list empty.
+    if (!mounted || generation != _viewerGeneration) {
+      return true;
+    }
+    final latest = state;
+    if (latest is! FullScreenLoaded ||
+        !identical(latest.mediaList, currentState.mediaList) ||
+        latest.currentIndex != currentState.currentIndex) {
       return true;
     }
     final snapshot = resolved[1] as _TagSnapshot;
@@ -1453,7 +1516,7 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
     final shortcutTags = snapshot.resolveRanked(updatedList, _tagUsageRanker);
     _storeShortcutCache(updatedList, shortcutTags);
 
-    state = currentState.copyWith(
+    state = latest.copyWith(
       mediaList: updatedList,
       currentIndex: newIndex,
       isFavorite: resolved[0] as bool,

@@ -344,6 +344,93 @@ void main() {
     expect(source.loads, before);
     verifyZeroInteractions(load);
   });
+
+  test('boundary refill recomputes shortcut tags for the new window', () async {
+    final tag1 = TagEntity(
+      id: 't1',
+      name: 't1',
+      color: 0xFF0000FF,
+      createdAt: DateTime.utc(2023),
+    );
+    final tag2 = TagEntity(
+      id: 't2',
+      name: 't2',
+      color: 0xFF00FF00,
+      createdAt: DateTime.utc(2023),
+    );
+    final favorites = MockFavoritesRepository();
+    final tags = MockTagLookup();
+    when(favorites.isFavorite(any)).thenAnswer((_) async => false);
+    when(tags.getAllTags()).thenAnswer((_) async => [tag1, tag2]);
+    when(tags.getTagsByIds(any)).thenAnswer((_) async => const <TagEntity>[]);
+    final viewModel = FullScreenViewModel(
+      MockLoadMediaForViewingUseCase(),
+      MockFavoritesViewModel(),
+      favorites,
+      MockAssignTagUseCase(),
+      tags,
+      MockTagCacheRefresher(),
+      const PlaybackSettings(
+        autoplayVideos: false,
+        loopVideos: false,
+        startMuted: false,
+      ),
+    );
+    addTearDown(viewModel.dispose);
+
+    MediaEntity item(String id, String tagId) => MediaEntity(
+      id: id,
+      path: '/root/$id.jpg',
+      name: '$id.jpg',
+      type: MediaType.image,
+      size: 10,
+      lastModified: DateTime.utc(2026),
+      tagIds: <String>[tagId],
+      directoryId: 'dir-1',
+    );
+    PagedMediaViewerItem windowItem(String id, String tagId) =>
+        PagedMediaViewerItem(
+          assetId: 'asset-$id',
+          available: true,
+          media: item(id, tagId),
+        );
+
+    // A single-item window: stepping forward forces a boundary refill whose
+    // membership differs from the installed window.
+    final first = PagedMediaViewerWindow(
+      items: [windowItem('m0', 't1')],
+      currentIndex: 0,
+      hasEarlier: false,
+      hasLater: true,
+    );
+    final refilled = PagedMediaViewerWindow(
+      items: [
+        windowItem('m0', 't1'),
+        windowItem('m1', 't2'),
+        windowItem('m2', 't2'),
+      ],
+      currentIndex: 0,
+      hasEarlier: false,
+      hasLater: true,
+    );
+    var calls = 0;
+    final source = CountingPagedSource(
+      onLoad: (_) async => calls++ == 0 ? first : refilled,
+    );
+
+    await viewModel.initializePaged(source, 'asset-m0');
+    expect(
+      (viewModel.state as FullScreenLoaded).shortcutTags.map((t) => t.id),
+      ['t1'],
+    );
+
+    expect((await viewModel.nextMedia()).mediaAdvanced, isTrue);
+    final loaded = viewModel.state as FullScreenLoaded;
+    expect(loaded.currentMedia.id, 'm1');
+    // t2 appears twice in the refilled window and outranks t1: the commit
+    // recomputes from the new window instead of reusing the stale cache.
+    expect(loaded.shortcutTags.map((t) => t.id), ['t2', 't1']);
+  });
 }
 
 FullScreenViewModel _viewModel(MockLoadMediaForViewingUseCase load) {

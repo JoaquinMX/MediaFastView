@@ -8,7 +8,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:mockito/mockito.dart';
 
 import 'package:media_fast_view/features/full_screen/domain/entities/viewer_state_entity.dart';
-import 'package:media_fast_view/features/full_screen/domain/paged_media_viewer_source.dart';
 import 'package:media_fast_view/features/full_screen/presentation/screens/full_screen_viewer_screen.dart';
 import 'package:media_fast_view/features/full_screen/presentation/view_models/full_screen_view_model.dart';
 import 'package:media_fast_view/features/full_screen/presentation/widgets/full_screen_controls_overlay.dart';
@@ -78,17 +77,11 @@ void main() {
         startMuted: false,
       ),
     );
-    // Prime the notifier to Loading via a stalled paged init (real prod
-    // path, superseded by every test's real init through the generation
-    // guards). Without this, FullScreenViewerScreen's initState re-init
-    // commits `state = FullScreenLoading()` synchronously while the widget
-    // tree is still building, which trips Riverpod's build-phase guard
-    // ("Tried to modify a provider while the widget tree was building") in
-    // debug/test mode. When primed, that commit is an identical-const no-op
-    // (StateNotifier skips notify on identical) and init proceeds normally.
-    // Proven independent of the FakeAsync-IO fix: the zero-file-IO tests
-    // (collection guard, unavailable member) failed with this exact throw.
-    unawaited(viewModel.initializePaged(_StalledPagedSource(), 'prime'));
+    // No priming: the view model starts in its initial state and the screen's
+    // initState initialize must reach Loaded on its own. The view model
+    // defers its initial Loading write behind a guarded microtask, so the
+    // initState call never writes while the widget tree is building (no
+    // Riverpod build-phase assert in debug/test mode).
     return viewModel;
   }
 
@@ -333,14 +326,24 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     await tester.pump();
   });
-}
 
-/// Never-resolving paged source used only to prime a fresh view model to
-/// Loading (see buildViewModel). The pending load is superseded by each
-/// test's real init via the view-model generation guards; it holds no timers,
-/// so no pending-timer warnings at test end.
-final class _StalledPagedSource implements PagedMediaViewerSource {
-  @override
-  Future<PagedMediaViewerWindow> loadWindow(String anchorAssetId) =>
-      Completer<PagedMediaViewerWindow>().future;
+  testWidgets('fresh notifier initializes from initState without priming', (
+    tester,
+  ) async {
+    // Honest regression coverage for the deferred-Loading contract: the view
+    // model mounts in its initial state (no priming write of any kind) and
+    // the screen's initState initialize must reach Loaded without tripping
+    // Riverpod's build-phase modification assert in debug/test mode.
+    final viewModel = buildViewModel();
+    expect(viewModel.state, isA<FullScreenInitial>());
+    final items = [
+      await fileMedia(tester, 'fresh-a.png'),
+      await fileMedia(tester, 'fresh-b.png'),
+    ];
+    await pumpDirectoryViewer(tester, viewModel, items);
+
+    expect(find.byType(FullScreenImageViewer), findsOneWidget);
+    expect(find.byType(FullScreenControlsOverlay), findsOneWidget);
+    expect(find.text('1 / 2'), findsOneWidget);
+  });
 }

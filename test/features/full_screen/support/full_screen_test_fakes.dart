@@ -376,8 +376,6 @@ final class ControllableVideoBackend extends VideoPlayerPlatform {
 
   @override
   Future<void> setPlaybackSpeed(int playerId, double speed) async {
-    // ignore: avoid_print
-    print('FAKE setSpeed($playerId, $speed)');
     speedCalls.putIfAbsent(playerId, () => <double>[]).add(speed);
     if (failSpeeds.contains(speed)) {
       throw Exception('backend speed $speed unsupported');

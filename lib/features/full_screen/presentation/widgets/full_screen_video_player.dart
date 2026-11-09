@@ -143,6 +143,19 @@ class FullScreenVideoPlayerState extends State<FullScreenVideoPlayer>
   void didUpdateWidget(FullScreenVideoPlayer oldWidget) {
     super.didUpdateWidget(oldWidget);
 
+    // An explicit user play intent (pause -> play) cancels a prior
+    // stopPlayback suppression for the current media: the user asked to watch
+    // again (e.g. after canceling a delete confirmation that pre-stopped
+    // playback), so the stale stop flag must not keep the video paused, and
+    // the stale stop mute must not survive either. Done up front so it also
+    // covers a play intent that lands while an init is still in flight (the
+    // install reconcile below honors the cleared flag).
+    final explicitPlayIntent = widget.isPlaying && !oldWidget.isPlaying;
+    if (explicitPlayIntent) {
+      _stopRequested = false;
+      _stopRequestedMediaKey = null;
+    }
+
     if (widget.media.id != oldWidget.media.id ||
         widget.media.path != oldWidget.media.path) {
       unawaited(_initializePlayer(widget.media, recreateController: true));
@@ -153,6 +166,11 @@ class FullScreenVideoPlayerState extends State<FullScreenVideoPlayer>
         widget.activePlayerMediaId != oldWidget.activePlayerMediaId;
     final controller = _controller;
     if (controller != null) {
+      if (explicitPlayIntent) {
+        // Restore the widget's mute intent: the stop path mutes to 0.0, so
+        // without this a canceled stop would survive as a stuck mute.
+        unawaited(_guardedVolume(controller, widget.isMuted ? 0.0 : 1.0));
+      }
       if (widget.isMuted != oldWidget.isMuted) {
         unawaited(_guardedVolume(controller, widget.isMuted ? 0.0 : 1.0));
       }
@@ -772,6 +790,14 @@ class FullScreenVideoPlayerState extends State<FullScreenVideoPlayer>
   /// Best-effort release of one controller instance: pause/mute/dispose each
   /// attempt independently so a preliminary failure never skips disposal.
   /// Never throws and never touches widget state.
+  ///
+  /// Idempotency contract: the Expando-deduped direct platform release above
+  /// is the deterministic record (exactly one platform dispose per player
+  /// id). The controller's own `dispose()` in [_quietDispose] runs
+  /// best-effort afterwards and may re-enter the platform dispose internally:
+  /// Apple backends no-op repeated disposes, and on web a repeated-dispose
+  /// rejection surfaces as a caught-and-logged error in [_quietDispose],
+  /// never a throw — so the double path is safe on every backend.
   void _releaseControllerInstance(
     VideoPlayerController controller,
     VoidCallback? listener,

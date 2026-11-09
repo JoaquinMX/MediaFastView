@@ -110,7 +110,13 @@ void main() {
 
     final superseded = backend.createdIds.where((id) => id != live).toList();
     for (final id in superseded) {
-      expect(backend.disposedIds, contains(id));
+      // Exactly one platform dispose per superseded player: the
+      // Expando-deduped direct release is the deterministic record.
+      expect(
+        backend.disposedIds.where((disposed) => disposed == id).length,
+        1,
+        reason: 'superseded player $id disposed exactly once',
+      );
       expect(backend.playCalls[id] ?? 0, 0);
     }
     expect(backend.playCalls[live], 1);
@@ -123,6 +129,48 @@ void main() {
       find.byType(FullScreenVideoPlayer),
     );
     await state.stopPlayback();
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
+  testWidgets('stop then explicit play intent resumes with restored volume', (
+    tester,
+  ) async {
+    // Covers the delete-cancel path: the screen calls stopPlayback() before
+    // the confirmation dialog, so a cancel returns with playback stopped and
+    // the player muted. An explicit user play intent (pause -> play) must
+    // clear the stale stop request and restore the widget's mute intent.
+    final a = videoMedia('a');
+
+    await tester.pumpWidget(playerFor(a, isPlaying: true));
+    await pumpBoundedSettle(tester);
+    final live = backend.liveIds.single;
+    expect(backend.playCalls[live], 1);
+
+    final state = tester.state<FullScreenVideoPlayerState>(
+      find.byType(FullScreenVideoPlayer),
+    );
+    await state.stopPlayback();
+    // The controller internals pause once when applying state on the
+    // initialized event; the stop itself pauses a second time and mutes.
+    expect(backend.pauseCalls[live], 2);
+    expect(backend.volumeCalls[live]?.last, 0.0);
+    final playsBefore = backend.playCalls[live] ?? 0;
+
+    // The stop suppresses autoplay-style resumes: a rebuild that keeps the
+    // paused intent (dialog still open) must not replay.
+    await tester.pumpWidget(playerFor(a, isPlaying: false));
+    await tester.pump();
+    expect(backend.playCalls[live] ?? 0, playsBefore);
+
+    // Cancel: the user explicitly resumes. The stale stop clears, the stale
+    // mute is re-applied from the widget intent, and playback resumes.
+    await tester.pumpWidget(playerFor(a, isPlaying: true));
+    await pumpBoundedSettle(tester);
+
+    expect(backend.playCalls[live] ?? 0, greaterThan(playsBefore));
+    expect(backend.volumeCalls[live]?.last, 1.0);
+
     await tester.pumpWidget(const SizedBox());
     await tester.pump();
   });
@@ -177,7 +225,12 @@ void main() {
     expect(backend.createdIds, hasLength(2));
     expect(backend.liveIds, hasLength(1));
     expect(backend.liveIds.single, isNot(first));
-    expect(backend.disposedIds, contains(first));
+    // The replaced player is released exactly once (deterministic record).
+    expect(
+      backend.disposedIds.where((id) => id == first).length,
+      1,
+      reason: 'replaced player disposed exactly once',
+    );
     expect(durationUpdates, greaterThan(firstDurations));
 
     await tester.pumpWidget(const SizedBox());
@@ -243,7 +296,14 @@ void main() {
 
     expect(backend.liveIds, hasLength(1));
     expect(backend.liveIds.single, isNot(first));
-    expect(backend.disposedIds, contains(first));
+    // Exactly one platform dispose for the replaced player, even though the
+    // cleanup pauses/volumes fail and the controller's own dispose runs
+    // best-effort afterwards.
+    expect(
+      backend.disposedIds.where((id) => id == first).length,
+      1,
+      reason: 'replaced player disposed exactly once',
+    );
 
     final second = backend.liveIds.single;
     backend.failPauseIds.add(second);

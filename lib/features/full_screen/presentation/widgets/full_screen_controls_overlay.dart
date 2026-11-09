@@ -29,9 +29,10 @@ import '../view_models/full_screen_view_model.dart';
 ///   position-only updates rebuild just this subtree.
 ///
 /// P3 contract: [activeMediaId] is the optional active-player input. `null`
-/// (default while P3's input is deferred) is a no-op that preserves today's
-/// behavior; a non-null value gates time-based timeline affordances to the
-/// active item.
+/// (the default) is a no-op that preserves today's behavior; a non-null
+/// value gates only the playing indicator to the active item, so an
+/// off-screen player's state never renders as playing here. All other
+/// timeline affordances still reflect the on-screen media.
 class FullScreenControlsOverlay extends StatelessWidget {
   const FullScreenControlsOverlay({
     super.key,
