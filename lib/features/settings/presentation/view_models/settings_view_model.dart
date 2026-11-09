@@ -44,6 +44,15 @@ final settingsViewModelProvider =
 /// View model responsible for orchestrating settings interactions and
 /// persistence via domain use cases.
 class SettingsViewModel extends AsyncNotifier<AppSettings> {
+  /// Serializes persistence work so concurrent updates apply in call order.
+  Future<void> _writeQueue = Future.value();
+
+  /// Mutations published optimistically but not yet confirmed by persistence.
+  final List<_PendingSettingsMutation> _pendingMutations = [];
+
+  /// The last settings snapshot known to be persisted (or freshly loaded).
+  AppSettings? _confirmedSettings;
+
   late final GetAppSettingsUseCase _getAppSettingsUseCase = ref.read(
     getAppSettingsUseCaseProvider,
   );
@@ -109,13 +118,29 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
   );
 
   @override
-  Future<AppSettings> build() {
-    return _getAppSettingsUseCase();
+  Future<AppSettings> build() async {
+    final settings = await _getAppSettingsUseCase();
+    _confirmedSettings = settings;
+    return settings;
   }
 
-  Future<void> refreshSettings() async {
+  Future<void> refreshSettings() {
+    // Settle in-flight mutations first so the reload observes them.
+    final task = _writeQueue.then((_) => _reloadSettings());
+    _writeQueue = task.then<void>((_) {}, onError: (_) {});
+    return task;
+  }
+
+  Future<void> _reloadSettings() async {
     state = const AsyncValue.loading();
     state = await AsyncValue.guard(_getAppSettingsUseCase.call);
+    final loaded = state.valueOrNull;
+    if (loaded != null) {
+      _confirmedSettings = loaded;
+      if (_pendingMutations.isNotEmpty) {
+        _rebasePublished();
+      }
+    }
   }
 
   Future<void> updateThemeMode(ThemeMode themeMode) async {
@@ -160,10 +185,6 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
       () => _updateVideoFrameLookupPrecisionUseCase(precision),
       (settings) => settings.copyWith(videoFrameLookupPrecision: precision),
     );
-  }
-
-  Future<int> maximumPrecisionIndexCacheSize() {
-    return ref.read(videoMaximumFrameIndexDataSourceProvider).getCacheSize();
   }
 
   Future<void> clearMaximumPrecisionIndex() async {
@@ -344,7 +365,7 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
           'This is not a supported Media Fast View backup.',
         );
       }
-      return _importSidecarsUseCase.prepare(backup);
+      return await _importSidecarsUseCase.prepare(backup);
     } catch (error, stackTrace) {
       LoggingService.instance.error('Failed to prepare sidecar import: $error');
       LoggingService.instance.debug('$stackTrace');
@@ -376,40 +397,108 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
 
   Future<void> _updatePlayback(
     PlaybackSettings Function(PlaybackSettings) builder,
-  ) async {
-    await _updateSetting(
-      () async {
-        final current =
-            state.valueOrNull?.playbackSettings ??
-            const PlaybackSettings.initial();
-        await _updatePlaybackSettingsUseCase(builder(current));
-      },
-      (settings) => settings.copyWith(
-        playbackSettings: builder(settings.playbackSettings),
-      ),
+  ) {
+    final current = state.valueOrNull;
+    if (current == null) {
+      return Future.value();
+    }
+    AppSettings mapper(AppSettings settings) => settings.copyWith(
+      playbackSettings: builder(settings.playbackSettings),
     );
+    // The payload is derived once from this transaction's persist base, never
+    // from the mutable published state, so a concurrent failure cannot leak
+    // a rolled-back value into this write.
+    final mutation = _PendingSettingsMutation(
+      mapper: mapper,
+      persist: (persistBase) =>
+          _updatePlaybackSettingsUseCase(builder(persistBase.playbackSettings)),
+      candidate: mapper(current),
+    );
+    return _enqueueMutation(mutation);
   }
 
   Future<void> _updateSetting(
     Future<void> Function() persist,
     AppSettings Function(AppSettings) mapper,
-  ) async {
+  ) {
     final current = state.valueOrNull;
     if (current == null) {
+      return Future.value();
+    }
+    final mutation = _PendingSettingsMutation(
+      mapper: mapper,
+      persist: (_) => persist(),
+      candidate: mapper(current),
+    );
+    return _enqueueMutation(mutation);
+  }
+
+  /// Publishes [mutation] optimistically and persists mutations strictly in
+  /// enqueue order.
+  Future<void> _enqueueMutation(_PendingSettingsMutation mutation) {
+    _pendingMutations.add(mutation);
+    state = AsyncValue.data(mutation.candidate);
+    final task = _writeQueue.then((_) => _persistMutation(mutation));
+    // A failed write is reported through the published state; keep the queue
+    // itself usable for the mutations behind it.
+    _writeQueue = task.then<void>((_) {}, onError: (_) {});
+    return task;
+  }
+
+  Future<void> _persistMutation(_PendingSettingsMutation mutation) async {
+    final persistBase = _confirmedSettings ?? mutation.candidate;
+    try {
+      await mutation.persist(persistBase);
+    } catch (error, stackTrace) {
+      LoggingService.instance.error(
+        'Failed to persist settings change: $error',
+      );
+      LoggingService.instance.debug('$stackTrace');
+      _pendingMutations.remove(mutation);
+      _rebasePublished();
       return;
     }
+    _confirmedSettings = mutation.candidate;
+    _pendingMutations.remove(mutation);
+  }
 
-    final updatedSettings = mapper(current);
-    state = AsyncValue.data(updatedSettings);
-
-    final result = await AsyncValue.guard(persist);
-    if (result.hasError) {
-      LoggingService.instance.error(
-        'Failed to persist settings change: ${result.error}',
-      );
-      state = AsyncValue.data(current);
+  /// Re-publishes the confirmed settings with every still-pending mutation
+  /// re-applied, so a failed write drops only its own delta instead of
+  /// erasing newer intentions.
+  void _rebasePublished() {
+    final confirmed = _confirmedSettings;
+    if (confirmed == null) {
+      return;
+    }
+    if (_pendingMutations.isEmpty) {
+      state = AsyncValue.data(confirmed);
+    } else {
+      var rebased = confirmed;
+      for (final mutation in _pendingMutations) {
+        rebased = mutation.mapper(rebased);
+        mutation.candidate = rebased;
+      }
+      state = AsyncValue.data(rebased);
     }
   }
+}
+
+class _PendingSettingsMutation {
+  _PendingSettingsMutation({
+    required this.mapper,
+    required this.persist,
+    required this.candidate,
+  });
+
+  /// Re-applied over the confirmed settings when an older write fails.
+  final AppSettings Function(AppSettings) mapper;
+
+  /// Persists this transaction. [persistBase] is the confirmed settings at
+  /// execution time, never the mutable published state.
+  final Future<void> Function(AppSettings persistBase) persist;
+
+  /// The latest optimistic value for this transaction (updated on rebase).
+  AppSettings candidate;
 }
 
 String _sidecarBackupFileName(DateTime date) {

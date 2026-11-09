@@ -1,3 +1,4 @@
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_fast_view/core/models/media_lookup_mode.dart';
 import 'package:media_fast_view/core/models/video_frame_lookup_precision.dart';
@@ -97,5 +98,136 @@ void main() {
       settings.videoFrameLookupPrecision,
       VideoFrameLookupPrecision.standard,
     );
+  });
+
+  test('settings default safely when storage is empty', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+
+    final settings = await const SettingsRepositoryImpl().loadSettings();
+
+    expect(settings.themeMode, ThemeMode.system);
+    expect(settings.thumbnailDiskCacheEnabled, isTrue);
+    expect(settings.deleteFromSourceEnabled, isFalse);
+    expect(settings.imageLookupHistoryEnabled, isFalse);
+    expect(settings.mediaLookupMode, MediaLookupMode.mediaMatches);
+    expect(
+      settings.videoFrameLookupPrecision,
+      VideoFrameLookupPrecision.standard,
+    );
+    expect(settings.playbackSettings.autoplayVideos, isFalse);
+    expect(settings.playbackSettings.loopVideos, isFalse);
+    expect(settings.playbackSettings.startMuted, isFalse);
+    expect(
+      settings.slideshowControlsHideDelay,
+      const Duration(seconds: 5),
+    );
+  });
+
+  test('every valid theme index round-trips', () async {
+    for (final mode in ThemeMode.values) {
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        'theme_mode': mode.index,
+      });
+
+      final settings = await const SettingsRepositoryImpl().loadSettings();
+
+      expect(settings.themeMode, mode);
+    }
+  });
+
+  test('negative theme index falls back to system', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{
+      'theme_mode': -1,
+    });
+
+    final settings = await const SettingsRepositoryImpl().loadSettings();
+
+    expect(settings.themeMode, ThemeMode.system);
+  });
+
+  test('oversized theme index falls back to system', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{
+      'theme_mode': ThemeMode.values.length,
+    });
+
+    final settings = await const SettingsRepositoryImpl().loadSettings();
+
+    expect(settings.themeMode, ThemeMode.system);
+  });
+
+  test('unknown media lookup mode name falls back safely', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{
+      'media_lookup_mode': 'no-such-mode',
+    });
+
+    final settings = await const SettingsRepositoryImpl().loadSettings();
+
+    expect(settings.mediaLookupMode, MediaLookupMode.mediaMatches);
+  });
+
+  test('below-minimum hide delay clamps to one second', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{
+      'slideshowControlsHideDelay': -5,
+    });
+
+    final settings = await const SettingsRepositoryImpl().loadSettings();
+
+    expect(settings.slideshowControlsHideDelay, const Duration(seconds: 1));
+  });
+
+  test('above-maximum hide delay clamps to thirty seconds', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{
+      'slideshowControlsHideDelay': 999,
+    });
+
+    final settings = await const SettingsRepositoryImpl().loadSettings();
+
+    expect(settings.slideshowControlsHideDelay, const Duration(seconds: 30));
+  });
+
+  test('legacy and v2 thumbnail keys coexist with v2 winning', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{
+      'thumbnail_caching_enabled': true,
+      'thumbnail_disk_cache_enabled_v2': false,
+    });
+    const repository = SettingsRepositoryImpl();
+
+    final settings = await repository.loadSettings();
+    final preferences = await SharedPreferences.getInstance();
+
+    expect(settings.thumbnailDiskCacheEnabled, isFalse);
+    expect(preferences.containsKey('thumbnail_caching_enabled'), isFalse);
+    expect(
+      preferences.getBool('thumbnail_disk_cache_enabled_v2'),
+      isFalse,
+    );
+  });
+
+  test('repeated loads agree and remove the legacy key once', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{
+      'thumbnail_caching_enabled': false,
+    });
+    const repository = SettingsRepositoryImpl();
+
+    final first = await repository.loadSettings();
+    final second = await repository.loadSettings();
+    final preferences = await SharedPreferences.getInstance();
+
+    expect(first.thumbnailDiskCacheEnabled, isTrue);
+    expect(second.thumbnailDiskCacheEnabled, isTrue);
+    expect(preferences.containsKey('thumbnail_caching_enabled'), isFalse);
+  });
+
+  test('seeding one preference leaves the others at defaults', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{
+      'theme_mode': ThemeMode.dark.index,
+    });
+
+    final settings = await const SettingsRepositoryImpl().loadSettings();
+
+    expect(settings.themeMode, ThemeMode.dark);
+    expect(settings.thumbnailDiskCacheEnabled, isTrue);
+    expect(settings.imageLookupHistoryEnabled, isFalse);
+    expect(settings.playbackSettings.autoplayVideos, isFalse);
   });
 }

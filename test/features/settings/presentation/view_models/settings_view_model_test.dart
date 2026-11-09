@@ -1,0 +1,345 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:media_fast_view/core/models/media_lookup_mode.dart';
+import 'package:media_fast_view/core/models/video_frame_lookup_precision.dart';
+import 'package:media_fast_view/features/settings/domain/entities/app_settings.dart';
+import 'package:media_fast_view/features/settings/domain/entities/playback_settings.dart';
+import 'package:media_fast_view/features/settings/domain/repositories/settings_repository.dart';
+import 'package:media_fast_view/features/settings/presentation/view_models/settings_view_model.dart';
+import 'package:media_fast_view/shared/providers/repository_providers.dart';
+
+/// In-memory [SettingsRepository] with programmable failures, gates, and
+/// call logging so tests assert persisted outcomes, not mere calls.
+class _FakeSettingsRepository implements SettingsRepository {
+  AppSettings persisted = const AppSettings.initial();
+
+  /// Remaining failures per method name; each hit throws a [StateError].
+  final Map<String, int> failures = <String, int>{};
+
+  /// Remaining load failures for [loadSettings].
+  int loadFailures = 0;
+
+  /// Optional gates awaited at the start of the matching save.
+  final Map<String, Completer<void>> saveGates = <String, Completer<void>>{};
+
+  final List<String> events = <String>[];
+  final List<ThemeMode> themeStarted = <ThemeMode>[];
+  final List<PlaybackSettings> playbackPayloads = <PlaybackSettings>[];
+  final List<Duration> slideshowSaves = <Duration>[];
+  int loadCalls = 0;
+
+  Future<void> _save(String method, void Function() apply) async {
+    events.add('$method:start');
+    final gate = saveGates[method];
+    if (gate != null) {
+      await gate.future;
+    }
+    final remaining = failures[method] ?? 0;
+    if (remaining > 0) {
+      failures[method] = remaining - 1;
+      events.add('$method:error');
+      throw StateError('fake $method failure');
+    }
+    apply();
+    events.add('$method:finish');
+  }
+
+  @override
+  Future<AppSettings> loadSettings() async {
+    loadCalls += 1;
+    events.add('load:start');
+    if (loadFailures > 0) {
+      loadFailures -= 1;
+      events.add('load:error');
+      throw StateError('fake load failure');
+    }
+    events.add('load:finish');
+    return persisted;
+  }
+
+  @override
+  Future<void> saveThemeMode(ThemeMode themeMode) {
+    themeStarted.add(themeMode);
+    return _save(
+      'saveThemeMode',
+      () => persisted = persisted.copyWith(themeMode: themeMode),
+    );
+  }
+
+  @override
+  Future<void> saveThumbnailDiskCacheEnabled(bool enabled) {
+    return _save(
+      'saveThumbnailDiskCacheEnabled',
+      () => persisted =
+          persisted.copyWith(thumbnailDiskCacheEnabled: enabled),
+    );
+  }
+
+  @override
+  Future<void> saveDeleteFromSourceEnabled(bool enabled) {
+    return _save(
+      'saveDeleteFromSourceEnabled',
+      () => persisted = persisted.copyWith(deleteFromSourceEnabled: enabled),
+    );
+  }
+
+  @override
+  Future<void> saveImageLookupHistoryEnabled(bool enabled) {
+    return _save(
+      'saveImageLookupHistoryEnabled',
+      () =>
+          persisted = persisted.copyWith(imageLookupHistoryEnabled: enabled),
+    );
+  }
+
+  @override
+  Future<void> saveMediaLookupMode(MediaLookupMode mode) {
+    return _save(
+      'saveMediaLookupMode',
+      () => persisted = persisted.copyWith(mediaLookupMode: mode),
+    );
+  }
+
+  @override
+  Future<void> saveVideoFrameLookupPrecision(
+    VideoFrameLookupPrecision precision,
+  ) {
+    return _save(
+      'saveVideoFrameLookupPrecision',
+      () => persisted =
+          persisted.copyWith(videoFrameLookupPrecision: precision),
+    );
+  }
+
+  @override
+  Future<void> savePlaybackSettings(PlaybackSettings settings) {
+    playbackPayloads.add(settings);
+    return _save(
+      'savePlaybackSettings',
+      () => persisted = persisted.copyWith(playbackSettings: settings),
+    );
+  }
+
+  @override
+  Future<void> saveAutoNavigateSiblingDirectories(bool enabled) {
+    return _save(
+      'saveAutoNavigateSiblingDirectories',
+      () => persisted =
+          persisted.copyWith(autoNavigateSiblingDirectories: enabled),
+    );
+  }
+
+  @override
+  Future<void> saveNavigateToSiblingAfterDirectoryDelete(bool enabled) {
+    return _save(
+      'saveNavigateToSiblingAfterDirectoryDelete',
+      () => persisted = persisted.copyWith(
+        navigateToSiblingAfterDirectoryDelete: enabled,
+      ),
+    );
+  }
+
+  @override
+  Future<void> saveShowDirectoryTaggedMediaCounts(bool enabled) {
+    return _save(
+      'saveShowDirectoryTaggedMediaCounts',
+      () => persisted =
+          persisted.copyWith(showDirectoryTaggedMediaCounts: enabled),
+    );
+  }
+
+  @override
+  Future<void> saveSlideshowControlsHideDelay(Duration delay) {
+    slideshowSaves.add(delay);
+    return _save(
+      'saveSlideshowControlsHideDelay',
+      () => persisted = persisted.copyWith(slideshowControlsHideDelay: delay),
+    );
+  }
+}
+
+ProviderContainer _makeContainer(_FakeSettingsRepository fake) {
+  final container = ProviderContainer(
+    overrides: [settingsRepositoryProvider.overrideWithValue(fake)],
+  );
+  addTearDown(container.dispose);
+  return container;
+}
+
+Future<SettingsViewModel> _readyNotifier(ProviderContainer container) async {
+  await container.read(settingsViewModelProvider.future);
+  return container.read(settingsViewModelProvider.notifier);
+}
+
+AppSettings _published(ProviderContainer container) {
+  return container.read(settingsViewModelProvider).value!;
+}
+
+void main() {
+  test('updates apply optimistically before persistence settles', () async {
+    final fake = _FakeSettingsRepository();
+    fake.saveGates['saveThemeMode'] = Completer<void>();
+    final container = _makeContainer(fake);
+    final notifier = await _readyNotifier(container);
+
+    final pending = notifier.updateThemeMode(ThemeMode.dark);
+
+    // Optimistic: visible immediately while the write is still gated.
+    expect(_published(container).themeMode, ThemeMode.dark);
+    expect(fake.persisted.themeMode, ThemeMode.system);
+
+    fake.saveGates['saveThemeMode']!.complete();
+    await pending;
+
+    expect(_published(container).themeMode, ThemeMode.dark);
+    expect(fake.persisted.themeMode, ThemeMode.dark);
+  });
+
+  test('same-field updates persist in call order', () async {
+    final fake = _FakeSettingsRepository();
+    final container = _makeContainer(fake);
+    final notifier = await _readyNotifier(container);
+
+    final first = notifier.updateThemeMode(ThemeMode.light);
+    final second = notifier.updateThemeMode(ThemeMode.dark);
+    await Future.wait([first, second]);
+
+    expect(fake.themeStarted, [ThemeMode.light, ThemeMode.dark]);
+    expect(_published(container).themeMode, ThemeMode.dark);
+    expect(fake.persisted.themeMode, ThemeMode.dark);
+  });
+
+  test('a failed field does not erase an unrelated change', () async {
+    final fake = _FakeSettingsRepository();
+    fake.failures['saveThemeMode'] = 1;
+    final container = _makeContainer(fake);
+    final notifier = await _readyNotifier(container);
+
+    await Future.wait([
+      notifier.updateThemeMode(ThemeMode.dark),
+      notifier.updateThumbnailDiskCache(false),
+    ]);
+
+    expect(_published(container).themeMode, ThemeMode.system);
+    expect(_published(container).thumbnailDiskCacheEnabled, isFalse);
+    expect(fake.persisted.themeMode, ThemeMode.system);
+    expect(fake.persisted.thumbnailDiskCacheEnabled, isFalse);
+  });
+
+  test('failed autoplay then successful loop keeps loop only', () async {
+    final fake = _FakeSettingsRepository();
+    fake.failures['savePlaybackSettings'] = 1;
+    final container = _makeContainer(fake);
+    final notifier = await _readyNotifier(container);
+
+    await Future.wait([
+      notifier.updateAutoplayVideos(true),
+      notifier.updateLoopVideos(true),
+    ]);
+
+    expect(_published(container).playbackSettings.autoplayVideos, isFalse);
+    expect(_published(container).playbackSettings.loopVideos, isTrue);
+    expect(fake.persisted.playbackSettings.autoplayVideos, isFalse);
+    expect(fake.persisted.playbackSettings.loopVideos, isTrue);
+    // The retried write was derived from confirmed settings, so the
+    // rolled-back autoplay value did not leak into the loop payload.
+    expect(fake.playbackPayloads.length, 2);
+    expect(fake.playbackPayloads.last.autoplayVideos, isFalse);
+    expect(fake.playbackPayloads.last.loopVideos, isTrue);
+  });
+
+  test('the queue recovers after a failure', () async {
+    final fake = _FakeSettingsRepository();
+    fake.failures['saveThemeMode'] = 1;
+    final container = _makeContainer(fake);
+    final notifier = await _readyNotifier(container);
+
+    await notifier.updateThemeMode(ThemeMode.dark);
+    expect(_published(container).themeMode, ThemeMode.system);
+
+    await notifier.updateThemeMode(ThemeMode.light);
+    expect(_published(container).themeMode, ThemeMode.light);
+    expect(fake.persisted.themeMode, ThemeMode.light);
+  });
+
+  test('refresh waits for pending writes before reloading', () async {
+    final fake = _FakeSettingsRepository();
+    fake.saveGates['saveThemeMode'] = Completer<void>();
+    final container = _makeContainer(fake);
+    final notifier = await _readyNotifier(container);
+    final loadsBeforeRefresh = fake.loadCalls;
+
+    final update = notifier.updateThemeMode(ThemeMode.dark);
+    final refresh = notifier.refreshSettings();
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+
+    // The reload has not started while the write is still gated.
+    expect(fake.loadCalls, loadsBeforeRefresh);
+    expect(_published(container).themeMode, ThemeMode.dark);
+
+    fake.saveGates['saveThemeMode']!.complete();
+    await Future.wait([update, refresh]);
+
+    expect(fake.loadCalls, loadsBeforeRefresh + 1);
+    expect(
+      fake.events.indexOf('saveThemeMode:finish'),
+      lessThan(fake.events.lastIndexOf('load:start')),
+    );
+    expect(_published(container).themeMode, ThemeMode.dark);
+    expect(fake.persisted.themeMode, ThemeMode.dark);
+  });
+
+  test('a failed load can be retried through refresh', () async {
+    final fake = _FakeSettingsRepository();
+    fake.loadFailures = 1;
+    final container = _makeContainer(fake);
+
+    await expectLater(
+      container.read(settingsViewModelProvider.future),
+      throwsA(isA<StateError>()),
+    );
+    expect(container.read(settingsViewModelProvider).hasError, isTrue);
+
+    final notifier = container.read(settingsViewModelProvider.notifier);
+    await notifier.refreshSettings();
+
+    expect(container.read(settingsViewModelProvider).hasValue, isTrue);
+    expect(_published(container).themeMode, ThemeMode.system);
+    expect(fake.loadCalls, 2);
+  });
+
+  test('slideshow delay updates clamp to the supported range', () async {
+    final fake = _FakeSettingsRepository();
+    final container = _makeContainer(fake);
+    final notifier = await _readyNotifier(container);
+
+    await notifier.updateSlideshowControlsHideDelay(
+      const Duration(seconds: 999),
+    );
+    expect(
+      _published(container).slideshowControlsHideDelay,
+      const Duration(seconds: 30),
+    );
+    expect(
+      fake.persisted.slideshowControlsHideDelay,
+      const Duration(seconds: 30),
+    );
+
+    await notifier.updateSlideshowControlsHideDelay(Duration.zero);
+    expect(
+      _published(container).slideshowControlsHideDelay,
+      const Duration(seconds: 1),
+    );
+    expect(
+      fake.persisted.slideshowControlsHideDelay,
+      const Duration(seconds: 1),
+    );
+    expect(fake.slideshowSaves, [
+      const Duration(seconds: 30),
+      const Duration(seconds: 1),
+    ]);
+  });
+}
