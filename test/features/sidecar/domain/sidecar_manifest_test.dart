@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_fast_view/features/sidecar/data/sidecar_serializer.dart';
 import 'package:media_fast_view/features/sidecar/domain/entities/sidecar_file_entry.dart';
@@ -81,6 +83,169 @@ void main() {
       expect(serializer.decode('not json {'), isNull);
       expect(serializer.decode('[]'), isNull);
       expect(serializer.decode('{"schema":"other"}'), isNull);
+    });
+  });
+
+  group('SidecarManifest tolerant scalars', () {
+    Map<String, dynamic> baseManifestJson() => <String, dynamic>{
+      'schema': kSidecarManifestSchema,
+      'version': kSidecarManifestVersion,
+      'generatedAt': DateTime.utc(2026, 7, 18).toIso8601String(),
+      'folderTags': <dynamic>['Family'],
+      'folderFavorite': false,
+      'tags': <String, dynamic>{
+        'Family': <String, dynamic>{'color': 0xFFFF0000},
+      },
+      'files': <String, dynamic>{
+        'a.jpg': <String, dynamic>{
+          'size': 100,
+          'mtimeMs': 200,
+          'tags': <dynamic>['Family'],
+        },
+      },
+    };
+
+    test('malformed generatedAt falls back to epoch without throwing', () {
+      for (final bad in <dynamic>[
+        123,
+        true,
+        null,
+        'not-a-date',
+        <String>['x'],
+      ]) {
+        final json = baseManifestJson()..['generatedAt'] = bad;
+        final manifest = SidecarManifest.fromJson(json);
+        expect(manifest, isNotNull, reason: 'generatedAt=$bad');
+        expect(
+          manifest!.generatedAt,
+          DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+          reason: 'generatedAt=$bad',
+        );
+      }
+      final missing = baseManifestJson()..remove('generatedAt');
+      expect(
+        SidecarManifest.fromJson(missing)!.generatedAt,
+        DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+      );
+    });
+
+    test('malformed tag colors fall back to zero and keep valid ones', () {
+      final json = baseManifestJson()
+        ..['tags'] = <String, dynamic>{
+          'good': <String, dynamic>{'color': 42},
+          'asString': <String, dynamic>{'color': 'red'},
+          'asBool': <String, dynamic>{'color': true},
+          'asNull': <String, dynamic>{'color': null},
+          'asList': <String, dynamic>{'color': <dynamic>[1]},
+          'missing': <String, dynamic>{},
+        };
+      final manifest = SidecarManifest.fromJson(json)!;
+      expect(manifest.tags['good']!.color, 42);
+      expect(manifest.tags['asString']!.color, 0);
+      expect(manifest.tags['asBool']!.color, 0);
+      expect(manifest.tags['asNull']!.color, 0);
+      expect(manifest.tags['asList']!.color, 0);
+      expect(manifest.tags['missing']!.color, 0);
+    });
+
+    test('malformed sizes and mtimes fall back to zero', () {
+      final json = baseManifestJson()
+        ..['files'] = <String, dynamic>{
+          'good.jpg': <String, dynamic>{'size': 7, 'mtimeMs': 9},
+          'bad.jpg': <String, dynamic>{'size': 'big', 'mtimeMs': true},
+          'nulls.jpg': <String, dynamic>{'size': null, 'mtimeMs': null},
+          'missing.jpg': <String, dynamic>{},
+        };
+      final manifest = SidecarManifest.fromJson(json)!;
+      expect(manifest.files['good.jpg']!.size, 7);
+      expect(manifest.files['good.jpg']!.mtimeMs, 9);
+      expect(manifest.files['bad.jpg']!.size, 0);
+      expect(manifest.files['bad.jpg']!.mtimeMs, 0);
+      expect(manifest.files['nulls.jpg']!.size, 0);
+      expect(manifest.files['nulls.jpg']!.mtimeMs, 0);
+      expect(manifest.files['missing.jpg']!.size, 0);
+      expect(manifest.files['missing.jpg']!.mtimeMs, 0);
+    });
+
+    test('mixed tag lists keep only strings', () {
+      final json = baseManifestJson()
+        ..['folderTags'] = <dynamic>['Family', 42, true, null, 'Travel']
+        ..['files'] = <String, dynamic>{
+          'a.jpg': <String, dynamic>{
+            'size': 1,
+            'mtimeMs': 2,
+            'tags': <dynamic>['Family', 7, null, 'Travel'],
+          },
+        };
+      final manifest = SidecarManifest.fromJson(json)!;
+      expect(manifest.folderTags, <String>['Family', 'Travel']);
+      expect(manifest.files['a.jpg']!.tags, <String>['Family', 'Travel']);
+    });
+
+    test('non-list tag collections fall back to empty', () {
+      for (final bad in <dynamic>['Family', 42, true, <String, dynamic>{}]) {
+        final json = baseManifestJson()
+          ..['folderTags'] = bad
+          ..['files'] = <String, dynamic>{
+            'a.jpg': <String, dynamic>{
+              'size': 1,
+              'mtimeMs': 2,
+              'tags': bad,
+            },
+          };
+        final manifest = SidecarManifest.fromJson(json)!;
+        expect(manifest.folderTags, isEmpty, reason: 'folderTags=$bad');
+        expect(manifest.files['a.jpg']!.tags, isEmpty, reason: 'tags=$bad');
+      }
+    });
+
+    test('malformed nested tag/file values are skipped, valid kept', () {
+      final json = baseManifestJson()
+        ..['tags'] = <String, dynamic>{
+          'good': <String, dynamic>{'color': 5},
+          'badString': 'nope',
+          'badNum': 7,
+          'badNull': null,
+          'badList': <dynamic>[],
+        }
+        ..['files'] = <String, dynamic>{
+          'good.jpg': <String, dynamic>{'size': 3, 'mtimeMs': 4},
+          'badString': 'nope',
+          'badNum': 9,
+          'badNull': null,
+        };
+      final manifest = SidecarManifest.fromJson(json)!;
+      expect(manifest.tags.keys, <String>['good']);
+      expect(manifest.tags['good']!.color, 5);
+      expect(manifest.files.keys, <String>['good.jpg']);
+      expect(manifest.files['good.jpg']!.size, 3);
+    });
+
+    test('non-map tags/files sections fall back to empty', () {
+      for (final bad in <dynamic>[<dynamic>[], 'x', 42]) {
+        final json = baseManifestJson()
+          ..['tags'] = bad
+          ..['files'] = bad;
+        final manifest = SidecarManifest.fromJson(json)!;
+        expect(manifest.tags, isEmpty, reason: 'tags=$bad');
+        expect(manifest.files, isEmpty, reason: 'files=$bad');
+      }
+    });
+
+    test('schema-only manifest accepted with missing/unknown versions', () {
+      const serializer = SidecarSerializer();
+      for (final version in <dynamic>[null, 999, 'v2']) {
+        final raw = <String, dynamic>{
+          'schema': kSidecarManifestSchema,
+          if (version != null) 'version': version,
+        };
+        final manifest = SidecarManifest.fromJson(raw);
+        expect(manifest, isNotNull, reason: 'version=$version');
+        expect(manifest!.tags, isEmpty);
+        expect(manifest.files, isEmpty);
+        // Same acceptance through the tolerant top-level decoder.
+        expect(serializer.decode(jsonEncode(raw)), isNotNull);
+      }
     });
   });
 }

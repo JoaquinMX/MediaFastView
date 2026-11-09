@@ -35,9 +35,11 @@ class SidecarFileEntry {
 
   static SidecarFileEntry fromJson(Map<String, dynamic> json) {
     final tagsRaw = json['tags'];
+    final sizeRaw = json['size'];
+    final mtimeRaw = json['mtimeMs'];
     return SidecarFileEntry(
-      size: (json['size'] as num?)?.toInt() ?? 0,
-      mtimeMs: (json['mtimeMs'] as num?)?.toInt() ?? 0,
+      size: sizeRaw is num ? sizeRaw.toInt() : 0,
+      mtimeMs: mtimeRaw is num ? mtimeRaw.toInt() : 0,
       tags: tagsRaw is List
           ? tagsRaw.whereType<String>().toList(growable: false)
           : const <String>[],

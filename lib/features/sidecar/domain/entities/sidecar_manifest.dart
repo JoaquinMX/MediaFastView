@@ -29,7 +29,8 @@ class SidecarTagDef {
   Map<String, dynamic> toJson() => <String, dynamic>{'color': color};
 
   static SidecarTagDef fromJson(Map<String, dynamic> json) {
-    return SidecarTagDef(color: (json['color'] as num?)?.toInt() ?? 0);
+    final colorRaw = json['color'];
+    return SidecarTagDef(color: colorRaw is num ? colorRaw.toInt() : 0);
   }
 }
 
@@ -111,14 +112,24 @@ class SidecarManifest {
     }
 
     return SidecarManifest(
-      generatedAt:
-          DateTime.tryParse(json['generatedAt'] as String? ?? '') ??
-          DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+      generatedAt: _parseGeneratedAt(json['generatedAt']),
       folderTags: _stringList(json['folderTags']),
       folderFavorite: json['folderFavorite'] == true,
       tags: tags,
       files: files,
     );
+  }
+
+  /// Parses an optional ISO-8601 timestamp, falling back to the epoch for
+  /// missing, non-string, or malformed values.
+  static DateTime _parseGeneratedAt(dynamic value) {
+    if (value is String) {
+      final parsed = DateTime.tryParse(value);
+      if (parsed != null) {
+        return parsed;
+      }
+    }
+    return DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
   }
 
   static List<String> _stringList(dynamic value) {
