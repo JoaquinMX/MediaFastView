@@ -15,30 +15,26 @@ import '../../domain/entities/viewer_state_entity.dart';
 import '../../domain/paged_media_viewer_source.dart';
 import '../models/full_screen_exit_result.dart';
 import '../view_models/full_screen_view_model.dart';
+import '../widgets/full_screen_controls_overlay.dart';
+import '../widgets/full_screen_image_provider.dart';
 import '../widgets/full_screen_image_viewer.dart';
 import '../widgets/full_screen_video_player.dart';
 
-import '../../../../shared/widgets/media_playback_controls.dart';
-import '../../../../shared/widgets/media_progress_indicator.dart';
 import '../../../../shared/widgets/permission_issue_panel.dart';
-import '../../../../shared/widgets/favorite_toggle_button.dart';
 import '../../../../shared/providers/settings_providers.dart';
-import '../../../../core/constants/ui_constants.dart';
-import '../../../../core/services/file_transfer_result.dart';
-import '../../../../core/utils/file_size_formatter.dart';
-import '../../../../shared/widgets/delete_media_action.dart';
 import '../../../../shared/widgets/finder_media_actions.dart';
 import '../../../../shared/widgets/move_copy_media_action.dart';
 import '../../../../shared/widgets/reveal_media_action.dart';
 import '../../../../shared/widgets/shortcut_help_overlay.dart';
-import '../../../../shared/widgets/tag_overlay.dart';
 import '../../../../shared/widgets/tag_selection_dialog.dart';
-import '../../../../shared/widgets/base_media_viewer_overlay.dart';
-import '../../../../shared/widgets/media_viewer_overlay.dart';
-import '../../../../shared/widgets/video_bottom_controls.dart';
+import '../../../../core/constants/ui_constants.dart';
+import '../../../../core/services/file_transfer_result.dart';
+import '../../../../core/utils/file_size_formatter.dart';
+import '../../../../shared/widgets/delete_media_action.dart';
 import '../../../../shared/utils/tag_mutation_service.dart';
 import '../../../../shared/utils/playback_speed_policy.dart';
 import '../../../tagging/presentation/widgets/tag_creation_dialog.dart';
+
 import 'package:media_fast_view/shared/providers/active_profile_provider.dart';
 import 'package:media_fast_view/shared/providers/collections_providers.dart';
 
@@ -53,6 +49,8 @@ class FullScreenViewerScreen extends ConsumerStatefulWidget {
     this.mediaList,
     this.siblingDirectories,
     this.currentDirectoryIndex,
+    this.neighborMediaGetter,
+    this.activePlayerMediaId,
   }) : pagedSource = null,
        initialAssetId = null;
 
@@ -60,6 +58,8 @@ class FullScreenViewerScreen extends ConsumerStatefulWidget {
     super.key,
     required PagedMediaViewerSource source,
     required String assetId,
+    this.neighborMediaGetter,
+    this.activePlayerMediaId,
   }) : pagedSource = source,
        initialAssetId = assetId,
        directoryPath = '',
@@ -81,6 +81,22 @@ class FullScreenViewerScreen extends ConsumerStatefulWidget {
   final List<DirectoryNavigationTarget>? siblingDirectories;
   final int? currentDirectoryIndex;
 
+  /// P2 contract — neighbor getter (consumption side, optional).
+  ///
+  /// When P2 lands a dedicated `FullScreenViewModel.adjacentMedia(offset)`
+  /// getter, callers may inject it here as `((offset) => ...)`; while the
+  /// input is deferred, null falls back to reading the loaded media list
+  /// directly (see [resolveFullScreenNeighbor]). Never required for this
+  /// partition to compile or behave sanely.
+  final MediaEntity? Function(int offset)? neighborMediaGetter;
+
+  /// P3 contract — active-player input (consumption side, optional).
+  ///
+  /// Names the media item the shared player should currently drive. Null
+  /// (the default while P3's input is deferred) is a no-op that drives the
+  /// on-screen media (see [shouldDriveFullScreenPlayer]).
+  final String? activePlayerMediaId;
+
   @override
   ConsumerState<FullScreenViewerScreen> createState() =>
       _FullScreenViewerScreenState();
@@ -99,6 +115,16 @@ class _FullScreenViewerScreenState
   Offset? _swipeLatestPosition;
   int? _swipePointerId;
   Stopwatch? _swipeStopwatch;
+
+  // Neighbor precache bookkeeping: only the immediate previous/next eligible
+  // images are ever scheduled, keyed by the current item identity so playback
+  // ticks and hover never reschedule. [_precacheGeneration] discards obsolete
+  // pending work on rapid navigation; the in-flight set bounds concurrent
+  // decodes; failures are swallowed without touching viewer state.
+  int _precacheGeneration = 0;
+  String? _lastPrecacheKey;
+  final Set<String> _precacheDone = <String>{};
+  final Set<String> _precacheInFlight = <String>{};
 
   @override
   void initState() {
@@ -147,7 +173,34 @@ class _FullScreenViewerScreenState
         );
       }
     }
-    final state = ref.watch(fullScreenViewModelProvider);
+    // Narrow top-level selection: the scaffold chrome only rebuilds when the
+    // viewer switches kind (initial/loading/loaded/revoked/error), never on
+    // playback position ticks or hover.
+    final stateKind = ref.watch(
+      fullScreenViewModelProvider.select(
+        (state) => switch (state) {
+          FullScreenInitial() => _FullScreenKind.initial,
+          FullScreenLoading() => _FullScreenKind.loading,
+          FullScreenLoaded() => _FullScreenKind.loaded,
+          FullScreenPermissionRevoked() => _FullScreenKind.revoked,
+          FullScreenError() => _FullScreenKind.error,
+        },
+      ),
+    );
+    // Neighbor precache trigger: identity key only. Position ticks and hover
+    // leave the key unchanged, so they never reschedule precache.
+    ref.listen<String?>(
+      fullScreenViewModelProvider.select(
+        (state) => state is FullScreenLoaded
+            ? '${state.currentMedia.id}\n${state.currentMedia.path}'
+            : null,
+      ),
+      (previous, next) {
+        if (next != null && next != previous) {
+          _scheduleNeighborPrecache();
+        }
+      },
+    );
     final colorScheme = Theme.of(context).colorScheme;
 
     return Scaffold(
@@ -160,226 +213,213 @@ class _FullScreenViewerScreenState
           children: [
             // Main content
             Positioned.fill(
-              child: switch (state) {
-                FullScreenInitial() => Center(
+              child: switch (stateKind) {
+                _FullScreenKind.initial || _FullScreenKind.loading => Center(
                   child: CircularProgressIndicator(
                     color: colorScheme.onSurface,
                   ),
                 ),
-                FullScreenLoading() => Center(
-                  child: CircularProgressIndicator(
-                    color: colorScheme.onSurface,
-                  ),
-                ),
-                FullScreenLoaded() =>
-                  _viewModel.currentAssetAvailable
-                      ? _buildMediaContent(state)
-                      : Center(
-                          child: Padding(
-                            padding: const EdgeInsets.all(24),
-                            child: Text(
-                              'This collection member is unavailable.\n${state.currentMedia.path}',
-                              textAlign: TextAlign.center,
-                              style: TextStyle(color: colorScheme.onSurface),
-                            ),
-                          ),
-                        ),
-                FullScreenPermissionRevoked() => _buildPermissionRevoked(),
-                FullScreenError(message: final message) => Center(
-                  child: Text(
-                    message,
-                    style: TextStyle(color: colorScheme.onSurface),
-                  ),
-                ),
+                _FullScreenKind.loaded => _buildLoadedContent(colorScheme),
+                _FullScreenKind.revoked => _buildPermissionRevoked(),
+                _FullScreenKind.error => const _FullScreenErrorMessage(),
               },
             ),
 
-            // Overlay controls
-            if (state is FullScreenLoaded && _showControls) ...[
-              // Top and bottom control overlays
-              BaseMediaViewerOverlay.fullScreen(
-                media: state.currentMedia,
-                tags: state.allTags,
-                selectedTagIds: _viewModel.currentAssetAvailable
-                    ? state.currentMedia.tagIds.toSet()
-                    : const <String>{},
-                onTagTapped: _viewModel.currentAssetAvailable
-                    ? _handleTagChipTapped
-                    : null,
-                closeButton: IconButton(
-                  onPressed: _popWithResult,
-                  icon: Platform.isMacOS
-                      ? Icon(Icons.arrow_back, color: colorScheme.onSurface)
-                      : Icon(Icons.close, color: colorScheme.onSurface),
-                ),
-                helpButton: IconButton(
-                  onPressed: _showShortcutHelp,
-                  icon: Icon(Icons.help_outline, color: colorScheme.onSurface),
-                  tooltip: 'Keyboard shortcuts (?)',
-                ),
-                favoriteButton: _viewModel.currentAssetAvailable
-                    ? FavoriteToggleButton(
-                        isFavorite: state.isFavorite,
-                        onToggle: () => _toggleFavoriteAndRefreshTags(),
-                        iconSize: 28,
-                        favoriteColor: colorScheme.error,
-                        idleColor: colorScheme.onSurface,
-                      )
-                    : null,
-                tagEditorButton: _viewModel.currentAssetAvailable
-                    ? IconButton.filledTonal(
-                        onPressed: () => _openTagEditor(state.currentMedia),
-                        icon: const Icon(Icons.add),
-                        tooltip: 'Add or edit tags',
-                        style: IconButton.styleFrom(
-                          foregroundColor: colorScheme.onSurface,
-                          backgroundColor: colorScheme.primary.withOpacity(0.2),
-                        ),
-                      )
-                    : null,
-                moveButton: _viewModel.canRemoveCurrentMembership
-                    ? IconButton(
-                        onPressed: _removingMembership
-                            ? null
-                            : _removeCurrentCollectionMember,
-                        icon: const Icon(Icons.remove_circle_outline),
-                        tooltip: 'Remove from collection (original stays)',
-                      )
-                    : Platform.isMacOS && _viewModel.currentAssetAvailable
-                    ? PopupMenuButton<TransferMode>(
-                        icon: Icon(
-                          Icons.drive_file_move_outline,
-                          color: colorScheme.onSurface,
-                        ),
-                        tooltip: 'Move (⌘M) or copy (⌘D)',
-                        onSelected: (mode) => unawaited(
-                          _handleTransferCurrentMedia(state.currentMedia, mode),
-                        ),
-                        itemBuilder: (context) => const [
-                          PopupMenuItem(
-                            value: TransferMode.move,
-                            child: Text('Move to…'),
-                          ),
-                          PopupMenuItem(
-                            value: TransferMode.copy,
-                            child: Text('Copy to…'),
-                          ),
-                        ],
-                      )
-                    : null,
-                deleteButton:
-                    Platform.isMacOS && _viewModel.currentAssetAvailable
-                    ? IconButton(
-                        onPressed: () =>
-                            _handleDeleteCurrentMedia(state.currentMedia),
-                        icon: Icon(
-                          Icons.delete_outline,
-                          color: colorScheme.error,
-                        ),
-                        tooltip: 'Move to Trash (Del)',
-                      )
-                    : null,
-                progress: MediaProgressData(
-                  currentIndex: state.currentIndex,
-                  totalItems: state.mediaList.length,
-                  showProgressBar: false, // Hide overlay progress for videos
-                ),
-                playback: MediaPlaybackData(
-                  isPlaying: state.isPlaying,
-                  isLooping: state.isLooping,
-                  isShuffleEnabled: false,
-                  isMuted: state.isMuted,
-                  playbackSpeed: state.playbackSpeed,
-                  playbackSpeedOptions: PlaybackSpeedPolicy.presets,
-                  progress: state.totalDuration.inMilliseconds > 0
-                      ? state.currentPosition.inMilliseconds /
-                            state.totalDuration.inMilliseconds
-                      : 0.0,
-                  totalDuration: state.totalDuration,
-                ),
-                onPlayPause: _viewModel.togglePlayPause,
-                onNext: _handleNextNavigation,
-                onPrevious: _handlePreviousNavigation,
-                onToggleLoop: _viewModel.toggleLoop,
-                onToggleShuffle: () {}, // Not supported in full-screen
-                onToggleMute: _viewModel.toggleMute,
-                onToggleVideoLoop: () {}, // Not supported in full-screen
-                onDurationSelected: (duration) {}, // Not supported
-                onPlaybackSpeedSelected: _viewModel.setPlaybackSpeed,
+            // Overlay controls: metadata/actions and timeline live in
+            // narrowly-selected Consumer subtrees inside the overlay, so
+            // position-only updates rebuild just the timeline controls.
+            if (stateKind == _FullScreenKind.loaded && _showControls)
+              FullScreenControlsOverlay(
+                onClose: _popWithResult,
+                onHelp: () => unawaited(_showShortcutHelp()),
+                onToggleFavorite: _toggleFavoriteAndRefreshTags,
+                onEditTags: _openTagEditor,
+                onRemoveMembership: () =>
+                    unawaited(_removeCurrentCollectionMember()),
+                onTransfer: _handleOverlayTransfer,
+                onDelete: (media) =>
+                    unawaited(_handleDeleteCurrentMedia(media)),
+                onTagTapped: _handleTagChipTapped,
+                onNext: () => unawaited(_handleNextNavigation()),
+                onPrevious: () => unawaited(_handlePreviousNavigation()),
                 onSeek: _handleSeek,
-                playbackVisibility: state.currentMedia.type.isTimeBased
-                    ? const MediaPlaybackControlVisibility(
-                        showPrevious:
-                            false, // Hide overlay controls for videos - handled by VideoBottomControls
-                        showNext: false,
-                        showPlayPause: false,
-                        showLoop: false,
-                        showMute: false,
-                        showShuffle: false,
-                        showDurationSlider: false,
-                        showProgressBar: false,
-                        showVideoLoop: false,
-                        showPlaybackSpeed: false,
-                      )
-                    : const MediaPlaybackControlVisibility(
-                        showPrevious: true,
-                        showNext: true,
-                        showPlayPause: false,
-                        showLoop: false,
-                        showMute: false,
-                        showShuffle: false,
-                        showDurationSlider: false,
-                        showProgressBar: false,
-                        showVideoLoop: false,
-                        showPlaybackSpeed: false,
-                      ),
-                showPlaybackForImages: true,
-                showBottomControlsForVideos:
-                    state.currentMedia.type.isTimeBased,
-                bottomControlsConfig: state.currentMedia.type.isTimeBased
-                    ? VideoBottomControlsConfig(
-                        showRow1: false, // No media counter for full screen
-                        showRow2: true, // Video progress
-                        showRow3: true, // Combined controls
-                        showRow4: true, // Show secondary row for speed
-                        showShuffleInRow4: false, // No shuffle for single media
-                        showVideoLoopInRow4: false, // Not used
-                        isFullScreen: true,
-                        currentIndex: 0, // Not used
-                        totalItems: 1, // Not used
-                        videoProgress: state.totalDuration.inMilliseconds > 0
-                            ? state.currentPosition.inMilliseconds /
-                                  state.totalDuration.inMilliseconds
-                            : 0.0,
-                        onSeek: _handleSeek,
-                        totalDuration: state.totalDuration,
-                        isPlaying: state.isPlaying,
-                        onPlayPause: _viewModel.togglePlayPause,
-                        onNext: _handleNextNavigation,
-                        onPrevious: _handlePreviousNavigation,
-                        isLooping: state.isLooping,
-                        onToggleLoop: _viewModel.toggleLoop,
-                        isMuted: state.isMuted,
-                        onToggleMute: _viewModel.toggleMute,
-                        isShuffleEnabled: false, // Not used
-                        onToggleShuffle: () {}, // Not supported
-                        isVideoLooping: false, // Not supported
-                        onToggleVideoLoop: () {}, // Not supported
-                        playbackSpeed: state.playbackSpeed,
-                        onPlaybackSpeedSelected: _viewModel.setPlaybackSpeed,
-                        playbackSpeedOptions: PlaybackSpeedPolicy.presets,
-                      )
-                    : null,
+                removingMembership: _removingMembership,
+                activeMediaId: widget.activePlayerMediaId,
               ),
-            ],
           ],
         ),
       ),
     );
   }
 
-  Widget _buildMediaContent(FullScreenLoaded state) {
-    final media = state.currentMedia;
+  /// Loaded branch: shows the unavailable-member notice when the paged
+  /// window flags the current asset, otherwise the selective media content.
+  /// Watches only the current index, so timeline ticks never rebuild this.
+  Widget _buildLoadedContent(ColorScheme colorScheme) {
+    return Consumer(
+      builder: (context, ref, _) {
+        ref.watch(
+          fullScreenViewModelProvider.select(
+            (state) => state is FullScreenLoaded ? state.currentIndex : -1,
+          ),
+        );
+        final viewModel = ref.read(fullScreenViewModelProvider.notifier);
+        final loaded = ref.read(fullScreenViewModelProvider);
+        if (loaded is! FullScreenLoaded) {
+          return Center(
+            child: CircularProgressIndicator(color: colorScheme.onSurface),
+          );
+        }
+        if (!viewModel.currentAssetAvailable) {
+          return Center(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Text(
+                'This collection member is unavailable.\n${loaded.currentMedia.path}',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: colorScheme.onSurface),
+              ),
+            ),
+          );
+        }
+        return _buildMediaContent();
+      },
+    );
+  }
+
+  void _handleOverlayTransfer(TransferMode mode) {
+    final state = ref.read(fullScreenViewModelProvider);
+    if (state is FullScreenLoaded) {
+      unawaited(_handleTransferCurrentMedia(state.currentMedia, mode));
+    }
+  }
+
+  /// Schedules precache of the immediate previous/next eligible images.
+  ///
+  /// Keyed strictly by current-item identity: playback ticks and hover leave
+  /// the key unchanged, so they never reschedule. Work is deduplicated
+  /// ([_lastPrecacheKey], [_precacheDone]), bounded to the two neighbors
+  /// with at most two in flight, obsolete pending callbacks are discarded
+  /// via [_precacheGeneration], and decode failures are swallowed without
+  /// replacing viewer state.
+  void _scheduleNeighborPrecache() {
+    final current = ref.read(fullScreenViewModelProvider);
+    if (current is! FullScreenLoaded) {
+      return;
+    }
+    final key = '${current.currentMedia.id}\n${current.currentMedia.path}';
+    if (key == _lastPrecacheKey) {
+      return;
+    }
+    _lastPrecacheKey = key;
+    final generation = ++_precacheGeneration;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || generation != _precacheGeneration) {
+        return;
+      }
+      final latest = ref.read(fullScreenViewModelProvider);
+      if (latest is! FullScreenLoaded) {
+        return;
+      }
+      if ('${latest.currentMedia.id}\n${latest.currentMedia.path}' != key) {
+        return;
+      }
+      final mediaQuery = MediaQuery.maybeOf(context);
+      final cacheWidth = fullScreenDecodeWidth(
+        viewportWidth: mediaQuery?.size.width ?? 0,
+        devicePixelRatio: mediaQuery?.devicePixelRatio ?? 1,
+      );
+      for (final offset in const <int>[-1, 1]) {
+        if (_precacheInFlight.length >= 2) {
+          break;
+        }
+        final neighbor = resolveFullScreenNeighbor(
+          mediaList: latest.mediaList,
+          currentIndex: latest.currentIndex,
+          offset: offset,
+          neighborGetter: widget.neighborMediaGetter,
+        );
+        if (neighbor == null) {
+          continue;
+        }
+        final neighborKey = '${neighbor.id}\n${neighbor.path}';
+        if (neighborKey == key ||
+            _precacheDone.contains(neighborKey) ||
+            _precacheInFlight.contains(neighborKey)) {
+          continue;
+        }
+        _precacheInFlight.add(neighborKey);
+        final provider = fullScreenImageProvider(
+          neighbor,
+          cacheWidth: cacheWidth,
+        );
+        unawaited(
+          precacheImage(provider, context).then<void>(
+            (_) {
+              _precacheInFlight.remove(neighborKey);
+              if (!mounted || generation != _precacheGeneration) {
+                return;
+              }
+              _precacheDone.add(neighborKey);
+              if (_precacheDone.length > 24) {
+                _precacheDone.remove(_precacheDone.first);
+              }
+            },
+            onError: (Object _, StackTrace __) {
+              _precacheInFlight.remove(neighborKey);
+            },
+          ),
+        );
+      }
+    });
+  }
+
+  /// Media surface subtree. Selects identity (id/path/type/tag list) plus the
+  /// playback settings the player must observe — never position/duration, so
+  /// ticks rebuild only the timeline overlay. Same-ID path or tag changes
+  /// still rebuild via the path and tag key (not MediaEntity equality).
+  Widget _buildMediaContent() {
+    return Consumer(
+      builder: (context, ref, _) {
+        final selection = ref.watch(
+          fullScreenViewModelProvider.select(
+            (state) => state is FullScreenLoaded
+                ? (
+                    id: state.currentMedia.id,
+                    path: state.currentMedia.path,
+                    type: state.currentMedia.type,
+                    tagKey: state.currentMedia.tagIds.join('\x1f'),
+                    isPlaying: state.isPlaying,
+                    isMuted: state.isMuted,
+                    isLooping: state.isLooping,
+                    playbackSpeed: state.playbackSpeed,
+                  )
+                : null,
+          ),
+        );
+        if (selection == null) {
+          return const Center(
+            child: CircularProgressIndicator(color: Colors.white),
+          );
+        }
+        final loaded = ref.read(fullScreenViewModelProvider);
+        if (loaded is! FullScreenLoaded) {
+          return const Center(
+            child: CircularProgressIndicator(color: Colors.white),
+          );
+        }
+        final media = loaded.currentMedia;
+        if (media.id != selection.id || media.path != selection.path) {
+          return const Center(
+            child: CircularProgressIndicator(color: Colors.white),
+          );
+        }
+        return _buildMediaSurface(media);
+      },
+    );
+  }
+
+  Widget _buildMediaSurface(MediaEntity media) {
     final colorScheme = Theme.of(context).colorScheme;
     final isMobilePlatform = _isMobilePlatform();
 
@@ -396,7 +436,10 @@ class _FullScreenViewerScreenState
         child: MouseRegion(
           onHover: (_) {
             _hideControlsTimer?.cancel();
-            setState(() => _showControls = true);
+            // Avoid redundant rebuilds when the controls are already visible.
+            if (!_showControls) {
+              setState(() => _showControls = true);
+            }
           },
           onExit: (_) {
             _hideControlsTimer?.cancel();
@@ -409,6 +452,7 @@ class _FullScreenViewerScreenState
               media: media,
               onToggleControls: () =>
                   setState(() => _showControls = !_showControls),
+              activeMediaId: widget.activePlayerMediaId,
             ),
             MediaType.video => _buildVideoContent(media),
             MediaType.audio => _buildVideoContent(media),
@@ -779,26 +823,53 @@ class _FullScreenViewerScreenState
     }
   }
 
+  /// Player subtree. Selects playback settings only — never position or
+  /// duration — so timeline ticks update the overlay without rebuilding (or
+  /// re-creating the controller of) the player, while real setting changes
+  /// still reach it. Tracks same-ID path changes via the path.
   Widget _buildVideoContent(MediaEntity media) {
-    final currentState = ref.watch(fullScreenViewModelProvider);
-    final colorScheme = Theme.of(context).colorScheme;
-    if (currentState is! FullScreenLoaded) {
-      return Center(
-        child: CircularProgressIndicator(color: colorScheme.onSurface),
-      );
-    }
+    return Consumer(
+      builder: (context, ref, _) {
+        final selection = ref.watch(
+          fullScreenViewModelProvider.select(
+            (state) =>
+                state is FullScreenLoaded &&
+                    state.currentMedia.id == media.id &&
+                    state.currentMedia.path == media.path
+                ? (
+                    isPlaying: state.isPlaying,
+                    isMuted: state.isMuted,
+                    isLooping: state.isLooping,
+                    playbackSpeed: state.playbackSpeed,
+                  )
+                : null,
+          ),
+        );
+        if (selection == null) {
+          return const Center(
+            child: CircularProgressIndicator(color: Colors.white),
+          );
+        }
+        // P3 consumption: only drive the player for the active item; the
+        // default null input keeps driving the on-screen media.
+        final drivePlayer = shouldDriveFullScreenPlayer(
+          currentMediaId: media.id,
+          activeMediaId: widget.activePlayerMediaId,
+        );
 
-    return FullScreenVideoPlayer(
-      key: _videoPlayerKey,
-      media: media,
-      isPlaying: currentState.isPlaying,
-      isMuted: currentState.isMuted,
-      isLooping: currentState.isLooping,
-      playbackSpeed: currentState.playbackSpeed,
-      onPositionUpdate: _viewModel.updateVideoPosition,
-      onDurationUpdate: _viewModel.updateVideoDuration,
-      onPlayingStateUpdate: _viewModel.updatePlayingState,
-      onPlaybackSpeedRejected: _handlePlaybackSpeedRejected,
+        return FullScreenVideoPlayer(
+          key: _videoPlayerKey,
+          media: media,
+          isPlaying: drivePlayer && selection.isPlaying,
+          isMuted: selection.isMuted,
+          isLooping: selection.isLooping,
+          playbackSpeed: selection.playbackSpeed,
+          onPositionUpdate: _viewModel.updateVideoPosition,
+          onDurationUpdate: _viewModel.updateVideoDuration,
+          onPlayingStateUpdate: _viewModel.updatePlayingState,
+          onPlaybackSpeedRejected: _handlePlaybackSpeedRejected,
+        );
+      },
     );
   }
 
@@ -1189,5 +1260,31 @@ class _FullScreenViewerScreenState
       default:
         return KeyEventResult.ignored;
     }
+  }
+}
+
+/// Coarse viewer kind watched by the scaffold chrome. Changing kind rebuilds
+/// the shell; everything finer-grained (position ticks, tags, settings)
+/// rebuilds only its own selective subtree.
+enum _FullScreenKind { initial, loading, loaded, revoked, error }
+
+/// Error branch. Selects only the message, so unrelated updates never
+/// rebuild it.
+class _FullScreenErrorMessage extends ConsumerWidget {
+  const _FullScreenErrorMessage();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final message = ref.watch(
+      fullScreenViewModelProvider.select(
+        (state) => state is FullScreenError ? state.message : 'Unknown error',
+      ),
+    );
+    return Center(
+      child: Text(
+        message,
+        style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
+      ),
+    );
   }
 }
