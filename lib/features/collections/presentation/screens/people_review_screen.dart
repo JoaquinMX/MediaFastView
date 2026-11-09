@@ -10,6 +10,7 @@ import 'package:media_fast_view/features/collections/domain/analysis/subject_dir
 import 'package:media_fast_view/features/collections/domain/entities/collection_entity.dart';
 import 'package:media_fast_view/features/collections/domain/entities/collection_types.dart';
 import 'package:media_fast_view/features/collections/data/isar/collection_records.dart';
+import 'package:media_fast_view/features/collections/presentation/collection_summary_comparison.dart';
 import 'package:media_fast_view/features/collections/presentation/screens/person_detail_screen.dart';
 import 'package:media_fast_view/features/collections/presentation/widgets/responsive_review_grid.dart';
 import 'package:media_fast_view/features/collections/presentation/widgets/people_face_preview.dart';
@@ -465,6 +466,19 @@ class _PeopleReviewScreenState extends ConsumerState<PeopleReviewScreen> {
                 ),
                 padding: const EdgeInsets.all(16),
                 itemCount: visible.length,
+                // Child-index mapping: insertions/removals move the mounted
+                // keyed card (keeping its cover subscription) instead of
+                // remounting every shifted card positionally.
+                findChildIndexCallback: (key) {
+                  final id = (key as ValueKey<String>?)?.value;
+                  if (id == null) {
+                    return null;
+                  }
+                  final index = visible.indexWhere(
+                    (summary) => summary.collection.id == id,
+                  );
+                  return index < 0 ? null : index;
+                },
                 gridDelegate: responsiveReviewGridDelegate(
                   context: context,
                   availableWidth: constraints.maxWidth,
@@ -769,6 +783,20 @@ class _PeopleReviewScreenState extends ConsumerState<PeopleReviewScreen> {
         pageStarts: pageStarts,
         query: query,
         directoryPaths: directoryPaths,
+      )) {
+        return;
+      }
+      // Equivalent fresh objects skip the grid replacement so settled named
+      // cards (and their cover subscriptions) are untouched. Any
+      // display-relevant change — names, counts, covers/anchors, bootstrap
+      // state or errors, rules, ordering, or pagination — still propagates.
+      if (collectionSummaryPagesEquivalent(
+        current: _people,
+        next: page.collections,
+        currentCursor: _peopleCursor,
+        nextCursor: page.nextCursor,
+        currentHasMore: _peopleHasMore,
+        nextHasMore: page.hasMore,
       )) {
         return;
       }
