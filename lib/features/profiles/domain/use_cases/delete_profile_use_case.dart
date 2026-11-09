@@ -91,6 +91,15 @@ class DeleteProfileUseCase {
 
     // Media rows first: they hang off the directory, so dropping the directory
     // before them would leave rows nothing can reach or clean up.
+    //
+    // Deliberately serial, not batched: Isar serializes write transactions,
+    // so overlapping these disjoint-directory deletes could only race the
+    // small indexed reads while making failure handling worse (a mid-batch
+    // failure would have to drain the started batch and stop later ones).
+    // Keep it serial unless a native-Isar before/after measurement on a
+    // multi-orphan fixture shows a win with no single-directory regression.
+    // The stateful fakes cost ~nothing either way, so no timing assertion
+    // covers this; the ordering tests pin the phase barriers instead.
     for (final directory in orphaned) {
       await sources.media.removeMediaForDirectory(directory.id);
     }
@@ -101,6 +110,8 @@ class DeleteProfileUseCase {
 
     // Filters and favorites before tags: both reference tag ids, and dropping the
     // tags first would leave those references dangling mid-way through.
+    // Sequential awaits join both clears before tags move; that join — not
+    // parallelism — is the requirement, so both must complete before tags.
     await sources.filters.clearFilters();
     await sources.favorites.clearFavorites();
     await sources.tags.clearTags();
