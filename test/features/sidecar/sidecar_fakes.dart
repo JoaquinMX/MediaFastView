@@ -1,3 +1,6 @@
+import 'dart:collection';
+
+import 'package:media_fast_view/core/utils/batch_update_result.dart';
 import 'package:media_fast_view/features/favorites/domain/entities/favorite_entity.dart';
 import 'package:media_fast_view/features/favorites/domain/repositories/favorites_repository.dart';
 import 'package:media_fast_view/features/media_library/domain/entities/directory_entity.dart';
@@ -38,6 +41,18 @@ class FakeDirectoryRepository implements DirectoryRepository {
 
   final List<DirectoryEntity> _dirs;
   final Map<String, List<String>> updatedTags = <String, List<String>>{};
+  int updateDirectoryTagsBatchCallCount = 0;
+  final List<Map<String, List<String>>> batchPayloads =
+      <Map<String, List<String>>>[];
+
+  /// ids forced to report a missing row even when present.
+  final Set<String> missingBatchIds = <String>{};
+
+  /// Extra non-missing failures injected after realistic application.
+  final Map<String, String> injectedBatchFailures = <String, String>{};
+
+  /// When set, [updateDirectoryTagsBatch] throws this instead of applying.
+  Object? batchErrorToThrow;
 
   @override
   Future<List<DirectoryEntity>> getDirectories() async =>
@@ -60,6 +75,42 @@ class FakeDirectoryRepository implements DirectoryRepository {
     if (index >= 0) {
       _dirs[index] = _dirs[index].copyWith(tagIds: tagIds);
     }
+  }
+
+  @override
+  Future<BatchUpdateResult> updateDirectoryTagsBatch(
+    Map<String, List<String>> directoryTags,
+  ) async {
+    updateDirectoryTagsBatchCallCount++;
+    batchPayloads.add(<String, List<String>>{
+      for (final entry in directoryTags.entries)
+        entry.key: List<String>.of(entry.value),
+    });
+    if (batchErrorToThrow != null) {
+      throw batchErrorToThrow!;
+    }
+    final successes = <String>[];
+    final failures = <String, String>{};
+    for (final entry in directoryTags.entries) {
+      if (missingBatchIds.contains(entry.key)) {
+        failures[entry.key] = 'Directory not found';
+        continue;
+      }
+      final index = _dirs.indexWhere((directory) => directory.id == entry.key);
+      if (index < 0) {
+        failures[entry.key] = 'Directory not found';
+        continue;
+      }
+      final sanitized = LinkedHashSet<String>.from(entry.value).toList();
+      _dirs[index] = _dirs[index].copyWith(tagIds: sanitized);
+      updatedTags[entry.key] = sanitized;
+      successes.add(entry.key);
+    }
+    failures.addAll(injectedBatchFailures);
+    return BatchUpdateResult(
+      successfulIds: successes,
+      failureReasons: failures,
+    );
   }
 
   @override

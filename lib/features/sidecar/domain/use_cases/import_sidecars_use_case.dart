@@ -1,3 +1,5 @@
+import 'dart:collection';
+
 import 'package:path/path.dart' as p;
 
 import '../../../../core/services/file_service.dart';
@@ -24,6 +26,12 @@ import '../repositories/sidecar_repository.dart';
 /// Resolves a file path to the media type the app would assign it, or null when
 /// the extension is unsupported. Injectable for testing.
 typedef MediaTypeResolver = MediaType? Function(String path);
+
+/// Shared stateless [FileService] for the default media-type resolver.
+///
+/// [FileService] carries no per-call state; constructing one per file only
+/// adds allocation pressure on large imports.
+final FileService _sharedFileService = FileService();
 
 /// Restores a portable sidecar backup into the active profile.
 ///
@@ -59,13 +67,26 @@ class ImportSidecarsUseCase {
     final unmatchedRoots = <SidecarBackupRoot>[];
     final usedCurrentRootIds = <String>{};
 
+    // Invocation-local index: group current roots by their canonical path so
+    // each saved root resolves with a single lookup instead of scanning every
+    // current root. The key uses the same absolutized + normalized form that
+    // [p.equals] compares, and each bucket keeps original candidate order so
+    // first-unused-ID matching is preserved.
+    final currentRootsByPath = <String, List<DirectoryEntity>>{};
+    for (final currentRoot in currentRoots) {
+      final key = p.absolute(currentRoot.path);
+      (currentRootsByPath[key] ??= <DirectoryEntity>[]).add(currentRoot);
+    }
+
     for (final savedRoot in backup.roots) {
       DirectoryEntity? match;
-      for (final currentRoot in currentRoots) {
-        if (!usedCurrentRootIds.contains(currentRoot.id) &&
-            p.equals(savedRoot.originalPath, currentRoot.path)) {
-          match = currentRoot;
-          break;
+      final candidates = currentRootsByPath[p.absolute(savedRoot.originalPath)];
+      if (candidates != null) {
+        for (final candidate in candidates) {
+          if (!usedCurrentRootIds.contains(candidate.id)) {
+            match = candidate;
+            break;
+          }
         }
       }
       if (match == null) {
@@ -156,12 +177,17 @@ class ImportSidecarsUseCase {
       );
     }
 
-    final existingTags = await tagRepository.getTags();
+    // Snapshot the tag vocabulary and the media cache together: both futures
+    // start before either is awaited, so the two serial waits become one
+    // concurrent phase.
+    final tagsFuture = tagRepository.getTags();
+    final mediaFuture = mediaRepository.getAllMedia();
+    final existingTags = await tagsFuture;
+    final allMedia = await mediaFuture;
     final tagByName = <String, TagEntity>{
       for (final tag in existingTags) tag.name.trim().toLowerCase(): tag,
     };
 
-    final allMedia = await mediaRepository.getAllMedia();
     final currentTagIdsByMedia = <String, Set<String>>{
       for (final media in allMedia) media.id: media.tagIds.toSet(),
     };
@@ -181,6 +207,16 @@ class ImportSidecarsUseCase {
     final mediaToUpsert = <MediaEntity>[];
     final favoritesToAdd = <FavoriteEntity>[];
     final directoryTagAssignments = <String, List<String>>{};
+    // Directory ids are content hashes; compute each needed folder's once and
+    // reuse it for every new file inside instead of hashing per file.
+    final directoryIdCache = <String, String>{};
+
+    String directoryIdForFolder(String folderPath) {
+      return directoryIdCache.putIfAbsent(
+        folderPath,
+        () => generateDirectoryId(folderPath),
+      );
+    }
 
     Future<String?> resolveTagId(String name, int color) async {
       final key = name.trim().toLowerCase();
@@ -252,7 +288,7 @@ class ImportSidecarsUseCase {
             lastModified: lastModified,
             tagIds: tagIds.toList(),
             directoryId:
-                existing?.directoryId ?? generateDirectoryId(data.folderPath),
+                existing?.directoryId ?? directoryIdForFolder(data.folderPath),
             bookmarkData: existing?.bookmarkData,
           ),
         );
@@ -298,8 +334,45 @@ class ImportSidecarsUseCase {
     if (mediaToUpsert.isNotEmpty) {
       await mediaRepository.upsertMedia(mediaToUpsert);
     }
-    for (final entry in directoryTagAssignments.entries) {
-      await assignTagUseCase.setTagsForDirectory(entry.key, entry.value);
+    if (directoryTagAssignments.isNotEmpty) {
+      // One heterogeneous batch: each directory keeps its own additive,
+      // deduplicated tag list. The Isar implementation merges rather than
+      // replaces, so other profiles' ids survive, and reports missing rows
+      // instead of throwing for them.
+      final payload = <String, List<String>>{
+        for (final entry in directoryTagAssignments.entries)
+          entry.key: List<String>.unmodifiable(
+            LinkedHashSet<String>.from(entry.value),
+          ),
+      };
+      final batchResult = await directoryRepository.updateDirectoryTagsBatch(
+        payload,
+      );
+      if (batchResult.hasFailures) {
+        final remaining = <String, String>{};
+        for (final failure in batchResult.failureReasons.entries) {
+          if (_isMissingDirectoryReason(failure.value)) {
+            // A directory that disappeared after the snapshot stays skipped,
+            // exactly as the old per-directory get-then-set did.
+            continue;
+          }
+          remaining[failure.key] = failure.value;
+        }
+        if (remaining.isNotEmpty) {
+          // Any other failure must neither read as success nor allow the
+          // favorites below to be written after a partial tag update.
+          failures.addAll(remaining.keys);
+          return SidecarImportResult(
+            manifestsRead: folderDataByPath.length,
+            filesLinked: filesLinked,
+            tagsCreated: tagsCreated,
+            favoritesApplied: 0,
+            filesNotFound: filesNotFound,
+            rootsSkipped: rootsSkipped,
+            failures: failures,
+          );
+        }
+      }
     }
     if (favoritesToAdd.isNotEmpty) {
       await favoritesRepository.addFavorites(favoritesToAdd);
@@ -345,8 +418,12 @@ class ImportSidecarsUseCase {
   }
 }
 
+bool _isMissingDirectoryReason(String reason) {
+  return reason == 'Directory not found';
+}
+
 MediaType? _defaultMediaTypeResolver(String path) {
-  switch (FileService().getMediaTypeFromExtension(path)) {
+  switch (_sharedFileService.getMediaTypeFromExtension(path)) {
     case 'image':
       return MediaType.image;
     case 'video':
