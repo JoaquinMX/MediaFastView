@@ -1,4 +1,3 @@
-import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -36,22 +35,46 @@ class PerceptualHasher {
 
   /// Hashes the image at [path], or returns null if it cannot be read/decoded
   /// (unsupported format, corrupt file, permission loss).
+  ///
+  /// The file is handed to the engine as an [ui.ImmutableBuffer] created from
+  /// the path itself, so large originals (HEIC/RAW stills) are never copied
+  /// through the Dart heap on the way to the decoder. This constructor was
+  /// verified against the current SDK (`flutter analyze` resolves
+  /// `ImmutableBuffer.fromFilePath`); if a future SDK drops it, fall back to
+  /// `hashBytes(await File(path).readAsBytes())`.
   Future<ImageHashResult?> hashFile(String path) async {
+    ui.ImmutableBuffer? buffer;
     try {
-      final bytes = await File(path).readAsBytes();
-      return hashBytes(bytes);
+      buffer = await ui.ImmutableBuffer.fromFilePath(path);
+      return await _decodeBuffer(buffer);
     } catch (_) {
       return null;
+    } finally {
+      buffer?.dispose();
     }
   }
 
   /// Hashes already-loaded image [bytes]. Exposed for tests and reuse.
   Future<ImageHashResult?> hashBytes(Uint8List bytes) async {
     ui.ImmutableBuffer? buffer;
+    try {
+      buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+      return await _decodeBuffer(buffer);
+    } catch (_) {
+      return null;
+    } finally {
+      buffer?.dispose();
+    }
+  }
+
+  /// Decodes [buffer] through the engine codec and builds the dHash.
+  ///
+  /// Shared by [hashFile] and [hashBytes] so both entry points produce
+  /// identical hashes and dimensions for identical content.
+  Future<ImageHashResult?> _decodeBuffer(ui.ImmutableBuffer buffer) async {
     ui.ImageDescriptor? descriptor;
     ui.Codec? codec;
     try {
-      buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
       descriptor = await ui.ImageDescriptor.encoded(buffer);
       final intrinsicWidth = descriptor.width;
       final intrinsicHeight = descriptor.height;
@@ -85,7 +108,6 @@ class PerceptualHasher {
     } finally {
       codec?.dispose();
       descriptor?.dispose();
-      buffer?.dispose();
     }
   }
 
