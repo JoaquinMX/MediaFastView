@@ -128,9 +128,26 @@ class IsarMediaDataSource {
 
   /// Persists [media] replacing any existing records, in bounded write
   /// batches so a large import never holds one giant transaction open.
+  ///
+  /// The common case (at most [writeBatchSize] rows) completes in a single
+  /// write transaction that clears and re-writes atomically, so a failure
+  /// leaves the previous cache untouched. Larger imports clear in the first
+  /// batch's transaction and then append batch by batch: a mid-import failure
+  /// after batch 0 leaves an emptied-partially-refilled cache and surfaces a
+  /// loud [PersistenceError]; callers must treat that error as "cache may be
+  /// partial, re-run the refresh" rather than as a silent no-op.
   Future<void> saveMedia(List<MediaModel> media) async {
     await _executeSafely(() async {
       final collections = await _mapModels(media);
+      if (collections.length <= writeBatchSize) {
+        await _mediaStore.writeTxn(() async {
+          await _mediaStore.clear();
+          if (collections.isNotEmpty) {
+            await _mediaStore.putAll(collections);
+          }
+        });
+        return;
+      }
       for (var index = 0; index < collections.length; index += writeBatchSize) {
         final end = (index + writeBatchSize).clamp(0, collections.length);
         final batch = collections.sublist(index, end);
@@ -348,11 +365,19 @@ class IsarMediaDataSource {
   }
 
   /// Counts the rows matching [query] across all pages.
+  ///
+  /// Exact, not capped: the count walks [streamMediaBatches] in bounded
+  /// batches and applies the shared executor filter per batch, so a
+  /// >5000-row filtered result reports its true size with bounded memory.
+  /// More expensive than a single page read (O(library)), but never presents
+  /// the [PagedMediaRepository.maxGeneralCandidates] evaluation window as an
+  /// exact total.
   Future<int> countMedia(MediaQuery query) async {
-    final page = await queryMediaPage(
-      query.copyWith(pageIndex: 0, pageSize: 1),
-    );
-    return page.totalCount;
+    var counted = 0;
+    await for (final batch in streamMediaBatches()) {
+      counted += _queryExecutor.filter(batch, query).length;
+    }
+    return counted;
   }
 
   /// Streams this profile's visible media in bounded batches.
@@ -432,11 +457,12 @@ class IsarMediaDataSource {
       // the same cap but reports it through MediaPage.isTruncated.
       return null;
     }
+    final roots = await _profileRoots();
     final offset = query.pageIndex * pageSize;
     if (offset >= total) {
       return MediaPage(
         items: const <MediaEntity>[],
-        totalCount: total,
+        totalCount: await _visibleDirectoryCount(store, directoryId, roots),
         pageIndex: query.pageIndex,
         pageSize: pageSize,
         generation: startGeneration,
@@ -449,14 +475,80 @@ class IsarMediaDataSource {
       sortField: query.sortField,
       ascending: query.ascending,
     );
-    final scoped = await _toScopedModels(rows);
+    // Same visibility rule as the general path: directory-record membership
+    // alone must not surface rows living outside this profile's roots.
+    final visible = rows
+        .where((row) => _isUnderRoots(row.path, roots))
+        .toList(growable: false);
+    var visibleTotal = total;
+    if (visible.length != rows.length) {
+      // Some rows in this directory live outside this profile's roots
+      // (transfer paths carry the destination folder's id). Count the visible
+      // slice so totalCount matches the general path; bounded because this
+      // branch only runs for directories within the candidate cap.
+      var count = 0;
+      var chunkOffset = 0;
+      while (true) {
+        final chunk = await store.fetchByDirectoryId(
+          directoryId,
+          offset: chunkOffset,
+          limit: 256,
+        );
+        if (chunk.isEmpty) {
+          break;
+        }
+        for (final row in chunk) {
+          if (_isUnderRoots(row.path, roots)) {
+            count++;
+          }
+        }
+        chunkOffset += chunk.length;
+        if (chunk.length < 256) {
+          break;
+        }
+      }
+      visibleTotal = count;
+    }
+    final scoped = await _toScopedModels(visible);
     return MediaPage(
       items: <MediaEntity>[for (final model in scoped) _modelToEntity(model)],
-      totalCount: total,
+      totalCount: visibleTotal,
       pageIndex: query.pageIndex,
       pageSize: pageSize,
       generation: startGeneration,
     );
+  }
+
+  /// Counts the rows of [directoryId] visible under [roots] in bounded
+  /// chunks. Only used on the native path when membership alone overstates
+  /// visibility; bounded because callers pre-check the candidate cap.
+  Future<int> _visibleDirectoryCount(
+    IsarMediaCollectionStore store,
+    String directoryId,
+    List<String> roots,
+  ) async {
+    var count = 0;
+    var chunkOffset = 0;
+    while (true) {
+      final chunk = await store.fetchByDirectoryId(
+        directoryId,
+        offset: chunkOffset,
+        limit: 256,
+      );
+      if (chunk.isEmpty) {
+        break;
+      }
+      for (final row in chunk) {
+        if (_isUnderRoots(row.path, roots)) {
+          count++;
+        }
+      }
+      chunkOffset += chunk.length;
+      if (chunk.length < 256) {
+        break;
+      }
+    }
+    return count;
   }
 
   /// Streams candidate rows for [query] in bounded chunks.

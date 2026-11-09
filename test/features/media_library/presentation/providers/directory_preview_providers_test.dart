@@ -1021,6 +1021,66 @@ void main() {
     );
   });
 
+  test(
+    'a build cancelled after permit handover does not leak the permit',
+    () async {
+      // Gate-health regression test: cancelling in-flight catalog builds
+      // (synchronously after the read, so the token dies while the build
+      // is still working — at or just after its permit handover) must hand
+      // every permit back. A leaked permit would strand one gate slot per
+      // cancelled build until all four are gone and fresh builds queue
+      // forever; this fails loudly via the timeout below instead.
+      final contents = <String, List<FileSystemEntity>>{
+        for (var index = 0;
+            index < directoryPreviewCatalogMaxConcurrency;
+            index += 1)
+          '/tmp/catalog-cancel-$index': <FileSystemEntity>[
+            File('/tmp/catalog-cancel-$index/one.jpg'),
+          ],
+        '/tmp/catalog-cancel-fresh': <FileSystemEntity>[
+          File('/tmp/catalog-cancel-fresh/one.jpg'),
+        ],
+      };
+      final container = _createContainer(
+        fileService: _FakeFileService(contents),
+        thumbnailDiskCache: _FakeThumbnailDiskCache(<String, String>{}),
+      );
+      addTearDown(container.dispose);
+
+      for (var index = 0;
+          index < directoryPreviewCatalogMaxConcurrency;
+          index += 1) {
+        final provider = directoryPreviewCatalogProvider(
+          _query('/tmp/catalog-cancel-$index'),
+        );
+        final subscription = container.listen<
+          AsyncValue<DirectoryPreviewCatalog>
+        >(provider, (_, __) {}, fireImmediately: true);
+        final stale = container.read(provider.future);
+        // Cancel the in-flight build after its permit handover.
+        container.invalidate(provider);
+        // The stale build still completes (with a discarded empty catalog).
+        await stale;
+        subscription.close();
+        // Drop the rebuild so iterations do not share state.
+        container.invalidate(provider);
+      }
+
+      // Every permit was handed out and must have come back: a fresh wave
+      // of builds still runs instead of queueing forever on a leaked gate.
+      final fresh = await container
+          .read(
+            directoryPreviewCatalogProvider(
+              _query('/tmp/catalog-cancel-fresh'),
+            ).future,
+          )
+          .timeout(const Duration(seconds: 10));
+      expect(
+        fresh.primaryPreview?.sourcePath,
+        '/tmp/catalog-cancel-fresh/one.jpg',
+      );
+    },
+  );
   test('does not rescan an unrelated directory after a mutation', () async {
     const directoryA = '/tmp/catalog-isolation-a';
     const directoryB = '/tmp/catalog-isolation-b';

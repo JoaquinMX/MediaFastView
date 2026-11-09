@@ -519,12 +519,24 @@ class FileOperationsViewModel extends StateNotifier<FileOperationsState> {
       }
       if (!streamed) {
         // In-memory/test stores without native Isar: chunk the unbounded read
-        // into bounded removals.
+        // into bounded removals, skipping ids already queued above so a
+        // failing stream never re-queues flushed ids.
+        final pendingBeforeFallback = Set<String>.of(pending);
         final descendants = await _mediaDataSource.getMediaUnderPath(
           media.path,
         );
-        for (final descendant in descendants) {
-          pending.add(descendant.id);
+        for (var start = 0; start < descendants.length; start += 256) {
+          final end = (start + 256).clamp(0, descendants.length);
+          for (final descendant in descendants.sublist(start, end)) {
+            if (pendingBeforeFallback.add(descendant.id)) {
+              pending.add(descendant.id);
+            }
+          }
+          // Keep the queue bounded: flush as soon as a full chunk accrues
+          // rather than holding the whole fallback read at once.
+          if (pending.length >= PagedMediaRepository.maxResolvedIds) {
+            await flush();
+          }
         }
       }
       await flush();

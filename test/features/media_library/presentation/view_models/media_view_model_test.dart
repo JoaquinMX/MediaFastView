@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_fast_view/core/utils/batch_update_result.dart';
@@ -453,6 +455,88 @@ class FailingPagedRepository extends PagedInMemoryMediaRepository {
       throw Exception('injected page failure');
     }
     return super.queryMediaPage(query);
+  }
+}
+
+/// Gates the next page-0 fetch once so a filter change can land mid-walk.
+class GateOncePagedRepository extends PagedInMemoryMediaRepository {
+  GateOncePagedRepository(super.media);
+
+  bool gateNextPageZero = false;
+  Completer<MediaPage>? gate;
+  MediaQuery? gatedQuery;
+  final List<MediaQuery> seenQueries = <MediaQuery>[];
+
+  @override
+  Future<MediaPage> queryMediaPage(MediaQuery query) async {
+    seenQueries.add(query);
+    if (gateNextPageZero && query.pageIndex == 0) {
+      gateNextPageZero = false;
+      gate = Completer<MediaPage>();
+      gatedQuery = query;
+      return gate!.future;
+    }
+    return super.queryMediaPage(query);
+  }
+}
+
+/// Marks every non-empty page truncated, like a capped evaluation window.
+class TruncatingPagedRepository extends PagedInMemoryMediaRepository {
+  TruncatingPagedRepository(super.media);
+
+  @override
+  Future<MediaPage> queryMediaPage(MediaQuery query) async {
+    final page = await super.queryMediaPage(query);
+    if (page.items.isEmpty) {
+      return page;
+    }
+    return MediaPage(
+      items: page.items,
+      totalCount: page.totalCount,
+      pageIndex: page.pageIndex,
+      pageSize: page.pageSize,
+      generation: page.generation,
+      isTruncated: true,
+    );
+  }
+}
+
+/// Serves a fixed generation per page index to prove stale pages are dropped.
+class PerPageGenerationRepository extends PagedInMemoryMediaRepository {
+  PerPageGenerationRepository(super.media, this.generationByPage);
+
+  final Map<int, int> generationByPage;
+
+  @override
+  Future<MediaPage> queryMediaPage(MediaQuery query) async {
+    final page = await super.queryMediaPage(query);
+    return MediaPage(
+      items: page.items,
+      totalCount: page.totalCount,
+      pageIndex: page.pageIndex,
+      pageSize: page.pageSize,
+      generation:
+          generationByPage[query.pageIndex] ?? page.generation,
+    );
+  }
+}
+
+/// Fails the next directory refresh once, then serves normally.
+class FlakyRefreshRepository extends PagedInMemoryMediaRepository {
+  FlakyRefreshRepository(super.media);
+
+  bool failNextRefresh = false;
+
+  @override
+  Future<List<MediaEntity>> getMediaForDirectoryPath(
+    String directoryPath, {
+    String? bookmarkData,
+  }) async {
+    if (failNextRefresh) {
+      failNextRefresh = false;
+      throw Exception('injected refresh failure');
+    }
+    return super.getMediaForDirectoryPath(directoryPath);
   }
 }
 
@@ -1573,6 +1657,152 @@ void main() {
       expect(
         state.media.map((m) => m.id).toList(),
         window,
+      );
+    });
+
+    test('a mid-walk filter change aborts instead of mixing queries',
+        () async {
+      final media = <MediaEntity>[
+        for (var i = 0; i < 250; i++) pagedEntity('m-$i', '/dir1'),
+      ];
+      final repo = GateOncePagedRepository(media);
+      final container = pagedContainer(
+        repo,
+        mediaCache,
+        favoritesRepository,
+        updateDirectoryAccessUseCase,
+      );
+      addTearDown(container.dispose);
+      container.listen(mediaViewModelProvider(params), (_, __) {});
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+      await vm.loadMedia();
+
+      repo.gateNextPageZero = true;
+      final walk = vm.wholeResultForViewerResult();
+      // The walk's page-0 fetch is now gated; change the filter mid-walk.
+      // The reload below runs on the new filter while the walk is parked.
+      vm.searchMedia('zzz-no-such-media');
+      final gatedQuery = repo.gatedQuery!;
+      final shadow = PagedInMemoryMediaRepository(media);
+      repo.gate!.complete(await shadow.queryMediaPage(gatedQuery));
+      final result = await walk;
+      // The epoch moved mid-walk: the partial walk is reported, never a
+      // mixed-query list presented as whole.
+      expect(result.truncated, isTrue);
+      // The walk never fetched page 1 (which the new filter would have
+      // answered): every page-1 fetch would carry the changed search.
+      expect(
+        repo.seenQueries.where((q) => q.pageIndex == 1),
+        isEmpty,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+
+    test('a truncated first page surfaces on the loaded state', () async {
+      final media = <MediaEntity>[
+        for (var i = 0; i < 250; i++) pagedEntity('c-$i', '/dir1'),
+      ];
+      final repo = TruncatingPagedRepository(media);
+      final container = pagedContainer(
+        repo,
+        mediaCache,
+        favoritesRepository,
+        updateDirectoryAccessUseCase,
+      );
+      addTearDown(container.dispose);
+      container.listen(mediaViewModelProvider(params), (_, __) {});
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+      await vm.loadMedia();
+
+      // The truncation signal is state, not just a log line: screens can
+      // show a banner instead of a capped window presented as whole.
+      final state = container.read(mediaViewModelProvider(params));
+      expect(state, isA<MediaLoaded>());
+      expect((state as MediaLoaded).isTruncated, isTrue);
+
+      // selectAll stays consistent with the viewer walk on truncated data.
+      await vm.selectAll();
+      expect(vm.lastSelectAllTruncated, isTrue);
+    });
+
+    test('an out-of-order older page never overwrites a newer commit',
+        () async {
+      final media = <MediaEntity>[
+        for (var i = 0; i < 300; i++) pagedEntity('o-$i', '/dir1'),
+      ];
+      final repo = PerPageGenerationRepository(media, const <int, int>{
+        1: 5,
+        2: 3,
+      });
+      final container = pagedContainer(
+        repo,
+        mediaCache,
+        favoritesRepository,
+        updateDirectoryAccessUseCase,
+      );
+      addTearDown(container.dispose);
+      container.listen(mediaViewModelProvider(params), (_, __) {});
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+      await vm.loadMedia();
+      expect(vm.currentGeneration, 0);
+
+      await vm.ensurePage(1);
+      expect(vm.currentGeneration, 5);
+      final committed =
+          (container.read(mediaViewModelProvider(params)) as MediaLoaded)
+              .media
+              .map((m) => m.id)
+              .toList();
+
+      // Page 2 arrives from an older generation: it must be dropped, not
+      // adopted, so the newer commit survives.
+      await vm.ensurePage(2);
+      expect(vm.currentGeneration, 5);
+      final state = container.read(mediaViewModelProvider(params));
+      expect(state, isA<MediaLoaded>());
+      expect(
+        (state as MediaLoaded).media.map((m) => m.id).toList(),
+        committed,
+      );
+      expect(committed, isNotEmpty);
+    });
+
+    test('a failed load clears deferred mutations instead of leaking them',
+        () async {
+      final media = <MediaEntity>[
+        pagedEntity('k-1', '/dir1'),
+        pagedEntity('k-2', '/dir1'),
+      ];
+      final repo = FlakyRefreshRepository(media);
+      final container = pagedContainer(
+        repo,
+        mediaCache,
+        favoritesRepository,
+        updateDirectoryAccessUseCase,
+      );
+      addTearDown(container.dispose);
+      container.listen(mediaViewModelProvider(params), (_, __) {});
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+
+      repo.failNextRefresh = true;
+      final failing = vm.loadMedia();
+      // Lands while state is still loading, so it is deferred.
+      container.read(mediaMutationBusProvider.notifier).publishDeleted(
+        [pagedEntity('k-1', '/dir1')],
+      );
+      await failing;
+      expect(
+        container.read(mediaViewModelProvider(params)),
+        isA<MediaError>(),
+      );
+
+      // The next successful load must not apply the stale deferred delete.
+      await vm.loadMedia();
+      final state = container.read(mediaViewModelProvider(params));
+      expect(state, isA<MediaLoaded>());
+      expect(
+        (state as MediaLoaded).media.map((m) => m.id),
+        contains('k-1'),
       );
     });
   });

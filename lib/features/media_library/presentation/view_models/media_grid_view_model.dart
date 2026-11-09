@@ -82,6 +82,7 @@ class MediaLoaded extends MediaState {
     this.generation = 0,
     this.hasMore = false,
     this.isLoadingMore = false,
+    this.isTruncated = false,
   });
 
   final List<MediaEntity> media;
@@ -100,6 +101,13 @@ class MediaLoaded extends MediaState {
   final int generation;
   final bool hasMore;
   final bool isLoadingMore;
+
+  /// Whether the resident window was selected from a truncated evaluation
+  /// window ([MediaPage.isTruncated]). When true the grid shows a partial
+  /// result: [totalCount] is a lower bound and paging past the capped window
+  /// is not possible. Surfaced (rather than only logged) so screens can show
+  /// a banner instead of presenting a capped window as the whole library.
+  final bool isTruncated;
 
   /// Whole-result size. Falls back to the resident length when unknown.
   int get effectiveTotalCount => totalCount <= 0 ? media.length : totalCount;
@@ -121,6 +129,7 @@ class MediaLoaded extends MediaState {
     int? generation,
     bool? hasMore,
     bool? isLoadingMore,
+    bool? isTruncated,
   }) {
     return MediaLoaded(
       media: media ?? this.media,
@@ -139,6 +148,7 @@ class MediaLoaded extends MediaState {
       generation: generation ?? this.generation,
       hasMore: hasMore ?? this.hasMore,
       isLoadingMore: isLoadingMore ?? this.isLoadingMore,
+      isTruncated: isTruncated ?? this.isTruncated,
     );
   }
 }
@@ -308,6 +318,12 @@ class MediaViewModel extends StateNotifier<MediaState> {
   int _queryEpoch = 0;
   bool _legacyMode = false;
   bool _isLoadingMore = false;
+  // Whether the resident window was selected from a truncated evaluation
+  // window. Mirrors the latest [MediaPage.isTruncated] observed by
+  // [loadMedia]/[_reloadPagedPreservingState]/[loadMore] so the loaded state
+  // (and its banner) stays consistent with [WholeViewerResult.truncated] and
+  // [lastSelectAllTruncated]. Reset on every fresh load.
+  bool _isTruncated = false;
   // Whether the most recent [selectAll] stopped at the work bound instead of
   // covering the whole result. Reset on every select-all attempt.
   bool _lastSelectAllTruncated = false;
@@ -541,17 +557,23 @@ class MediaViewModel extends StateNotifier<MediaState> {
     final generationBefore = _generation;
     final totalBefore = _totalCount;
     final myRequest = _requestGen;
+    final epoch = _queryEpoch;
+    // Immutable filter snapshot (sans pageIndex): every page fetch threads
+    // this same query, so a mid-walk filter change cannot mix Q1 page 0 with
+    // Q2 pages 1..N. The epoch/re-request check after each await aborts the
+    // walk instead, like the paged reloads do.
+    final baseQuery = _buildQuery(pageIndex: 0);
     final ids = <String>{};
     var pageIndex = 0;
     var truncated = false;
     while (true) {
-      if (!mounted || myRequest != _requestGen) {
+      if (!mounted || myRequest != _requestGen || epoch != _queryEpoch) {
         return;
       }
       late final MediaPage page;
       try {
         page = await _getMediaUseCase.page(
-          _buildQuery(pageIndex: pageIndex),
+          baseQuery.copyWith(pageIndex: pageIndex),
         );
       } on UnsupportedError {
         return;
@@ -565,11 +587,16 @@ class MediaViewModel extends StateNotifier<MediaState> {
         );
         return;
       }
-      if (!mounted || myRequest != _requestGen) {
+      if (!mounted || myRequest != _requestGen || epoch != _queryEpoch) {
         return;
       }
       if (page.generation != _generation) {
         _releaseObsoleteGeneration(page.generation);
+      }
+      if (page.isTruncated) {
+        // Consistent with wholeResultForViewerResult: a truncated evaluation
+        // window is a partial selection, never a silent whole-result claim.
+        truncated = true;
       }
       for (final item in page.items) {
         ids.add(item.id);
@@ -586,7 +613,7 @@ class MediaViewModel extends StateNotifier<MediaState> {
         break;
       }
     }
-    if (!mounted || myRequest != _requestGen) {
+    if (!mounted || myRequest != _requestGen || epoch != _queryEpoch) {
       return;
     }
     _lastSelectAllTruncated = truncated;
@@ -854,6 +881,13 @@ class MediaViewModel extends StateNotifier<MediaState> {
           _legacyMode = false;
           _generation = first.generation;
           _totalCount = first.totalCount;
+          _isTruncated = first.isTruncated;
+          if (first.isTruncated) {
+            LoggingService.instance.warning(
+              'loadMedia first page truncated: showing ${first.items.length} '
+              'of at least ${first.totalCount} matching entities',
+            );
+          }
           _residentPages.clear();
           _residentById.clear();
           _lru.clear();
@@ -910,6 +944,10 @@ class MediaViewModel extends StateNotifier<MediaState> {
     _residentById.clear();
     _lru.clear();
     _totalCount = 0;
+    _isTruncated = false;
+    // A failed or superseded load must not retain deltas meant for the
+    // result it never produced: clear them here (the success path drains).
+    _deferredMutations.clear();
     _directoryMediaCounts = const <String, DirectoryMediaCounts>{};
     if (_isPermissionError(errorMessage)) {
       _clearSelectionInternal();
@@ -1021,6 +1059,13 @@ class MediaViewModel extends StateNotifier<MediaState> {
       }
       _generation = first.generation;
       _totalCount = first.totalCount;
+      _isTruncated = first.isTruncated;
+      if (first.isTruncated) {
+        LoggingService.instance.warning(
+          'reload first page truncated: showing ${first.items.length} of at '
+          'least ${first.totalCount} matching entities',
+        );
+      }
       _residentPages.clear();
       _residentById.clear();
       _lru.clear();
@@ -1069,6 +1114,13 @@ class MediaViewModel extends StateNotifier<MediaState> {
       final page = await _getMediaUseCase.page(_buildQuery(pageIndex: next));
       if (!mounted || epoch != _queryEpoch) {
         return;
+      }
+      if (page.isTruncated && !_isTruncated) {
+        _isTruncated = true;
+        LoggingService.instance.warning(
+          'loadMore page $next truncated: resident window covers a capped '
+          'evaluation window of at least ${page.totalCount} matches',
+        );
       }
       if (page.generation != _generation) {
         _releaseObsoleteGeneration(page.generation);
@@ -1197,7 +1249,12 @@ class MediaViewModel extends StateNotifier<MediaState> {
     if (!mounted) {
       return null;
     }
-    // Sequential bounded scan; eviction keeps residence bounded.
+    // Sequential bounded scan; eviction keeps residence bounded. The filter
+    // is snapshotted once (same epoch guard as the viewer walk) so a
+    // mid-walk filter change aborts instead of mixing query generations.
+    final epoch = _queryEpoch;
+    final request = _requestGen;
+    final baseQuery = _buildQuery(pageIndex: 0);
     final totalPages = (_totalCount + gridPageSize - 1) ~/ gridPageSize;
     for (var page = 0; page < totalPages; page++) {
       if (_residentPages.containsKey(page)) {
@@ -1205,15 +1262,24 @@ class MediaViewModel extends StateNotifier<MediaState> {
       }
       late final MediaPage fetched;
       try {
-        fetched = await _getMediaUseCase.page(_buildQuery(pageIndex: page));
+        fetched = await _getMediaUseCase.page(
+          baseQuery.copyWith(pageIndex: page),
+        );
       } on UnsupportedError {
         return null;
       } catch (e) {
         LoggingService.instance.error('indexOfMedia page fetch failed: $e');
         return null;
       }
-      if (!mounted) {
+      if (!mounted || request != _requestGen || epoch != _queryEpoch) {
         return null;
+      }
+      if (fetched.isTruncated && !_isTruncated) {
+        _isTruncated = true;
+        LoggingService.instance.warning(
+          'indexOfMedia observed a truncated evaluation window '
+          '(at least ${fetched.totalCount} matches)',
+        );
       }
       if (fetched.generation != _generation) {
         _releaseObsoleteGeneration(fetched.generation);
@@ -1292,7 +1358,10 @@ class MediaViewModel extends StateNotifier<MediaState> {
   /// The walk stops at [maxItems] entities or [viewerWorkPageCap] pages,
   /// whichever comes first. [WholeViewerResult.truncated] reports the early
   /// stop so viewer and select-all callers stay consistent with each other
-  /// instead of silently operating on a subset.
+  /// instead of silently operating on a subset. The filter is snapshotted once
+  /// at walk start and every page threads that same immutable query: a filter
+  /// change mid-walk aborts (reported as truncated) rather than mixing Q1
+  /// page 0 with Q2 pages 1..N.
   Future<WholeViewerResult> wholeResultForViewerResult({
     int maxItems = 2000,
   }) async {
@@ -1306,6 +1375,9 @@ class MediaViewModel extends StateNotifier<MediaState> {
         totalCount: items.length,
       );
     }
+    final epoch = _queryEpoch;
+    final request = _requestGen;
+    final baseQuery = _buildQuery(pageIndex: 0);
     final out = <MediaEntity>[];
     var pageIndex = 0;
     var truncated = false;
@@ -1313,7 +1385,9 @@ class MediaViewModel extends StateNotifier<MediaState> {
     while (out.length < maxItems) {
       late final MediaPage page;
       try {
-        page = await _getMediaUseCase.page(_buildQuery(pageIndex: pageIndex));
+        page = await _getMediaUseCase.page(
+          baseQuery.copyWith(pageIndex: pageIndex),
+        );
       } on UnsupportedError {
         break;
       } catch (e) {
@@ -1321,8 +1395,15 @@ class MediaViewModel extends StateNotifier<MediaState> {
         failed = true;
         break;
       }
-      if (!mounted) {
+      if (!mounted || request != _requestGen || epoch != _queryEpoch) {
+        // Filter or request moved mid-walk: the pages collected so far mix
+        // two queries, so report the walk as truncated rather than returning
+        // a mixed-query list as whole.
+        truncated = true;
         break;
+      }
+      if (page.isTruncated) {
+        truncated = true;
       }
       out.addAll(page.items);
       if (!page.hasNext || page.items.isEmpty) {
@@ -1900,6 +1981,11 @@ class MediaViewModel extends StateNotifier<MediaState> {
       _currentSortOption == MediaSortOption.taggedPercentageAscending ||
       _currentSortOption == MediaSortOption.taggedPercentageDescending;
 
+  /// Paging-contract exception: the tagged-percentage sorts cannot be served
+  /// by the bounded paged path (they need per-directory counts for the whole
+  /// result), so they run through [_legacyMode] full retention instead of the
+  /// resident-window paging used by every other sort. Documented here rather
+  /// than paged: switching them to pages would need a count-aware executor.
   bool get _isTaggedSort => _sortDependsOnDirectoryCounts;
 
   MediaQuery _buildQuery({required int pageIndex, int? pageSize}) {
@@ -1951,6 +2037,12 @@ class MediaViewModel extends StateNotifier<MediaState> {
   }
 
   void _storePage(int pageIndex, List<MediaEntity> items, int generation) {
+    // Monotonic adoption: an out-of-order page from an older generation must
+    // never overwrite a newer commit. Stale pages are dropped; only newer
+    // generations replace the resident window.
+    if (generation < _generation) {
+      return;
+    }
     if (generation != _generation) {
       _releaseObsoleteGeneration(generation);
     }
@@ -1988,7 +2080,7 @@ class MediaViewModel extends StateNotifier<MediaState> {
   }
 
   void _releaseObsoleteGeneration(int liveGeneration) {
-    if (liveGeneration == _generation) {
+    if (liveGeneration <= _generation) {
       return;
     }
     _generation = liveGeneration;
@@ -2237,6 +2329,7 @@ class MediaViewModel extends StateNotifier<MediaState> {
         generation: _generation,
         hasMore: hasMore,
         isLoadingMore: loadingMore,
+        isTruncated: _isTruncated,
       );
     } else {
       state = MediaLoaded(
@@ -2256,6 +2349,7 @@ class MediaViewModel extends StateNotifier<MediaState> {
         generation: _generation,
         hasMore: hasMore,
         isLoadingMore: loadingMore,
+        isTruncated: _isTruncated,
       );
     }
   }
@@ -2296,6 +2390,7 @@ class MediaViewModel extends StateNotifier<MediaState> {
         generation: generation,
         hasMore: hasMore,
         isLoadingMore: isLoadingMore,
+        isTruncated: _isTruncated,
       );
     } else if (state is MediaEmpty && _selectedMediaIds.isNotEmpty) {
       _clearSelectionInternal();
@@ -2335,6 +2430,7 @@ class MediaViewModel extends StateNotifier<MediaState> {
       :final generation,
       :final hasMore,
       :final isLoadingMore,
+      :final isTruncated,
     )) {
       final selectionSnapshot = Set<String>.unmodifiable(_selectedMediaIds);
       final selectionMode = _isSelectionMode;
@@ -2355,6 +2451,7 @@ class MediaViewModel extends StateNotifier<MediaState> {
         generation: generation,
         hasMore: hasMore,
         isLoadingMore: isLoadingMore,
+        isTruncated: isTruncated,
       );
     }
   }

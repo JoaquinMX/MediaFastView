@@ -754,7 +754,16 @@ class ReconcileTransferredMediaUseCase {
     if (bookmarkData == null) {
       return;
     }
-    await _bookmarkService.stopAccessingBookmark(bookmarkData);
+    try {
+      await _bookmarkService.stopAccessingBookmark(bookmarkData);
+    } catch (e) {
+      // Committed work must not be reported as failed because the scope
+      // teardown threw (mirrors _endScan): log and keep the success.
+      LoggingService.instance.warning(
+        'Failed to release security scope after reconcile ($e); '
+        'reconciled rows are kept',
+      );
+    }
   }
 
   MediaEntity _toEntity(MediaModel model) {

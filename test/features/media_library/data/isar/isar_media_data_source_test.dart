@@ -316,7 +316,9 @@ void main() {
       expect(page.items, hasLength(500));
 
       final counted = await dataSource.countMedia(const MediaQuery());
-      expect(counted, PagedMediaRepository.maxGeneralCandidates);
+      // Exact, not the capped evaluation window: the count walks bounded
+      // batches rather than parroting the page cap as exact.
+      expect(counted, 5100);
 
       // A selective query over the same data stays below the cap and is
       // reported as complete.
@@ -539,6 +541,108 @@ void main() {
         isFalse,
       );
     });
+
+    test('countMedia reports the exact total past the page cap', () async {
+      await _seedDirectories(<DirectoryModel>[_buildDirectory('dir-1')]);
+      // Bypass saveMedia batching: seed rows straight into the store.
+      for (var i = 0; i < PagedMediaRepository.maxGeneralCandidates + 100; i++) {
+        await mediaStore.put(
+          _buildMedia(id: 'media-$i', directoryId: 'dir-1').toCollection(),
+        );
+      }
+
+      final page = await dataSource.queryMediaPage(const MediaQuery());
+      expect(page.isTruncated, isTrue);
+      expect(page.totalCount, PagedMediaRepository.maxGeneralCandidates);
+
+      // The count must not parrot the capped window as exact.
+      final counted = await dataSource.countMedia(const MediaQuery());
+      expect(
+        counted,
+        PagedMediaRepository.maxGeneralCandidates + 100,
+      );
+    });
+
+    test('saveMedia failure after batch 0 is loud and recoverable', () async {
+      await _seedDirectories(<DirectoryModel>[_buildDirectory('dir-1')]);
+      final failing = _FailingMediaStore(mediaStore, failOnWriteTxn: 2);
+      final failingSource = IsarMediaDataSource(
+        database,
+        profileId: _profile,
+        mediaStoreBuilder: (_) => failing,
+        directoryStoreBuilder: (_) => directoryStore,
+        tagStoreBuilder: (_) => tagStore,
+      );
+      final replacement = <MediaModel>[
+        for (var i = 0; i < IsarMediaDataSource.writeBatchSize + 1; i++)
+          _buildMedia(id: 'new-$i', directoryId: 'dir-1'),
+      ];
+
+      var threw = false;
+      try {
+        await failingSource.saveMedia(replacement);
+      } catch (e) {
+        threw = true;
+        expect(e.toString(), contains('Failed to save media'));
+      }
+      expect(threw, isTrue);
+      // Batch 0 landed, batch 1 did not: the partial state is observable.
+      expect(
+        await mediaStore.getAll(),
+        hasLength(IsarMediaDataSource.writeBatchSize),
+      );
+
+      // Documented recovery: re-running the refresh restores the full set.
+      failing.failOnWriteTxn = -1;
+      await failingSource.saveMedia(replacement);
+      expect(
+        await mediaStore.getAll(),
+        hasLength(IsarMediaDataSource.writeBatchSize + 1),
+      );
+    });
+
+    test('native single-directory page hides rows outside profile roots',
+        () async {
+      await _seedDirectories(<DirectoryModel>[_buildDirectory('dir-1')]);
+      final native = _FakeNativeStore(database);
+      final nativeSource = IsarMediaDataSource(
+        database,
+        profileId: _profile,
+        mediaStoreBuilder: (_) => native,
+        directoryStoreBuilder: (_) => directoryStore,
+        tagStoreBuilder: (_) => tagStore,
+      );
+      // Two rows under the profile root plus one row carrying dir-1's id
+      // from a transfer destination that lives outside every root.
+      await native.put(
+        _buildMedia(id: 'media-1', directoryId: 'dir-1').toCollection(),
+      );
+      await native.put(
+        _buildMedia(id: 'media-2', directoryId: 'dir-1').toCollection(),
+      );
+      final stray = _buildMedia(
+        id: 'stray',
+        directoryId: 'dir-1',
+      ).toCollection()
+        ..path = '/elsewhere/stray'
+        ..name = 'stray';
+      await native.put(stray);
+
+      final page = await nativeSource.queryMediaPage(
+        const MediaQuery(directoryIds: <String>['dir-1']),
+      );
+      expect(
+        page.items.map((item) => item.id),
+        unorderedEquals(<String>['media-1', 'media-2']),
+      );
+      expect(page.totalCount, 2);
+
+      final beyond = await nativeSource.queryMediaPage(
+        const MediaQuery(directoryIds: <String>['dir-1'], pageIndex: 1),
+      );
+      expect(beyond.items, isEmpty);
+      expect(beyond.totalCount, 2);
+    });
   });
 }
 
@@ -588,5 +692,200 @@ class _CountingMediaStore implements MediaCollectionStore {
   Future<T> writeTxn<T>(Future<T> Function() action) {
     writeTxnCount += 1;
     return _inner.writeTxn(action);
+  }
+}
+
+/// [MediaCollectionStore] decorator failing one write transaction to prove
+/// multi-batch saves surface loudly instead of silently keeping partial data.
+class _FailingMediaStore implements MediaCollectionStore {
+  _FailingMediaStore(this._inner, {required this.failOnWriteTxn});
+
+  final InMemoryMediaCollectionStore _inner;
+
+  /// The 1-based writeTxn call that throws. Negative disables the failure.
+  int failOnWriteTxn;
+
+  int _writeTxns = 0;
+
+  @override
+  Future<List<MediaCollection>> getAll() => _inner.getAll();
+
+  @override
+  Future<void> putAll(List<MediaCollection> media) => _inner.putAll(media);
+
+  @override
+  Future<void> put(MediaCollection media) => _inner.put(media);
+
+  @override
+  Future<void> clear() => _inner.clear();
+
+  @override
+  Future<MediaCollection?> getById(int id) => _inner.getById(id);
+
+  @override
+  Future<MediaCollection?> getByMediaId(String mediaId) =>
+      _inner.getByMediaId(mediaId);
+
+  @override
+  Future<MediaCollection?> getByPath(String path) => _inner.getByPath(path);
+
+  @override
+  Future<List<MediaCollection>> getByDirectoryId(String directoryId) =>
+      _inner.getByDirectoryId(directoryId);
+
+  @override
+  Future<void> deleteByIds(List<int> ids) => _inner.deleteByIds(ids);
+
+  @override
+  Future<T> writeTxn<T>(Future<T> Function() action) {
+    _writeTxns += 1;
+    if (_writeTxns == failOnWriteTxn) {
+      throw StateError('injected batch failure');
+    }
+    return _inner.writeTxn(action);
+  }
+}
+
+/// Native-path fake: an [IsarMediaCollectionStore] backed by memory so the
+/// single-directory indexed path (not just the general path) runs for real.
+class _FakeNativeStore extends IsarMediaCollectionStore {
+  _FakeNativeStore(super.database);
+
+  final Map<String, MediaCollection> _rows = <String, MediaCollection>{};
+
+  @override
+  Future<List<MediaCollection>> getAll() async =>
+      _rows.values.map(_clone).toList(growable: false);
+
+  @override
+  Future<void> putAll(List<MediaCollection> media) async {
+    for (final item in media) {
+      _rows[item.mediaId] = _clone(item);
+    }
+  }
+
+  @override
+  Future<void> put(MediaCollection media) async {
+    _rows[media.mediaId] = _clone(media);
+  }
+
+  @override
+  Future<void> clear() async => _rows.clear();
+
+  @override
+  Future<MediaCollection?> getById(int id) async {
+    for (final row in _rows.values) {
+      if (mediaCollectionIdFromMediaId(row.mediaId) == id) {
+        return _clone(row);
+      }
+    }
+    return null;
+  }
+
+  @override
+  Future<MediaCollection?> getByMediaId(String mediaId) async {
+    final row = _rows[mediaId];
+    return row == null ? null : _clone(row);
+  }
+
+  @override
+  Future<MediaCollection?> getByPath(String path) async {
+    for (final row in _rows.values) {
+      if (row.path.toLowerCase() == path.toLowerCase()) {
+        return _clone(row);
+      }
+    }
+    return null;
+  }
+
+  @override
+  Future<List<MediaCollection>> getByDirectoryId(String directoryId) async {
+    return _rows.values
+        .where((row) => row.directoryId == directoryId)
+        .map(_clone)
+        .toList(growable: false);
+  }
+
+  @override
+  Future<List<MediaCollection>> fetchByDirectoryId(
+    String directoryId, {
+    required int offset,
+    required int limit,
+  }) async {
+    final rows = await getByDirectoryId(directoryId);
+    if (offset >= rows.length) {
+      return const <MediaCollection>[];
+    }
+    final end = (offset + limit).clamp(0, rows.length);
+    return rows.sublist(offset, end);
+  }
+
+  @override
+  Future<int> countByDirectoryId(String directoryId) async {
+    return _rows.values
+        .where((row) => row.directoryId == directoryId)
+        .length;
+  }
+
+  @override
+  Future<List<MediaCollection>> whereDirectoryPage(
+    String directoryId, {
+    required int offset,
+    required int limit,
+    required MediaSortField sortField,
+    required bool ascending,
+  }) async {
+    final rows = await getByDirectoryId(directoryId);
+    final models = rows.map((row) => row.toModel()).toList(growable: false);
+    const IsarMediaQuery().sortOrdered(
+      models,
+      MediaQuery(sortField: sortField, ascending: ascending),
+    );
+    if (offset >= models.length) {
+      return const <MediaCollection>[];
+    }
+    final end = (offset + limit).clamp(0, models.length);
+    final byId = <String, MediaCollection>{for (final row in rows) row.mediaId: row};
+    return <MediaCollection>[
+      for (final model in models.sublist(offset, end)) byId[model.id]!,
+    ];
+  }
+
+  @override
+  Future<List<MediaCollection>> fetchIdOrdered({
+    required int? afterId,
+    required int limit,
+  }) async {
+    final rows = _rows.values.map(_clone).toList(growable: false)
+      ..sort(
+        (a, b) => mediaCollectionIdFromMediaId(
+          a.mediaId,
+        ).compareTo(mediaCollectionIdFromMediaId(b.mediaId)),
+      );
+    final filtered = afterId == null
+        ? rows
+        : rows
+              .where(
+                (row) => mediaCollectionIdFromMediaId(row.mediaId) > afterId,
+              )
+              .toList(growable: false);
+    final end = limit.clamp(0, filtered.length);
+    return filtered.sublist(0, end);
+  }
+
+  @override
+  Future<void> deleteByIds(List<int> ids) async {
+    _rows.removeWhere(
+      (key, _) => ids.contains(mediaCollectionIdFromMediaId(key)),
+    );
+  }
+
+  @override
+  Future<T> writeTxn<T>(Future<T> Function() action) => action();
+
+  MediaCollection _clone(MediaCollection media) {
+    final clone = media.toModel().toCollection();
+    clone.directory.value = media.directory.value;
+    return clone;
   }
 }

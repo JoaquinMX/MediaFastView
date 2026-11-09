@@ -7,6 +7,7 @@ import '../../../../core/services/bookmark_service.dart';
 import '../../../../core/services/logging_service.dart';
 import '../../../../core/services/permission_service.dart';
 import '../../../../core/utils/batch_update_result.dart';
+import '../../../../core/utils/file_utils.dart';
 import '../../../../shared/utils/bookmark_resolver.dart';
 import '../../../../shared/utils/directory_id_utils.dart';
 import '../../../../shared/utils/media_cache_pruning.dart';
@@ -605,11 +606,14 @@ class FilesystemMediaRepositoryImpl
     for (final directory in directories) {
       byNormalizedPath[p.normalize(directory.path)] = directory;
     }
-    // De-duplicated roots: nested or repeated roots must not cause the same
-    // subtree to be walked twice.
-    final rootPaths = FilesystemMediaDataSource.deduplicateRoots(
-      byNormalizedPath.keys.toList(growable: false),
-    );
+    // Every tracked root gets its own bookmark-scoped pass — including
+    // roots nested inside another root (A/B layout). Deduplicating nested
+    // roots away would drop B's subtree below its first level entirely: the
+    // parent walk refuses to descend into tracked nested dirs, so only B's
+    // own pass enumerates below B. Exact-duplicate spellings still collapse
+    // to one entry via the normalized map.
+    final rootPaths = byNormalizedPath.keys.toList(growable: false)
+      ..sort((a, b) => a.length.compareTo(b.length));
 
     final folders = <String, String?>{};
     for (final rootPath in rootPaths) {
@@ -657,11 +661,10 @@ class FilesystemMediaRepositoryImpl
             if (entity is! Directory) {
               continue;
             }
-            // Hidden folders are skipped by the scanner too, so walking into
-            // them (.git, caches) would only cost time.
-            if (FilesystemMediaDataSource.isSkippedEnumerationDirectory(
-              entity.path,
-            )) {
+            // Same exclusion as the scanner's subdirectory pass (dot-dirs
+            // plus excludedMediaFileNamePrefixes): enumeration must never
+            // visit a subtree the scan would ignore.
+            if (_isSkippedRescanDirectory(entity.path)) {
               continue;
             }
             final normalized = p.normalize(entity.path);
@@ -685,6 +688,18 @@ class FilesystemMediaRepositoryImpl
       }
     }
     return folders;
+  }
+
+  /// Mirrors the scanner's subdirectory exclusion: dot-directories plus the
+  /// shared excluded-name prefixes. Kept here (rather than reusing the data
+  /// source helper) so enumeration and scanning stay in step even though the
+  /// scanner lives outside this partition.
+  bool _isSkippedRescanDirectory(String directoryPath) {
+    final base = p.basename(directoryPath);
+    if (base.startsWith('.')) {
+      return true;
+    }
+    return excludedMediaFileNamePrefixes.contains(base);
   }
 
   @override

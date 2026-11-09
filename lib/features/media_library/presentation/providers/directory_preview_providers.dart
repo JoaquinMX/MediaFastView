@@ -249,12 +249,24 @@ final directoryPreviewCatalogProvider = FutureProvider.autoDispose
       final buildToken = _PreviewBuildToken();
       ref.onDispose(buildToken.cancel);
       final permitAcquired = await _PreviewWorkGate.acquire(buildToken);
-      if (!permitAcquired || buildToken.isCancelled) {
+      if (!permitAcquired) {
         // Disposed while queued: never touch the filesystem or bookmarks.
-        // The empty catalog is discarded with the provider.
+        // The empty catalog is discarded with the provider. No permit is
+        // held on this path, so nothing is released.
         return const DirectoryPreviewCatalog(previews: <DirectoryPreview>[]);
       }
+      // The permit is held from here on: enter try/finally BEFORE the
+      // cancellation re-check so a cancel landing between handover and the
+      // check returns through the guarded region and still releases the
+      // permit (check-then-act inside the guarded region). Without this, 4
+      // such races permanently exhaust the static gate and all thumbnails
+      // stop until restart.
       try {
+        if (buildToken.isCancelled) {
+          return const DirectoryPreviewCatalog(
+            previews: <DirectoryPreview>[],
+          );
+        }
         return await _buildCatalog(
           ref,
           query,

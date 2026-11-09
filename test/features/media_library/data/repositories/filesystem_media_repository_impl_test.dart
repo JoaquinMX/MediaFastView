@@ -623,6 +623,47 @@ void main() {
     );
 
     test(
+      'nested tracked roots are rescanned below their first level',
+      () async {
+        // A/B/C layout: B is tracked inside A, C is an untracked child of B.
+        final rootA = Directory('${tempRoot.path}/a')..createSync();
+        final rootB = Directory('${rootA.path}/b')..createSync();
+        final dirC = Directory('${rootB.path}/c')..createSync();
+        File('${rootA.path}/f.jpg').writeAsBytesSync(const <int>[1]);
+        File('${rootB.path}/g.jpg').writeAsBytesSync(const <int>[1]);
+        File('${dirC.path}/h.jpg').writeAsBytesSync(const <int>[1]);
+        // A scanner-excluded directory name: enumeration must use the same
+        // exclusion predicate as the scan, not just the dot-directory check.
+        final excluded = Directory('${rootA.path}/Thumbs.db')..createSync();
+        File('${excluded.path}/junk.jpg').writeAsBytesSync(const <int>[1]);
+
+        staticDirectories.directories.addAll(<DirectoryEntity>[
+          rootEntity(tempRoot.path),
+          rootEntity(rootA.path),
+          rootEntity(rootB.path),
+        ]);
+        await seedDirectoryRow(tempRoot.path);
+        await seedDirectoryRow(rootA.path);
+        await seedDirectoryRow(rootB.path);
+        final realRepository = buildRepository();
+
+        final total = await realRepository.rescanLibrary();
+
+        // tempRoot, a, b and c — but never the excluded directory. B keeps
+        // its own bookmark-scoped pass, and that pass descends below B's
+        // first level to find C.
+        expect(total, 4);
+        final after = await realMediaDataSource.getMedia();
+        final names = <String>{for (final item in after) item.name};
+        expect(
+          names,
+          containsAll(<String>['f.jpg', 'g.jpg', 'c', 'h.jpg']),
+        );
+        expect(names, isNot(contains('junk.jpg')));
+      },
+    );
+
+    test(
       'prune removes confirmed-missing rows, retains unverifiable ones',
       () async {
         final verifiedDir = Directory('${tempRoot.path}/verified')

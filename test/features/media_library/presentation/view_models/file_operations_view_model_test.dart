@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_fast_view/core/error/app_error.dart';
 import 'package:media_fast_view/core/services/bookmark_service.dart';
@@ -240,6 +242,57 @@ class _FakeFavoritesRepository implements FavoritesRepository {
   @override
   dynamic noSuchMethod(Invocation invocation) =>
       super.noSuchMethod(invocation);
+}
+
+/// Delegates persistence to an inner source but streams one page of a
+/// subtree before failing, so the purge fallback runs after a partial flush.
+class _PartialStreamMediaSource extends IsarMediaDataSource {
+  _PartialStreamMediaSource(this._inner)
+    : super(FakeIsarDatabase(), profileId: 'profile-1');
+
+  final IsarMediaDataSource _inner;
+
+  /// Sizes of every removeMediaByIds chunk, in call order.
+  final List<int> removedChunkSizes = <int>[];
+
+  @override
+  Future<List<MediaModel>> getMedia() => _inner.getMedia();
+
+  @override
+  Future<void> upsertMedia(List<MediaModel> media) =>
+      _inner.upsertMedia(media);
+
+  @override
+  Future<List<MediaModel>> getMediaUnderPath(String directoryPath) =>
+      _inner.getMediaUnderPath(directoryPath);
+
+  @override
+  Stream<List<MediaModel>> streamMediaUnderPath(String directoryPath) async* {
+    final all = await _inner.getMediaUnderPath(directoryPath);
+    // Mirror production semantics: the subtree stream covers rows *under*
+    // the path, never the folder row itself (it is already queued).
+    final descendants = all
+        .where((row) => row.path != directoryPath)
+        .toList(growable: false);
+    final half = descendants.length ~/ 2;
+    if (half > 0) {
+      yield descendants.sublist(0, half);
+    }
+    throw StateError('injected subtree stream failure');
+  }
+
+  @override
+  Future<void> removeMediaByIds(List<String> mediaIds) {
+    removedChunkSizes.add(mediaIds.length);
+    return _inner.removeMediaByIds(mediaIds);
+  }
+
+  @override
+  Future<void> removeMediaForDirectory(String directoryId) =>
+      _inner.removeMediaForDirectory(directoryId);
+
+  @override
+  int get generation => _inner.generation;
 }
 
 MediaEntity _media({
@@ -886,6 +939,68 @@ void main() {
         expect(remaining.map((m) => m.id), ['stays.jpg']);
         expect(favoritesRepo.removedIds, containsAll(['gone', 'inner.jpg']));
         expect(favoritesRepo.removedIds, isNot(contains('stays.jpg')));
+      },
+    );
+
+    test(
+      'a failing stream falls back chunked without re-queueing flushed ids',
+      () async {
+        final inner = mediaDataSource;
+        final partial = _PartialStreamMediaSource(inner);
+        final viewModel = FileOperationsViewModel(
+          DeleteFileUseCase(repo),
+          DeleteDirectoryUseCase(repo),
+          ValidatePathUseCase(repo),
+          directoryRepo,
+          favoritesRepo,
+          MoveMediaUseCase(repo),
+          CopyMediaUseCase(repo),
+          ReconcileTransferredMediaUseCase(
+            inner,
+            favoritesRepo,
+            directoryRepo,
+            _NoopBookmarkService(),
+          ),
+          partial,
+          isMacOS: () => true,
+        );
+        final folder = _directoryMedia('vacation', '/library/vacation');
+        final children = <MediaEntity>[
+          for (var i = 0; i < 300; i++)
+            _file('nested_$i.jpg', path: '/library/vacation/nested_$i.jpg'),
+        ];
+        final bystander = _file('keep.jpg', path: '/library/keep.jpg');
+        await partial.upsertMedia([
+          for (final item in [folder, ...children, bystander])
+            MediaModel(
+              id: item.id,
+              path: item.path,
+              name: item.name,
+              type: item.type,
+              size: item.size,
+              lastModified: item.lastModified,
+              tagIds: item.tagIds,
+              directoryId: item.directoryId,
+            ),
+        ]);
+        favoritesRepo.favoriteIds = {'vacation'};
+
+        await viewModel.deleteMedia(folder, deleteFromSource: true);
+
+        // Every descendant purged, the bystander retained.
+        final remaining = await inner.getMedia();
+        expect(remaining.map((m) => m.id), ['keep.jpg']);
+        // No flushed id is ever re-queued: total removals equal the unique
+        // purged count, and every chunk stays bounded.
+        final removed = partial.removedChunkSizes.fold<int>(
+          0,
+          (sum, size) => sum + size,
+        );
+        expect(removed, 301);
+        for (final size in partial.removedChunkSizes) {
+          expect(size, lessThanOrEqualTo(256));
+        }
+        expect(viewModel.state, isA<FileOperationsSuccess>());
       },
     );
   });

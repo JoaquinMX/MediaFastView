@@ -1212,6 +1212,46 @@ void main() {
     // Only the recovered (changed) path is revalidated; /dir1 is reused.
     expect(gatedAccess.validateCalls, callsAfterLoad + 1);
   });
+
+  test('classification bounds validation concurrency', () async {
+    final tracking = _ConcurrencyTrackingDataSource();
+    final many = InMemoryDirectoryRepository([
+      for (var i = 0; i < 20; i++)
+        DirectoryEntity(
+          id: 'dir-$i',
+          path: '/many-$i',
+          name: 'Many $i',
+          thumbnailPath: null,
+          tagIds: const [],
+          lastModified: DateTime(2024, 1, 1),
+        ),
+    ]);
+    final container = await _createCountingContainer(
+      directoryRepository: many,
+      mediaRepository: mediaRepository,
+      favoritesRepository: favoritesRepository,
+      dataSource: tracking,
+    );
+    addTearDown(container.dispose);
+
+    DirectoryState state = container.read(directoryViewModelProvider);
+    for (var i = 0; i < 200 && state is! DirectoryLoaded; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      state = container.read(directoryViewModelProvider);
+    }
+    expect(state, isA<DirectoryLoaded>());
+    // Same outcome as an unbounded run: every directory validated accessible.
+    expect(
+      (state as DirectoryLoaded).directories.map((dir) => dir.id).toSet(),
+      <String>{for (var i = 0; i < 20; i++) 'dir-$i'},
+    );
+    // ...but never more than one bounded batch in flight at once.
+    expect(tracking.validateCalls, 20);
+    expect(
+      tracking.maxObserved,
+      lessThanOrEqualTo(DirectoryViewModel.validationConcurrency),
+    );
+  });
 }
 
 class _CountingDataSource extends FakeLocalDirectoryDataSource {
@@ -1221,6 +1261,28 @@ class _CountingDataSource extends FakeLocalDirectoryDataSource {
   Future<bool> validateDirectory(DirectoryEntity directory) async {
     validateCalls++;
     return super.validateDirectory(directory);
+  }
+}
+
+/// Records peak concurrent validations to prove classification is bounded.
+class _ConcurrencyTrackingDataSource extends FakeLocalDirectoryDataSource {
+  int validateCalls = 0;
+  int _inFlight = 0;
+  int maxObserved = 0;
+
+  @override
+  Future<bool> validateDirectory(DirectoryEntity directory) async {
+    validateCalls++;
+    _inFlight++;
+    if (_inFlight > maxObserved) {
+      maxObserved = _inFlight;
+    }
+    try {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      return true;
+    } finally {
+      _inFlight--;
+    }
   }
 }
 

@@ -209,8 +209,10 @@ bool _setEquals<T>(Set<T>? first, Set<T>? second) {
 /// When [isTruncated] is true the executor evaluated only the first
 /// [PagedMediaRepository.maxGeneralCandidates] candidates: [totalCount] is a
 /// lower bound ("at least this many match") and paging past the capped window
-/// is not possible. Unfiltered single-directory pages are never truncated —
-/// only filtered and whole-library queries can hit the bound.
+/// is not possible. Filtered and whole-library queries hit the bound; very
+/// large single-directory scopes (> [PagedMediaRepository.maxGeneralCandidates]
+/// rows) also fall back to the general path and report truncation instead of
+/// truncating silently.
 class MediaPage {
   const MediaPage({
     required this.items,

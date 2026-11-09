@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:video_player/video_player.dart';
 import 'package:visibility_detector/visibility_detector.dart';
@@ -674,8 +675,15 @@ class _MediaGridItemState extends State<MediaGridItem>
       try {
         await BookmarkService.instance.startAccessingBookmark(bookmark);
         acquiredBookmark = bookmark;
-      } catch (_) {
-        // Plain filesystem paths remain readable without a fresh scope.
+      } on MissingPluginException {
+        // Tests/hosts without the native bookmark channel: plain filesystem
+        // paths remain readable without a fresh scope, so this is benign.
+      } catch (e) {
+        // A genuine device bookmark failure is not benign: log it and
+        // continue with the stored path rather than failing the preview.
+        if (kDebugMode) {
+          debugPrint('Bookmark scope unavailable for text preview: $e');
+        }
       }
     }
     try {

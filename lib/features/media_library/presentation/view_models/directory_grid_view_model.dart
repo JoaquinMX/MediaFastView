@@ -871,27 +871,42 @@ class DirectoryViewModel extends StateNotifier<DirectoryState> {
   String _fingerprintOf(DirectoryEntity directory) =>
       '${directory.path}|${directory.bookmarkData ?? ''}';
 
+  /// Maximum simultaneous directory validations. Bounds the
+  /// [Future.wait] fan-out so a large library never opens unbounded
+  /// concurrent validation work.
+  static const int validationConcurrency = 8;
+
   Future<_PartitionedDirectories> _classifyAll(
     List<DirectoryEntity> directories,
   ) async {
-    final results = await Future.wait(
-      directories.map((directory) async {
-        try {
-          final accessible = await _isDirectoryAccessible(directory);
-          return MapEntry(directory, accessible);
-        } catch (_) {
-          return MapEntry(directory, false);
-        }
-      }),
-      eagerError: false,
-    );
     final accessible = <DirectoryEntity>[];
     final inaccessible = <DirectoryEntity>[];
-    for (final entry in results) {
-      if (entry.value) {
-        accessible.add(entry.key);
-      } else {
-        inaccessible.add(entry.key);
+    for (
+      var start = 0;
+      start < directories.length;
+      start += validationConcurrency
+    ) {
+      final end = (start + validationConcurrency).clamp(
+        0,
+        directories.length,
+      );
+      final results = await Future.wait(
+        directories.sublist(start, end).map((directory) async {
+          try {
+            final accessible = await _isDirectoryAccessible(directory);
+            return MapEntry(directory, accessible);
+          } catch (_) {
+            return MapEntry(directory, false);
+          }
+        }),
+        eagerError: false,
+      );
+      for (final entry in results) {
+        if (entry.value) {
+          accessible.add(entry.key);
+        } else {
+          inaccessible.add(entry.key);
+        }
       }
     }
     return _PartitionedDirectories(
@@ -924,21 +939,31 @@ class DirectoryViewModel extends StateNotifier<DirectoryState> {
     }
     final validated = <String, bool>{};
     if (toValidate.isNotEmpty) {
-      final results = await Future.wait(
-        toValidate.map((directory) async {
-          try {
-            return MapEntry(
-              directory.id,
-              await _isDirectoryAccessible(directory),
-            );
-          } catch (_) {
-            return MapEntry(directory.id, false);
-          }
-        }),
-        eagerError: false,
-      );
-      for (final entry in results) {
-        validated[entry.key] = entry.value;
+      for (
+        var start = 0;
+        start < toValidate.length;
+        start += validationConcurrency
+      ) {
+        final end = (start + validationConcurrency).clamp(
+          0,
+          toValidate.length,
+        );
+        final results = await Future.wait(
+          toValidate.sublist(start, end).map((directory) async {
+            try {
+              return MapEntry(
+                directory.id,
+                await _isDirectoryAccessible(directory),
+              );
+            } catch (_) {
+              return MapEntry(directory.id, false);
+            }
+          }),
+          eagerError: false,
+        );
+        for (final entry in results) {
+          validated[entry.key] = entry.value;
+        }
       }
     }
     for (final directory in directories) {
