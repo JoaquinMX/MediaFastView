@@ -8,6 +8,11 @@ import 'directory_cover_picker_dialog.dart';
 import 'directory_tag_assignment_dialog.dart';
 import 'directory_thumbnail.dart';
 
+/// Tile heights below this threshold (e.g. three columns in a ~600px-wide
+/// window) cannot fit full info padding plus the action row, so they fall
+/// back to compact padding instead of overflowing the info column.
+const double _compactTileHeightThreshold = 260;
+
 /// Grid item widget for displaying a directory with hover effects.
 class DirectoryGridItem extends StatefulWidget {
   const DirectoryGridItem({
@@ -113,10 +118,15 @@ class _DirectoryGridItemState extends State<DirectoryGridItem>
   Widget build(BuildContext context) {
     return LayoutBuilder(
       builder: (context, constraints) {
-        // Responsive padding: smaller on small heights
+        // Responsive padding: smaller on small heights. Tiles below the
+        // compact threshold cannot fit full padding plus the action row,
+        // so they fall back to compact padding (see
+        // [_compactTileHeightThreshold]).
         final double paddingValue =
             constraints.maxHeight < UiSizing.responsiveHeightThreshold
             ? UiSpacing.extraSmallGap
+            : constraints.maxHeight < _compactTileHeightThreshold
+            ? UiSpacing.smallGap
             : UiSpacing.verticalGap;
         final double iconSize =
             constraints.maxHeight < UiSizing.responsiveHeightThreshold
@@ -233,8 +243,20 @@ class _DirectoryGridItemState extends State<DirectoryGridItem>
                             ),
                           ],
                           const Spacer(),
-                          Row(
-                            children: [
+                          // Shrink-wrap the tap targets so the tight
+                          // icon-sized constraints on the buttons below take
+                          // effect. Without this, Material enforces a 48px
+                          // minimum that overflows the info column on tiles
+                          // shorter than ~320px.
+                          IconButtonTheme(
+                            data: IconButtonThemeData(
+                              style: IconButton.styleFrom(
+                                tapTargetSize:
+                                    MaterialTapTargetSize.shrinkWrap,
+                              ),
+                            ),
+                            child: Row(
+                              children: [
                               IconButton(
                                 icon: Icon(Icons.tag, size: iconSize),
                                 onPressed: () =>
@@ -286,6 +308,7 @@ class _DirectoryGridItemState extends State<DirectoryGridItem>
                                 ),
                               ),
                             ],
+                            ),
                           ),
                         ],
                       ),

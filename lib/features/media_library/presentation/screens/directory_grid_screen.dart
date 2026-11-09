@@ -58,17 +58,43 @@ class _DirectoryGridScreenState extends ConsumerState<DirectoryGridScreen> {
   final GlobalKey _directoryGridOverlayKey = GlobalKey();
   final Map<String, GlobalKey> _directoryItemKeys = <String, GlobalKey>{};
   late final FocusNode _focusNode;
+  late final ScrollController _gridScrollController;
+
+  /// Coalesced marquee pointer state: moves within a frame collapse into one
+  /// geometry pass + one view-model emission.
+  Offset? _marqueePendingPosition;
+  bool _marqueeFrameScheduled = false;
+
+  /// Mounted-tile geometry reused until scroll/layout/data invalidates it.
+  Map<String, Rect> _marqueeRectCache = <String, Rect>{};
+  String _marqueeGeometryKey = '';
+  Size? _marqueeCachedSize;
 
   @override
   void initState() {
     super.initState();
     _focusNode = FocusNode();
+    _gridScrollController = ScrollController();
+    _gridScrollController.addListener(_invalidateMarqueeGeometry);
   }
 
   @override
   void dispose() {
+    _gridScrollController.removeListener(_invalidateMarqueeGeometry);
+    _gridScrollController.dispose();
     _focusNode.dispose();
     super.dispose();
+  }
+
+  void _invalidateMarqueeGeometry() {
+    _marqueeGeometryKey = '';
+    _marqueeRectCache = <String, Rect>{};
+    _marqueeCachedSize = null;
+  }
+
+  void _unregisterDirectoryItemKey(String id) {
+    _directoryItemKeys.remove(id);
+    _marqueeRectCache.remove(id);
   }
 
   List<String> _lastLoggedSelectedTagIds = const [];
@@ -92,19 +118,17 @@ class _DirectoryGridScreenState extends ConsumerState<DirectoryGridScreen> {
       });
     });
 
-    final state = ref.watch(directoryViewModelProvider);
     final viewModel = ref.read(directoryViewModelProvider.notifier);
+    final gridSlice = ref.watch(directoryGridSliceProvider);
     final selectedDirectoryIds = ref.watch(selectedDirectoryIdsProvider);
     final isSelectionMode = ref.watch(directorySelectionModeProvider);
+    final selectedCount = ref.watch(selectedDirectoryCountProvider);
     final showTaggedMediaCounts = ref.watch(
       showDirectoryTaggedMediaCountsProvider,
     );
-    final currentSortOption = switch (state) {
-      DirectoryLoaded(:final sortOption) => sortOption,
-      DirectoryPermissionRevoked(:final sortOption) => sortOption,
-      DirectoryBookmarkInvalid(:final sortOption) => sortOption,
-      _ => viewModel.currentSortOption,
-    };
+    final currentSortOption = ref.watch(
+      directoryViewModelProvider.select(_extractDirectorySortOption),
+    );
 
     return Shortcuts(
       shortcuts: <LogicalKeySet, Intent>{
@@ -133,9 +157,9 @@ class _DirectoryGridScreenState extends ConsumerState<DirectoryGridScreen> {
           child: Scaffold(
             appBar: isSelectionMode
                 ? _buildDirectorySelectionAppBar(
-                    viewModel.selectedDirectoryCount,
+                    selectedCount,
                     viewModel,
-                    state,
+                    gridSlice.accessible,
                     selectedDirectoryIds,
                   )
                 : _buildDirectoryNormalAppBar(
@@ -154,52 +178,41 @@ class _DirectoryGridScreenState extends ConsumerState<DirectoryGridScreen> {
                       const DirectorySearchBar(),
                       _buildTagFilter(viewModel),
                       Expanded(
-                        child: switch (state) {
-                          DirectoryLoading() => const Center(
+                        child: switch (gridSlice.kind) {
+                          'loading' => const Center(
                             child: CircularProgressIndicator(),
                           ),
-                          DirectoryLoaded(:final directories, :final columns) =>
-                            _buildGrid(
-                              directories,
-                              columns,
-                              viewModel,
-                              selectedDirectoryIds,
-                              isSelectionMode,
-                              showTaggedMediaCounts,
-                            ),
-                          DirectoryPermissionRevoked(
-                            :final inaccessibleDirectories,
-                            :final accessibleDirectories,
-                            :final columns,
-                          ) =>
-                            _buildPermissionRevokedGrid(
-                              accessibleDirectories,
-                              inaccessibleDirectories,
-                              columns,
-                              viewModel,
-                              selectedDirectoryIds,
-                              isSelectionMode,
-                              showTaggedMediaCounts,
-                            ),
-                          DirectoryBookmarkInvalid(
-                            :final invalidDirectories,
-                            :final accessibleDirectories,
-                            :final columns,
-                          ) =>
-                            _buildBookmarkInvalidGrid(
-                              accessibleDirectories,
-                              invalidDirectories,
-                              columns,
-                              viewModel,
-                              selectedDirectoryIds,
-                              isSelectionMode,
-                              showTaggedMediaCounts,
-                            ),
-                          DirectoryError(:final message) => _buildError(
-                            message,
+                          'loaded' => _buildGrid(
+                            gridSlice.accessible,
+                            gridSlice.columns,
                             viewModel,
+                            selectedDirectoryIds,
+                            isSelectionMode,
+                            showTaggedMediaCounts,
                           ),
-                          DirectoryEmpty() => _buildEmpty(viewModel),
+                          'revoked' => _buildPermissionRevokedGrid(
+                            gridSlice.accessible,
+                            gridSlice.inaccessible,
+                            gridSlice.columns,
+                            viewModel,
+                            selectedDirectoryIds,
+                            isSelectionMode,
+                            showTaggedMediaCounts,
+                          ),
+                          'invalid' => _buildBookmarkInvalidGrid(
+                            gridSlice.accessible,
+                            gridSlice.invalid,
+                            gridSlice.columns,
+                            viewModel,
+                            selectedDirectoryIds,
+                            isSelectionMode,
+                            showTaggedMediaCounts,
+                          ),
+                          'error' => _buildErrorFromState(viewModel),
+                          'empty' => _buildEmpty(viewModel),
+                          _ => const Center(
+                            child: CircularProgressIndicator(),
+                          ),
                         },
                       ),
                     ],
@@ -340,7 +353,7 @@ class _DirectoryGridScreenState extends ConsumerState<DirectoryGridScreen> {
   AppBar _buildDirectorySelectionAppBar(
     int selectedCount,
     DirectoryViewModel viewModel,
-    DirectoryState state,
+    List<DirectoryEntity> accessibleDirectories,
     Set<String> selectedDirectoryIds,
   ) {
     final theme = Theme.of(context);
@@ -375,7 +388,10 @@ class _DirectoryGridScreenState extends ConsumerState<DirectoryGridScreen> {
         const SizedBox(width: 8),
         FilledButton.icon(
           onPressed: () => unawaited(
-            _toggleSelectedDirectoryFavorites(state, selectedDirectoryIds),
+            _toggleSelectedDirectoryFavorites(
+              accessibleDirectories,
+              selectedDirectoryIds,
+            ),
           ),
           icon: const Icon(Icons.favorite),
           label: const Text('Toggle Favorites'),
@@ -433,23 +449,14 @@ class _DirectoryGridScreenState extends ConsumerState<DirectoryGridScreen> {
   }
 
   Future<void> _toggleSelectedDirectoryFavorites(
-    DirectoryState state,
+    List<DirectoryEntity> accessibleDirectories,
     Set<String> selectedDirectoryIds,
   ) async {
     if (selectedDirectoryIds.isEmpty) {
       return;
     }
 
-    final directories = switch (state) {
-      DirectoryLoaded(:final directories) => directories,
-      DirectoryPermissionRevoked(:final accessibleDirectories) =>
-        accessibleDirectories,
-      DirectoryBookmarkInvalid(:final accessibleDirectories) =>
-        accessibleDirectories,
-      _ => const <DirectoryEntity>[],
-    };
-
-    final selectedDirectories = directories
+    final selectedDirectories = accessibleDirectories
         .where((directory) => selectedDirectoryIds.contains(directory.id))
         .toList(growable: false);
 
@@ -490,30 +497,39 @@ class _DirectoryGridScreenState extends ConsumerState<DirectoryGridScreen> {
   }
 
   Widget _buildTagFilter(DirectoryViewModel viewModel) {
-    final tagState = ref.watch(tagViewModelProvider);
-    final directoryState = ref.watch(directoryViewModelProvider);
-    final selectedTagIds = switch (directoryState) {
-      DirectoryLoaded(:final selectedTagIds) => selectedTagIds,
-      DirectoryPermissionRevoked(:final selectedTagIds) => selectedTagIds,
-      DirectoryBookmarkInvalid(:final selectedTagIds) => selectedTagIds,
-      _ => const <String>[],
-    };
-    final showFavoritesOnly = switch (directoryState) {
-      DirectoryLoaded(:final showFavoritesOnly) => showFavoritesOnly,
-      DirectoryPermissionRevoked(:final showFavoritesOnly) => showFavoritesOnly,
-      DirectoryBookmarkInvalid(:final showFavoritesOnly) => showFavoritesOnly,
-      _ => viewModel.showFavoritesOnly,
-    };
+    final tagSlice = ref.watch(
+      tagViewModelProvider.select(
+        (state) => switch (state) {
+          TagLoading() => (kind: 'loading', tags: const <TagEntity>[], message: ''),
+          TagError(:final message) => (
+            kind: 'error',
+            tags: const <TagEntity>[],
+            message: message,
+          ),
+          TagEmpty() => (kind: 'empty', tags: const <TagEntity>[], message: ''),
+          TagLoaded(:final tags) => (kind: 'loaded', tags: tags, message: ''),
+        },
+      ),
+    );
+    final selectedTagIds = ref.watch(
+      directoryViewModelProvider.select(_extractDirectorySelectedTagIds),
+    );
+    final showFavoritesOnly = ref.watch(
+      directoryViewModelProvider.select(_extractDirectoryShowFavoritesOnly),
+    );
     final normalizedSelectedTagIds = List<String>.from(selectedTagIds);
 
     _logDirectoryTagSelection(normalizedSelectedTagIds);
 
-    final favoritesState = ref.watch(favoritesViewModelProvider);
-    final hasFavoriteDirectories = switch (favoritesState) {
-      FavoritesLoaded(:final directoryFavorites) =>
-        directoryFavorites.isNotEmpty,
-      _ => false,
-    };
+    final hasFavoriteDirectories = ref.watch(
+      favoritesViewModelProvider.select(
+        (state) => switch (state) {
+          FavoritesLoaded(:final directoryFavorites) =>
+            directoryFavorites.isNotEmpty,
+          _ => false,
+        },
+      ),
+    );
 
     final shouldShowFavoritesChip = hasFavoriteDirectories || showFavoritesOnly;
 
@@ -538,19 +554,19 @@ class _DirectoryGridScreenState extends ConsumerState<DirectoryGridScreen> {
             const SizedBox(width: 12),
           ],
           Expanded(
-            child: switch (tagState) {
-              TagLoading() => const Center(child: CircularProgressIndicator()),
-              TagError(:final message) => Center(
+            child: switch (tagSlice.kind) {
+              'loading' => const Center(child: CircularProgressIndicator()),
+              'error' => Center(
                 child: Text(
-                  'Error loading tags: $message',
+                  'Error loading tags: ${tagSlice.message}',
                   style: Theme.of(context).textTheme.bodySmall?.copyWith(
                     color: Theme.of(context).colorScheme.error,
                   ),
                 ),
               ),
-              TagEmpty() => const SizedBox.shrink(),
-              TagLoaded(:final tags) => _buildDirectoryTagFilterStrip(
-                tags,
+              'empty' => const SizedBox.shrink(),
+              _ => _buildDirectoryTagFilterStrip(
+                tagSlice.tags,
                 normalizedSelectedTagIds,
                 viewModel,
               ),
@@ -594,8 +610,35 @@ class _DirectoryGridScreenState extends ConsumerState<DirectoryGridScreen> {
     bool isSelectionMode,
     bool showTaggedMediaCounts,
   ) {
+    return _buildSharedDirectoryGrid(
+      directories: directories,
+      columns: columns,
+      viewModel: viewModel,
+      selectedDirectoryIds: selectedDirectoryIds,
+      isSelectionMode: isSelectionMode,
+      showTaggedMediaCounts: showTaggedMediaCounts,
+      dimmedIds: const <String>{},
+    );
+  }
+
+  /// Shared grid body used by all status sections.
+  ///
+  /// Sibling ordering is preserved by the caller (accessible first, then the
+  /// degraded partition). Recovery controls live in the section banners above;
+  /// tiles only differ by [dimmedIds], which disables navigation and dims the
+  /// tile while keeping selection, delete, and tag controls working.
+  Widget _buildSharedDirectoryGrid({
+    required List<DirectoryEntity> directories,
+    required int columns,
+    required DirectoryViewModel viewModel,
+    required Set<String> selectedDirectoryIds,
+    required bool isSelectionMode,
+    required bool showTaggedMediaCounts,
+    required Set<String> dimmedIds,
+  }) {
     _pruneDirectoryItemKeys(directories);
     final gridView = GridView.builder(
+      controller: _gridScrollController,
       padding: UiSpacing.gridPadding,
       gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
         crossAxisCount: columns,
@@ -604,30 +647,70 @@ class _DirectoryGridScreenState extends ConsumerState<DirectoryGridScreen> {
         childAspectRatio: UiGrid.childAspectRatio,
       ),
       itemCount: directories.length,
-      itemBuilder: (context, index) {
-        final directory = directories[index];
-        final isSelected = selectedDirectoryIds.contains(directory.id);
-        final itemKey = _directoryItemKeys.putIfAbsent(
-          directory.id,
-          () => GlobalKey(),
-        );
-        return DirectoryGridItem(
-          key: itemKey,
-          directory: directory,
-          onTap: () =>
-              _navigateToMediaGrid(context, directory, directories, index),
-          onDelete: () =>
-              _showDeleteConfirmation(context, directory, viewModel),
-          onAssignTags: (tagIds) => _assignTagsToDirectory(directory, tagIds),
-          onSelectionToggle: () =>
-              viewModel.toggleDirectorySelection(directory.id),
-          isSelected: isSelected,
-          isSelectionMode: isSelectionMode,
-          showTaggedMediaCounts: showTaggedMediaCounts,
-        );
-      },
+      itemBuilder:
+          (context, index) => _buildDirectoryTile(
+            context: context,
+            directory: directories[index],
+            siblings: directories,
+            index: index,
+            viewModel: viewModel,
+            selectedDirectoryIds: selectedDirectoryIds,
+            isSelectionMode: isSelectionMode,
+            showTaggedMediaCounts: showTaggedMediaCounts,
+            dimmed: dimmedIds.contains(directories[index].id),
+          ),
     );
-    return _buildDirectoryMarqueeWrapper(viewModel: viewModel, child: gridView);
+    return _buildDirectoryMarqueeWrapper(
+      viewModel: viewModel,
+      geometryKey: _geometryKeyFor(directories, columns),
+      child: gridView,
+    );
+  }
+
+  /// Single item-building path shared across loaded/revoked/invalid sections.
+  Widget _buildDirectoryTile({
+    required BuildContext context,
+    required DirectoryEntity directory,
+    required List<DirectoryEntity> siblings,
+    required int index,
+    required DirectoryViewModel viewModel,
+    required Set<String> selectedDirectoryIds,
+    required bool isSelectionMode,
+    required bool showTaggedMediaCounts,
+    required bool dimmed,
+  }) {
+    final isSelected = selectedDirectoryIds.contains(directory.id);
+    final itemKey = _directoryItemKeys.putIfAbsent(
+      directory.id,
+      () => GlobalKey(),
+    );
+    final tile = DirectoryGridItem(
+      key: itemKey,
+      directory: directory,
+      onTap:
+          dimmed
+              ? () {}
+              : () => _navigateToMediaGrid(context, directory, siblings, index),
+      onDelete: () => _showDeleteConfirmation(context, directory, viewModel),
+      onAssignTags: (tagIds) => _assignTagsToDirectory(directory, tagIds),
+      onSelectionToggle: () => viewModel.toggleDirectorySelection(directory.id),
+      isSelected: isSelected,
+      isSelectionMode: isSelectionMode,
+      showTaggedMediaCounts: showTaggedMediaCounts,
+    );
+    if (!dimmed) {
+      return tile;
+    }
+    return Opacity(opacity: UiOpacity.disabled, child: tile);
+  }
+
+  String _geometryKeyFor(List<DirectoryEntity> directories, int columns) {
+    final buffer = StringBuffer()..write(columns)..write(':');
+    for (final directory in directories) {
+      buffer.write(directory.id);
+      buffer.write(';');
+    }
+    return buffer.toString();
   }
 
   void _logDirectoryTagSelection(List<String> normalizedSelectedTagIds) {
@@ -660,7 +743,9 @@ class _DirectoryGridScreenState extends ConsumerState<DirectoryGridScreen> {
       ...accessibleDirectories,
       ...inaccessibleDirectories,
     ];
-    _pruneDirectoryItemKeys(allDirectories);
+    final dimmedIds = <String>{
+      for (final directory in inaccessibleDirectories) directory.id,
+    };
 
     return Column(
       children: [
@@ -686,54 +771,14 @@ class _DirectoryGridScreenState extends ConsumerState<DirectoryGridScreen> {
             ),
           ),
         Expanded(
-          child: _buildDirectoryMarqueeWrapper(
+          child: _buildSharedDirectoryGrid(
+            directories: allDirectories,
+            columns: columns,
             viewModel: viewModel,
-            child: GridView.builder(
-              padding: UiSpacing.gridPadding,
-              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                crossAxisCount: columns,
-                crossAxisSpacing: UiGrid.crossAxisSpacing,
-                mainAxisSpacing: UiGrid.mainAxisSpacing,
-                childAspectRatio: UiGrid.childAspectRatio,
-              ),
-              itemCount: allDirectories.length,
-              itemBuilder: (context, index) {
-                final directory = allDirectories[index];
-                final isInaccessible = inaccessibleDirectories.contains(
-                  directory,
-                );
-
-                final isSelected = selectedDirectoryIds.contains(directory.id);
-                final itemKey = _directoryItemKeys.putIfAbsent(
-                  directory.id,
-                  () => GlobalKey(),
-                );
-                return Opacity(
-                  opacity: isInaccessible ? UiOpacity.disabled : 1.0,
-                  child: DirectoryGridItem(
-                    key: itemKey,
-                    directory: directory,
-                    onTap: isInaccessible
-                        ? () {}
-                        : () => _navigateToMediaGrid(
-                            context,
-                            directory,
-                            allDirectories,
-                            index,
-                          ),
-                    onDelete: () =>
-                        _showDeleteConfirmation(context, directory, viewModel),
-                    onAssignTags: (tagIds) =>
-                        _assignTagsToDirectory(directory, tagIds),
-                    onSelectionToggle: () =>
-                        viewModel.toggleDirectorySelection(directory.id),
-                    isSelected: isSelected,
-                    isSelectionMode: isSelectionMode,
-                    showTaggedMediaCounts: showTaggedMediaCounts,
-                  ),
-                );
-              },
-            ),
+            selectedDirectoryIds: selectedDirectoryIds,
+            isSelectionMode: isSelectionMode,
+            showTaggedMediaCounts: showTaggedMediaCounts,
+            dimmedIds: dimmedIds,
           ),
         ),
       ],
@@ -750,7 +795,9 @@ class _DirectoryGridScreenState extends ConsumerState<DirectoryGridScreen> {
     bool showTaggedMediaCounts,
   ) {
     final allDirectories = [...accessibleDirectories, ...invalidDirectories];
-    _pruneDirectoryItemKeys(allDirectories);
+    final dimmedIds = <String>{
+      for (final directory in invalidDirectories) directory.id,
+    };
 
     return Column(
       children: [
@@ -781,52 +828,14 @@ class _DirectoryGridScreenState extends ConsumerState<DirectoryGridScreen> {
             ),
           ),
         Expanded(
-          child: _buildDirectoryMarqueeWrapper(
+          child: _buildSharedDirectoryGrid(
+            directories: allDirectories,
+            columns: columns,
             viewModel: viewModel,
-            child: GridView.builder(
-              padding: UiSpacing.gridPadding,
-              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                crossAxisCount: columns,
-                crossAxisSpacing: UiGrid.crossAxisSpacing,
-                mainAxisSpacing: UiGrid.mainAxisSpacing,
-                childAspectRatio: UiGrid.childAspectRatio,
-              ),
-              itemCount: allDirectories.length,
-              itemBuilder: (context, index) {
-                final directory = allDirectories[index];
-                final isInvalid = invalidDirectories.contains(directory);
-
-                final isSelected = selectedDirectoryIds.contains(directory.id);
-                final itemKey = _directoryItemKeys.putIfAbsent(
-                  directory.id,
-                  () => GlobalKey(),
-                );
-                return Opacity(
-                  opacity: isInvalid ? UiOpacity.disabled : 1.0,
-                  child: DirectoryGridItem(
-                    key: itemKey,
-                    directory: directory,
-                    onTap: isInvalid
-                        ? () {}
-                        : () => _navigateToMediaGrid(
-                            context,
-                            directory,
-                            allDirectories,
-                            index,
-                          ),
-                    onDelete: () =>
-                        _showDeleteConfirmation(context, directory, viewModel),
-                    onAssignTags: (tagIds) =>
-                        _assignTagsToDirectory(directory, tagIds),
-                    onSelectionToggle: () =>
-                        viewModel.toggleDirectorySelection(directory.id),
-                    isSelected: isSelected,
-                    isSelectionMode: isSelectionMode,
-                    showTaggedMediaCounts: showTaggedMediaCounts,
-                  ),
-                );
-              },
-            ),
+            selectedDirectoryIds: selectedDirectoryIds,
+            isSelectionMode: isSelectionMode,
+            showTaggedMediaCounts: showTaggedMediaCounts,
+            dimmedIds: dimmedIds,
           ),
         ),
       ],
@@ -836,52 +845,53 @@ class _DirectoryGridScreenState extends ConsumerState<DirectoryGridScreen> {
   Widget _buildDirectoryMarqueeWrapper({
     required Widget child,
     required DirectoryViewModel viewModel,
+    required String geometryKey,
   }) {
-    final selectionState = ref.watch(directorySelectionViewModelProvider);
     final selectionNotifier = ref.read(
       directorySelectionViewModelProvider.notifier,
     );
 
     return Listener(
       behavior: HitTestBehavior.translucent,
-      onPointerDown: (event) =>
-          _handleDirectoryPointerDown(event, viewModel, selectionNotifier),
-      onPointerMove: (event) =>
-          _handleDirectoryPointerMove(event, viewModel, selectionNotifier),
-      onPointerUp: (_) => selectionNotifier.endMarquee(),
-      onPointerCancel: (_) => selectionNotifier.endMarquee(),
+      onPointerDown:
+          (event) => _handleDirectoryPointerDown(
+            event,
+            viewModel,
+            selectionNotifier,
+            geometryKey,
+          ),
+      onPointerMove:
+          (event) => _handleDirectoryPointerMove(
+            event,
+            viewModel,
+            selectionNotifier,
+            geometryKey,
+          ),
+      onPointerUp: (_) {
+        _marqueePendingPosition = null;
+        _marqueeFrameScheduled = false;
+        selectionNotifier.endMarquee();
+      },
+      onPointerCancel: (_) {
+        _marqueePendingPosition = null;
+        _marqueeFrameScheduled = false;
+        selectionNotifier.endMarquee();
+      },
       child: Stack(
         key: _directoryGridOverlayKey,
+        fit: StackFit.expand,
         children: [
           Positioned.fill(child: child),
-          if (selectionState case DirectorySelectionActive(
-            :final selectionRect,
-          ))
-            Positioned.fromRect(
-              rect: selectionRect,
-              child: IgnorePointer(
-                child: Container(
-                  decoration: BoxDecoration(
-                    color: Theme.of(
-                      context,
-                    ).colorScheme.primary.withOpacity(0.12),
-                    border: Border.all(
-                      color: Theme.of(context).colorScheme.primary,
-                      width: UiSizing.borderWidth,
-                    ),
-                  ),
-                ),
-              ),
-            ),
+          const _DirectoryMarqueeOverlay(),
         ],
       ),
     );
   }
-
   void _handleDirectoryPointerDown(
     PointerDownEvent event,
     DirectoryViewModel viewModel,
     DirectorySelectionViewModel selectionNotifier,
+    String geometryKey,
   ) {
     if (event.kind != PointerDeviceKind.mouse ||
         (event.buttons & kPrimaryMouseButton) == 0) {
@@ -897,7 +907,7 @@ class _DirectoryGridScreenState extends ConsumerState<DirectoryGridScreen> {
       return;
     }
 
-    final cachedItemRects = _computeDirectoryItemRects();
+    final cachedItemRects = _resolveMarqueeRects(geometryKey);
     final localPosition = overlayBox.globalToLocal(event.position);
     if (_isPointInsideAnyRect(localPosition, cachedItemRects.values)) {
       return;
@@ -920,6 +930,7 @@ class _DirectoryGridScreenState extends ConsumerState<DirectoryGridScreen> {
     PointerMoveEvent event,
     DirectoryViewModel viewModel,
     DirectorySelectionViewModel selectionNotifier,
+    String geometryKey,
   ) {
     final selectionState = ref.read(directorySelectionViewModelProvider);
     if (selectionState is! DirectorySelectionActive) {
@@ -928,6 +939,8 @@ class _DirectoryGridScreenState extends ConsumerState<DirectoryGridScreen> {
 
     if (event.kind == PointerDeviceKind.mouse &&
         (event.buttons & kPrimaryMouseButton) == 0) {
+      _marqueePendingPosition = null;
+      _marqueeFrameScheduled = false;
       selectionNotifier.endMarquee();
       return;
     }
@@ -941,15 +954,33 @@ class _DirectoryGridScreenState extends ConsumerState<DirectoryGridScreen> {
       return;
     }
 
-    final localPosition = overlayBox.globalToLocal(event.position);
-    final cachedItemRects = _computeDirectoryItemRects();
-
-    selectionNotifier.updateMarqueeDrag(
-      currentPosition: localPosition,
-      cachedItemRects: cachedItemRects,
-    );
-
-    _updateDirectoryMarqueeSelection(viewModel, selectionNotifier);
+    // Coalesce moves within a frame: only the latest position is applied.
+    _marqueePendingPosition = overlayBox.globalToLocal(event.position);
+    if (_marqueeFrameScheduled) {
+      return;
+    }
+    _marqueeFrameScheduled = true;
+    WidgetsBinding.instance.scheduleFrameCallback((_) {
+      _marqueeFrameScheduled = false;
+      if (!mounted) {
+        return;
+      }
+      final pending = _marqueePendingPosition;
+      _marqueePendingPosition = null;
+      if (pending == null) {
+        return;
+      }
+      final currentState = ref.read(directorySelectionViewModelProvider);
+      if (currentState is! DirectorySelectionActive) {
+        return;
+      }
+      final rects = _resolveMarqueeRects(geometryKey);
+      selectionNotifier.updateMarqueeDrag(
+        currentPosition: pending,
+        cachedItemRects: rects,
+      );
+      _updateDirectoryMarqueeSelection(viewModel, selectionNotifier);
+    });
   }
 
   void _updateDirectoryMarqueeSelection(
@@ -961,20 +992,19 @@ class _DirectoryGridScreenState extends ConsumerState<DirectoryGridScreen> {
       return;
     }
 
-    final active = selectionState as DirectorySelectionActive;
     final intersectingIds = <String>{};
 
-    for (final entry in active.cachedItemRects.entries) {
-      if (entry.value.overlaps(active.selectionRect)) {
+    for (final entry in selectionState.cachedItemRects.entries) {
+      if (entry.value.overlaps(selectionState.selectionRect)) {
         intersectingIds.add(entry.key);
       }
     }
 
-    final desiredSelection = active.appendMode
-        ? {...active.marqueeBaseSelection, ...intersectingIds}
+    final desiredSelection = selectionState.appendMode
+        ? {...selectionState.marqueeBaseSelection, ...intersectingIds}
         : intersectingIds;
 
-    if (setEquals(desiredSelection, active.lastMarqueeSelection)) {
+    if (setEquals(desiredSelection, selectionState.lastMarqueeSelection)) {
       return;
     }
 
@@ -982,6 +1012,26 @@ class _DirectoryGridScreenState extends ConsumerState<DirectoryGridScreen> {
       desiredSelection: desiredSelection,
     );
     viewModel.selectDirectoryRange(desiredSelection, append: false);
+  }
+
+  Map<String, Rect> _resolveMarqueeRects(String geometryKey) {
+    final overlayContext = _directoryGridOverlayKey.currentContext;
+    final overlayBox =
+        overlayContext?.findRenderObject() as RenderBox?;
+    final overlaySize = (overlayBox != null && overlayBox.attached)
+        ? overlayBox.size
+        : null;
+    if (_marqueeGeometryKey == geometryKey &&
+        overlaySize != null &&
+        overlaySize == _marqueeCachedSize &&
+        _marqueeRectCache.isNotEmpty) {
+      return _marqueeRectCache;
+    }
+    final rects = _computeDirectoryItemRects();
+    _marqueeRectCache = rects;
+    _marqueeGeometryKey = geometryKey;
+    _marqueeCachedSize = overlaySize;
+    return rects;
   }
 
   Map<String, Rect> _computeDirectoryItemRects() {
@@ -1021,7 +1071,7 @@ class _DirectoryGridScreenState extends ConsumerState<DirectoryGridScreen> {
     });
 
     for (final id in staleKeys) {
-      _directoryItemKeys.remove(id);
+      _unregisterDirectoryItemKey(id);
     }
 
     return rects;
@@ -1029,7 +1079,22 @@ class _DirectoryGridScreenState extends ConsumerState<DirectoryGridScreen> {
 
   void _pruneDirectoryItemKeys(Iterable<DirectoryEntity> directories) {
     final validIds = directories.map((directory) => directory.id).toSet();
-    _directoryItemKeys.removeWhere((id, _) => !validIds.contains(id));
+    final removed = <String>[];
+    _directoryItemKeys.removeWhere((id, _) {
+      final drop = !validIds.contains(id);
+      if (drop) {
+        removed.add(id);
+      }
+      return drop;
+    });
+    for (final id in removed) {
+      _marqueeRectCache.remove(id);
+    }
+    if (removed.isNotEmpty) {
+      _marqueeGeometryKey = '';
+      final notifier = ref.read(directorySelectionViewModelProvider.notifier);
+      notifier.pruneCachedRects(validIds);
+    }
   }
 
   bool _isPointInsideAnyRect(Offset point, Iterable<Rect> rects) {
@@ -1069,6 +1134,18 @@ class _DirectoryGridScreenState extends ConsumerState<DirectoryGridScreen> {
         ],
       ),
     );
+  }
+
+  Widget _buildErrorFromState(DirectoryViewModel viewModel) {
+    final message = ref.watch(
+      directoryViewModelProvider.select(
+        (state) => switch (state) {
+          DirectoryError(:final message) => message,
+          _ => 'Unknown error',
+        },
+      ),
+    );
+    return _buildError(message, viewModel);
   }
 
   Widget _buildEmpty(DirectoryViewModel viewModel) {
@@ -1340,6 +1417,60 @@ class _DirectoryGridScreenState extends ConsumerState<DirectoryGridScreen> {
       }
       rethrow;
     }
+  }
+}
+
+DirectorySortOption _extractDirectorySortOption(DirectoryState state) =>
+    switch (state) {
+      DirectoryLoaded(:final sortOption) => sortOption,
+      DirectoryPermissionRevoked(:final sortOption) => sortOption,
+      DirectoryBookmarkInvalid(:final sortOption) => sortOption,
+      _ => DirectorySortOption.nameAscending,
+    };
+
+List<String> _extractDirectorySelectedTagIds(DirectoryState state) =>
+    switch (state) {
+      DirectoryLoaded(:final selectedTagIds) => selectedTagIds,
+      DirectoryPermissionRevoked(:final selectedTagIds) => selectedTagIds,
+      DirectoryBookmarkInvalid(:final selectedTagIds) => selectedTagIds,
+      _ => const <String>[],
+    };
+
+bool _extractDirectoryShowFavoritesOnly(DirectoryState state) =>
+    switch (state) {
+      DirectoryLoaded(:final showFavoritesOnly) => showFavoritesOnly,
+      DirectoryPermissionRevoked(:final showFavoritesOnly) => showFavoritesOnly,
+      DirectoryBookmarkInvalid(:final showFavoritesOnly) => showFavoritesOnly,
+      _ => false,
+    };
+
+/// Marquee overlay isolated from the grid body.
+///
+/// Watches only the marquee rect via `select`, so per-frame drag updates
+/// repaint this overlay without rebuilding directory tiles.
+class _DirectoryMarqueeOverlay extends ConsumerWidget {
+  const _DirectoryMarqueeOverlay();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final selectionRect = ref.watch(directoryMarqueeRectProvider);
+    if (selectionRect == null) {
+      return const SizedBox.shrink();
+    }
+    return Positioned.fromRect(
+      rect: selectionRect,
+      child: IgnorePointer(
+        child: Container(
+          decoration: BoxDecoration(
+            color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.12),
+            border: Border.all(
+              color: Theme.of(context).colorScheme.primary,
+              width: UiSizing.borderWidth,
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }
 
