@@ -37,8 +37,59 @@ class _SidecarRootMappingDialogState extends State<_SidecarRootMappingDialog> {
       root.originalPath: null,
   };
 
+  /// Dialog-lifetime cache: one immutable menu item per current root.
+  ///
+  /// Built once from a dialog-local snapshot of
+  /// [SidecarImportPreparation.currentRoots]. Only the per-row filtered
+  /// *lists* (which reuse these instances) are rebuilt on selection updates,
+  /// so reserving/releasing a root is still reflected in every other row on
+  /// the next build. The snapshot is explicitly invalidated in
+  /// [didUpdateWidget] if the preparation instance changes, so the cache
+  /// cannot go stale.
+  late Map<String, DropdownMenuItem<String>> _cachedRootItems =
+      _buildCachedRootItems(widget.preparation.currentRoots);
+  late List<DirectoryEntity> _currentRootsSnapshot =
+      List<DirectoryEntity>.unmodifiable(widget.preparation.currentRoots);
+
+  static Map<String, DropdownMenuItem<String>> _buildCachedRootItems(
+    List<DirectoryEntity> roots,
+  ) {
+    return <String, DropdownMenuItem<String>>{
+      for (final root in roots)
+        root.id: DropdownMenuItem<String>(
+          value: root.id,
+          child: Text(
+            '${root.name} — ${root.path}',
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+    };
+  }
+
+  @override
+  void didUpdateWidget(covariant _SidecarRootMappingDialog oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(
+      widget.preparation.currentRoots,
+      oldWidget.preparation.currentRoots,
+    )) {
+      _currentRootsSnapshot =
+          List<DirectoryEntity>.unmodifiable(widget.preparation.currentRoots);
+      _cachedRootItems =
+          _buildCachedRootItems(widget.preparation.currentRoots);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    // Derive every reserved id ONCE per build (O(A + U)): automatic mappings
+    // plus all current selections. Per-row filtering below stays O(U * C)
+    // but no longer re-derives the reserved set once per row (O(U * (A + U))).
+    final reservedRootIds = <String>{
+      ...widget.preparation.automaticRootMappings.values,
+      for (final selected in _selectedRootIds.values)
+        if (selected != null) selected,
+    };
     return AlertDialog(
       title: const Text('Map Library Folders'),
       content: SizedBox(
@@ -76,22 +127,10 @@ class _SidecarRootMappingDialogState extends State<_SidecarRootMappingDialog> {
                     border: OutlineInputBorder(),
                     labelText: 'Current library folder',
                   ),
-                  items: <DropdownMenuItem<String>>[
-                    const DropdownMenuItem<String>(
-                      value: _skipValue,
-                      child: Text('Skip this folder'),
-                    ),
-                    for (final currentRoot in _availableRoots(
-                      savedRoot.originalPath,
-                    ))
-                      DropdownMenuItem<String>(
-                        value: currentRoot.id,
-                        child: Text(
-                          '${currentRoot.name} — ${currentRoot.path}',
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
-                  ],
+                  items: _itemsFor(
+                    savedRoot.originalPath,
+                    reservedRootIds: reservedRootIds,
+                  ),
                   onChanged: (value) {
                     setState(() {
                       _selectedRootIds[savedRoot.originalPath] =
@@ -123,14 +162,28 @@ class _SidecarRootMappingDialogState extends State<_SidecarRootMappingDialog> {
     );
   }
 
-  Iterable<DirectoryEntity> _availableRoots(String savedPath) {
-    final usedRootIds = <String>{
-      ...widget.preparation.automaticRootMappings.values,
-      for (final entry in _selectedRootIds.entries)
-        if (entry.key != savedPath && entry.value != null) entry.value!,
-    };
-    return widget.preparation.currentRoots.where(
-      (root) => !usedRootIds.contains(root.id),
-    );
+  /// Filtered item list for one row. Reuses the dialog-lifetime cached
+  /// [DropdownMenuItem] instances; only the list itself is rebuilt, so every
+  /// row (not just an edited row) reflects the latest reservations on the
+  /// next build. The row's own selection is always retained.
+  ///
+  /// [reservedRootIds] is derived once per [build] and shared across all rows
+  /// (O(A + U)); per-row filtering over the dialog-local snapshot stays
+  /// O(C) per row, O(U * C) for the dialog.
+  List<DropdownMenuItem<String>> _itemsFor(
+    String savedPath, {
+    required Set<String> reservedRootIds,
+  }) {
+    final ownSelected = _selectedRootIds[savedPath];
+    return <DropdownMenuItem<String>>[
+      const DropdownMenuItem<String>(
+        value: _skipValue,
+        child: Text('Skip this folder'),
+      ),
+      for (final currentRoot in _currentRootsSnapshot)
+        if (currentRoot.id == ownSelected ||
+            !reservedRootIds.contains(currentRoot.id))
+          _cachedRootItems[currentRoot.id]!,
+    ];
   }
 }
