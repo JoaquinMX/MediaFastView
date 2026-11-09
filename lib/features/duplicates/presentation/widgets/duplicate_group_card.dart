@@ -24,11 +24,12 @@ class DuplicateGroupCard extends StatelessWidget {
 
   static const int _maxThumbnails = 5;
 
+  /// Visible thumbnail cap (keeper-first, remainder in [+N]).
+  static const int maxVisibleThumbnails = _maxThumbnails;
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final ordered = _orderedCandidates();
-
     return Card(
       clipBehavior: Clip.antiAlias,
       child: InkWell(
@@ -45,7 +46,7 @@ class DuplicateGroupCard extends StatelessWidget {
                       .floor()
                       .clamp(1, _maxThumbnails);
                   while (visibleCount > 1) {
-                    final hasOverflow = ordered.length > visibleCount;
+                    final hasOverflow = group.copyCount > visibleCount;
                     final overflowWidth = hasOverflow ? 56.0 + gap : 0.0;
                     final totalWidth =
                         visibleCount * 40.0 +
@@ -56,8 +57,12 @@ class DuplicateGroupCard extends StatelessWidget {
                     }
                     visibleCount--;
                   }
-                  final shown = ordered.take(visibleCount).toList();
-                  final overflow = ordered.length - shown.length;
+                  // Bounded prefix: keeper first, then the first
+                  // (visibleCount - 1) non-keeper candidates in group order.
+                  // Never copies the full member list, so a 10k-member group
+                  // still builds at most [_maxThumbnails] thumbs.
+                  final shown = _visiblePrefix(visibleCount);
+                  final overflow = group.copyCount - shown.length;
                   final overflowWidth = overflow > 0 ? 56.0 + gap : 0.0;
                   final width =
                       ((constraints.maxWidth -
@@ -125,13 +130,25 @@ class DuplicateGroupCard extends StatelessWidget {
     );
   }
 
-  /// Keeper first, then the rest in their existing order.
-  List<DuplicateCandidate> _orderedCandidates() {
+  /// Keeper first, then the first non-keeper candidates needed to fill the
+  /// visible prefix. Bounded to [count] entries (at most [_maxThumbnails]).
+  List<DuplicateCandidate> _visiblePrefix(int count) {
+    if (count <= 0) return const <DuplicateCandidate>[];
     final keeper = group.keeper;
-    return [
-      keeper,
-      ...group.candidates.where((candidate) => candidate.id != keeper.id),
-    ];
+    if (count == 1) return <DuplicateCandidate>[keeper];
+    final shown = <DuplicateCandidate>[keeper];
+    for (final candidate in group.candidates) {
+      if (shown.length >= count) break;
+      if (candidate.id == keeper.id) continue;
+      shown.add(candidate);
+    }
+    return shown;
+  }
+
+  /// Full keeper-first ordering, for callers that genuinely need every member
+  /// (tests, non-UI logic). The card build itself uses [_visiblePrefix].
+  List<DuplicateCandidate> orderedCandidatesForTest() {
+    return _visiblePrefix(group.copyCount);
   }
 }
 

@@ -12,32 +12,24 @@ import '../../../../shared/widgets/delete_media_action.dart';
 import '../../domain/entities/duplicate_group.dart';
 import '../../domain/entities/duplicate_scan_progress.dart';
 import '../../domain/entities/keeper_strategy.dart';
+import '../providers/duplicate_review_providers.dart';
 import '../view_models/duplicate_scan_view_model.dart';
 import '../widgets/duplicate_group_card.dart';
 import '../widgets/sensitivity_selector.dart';
 import 'duplicate_comparison_screen.dart';
 
 /// Library-wide review of visually-similar images: scan, tune, and trash.
+///
+/// Progress/header rows subscribe to narrow `select()`ed providers so a
+/// hashing tick never rebuilds unchanged group cards; each card watches only
+/// its own signature's group + selection.
 class DuplicateManagementScreen extends ConsumerWidget {
   const DuplicateManagementScreen({super.key});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final state = ref.watch(duplicateScanViewModelProvider);
+    final status = ref.watch(duplicateReviewStatusProvider);
     final viewModel = ref.read(duplicateScanViewModelProvider.notifier);
-    final groups = switch (state) {
-      DuplicateResults(:final groups) ||
-      DuplicateScanning(:final groups) => groups,
-      _ => const <DuplicateGroup>[],
-    };
-    final selected = state is DuplicateResults
-        ? viewModel.selectedMedia()
-        : const <MediaEntity>[];
-    final displayed = <String, MediaEntity>{
-      for (final group in groups)
-        for (final candidate in group.candidates)
-          candidate.media.id: candidate.media,
-    }.values.toList(growable: false);
 
     // A delete or move on any screen prunes the affected copies from the groups,
     // so the list self-heals without a rescan.
@@ -50,55 +42,10 @@ class DuplicateManagementScreen extends ConsumerWidget {
       appBar: CustomAppBar(
         title: 'Duplicates',
         actions: [
-          PopupMenuButton<bool>(
-            icon: const Icon(Icons.create_new_folder_outlined),
-            tooltip: 'Save to collection',
-            enabled: displayed.isNotEmpty,
-            itemBuilder: (_) => [
-              PopupMenuItem(
-                value: true,
-                child: Text(
-                  'Save displayed results (${displayed.length} files)',
-                ),
-              ),
-              if (selected.isNotEmpty)
-                PopupMenuItem(
-                  value: false,
-                  child: Text('Save marked copies (${selected.length} files)'),
-                ),
-            ],
-            onSelected: (saveDisplayed) => unawaited(
-              saveToCollection(
-                context,
-                ref,
-                items: (saveDisplayed ? displayed : selected).map(
-                  CollectionSelectionItem.new,
-                ),
-                source: 'Duplicates',
-                displayedResults: saveDisplayed,
-                partialResults:
-                    state is DuplicateScanning ||
-                    (state is DuplicateResults && state.partialResults),
-              ),
-            ),
-          ),
-          if (state is DuplicateResults)
-            PopupMenuButton<KeeperStrategy>(
-              icon: const Icon(Icons.star_outline),
-              tooltip: 'Which copy to keep',
-              initialValue: state.keeperStrategy,
-              onSelected: (value) =>
-                  unawaited(viewModel.setKeeperStrategy(value)),
-              itemBuilder: (context) => [
-                for (final strategy in KeeperStrategy.values)
-                  CheckedPopupMenuItem<KeeperStrategy>(
-                    value: strategy,
-                    checked: strategy == state.keeperStrategy,
-                    child: Text(strategy.label),
-                  ),
-              ],
-            ),
-          if (state is DuplicateResults || state is DuplicateEmpty)
+          const _SaveMenu(),
+          if (status == DuplicateReviewStatus.results) const _KeeperMenu(),
+          if (status == DuplicateReviewStatus.results ||
+              status == DuplicateReviewStatus.empty)
             IconButton(
               icon: const Icon(Icons.refresh),
               tooltip: 'Rescan library',
@@ -107,26 +54,92 @@ class DuplicateManagementScreen extends ConsumerWidget {
           const SizedBox(width: 8),
         ],
       ),
-      body: switch (state) {
-        DuplicateLoading() => const Center(child: CircularProgressIndicator()),
-        DuplicateScanning(:final progress, :final snapshotWarning) =>
-          _ScanningView(
-            progress: progress,
-            groups: state.groups,
-            selection: state.selection,
-            snapshotWarning: snapshotWarning,
-            onCancel: viewModel.cancelScan,
-          ),
-        DuplicateEmpty(:final hasScanned) => _EmptyView(
-          hasScanned: hasScanned,
-          onScan: () => unawaited(viewModel.scan()),
+      body: switch (status) {
+        DuplicateReviewStatus.loading => const Center(
+          child: CircularProgressIndicator(),
         ),
-        DuplicateScanError(:final message) => _ErrorView(
-          message: message,
-          onRetry: () => unawaited(viewModel.scan()),
-        ),
-        DuplicateResults() => _ResultsView(state: state, viewModel: viewModel),
+        DuplicateReviewStatus.scanning => const _ScanningView(),
+        DuplicateReviewStatus.empty => const _EmptyView(),
+        DuplicateReviewStatus.error => const _ErrorView(),
+        DuplicateReviewStatus.results => const _ResultsView(),
       },
+    );
+  }
+}
+
+class _SaveMenu extends ConsumerWidget {
+  const _SaveMenu();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final displayed = ref.watch(duplicateDisplayedCountProvider);
+    final marked = ref.watch(duplicateMarkedCountProvider);
+    final partial = ref.watch(duplicatePartialResultsProvider);
+    final viewModel = ref.read(duplicateScanViewModelProvider.notifier);
+    // Resolve actual media only when the user opens the menu action.
+    List<MediaEntity> displayedMedia() {
+      final state = ref.read(duplicateScanViewModelProvider);
+      final groups = switch (state) {
+        DuplicateResults(:final groups) ||
+        DuplicateScanning(:final groups) => groups,
+        _ => const <DuplicateGroup>[],
+      };
+      return <MediaEntity>[
+        for (final group in groups)
+          for (final candidate in group.candidates) candidate.media,
+      ];
+    }
+
+    return PopupMenuButton<bool>(
+      icon: const Icon(Icons.create_new_folder_outlined),
+      tooltip: 'Save to collection',
+      enabled: displayed > 0,
+      itemBuilder: (_) => [
+        PopupMenuItem(
+          value: true,
+          child: Text('Save displayed results ($displayed files)'),
+        ),
+        if (marked > 0)
+          PopupMenuItem(
+            value: false,
+            child: Text('Save marked copies ($marked files)'),
+          ),
+      ],
+      onSelected: (saveDisplayed) => unawaited(
+        saveToCollection(
+          context,
+          ref,
+          items: (saveDisplayed ? displayedMedia() : viewModel.selectedMedia())
+              .map(CollectionSelectionItem.new),
+          source: 'Duplicates',
+          displayedResults: saveDisplayed,
+          partialResults: partial,
+        ),
+      ),
+    );
+  }
+}
+
+class _KeeperMenu extends ConsumerWidget {
+  const _KeeperMenu();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final strategy = ref.watch(duplicateKeeperStrategyProvider);
+    final viewModel = ref.read(duplicateScanViewModelProvider.notifier);
+    return PopupMenuButton<KeeperStrategy>(
+      icon: const Icon(Icons.star_outline),
+      tooltip: 'Which copy to keep',
+      initialValue: strategy,
+      onSelected: (value) => unawaited(viewModel.setKeeperStrategy(value)),
+      itemBuilder: (context) => [
+        for (final s in KeeperStrategy.values)
+          CheckedPopupMenuItem<KeeperStrategy>(
+            value: s,
+            checked: s == strategy,
+            child: Text(s.label),
+          ),
+      ],
     );
   }
 }
@@ -159,148 +172,180 @@ class _CoverageNote extends StatelessWidget {
   }
 }
 
-class _ScanningView extends StatelessWidget {
-  const _ScanningView({
-    required this.progress,
-    required this.groups,
-    required this.selection,
-    required this.snapshotWarning,
-    required this.onCancel,
-  });
-
-  final DuplicateScanProgress progress;
-  final List<DuplicateGroup> groups;
-  final Map<String, Set<String>> selection;
-  final String? snapshotWarning;
-  final VoidCallback onCancel;
+class _ScanningView extends ConsumerWidget {
+  const _ScanningView();
 
   @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
+  Widget build(BuildContext context, WidgetRef ref) {
+    final order = ref.watch(duplicateGroupOrderProvider);
+    if (order.isEmpty) {
+      return Column(
+        children: [
+          const _ScanHeader(),
+          Expanded(
+            child: Center(
+              child: Text(
+                'Duplicate groups will appear as images are checked.',
+                style: Theme.of(context).textTheme.bodyMedium,
+              ),
+            ),
+          ),
+        ],
+      );
+    }
     return Column(
       children: [
-        Container(
-          width: double.infinity,
-          padding: const EdgeInsets.fromLTRB(20, 16, 20, 14),
-          color: theme.colorScheme.surfaceContainerLow,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              LayoutBuilder(
-                builder: (context, constraints) {
-                  final title = Row(
-                    children: [
-                      Icon(
-                        Icons.difference_outlined,
-                        color: theme.colorScheme.primary,
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Text(
-                          'Finding duplicate groups',
-                          style: theme.textTheme.titleLarge,
-                        ),
-                      ),
-                    ],
-                  );
-                  final cancel = OutlinedButton.icon(
-                    onPressed: progress.isCancelled ? null : onCancel,
-                    icon: const Icon(Icons.stop_circle_outlined),
-                    label: const Text('Cancel'),
-                  );
-                  if (constraints.maxWidth < 420) {
-                    return Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        title,
-                        const SizedBox(height: 8),
-                        Align(alignment: Alignment.centerRight, child: cancel),
-                      ],
-                    );
-                  }
-                  return Row(
-                    children: [
-                      Expanded(child: title),
-                      cancel,
-                    ],
-                  );
-                },
-              ),
-              const SizedBox(height: 10),
-              LinearProgressIndicator(
-                value: progress.total == 0 ? null : progress.fraction,
-              ),
-              const SizedBox(height: 8),
-              Text(
-                progress.total == 0
-                    ? 'Checking indexed images…'
-                    : progress.isCancelled
-                    ? 'Scan stopped · saving groups found so far…'
-                    : progress.processed >= progress.total
-                    ? 'Finalizing groups…'
-                    : 'Hashing ${progress.processed} of ${progress.total} images'
-                          '${progress.reused > 0 ? ' · ${progress.reused} reused from cache' : ''}',
-                style: theme.textTheme.bodyMedium,
-              ),
-              if (snapshotWarning != null) ...[
-                const SizedBox(height: 4),
-                Text(
-                  snapshotWarning!,
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: theme.colorScheme.error,
-                  ),
-                ),
-              ],
-              if (groups.isNotEmpty) ...[
-                const SizedBox(height: 4),
-                Text(
-                  '${groups.length} provisional group${groups.length == 1 ? '' : 's'} · '
-                  'Groups may merge as the scan continues',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
+        const _ScanHeader(),
         Expanded(
-          child: groups.isEmpty
-              ? Center(
-                  child: Text(
-                    'Duplicate groups will appear as images are checked.',
-                    style: theme.textTheme.bodyMedium,
-                  ),
-                )
-              : ListView.separated(
-                  padding: const EdgeInsets.all(16),
-                  itemCount: groups.length,
-                  separatorBuilder: (_, __) => const SizedBox(height: 12),
-                  itemBuilder: (context, index) {
-                    final group = groups[index];
-                    return DuplicateGroupCard(
-                      group: group,
-                      selectedForDeletion:
-                          selection[group.signature] ?? const <String>{},
-                      onTap: null,
-                      isProvisional: true,
-                    );
-                  },
-                ),
+          child: ListView.separated(
+            padding: const EdgeInsets.all(16),
+            itemCount: order.length,
+            separatorBuilder: (_, __) => const SizedBox(height: 12),
+            itemBuilder: (context, index) {
+              final signature = order[index];
+              return _ProvisionalGroupRow(
+                key: ValueKey('provisional-$signature'),
+                signature: signature,
+              );
+            },
+          ),
         ),
       ],
     );
   }
 }
 
-class _EmptyView extends StatelessWidget {
-  const _EmptyView({required this.hasScanned, required this.onScan});
-
-  final bool hasScanned;
-  final VoidCallback onScan;
+class _ScanHeader extends ConsumerWidget {
+  const _ScanHeader();
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    final progress =
+        ref.watch(duplicateScanProgressProvider) ??
+        const DuplicateScanProgress.initial();
+    final snapshotWarning = ref.watch(duplicateSnapshotWarningProvider);
+    final provisionalCount = ref.watch(
+      duplicateGroupOrderProvider.select((order) => order.length),
+    );
+    final viewModel = ref.read(duplicateScanViewModelProvider.notifier);
+    final theme = Theme.of(context);
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(20, 16, 20, 14),
+      color: theme.colorScheme.surfaceContainerLow,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final title = Row(
+                children: [
+                  Icon(
+                    Icons.difference_outlined,
+                    color: theme.colorScheme.primary,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      'Finding duplicate groups',
+                      style: theme.textTheme.titleLarge,
+                    ),
+                  ),
+                ],
+              );
+              final cancel = OutlinedButton.icon(
+                onPressed: progress.isCancelled ? null : viewModel.cancelScan,
+                icon: const Icon(Icons.stop_circle_outlined),
+                label: const Text('Cancel'),
+              );
+              if (constraints.maxWidth < 420) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    title,
+                    const SizedBox(height: 8),
+                    Align(alignment: Alignment.centerRight, child: cancel),
+                  ],
+                );
+              }
+              return Row(
+                children: [
+                  Expanded(child: title),
+                  cancel,
+                ],
+              );
+            },
+          ),
+          const SizedBox(height: 10),
+          LinearProgressIndicator(
+            value: progress.total == 0 ? null : progress.fraction,
+          ),
+          const SizedBox(height: 8),
+          Text(
+            progress.total == 0
+                ? 'Checking indexed images…'
+                : progress.isCancelled
+                ? 'Scan stopped · saving groups found so far…'
+                : progress.processed >= progress.total
+                ? 'Finalizing groups…'
+                : 'Hashing ${progress.processed} of ${progress.total} images'
+                      '${progress.reused > 0 ? ' · ${progress.reused} reused from cache' : ''}',
+            style: theme.textTheme.bodyMedium,
+          ),
+          if (snapshotWarning != null) ...[
+            const SizedBox(height: 4),
+            Text(
+              snapshotWarning,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.error,
+              ),
+            ),
+          ],
+          if (provisionalCount > 0) ...[
+            const SizedBox(height: 4),
+            Text(
+              '$provisionalCount provisional group${provisionalCount == 1 ? '' : 's'} · '
+              'Groups may merge as the scan continues',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _ProvisionalGroupRow extends ConsumerWidget {
+  const _ProvisionalGroupRow({super.key, required this.signature});
+
+  final String signature;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final group = ref.watch(duplicateGroupProvider(signature));
+    if (group == null) return const SizedBox.shrink();
+    final selection = ref.watch(duplicateGroupSelectionProvider(signature));
+    return DuplicateGroupCard(
+      group: group,
+      selectedForDeletion: selection,
+      onTap: null,
+      isProvisional: true,
+    );
+  }
+}
+
+class _EmptyView extends ConsumerWidget {
+  const _EmptyView();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final status = ref.watch(duplicateReviewStatusProvider);
+    final hasScanned = status == DuplicateReviewStatus.empty
+        ? _hasScanned(ref)
+        : false;
+    final viewModel = ref.read(duplicateScanViewModelProvider.notifier);
     final theme = Theme.of(context);
     return Center(
       child: ConstrainedBox(
@@ -326,8 +371,8 @@ class _EmptyView extends StatelessWidget {
               const SizedBox(height: 8),
               Text(
                 hasScanned
-                    ? 'Nothing matched at this sensitivity. Try a looser match, '
-                          'or rescan after adding folders.'
+                    ? 'Nothing matched at this sensitivity. '
+                          'Try a looser match, or rescan after adding folders.'
                     : 'Scan your library to group resized, re-exported, and '
                           'duplicated copies of the same image.',
                 style: theme.textTheme.bodyMedium?.copyWith(
@@ -337,7 +382,7 @@ class _EmptyView extends StatelessWidget {
               ),
               const SizedBox(height: 20),
               FilledButton.icon(
-                onPressed: onScan,
+                onPressed: () => unawaited(viewModel.scan()),
                 icon: const Icon(Icons.search),
                 label: Text(hasScanned ? 'Scan again' : 'Scan library'),
               ),
@@ -349,16 +394,28 @@ class _EmptyView extends StatelessWidget {
       ),
     );
   }
+
+  bool _hasScanned(WidgetRef ref) {
+    final state = ref.watch(
+      duplicateScanViewModelProvider.select(
+        (s) => s is DuplicateEmpty ? s.hasScanned : false,
+      ),
+    );
+    return state;
+  }
 }
 
-class _ErrorView extends StatelessWidget {
-  const _ErrorView({required this.message, required this.onRetry});
-
-  final String message;
-  final VoidCallback onRetry;
+class _ErrorView extends ConsumerWidget {
+  const _ErrorView();
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    final message = ref.watch(
+      duplicateScanViewModelProvider.select(
+        (s) => s is DuplicateScanError ? s.message : '',
+      ),
+    );
+    final viewModel = ref.read(duplicateScanViewModelProvider.notifier);
     final theme = Theme.of(context);
     return Center(
       child: Column(
@@ -371,7 +428,10 @@ class _ErrorView extends StatelessWidget {
             child: Text(message, textAlign: TextAlign.center),
           ),
           const SizedBox(height: 16),
-          FilledButton(onPressed: onRetry, child: const Text('Try again')),
+          FilledButton(
+            onPressed: () => unawaited(viewModel.scan()),
+            child: const Text('Try again'),
+          ),
         ],
       ),
     );
@@ -379,76 +439,109 @@ class _ErrorView extends StatelessWidget {
 }
 
 class _ResultsView extends StatelessWidget {
-  const _ResultsView({required this.state, required this.viewModel});
-
-  final DuplicateResults state;
-  final DuplicateScanViewModel viewModel;
+  const _ResultsView();
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final groups = state.groups;
-    final extraCopies = groups.fold<int>(
-      0,
-      (sum, group) => sum + group.copyCount - 1,
-    );
-    final reclaimable = groups.fold<int>(
-      0,
-      (sum, group) => sum + group.reclaimableBytes,
-    );
-
-    return Column(
+    return const Column(
       children: [
         Expanded(
           child: CustomScrollView(
             slivers: [
               SliverToBoxAdapter(
                 child: Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+                  padding: EdgeInsets.fromLTRB(16, 16, 16, 8),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        '${groups.length} group${groups.length == 1 ? '' : 's'} · '
-                        '$extraCopies extra cop${extraCopies == 1 ? 'y' : 'ies'} · '
-                        'up to ${formatFileSize(reclaimable)} reclaimable',
-                        style: theme.textTheme.titleMedium,
-                      ),
-                      const SizedBox(height: 12),
-                      SensitivitySelector(
-                        value: state.sensitivity,
-                        onChanged: (value) =>
-                            unawaited(viewModel.setSensitivity(value)),
-                      ),
-                      const SizedBox(height: 12),
-                      const _CoverageNote(),
+                      _ResultsHeader(),
+                      SizedBox(height: 12),
+                      _SensitivityRow(),
+                      SizedBox(height: 12),
+                      _CoverageNote(),
                     ],
                   ),
                 ),
               ),
-              const SliverToBoxAdapter(child: Divider(height: 1)),
-              SliverPadding(
-                padding: const EdgeInsets.all(16),
-                sliver: SliverList(
-                  delegate: SliverChildBuilderDelegate((context, index) {
-                    if (index.isOdd) {
-                      return const SizedBox(height: 12);
-                    }
-                    final group = groups[index ~/ 2];
-                    return DuplicateGroupCard(
-                      group: group,
-                      selectedForDeletion:
-                          state.selection[group.signature] ?? const <String>{},
-                      onTap: () => _openComparison(context, group),
-                    );
-                  }, childCount: groups.length * 2 - 1),
-                ),
-              ),
+              SliverToBoxAdapter(child: Divider(height: 1)),
+              _ResultsSliverList(),
             ],
           ),
         ),
-        _GlobalDeleteBar(viewModel: viewModel),
+        _GlobalDeleteBar(),
       ],
+    );
+  }
+}
+
+class _ResultsHeader extends ConsumerWidget {
+  const _ResultsHeader();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final summary = ref.watch(duplicateHeaderSummaryProvider);
+    final theme = Theme.of(context);
+    return Text(
+      '${summary.groupCount} group${summary.groupCount == 1 ? '' : 's'} · '
+      '${summary.extraCopies} extra cop${summary.extraCopies == 1 ? 'y' : 'ies'} · '
+      'up to ${formatFileSize(summary.reclaimableBytes)} reclaimable',
+      style: theme.textTheme.titleMedium,
+    );
+  }
+}
+
+class _SensitivityRow extends ConsumerWidget {
+  const _SensitivityRow();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final value = ref.watch(duplicateSensitivityProvider);
+    final viewModel = ref.read(duplicateScanViewModelProvider.notifier);
+    return SensitivitySelector(
+      value: value,
+      onChanged: (changed) => unawaited(viewModel.setSensitivity(changed)),
+    );
+  }
+}
+
+class _ResultsSliverList extends ConsumerWidget {
+  const _ResultsSliverList();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final order = ref.watch(duplicateGroupOrderProvider);
+    return SliverPadding(
+      padding: const EdgeInsets.all(16),
+      sliver: SliverList(
+        delegate: SliverChildBuilderDelegate((context, index) {
+          if (index.isOdd) {
+            return const SizedBox(height: 12);
+          }
+          final signature = order[index ~/ 2];
+          return _ResultGroupRow(
+            key: ValueKey('result-$signature'),
+            signature: signature,
+          );
+        }, childCount: order.length * 2 - 1),
+      ),
+    );
+  }
+}
+
+class _ResultGroupRow extends ConsumerWidget {
+  const _ResultGroupRow({super.key, required this.signature});
+
+  final String signature;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final group = ref.watch(duplicateGroupProvider(signature));
+    if (group == null) return const SizedBox.shrink();
+    final selection = ref.watch(duplicateGroupSelectionProvider(signature));
+    return DuplicateGroupCard(
+      group: group,
+      selectedForDeletion: selection,
+      onTap: () => _openComparison(context, group),
     );
   }
 
@@ -462,16 +555,16 @@ class _ResultsView extends StatelessWidget {
   }
 }
 
-class _GlobalDeleteBar extends StatelessWidget {
-  const _GlobalDeleteBar({required this.viewModel});
-
-  final DuplicateScanViewModel viewModel;
+class _GlobalDeleteBar extends ConsumerWidget {
+  const _GlobalDeleteBar();
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    final totals = ref.watch(duplicateFooterTotalsProvider);
+    final viewModel = ref.read(duplicateScanViewModelProvider.notifier);
     final theme = Theme.of(context);
-    final count = viewModel.selectedCount;
-    final bytes = viewModel.selectedBytes;
+    final count = totals.count;
+    final bytes = totals.bytes;
 
     return Material(
       elevation: 8,
@@ -494,7 +587,7 @@ class _GlobalDeleteBar extends StatelessWidget {
                 FilledButton.icon(
                   onPressed: count == 0
                       ? null
-                      : () => unawaited(_deleteAll(context)),
+                      : () => unawaited(_deleteAll(context, viewModel)),
                   style: FilledButton.styleFrom(
                     backgroundColor: theme.colorScheme.error,
                     foregroundColor: theme.colorScheme.onError,
@@ -510,7 +603,10 @@ class _GlobalDeleteBar extends StatelessWidget {
     );
   }
 
-  Future<void> _deleteAll(BuildContext context) async {
+  Future<void> _deleteAll(
+    BuildContext context,
+    DuplicateScanViewModel viewModel,
+  ) async {
     final media = viewModel.selectedMedia();
     if (media.isEmpty) return;
     // confirmAndDeleteMediaBatch handles the macOS/"Delete From Source" gates,
