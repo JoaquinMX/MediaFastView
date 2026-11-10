@@ -72,10 +72,11 @@ bool _hasTopAncestor(String path, Map<String, DirectoryEntity> topByPath) {
 ///
 /// The view model feeds every cached media item once, in source order, and
 /// each bucket therefore arrives already ordered — no per-bucket re-sorts.
-/// Assembly walks the roots in display order and appends each root's bucket,
-/// so grouping costs O(M + A + R + T + G) for M media, A tag assignments, R
-/// roots, T tags, and G nonempty groups, excluding root resolution, the tag
-/// name sort, and the emitted section lists themselves.
+/// Assembly walks T tags x R roots in display order and appends each root's
+/// bucket (O(1) map lookup per pair), so grouping costs O(M + A + T*R + G)
+/// for M media, A tag assignments, T tags, R roots, and G nonempty groups,
+/// excluding root resolution, the tag name sort, and the emitted section
+/// lists themselves.
 class TagSectionGrouping {
   /// Roots must already be in display order; their buckets assemble in it.
   TagSectionGrouping({required List<DirectoryEntity> rootsInDisplayOrder})

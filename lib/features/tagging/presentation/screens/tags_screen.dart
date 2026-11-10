@@ -765,7 +765,19 @@ Future<void> _deleteSavedFilter(
     return;
   }
 
-  await ref.read(deleteSavedFilterUseCaseProvider)(filter.id);
+  final messenger = ScaffoldMessenger.of(context);
+  try {
+    await ref.read(deleteSavedFilterUseCaseProvider)(filter.id);
+  } catch (error) {
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text('Failed to delete filter: $error'),
+        backgroundColor: Colors.red,
+      ),
+    );
+    return;
+  }
+
   ref.invalidate(savedFiltersProvider);
 
   if (!context.mounted) {

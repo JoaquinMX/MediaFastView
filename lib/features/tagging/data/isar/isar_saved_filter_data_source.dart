@@ -57,8 +57,8 @@ class IsarSavedFilterDataSource {
   /// This profile's filter with [id], or null when no such row exists or the
   /// row belongs to another profile.
   Future<SavedFilterModel?> getFilterById(String id) async {
-    await _ensureReady();
     try {
+      await _ensureReady();
       final collection = await _store.getById(savedFilterCollectionId(id));
       if (collection == null) {
         return null;

@@ -19,7 +19,10 @@ class DirectorySelectionIndex {
         (childrenByParent[parent] ??= <String>[]).add(path);
       }
     }
-    return DirectorySelectionIndex._(childrenByParent, knownPaths);
+    return DirectorySelectionIndex._(
+      childrenByParent,
+      Set<String>.unmodifiable(knownPaths),
+    );
   }
 
   /// An index over no paths; every lookup misses.
