@@ -24,9 +24,10 @@ class ProfileManagementDialog extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     // The full-list watch stays where the whole list renders: loading/error
-    // scaffolding and the row set. Per-row state (names, active flags) is
-    // subscribed inside the keyed rows below, so this level carries nothing
-    // that would fan a single row's change out to the others.
+    // scaffolding and the row set. Per-row selects isolate active switches
+    // and list-untouched refreshes from row/dialog rebuilds; list changes
+    // (rename/reorder/add/remove) rebuild the dialog and rows through this
+    // parent list watch.
     final profiles = ref.watch(profilesProvider);
 
     return AlertDialog(
