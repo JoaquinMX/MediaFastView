@@ -54,6 +54,29 @@ class IsarSavedFilterDataSource {
     }
   }
 
+  /// This profile's filter with [id], or null when no such row exists or the
+  /// row belongs to another profile.
+  Future<SavedFilterModel?> getFilterById(String id) async {
+    await _ensureReady();
+    try {
+      final collection = await _store.getById(savedFilterCollectionId(id));
+      if (collection == null) {
+        return null;
+      }
+      // The Isar id is a hash of the filter id, so confirm the row is really
+      // this filter — and that it belongs to this profile — before returning.
+      if (collection.filterId != id || collection.profileId != profileId) {
+        return null;
+      }
+      return collection.toModel();
+    } catch (error, stackTrace) {
+      Error.throwWithStackTrace(
+        PersistenceError('Failed to load saved filter: $error'),
+        stackTrace,
+      );
+    }
+  }
+
   /// Creates or replaces [filter], keyed on its id.
   Future<void> saveFilter(SavedFilterModel filter) async {
     await _executeSafely(() async {
@@ -165,7 +188,7 @@ class IsarSavedFilterCollectionStore implements SavedFilterCollectionStore {
 
   @override
   Future<List<SavedFilterCollection>> getByProfileId(String profileId) {
-    return _collection.filter().profileIdEqualTo(profileId).findAll();
+    return _collection.where().profileIdEqualTo(profileId).findAll();
   }
 
   @override
@@ -190,7 +213,7 @@ class IsarSavedFilterCollectionStore implements SavedFilterCollectionStore {
 
   @override
   Future<void> deleteByProfileId(String profileId) async {
-    await _collection.filter().profileIdEqualTo(profileId).deleteAll();
+    await _collection.where().profileIdEqualTo(profileId).deleteAll();
   }
 
   @override

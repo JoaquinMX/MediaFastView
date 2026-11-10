@@ -104,6 +104,72 @@ void main() {
 
       expect(await dataSource.getFilters(), isEmpty);
     });
+
+    test('getFilterById returns the stored filter', () async {
+      await dataSource.saveFilter(_filter('filter-1', name: 'Trips'));
+
+      final found = await dataSource.getFilterById('filter-1');
+
+      expect(found, isNotNull);
+      expect(found!.id, 'filter-1');
+      expect(found.name, 'Trips');
+      expect(found.profileId, 'profile-1');
+    });
+
+    test('getFilterById returns null for an unknown id', () async {
+      await dataSource.saveFilter(_filter('filter-1'));
+
+      expect(await dataSource.getFilterById('missing'), isNull);
+    });
+
+    test('getFilterById returns null for another profile filter', () async {
+      await store.put(
+        _filter('filter-foreign').copyWith(profileId: 'profile-2').toCollection(),
+      );
+
+      expect(await dataSource.getFilterById('filter-foreign'), isNull);
+    });
+
+    test('saveFilter stamps the caller profile', () async {
+      await dataSource.saveFilter(
+        _filter('filter-1').copyWith(profileId: 'profile-2'),
+      );
+
+      expect(
+        (await dataSource.getFilters()).map((filter) => filter.id),
+        ['filter-1'],
+      );
+      expect(await store.getByProfileId('profile-2'), isEmpty);
+    });
+
+    test('saveFilters with an empty list leaves existing filters untouched',
+        () async {
+      await dataSource.saveFilter(_filter('filter-1'));
+
+      await dataSource.saveFilters(const []);
+
+      expect(
+        (await dataSource.getFilters()).map((filter) => filter.id),
+        ['filter-1'],
+      );
+    });
+
+    test('clearFilters preserves another profile filters', () async {
+      await dataSource.saveFilter(_filter('filter-1'));
+      await store.put(
+        _filter('filter-foreign').copyWith(profileId: 'profile-2').toCollection(),
+      );
+
+      await dataSource.clearFilters();
+
+      expect(await dataSource.getFilters(), isEmpty);
+      expect(
+        (await store.getByProfileId('profile-2'))
+            .map((filter) => filter.filterId)
+            .toList(),
+        ['filter-foreign'],
+      );
+    });
   });
 
   group('SavedFilterCollection', () {

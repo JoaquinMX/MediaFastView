@@ -165,5 +165,110 @@ void main() {
 
       expect(tags, isEmpty);
     });
+
+    test('getTags orders names with case-sensitive Dart comparison', () async {
+      await _seedTags(<TagModel>[
+        _buildTag('tag-cherry').copyWith(name: 'cherry'),
+        _buildTag('tag-banana').copyWith(name: 'banana'),
+        _buildTag('tag-apple').copyWith(name: 'Apple'),
+      ]);
+
+      final tags = await dataSource.getTags();
+
+      // Dart code-unit order ('A' < 'b' < 'c'): a database sort must never
+      // silently replace this.
+      expect(
+        tags.map((tag) => tag.name).toList(),
+        <String>['Apple', 'banana', 'cherry'],
+      );
+    });
+
+    test('getTags returns only this profile tags', () async {
+      await _seedTags(<TagModel>[_buildTag('tag-1')]);
+      await tagStore.put(
+        _buildTag('tag-foreign').copyWith(profileId: 'profile-2').toCollection(),
+      );
+
+      final tags = await dataSource.getTags();
+
+      expect(tags.map((tag) => tag.id).toList(), <String>['tag-1']);
+    });
+
+    test('getTagsForMedia drops tags owned by another profile', () async {
+      final own = _buildTag('tag-own');
+      final foreign = _buildTag('tag-foreign').copyWith(
+        profileId: 'profile-2',
+      );
+      await _seedTags(<TagModel>[own]);
+      await tagStore.put(foreign.toCollection());
+
+      final media = _buildMedia(
+        'media-1',
+        'dir-1',
+        tagIds: <String>[foreign.id, own.id],
+      );
+      await mediaStore.put(media.toCollection());
+
+      final tags = await dataSource.getTagsForMedia(media.id);
+
+      expect(tags, equals(<TagModel>[own]));
+    });
+
+    test('getTagsForMedia skips tag ids with no stored row', () async {
+      final own = _buildTag('tag-own');
+      await _seedTags(<TagModel>[own]);
+
+      final media = _buildMedia(
+        'media-1',
+        'dir-1',
+        tagIds: <String>['missing', own.id],
+      );
+      await mediaStore.put(media.toCollection());
+
+      final tags = await dataSource.getTagsForMedia(media.id);
+
+      expect(tags, equals(<TagModel>[own]));
+    });
+
+    test('returns empty list when media not found', () async {
+      final tags = await dataSource.getTagsForMedia('unknown');
+
+      expect(tags, isEmpty);
+    });
+
+    test('saveTags with an empty list clears only this profile tags',
+        () async {
+      await dataSource.saveTags(<TagModel>[_buildTag('tag-1')]);
+      await tagStore.put(
+        _buildTag('tag-foreign').copyWith(profileId: 'profile-2').toCollection(),
+      );
+
+      await dataSource.saveTags(const <TagModel>[]);
+
+      expect(await dataSource.getTags(), isEmpty);
+      expect(
+        (await tagStore.getByProfileId('profile-2'))
+            .map((tag) => tag.tagId)
+            .toList(),
+        <String>['tag-foreign'],
+      );
+    });
+
+    test('clearTags preserves another profile tags', () async {
+      await dataSource.saveTags(<TagModel>[_buildTag('tag-1')]);
+      await tagStore.put(
+        _buildTag('tag-foreign').copyWith(profileId: 'profile-2').toCollection(),
+      );
+
+      await dataSource.clearTags();
+
+      expect(await dataSource.getTags(), isEmpty);
+      expect(
+        (await tagStore.getByProfileId('profile-2'))
+            .map((tag) => tag.tagId)
+            .toList(),
+        <String>['tag-foreign'],
+      );
+    });
   });
 }

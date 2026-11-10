@@ -265,7 +265,7 @@ class IsarTagCollectionStore implements TagCollectionStore {
 
   @override
   Future<List<TagCollection>> getByProfileId(String profileId) {
-    return _collection.filter().profileIdEqualTo(profileId).findAll();
+    return _collection.where().profileIdEqualTo(profileId).findAll();
   }
 
   @override
@@ -290,7 +290,7 @@ class IsarTagCollectionStore implements TagCollectionStore {
 
   @override
   Future<void> deleteByProfileId(String profileId) async {
-    await _collection.filter().profileIdEqualTo(profileId).deleteAll();
+    await _collection.where().profileIdEqualTo(profileId).deleteAll();
   }
 
   @override
@@ -298,7 +298,7 @@ class IsarTagCollectionStore implements TagCollectionStore {
 
   @override
   Future<TagCollection?> getByTagId(String tagId) {
-    return _collection.filter().tagIdEqualTo(tagId).findFirst();
+    return _collection.where().tagIdEqualTo(tagId).findFirst();
   }
 
   @override
