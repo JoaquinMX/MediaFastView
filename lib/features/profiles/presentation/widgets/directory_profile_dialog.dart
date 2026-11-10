@@ -30,7 +30,12 @@ class DirectoryProfileDialog extends ConsumerStatefulWidget {
 
 class _DirectoryProfileDialogState
     extends ConsumerState<DirectoryProfileDialog> {
-  late Set<String> _selected = widget.directory.profileIds.toSet();
+  late final Set<String> _selected = widget.directory.profileIds.toSet();
+
+  /// A save is in flight. While true the Save button stays disabled, repeat
+  /// taps are ignored, and selection edits are dropped: the pending save works
+  /// from a snapshot, so later edits must not leak into it.
+  bool _saving = false;
 
   @override
   Widget build(BuildContext context) {
@@ -50,13 +55,8 @@ class _DirectoryProfileDialogState
                 CheckboxListTile(
                   value: _selected.contains(profile.id),
                   title: Text(profile.name),
-                  onChanged: (checked) => setState(() {
-                    if (checked ?? false) {
-                      _selected.add(profile.id);
-                    } else {
-                      _selected.remove(profile.id);
-                    }
-                  }),
+                  onChanged: (checked) =>
+                      _toggle(profile.id, checked ?? false),
                 ),
               if (_selected.isEmpty)
                 Padding(
@@ -78,31 +78,62 @@ class _DirectoryProfileDialogState
           child: const Text('Cancel'),
         ),
         FilledButton(
-          onPressed: _selected.isEmpty ? null : _save,
+          onPressed: (_selected.isEmpty || _saving) ? null : _save,
           child: const Text('Save'),
         ),
       ],
     );
   }
 
+  void _toggle(String profileId, bool checked) {
+    if (_saving) {
+      return;
+    }
+    setState(() {
+      if (checked) {
+        _selected.add(profileId);
+      } else {
+        _selected.remove(profileId);
+      }
+    });
+  }
+
   Future<void> _save() async {
+    // Snapshot the submitted set: _selected is mutable UI state and selection
+    // edits (or a second tap) can land across the awaits below. The membership
+    // write must agree with what the user saved.
+    final submitted = Set<String>.of(_selected);
+    if (submitted.isEmpty || _saving) {
+      return;
+    }
+    setState(() => _saving = true);
     try {
       await ref.read(setDirectoryProfilesUseCaseProvider)(
         widget.directory.path,
-        _selected,
+        submitted,
       );
     } on ProfileValidationException catch (error) {
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text(error.message)));
+      // The dialog may have been dismissed mid-save, which disposes ref:
+      // never touch ref (or setState) once unmounted.
+      if (!mounted) {
+        return;
       }
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(error.message)));
+      return;
+    } finally {
+      if (mounted) {
+        setState(() => _saving = false);
+      }
+    }
+    // Reachable only while mounted: touching ref after dismissal throws, and
+    // the guards above return early in that case.
+    if (!mounted) {
       return;
     }
-
     // The active profile may have just lost — or gained — this folder.
     ref.invalidate(trackedDirectoriesProvider);
-    if (mounted) {
-      Navigator.of(context).pop();
-    }
+    Navigator.of(context).pop();
   }
 }

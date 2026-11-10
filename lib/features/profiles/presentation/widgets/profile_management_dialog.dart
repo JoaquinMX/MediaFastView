@@ -21,8 +21,11 @@ class ProfileManagementDialog extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    // The full-list watch stays where the whole list renders: loading/error
+    // scaffolding and the row set. Per-row state (names, active flags) is
+    // subscribed inside the keyed rows below, so this level carries nothing
+    // that would fan a single row's change out to the others.
     final profiles = ref.watch(profilesProvider);
-    final activeId = ref.watch(activeProfileIdProvider);
 
     return AlertDialog(
       title: const Text('Profiles'),
@@ -35,35 +38,9 @@ class ProfileManagementDialog extends ConsumerWidget {
             shrinkWrap: true,
             children: <Widget>[
               for (final profile in list)
-                ListTile(
-                  leading: Icon(
-                    profile.id == activeId
-                        ? Icons.radio_button_checked
-                        : Icons.radio_button_unchecked,
-                  ),
-                  title: Text(profile.name),
-                  onTap: () => ref
-                      .read(activeProfileIdProvider.notifier)
-                      .switchTo(profile.id),
-                  trailing: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      IconButton(
-                        icon: const Icon(Icons.edit_outlined),
-                        tooltip: 'Rename',
-                        onPressed: () => _rename(context, ref, profile),
-                      ),
-                      IconButton(
-                        icon: const Icon(Icons.delete_outline),
-                        tooltip: 'Delete',
-                        // The app always needs a profile to be scoped to, so the
-                        // last one cannot go.
-                        onPressed: list.length <= 1
-                            ? null
-                            : () => _delete(context, ref, profile),
-                      ),
-                    ],
-                  ),
+                _ProfileRow(
+                  key: ValueKey(profile.id),
+                  profileId: profile.id,
                 ),
             ],
           ),
@@ -71,7 +48,7 @@ class ProfileManagementDialog extends ConsumerWidget {
       ),
       actions: <Widget>[
         TextButton(
-          onPressed: () => _create(context, ref),
+          onPressed: () => createProfile(context, ref),
           child: const Text('New profile'),
         ),
         TextButton(
@@ -82,47 +59,49 @@ class ProfileManagementDialog extends ConsumerWidget {
     );
   }
 
-  Future<void> _create(BuildContext context, WidgetRef ref) async {
-    final name = await _promptForName(context, title: 'New profile');
+  static Future<void> createProfile(BuildContext context, WidgetRef ref) async {
+    final name = await promptForName(context, title: 'New profile');
     if (name == null) {
       return;
     }
 
-    await _runGuarded(context, () async {
+    await runGuarded(context, () async {
       await ref.read(createProfileUseCaseProvider)(name);
       ref.invalidate(profilesProvider);
     });
   }
 
-  Future<void> _rename(
+  static Future<void> renameProfile(
     BuildContext context,
     WidgetRef ref,
-    ProfileEntity profile,
+    String profileId,
+    String currentName,
   ) async {
-    final name = await _promptForName(
+    final name = await promptForName(
       context,
       title: 'Rename profile',
-      initial: profile.name,
+      initial: currentName,
     );
     if (name == null) {
       return;
     }
 
-    await _runGuarded(context, () async {
-      await ref.read(renameProfileUseCaseProvider)(profile.id, name);
+    await runGuarded(context, () async {
+      await ref.read(renameProfileUseCaseProvider)(profileId, name);
       ref.invalidate(profilesProvider);
     });
   }
 
-  Future<void> _delete(
+  static Future<void> deleteProfile(
     BuildContext context,
     WidgetRef ref,
-    ProfileEntity profile,
+    String profileId,
+    String profileName,
   ) async {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: Text('Delete "${profile.name}"?'),
+        title: Text('Delete "$profileName"?'),
         content: const Text(
           'Its tags, favorites and saved filters will be deleted. Folders it '
           'shares with another profile stay in the library; folders only it '
@@ -146,12 +125,12 @@ class ProfileManagementDialog extends ConsumerWidget {
       return;
     }
 
-    await _runGuarded(context, () async {
-      final report = await ref.read(deleteProfileUseCaseProvider)(profile.id);
+    await runGuarded(context, () async {
+      final report = await ref.read(deleteProfileUseCaseProvider)(profileId);
 
       // Deleting the active profile leaves nothing scoped, so move first, then
       // refresh the list the switcher reads.
-      if (ref.read(activeProfileIdProvider) == profile.id) {
+      if (ref.read(activeProfileIdProvider) == profileId) {
         final remaining = await ref.read(getProfilesUseCaseProvider)();
         await ref
             .read(activeProfileIdProvider.notifier)
@@ -163,7 +142,7 @@ class ProfileManagementDialog extends ConsumerWidget {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              'Deleted "${profile.name}". '
+              'Deleted "$profileName". '
               '${report.directoriesDropped} folder(s) removed from the library, '
               '${report.directoriesKept} kept.',
             ),
@@ -174,7 +153,7 @@ class ProfileManagementDialog extends ConsumerWidget {
   }
 
   /// Surfaces a validation failure instead of letting it die in the console.
-  Future<void> _runGuarded(
+  static Future<void> runGuarded(
     BuildContext context,
     Future<void> Function() action,
   ) async {
@@ -189,33 +168,156 @@ class ProfileManagementDialog extends ConsumerWidget {
     }
   }
 
-  Future<String?> _promptForName(
+  static Future<String?> promptForName(
     BuildContext context, {
     required String title,
     String? initial,
   }) {
-    final controller = TextEditingController(text: initial ?? '');
+    // The prompt owns its controller through a StatefulWidget so the route
+    // disposes it; a bare TextEditingController created here would never get
+    // dispose() called.
     return showDialog<String>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: Text(title),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          decoration: const InputDecoration(labelText: 'Name'),
-          onSubmitted: (value) => Navigator.of(context).pop(value),
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('Cancel'),
+      builder: (_) => _NamePromptDialog(title: title, initial: initial),
+    );
+  }
+}
+
+/// One profile row.
+///
+/// Subscribes to its own slices only: the row's name string and its own
+/// active bit (`id == activeId`). Both selects use scalar equality, so provider
+/// updates for other rows (a rename elsewhere, an active switch between two
+/// other rows, a background refresh that changes nothing rendered) do not
+/// rebuild this row. The dialog itself carries no active-state subscription,
+/// so switching profiles never rebuilds the dialog or the untouched rows.
+class _ProfileRow extends ConsumerWidget {
+  const _ProfileRow({super.key, required this.profileId});
+
+  final String profileId;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    // Select rendered strings, never entities: ProfileEntity.== compares ids
+    // only, so an entity select would swallow renames.
+    final name = ref.watch(
+      profilesProvider.select(
+        (profiles) =>
+            profiles.whenData((list) => _nameFor(list, profileId)),
+      ),
+    );
+    final isActive = ref.watch(
+      activeProfileIdProvider.select((activeId) => activeId == profileId),
+    );
+    final profileCount = ref.watch(
+      profilesProvider.select(
+        (profiles) => profiles.whenData((list) => list.length),
+      ),
+    );
+
+    final currentName = name.valueOrNull;
+    // The id dropped out of the list between the dialog's build and this
+    // row's; the parent's next build removes the row.
+    if (currentName == null) {
+      return const SizedBox.shrink();
+    }
+
+    return ListTile(
+      leading: Icon(
+        isActive ? Icons.radio_button_checked : Icons.radio_button_unchecked,
+      ),
+      title: Text(currentName),
+      onTap: () =>
+          ref.read(activeProfileIdProvider.notifier).switchTo(profileId),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          IconButton(
+            icon: const Icon(Icons.edit_outlined),
+            tooltip: 'Rename',
+            onPressed: () => ProfileManagementDialog.renameProfile(
+              context,
+              ref,
+              profileId,
+              currentName,
+            ),
           ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(controller.text),
-            child: const Text('Save'),
+          IconButton(
+            icon: const Icon(Icons.delete_outline),
+            tooltip: 'Delete',
+            // The app always needs a profile to be scoped to, so the
+            // last one cannot go.
+            onPressed: (profileCount.valueOrNull ?? 1) <= 1
+                ? null
+                : () => ProfileManagementDialog.deleteProfile(
+                    context,
+                    ref,
+                    profileId,
+                    currentName,
+                  ),
           ),
         ],
       ),
+    );
+  }
+}
+
+/// Name prompt that owns its [TextEditingController] and disposes it with the
+/// route, instead of leaking a controller created alongside the showDialog
+/// call.
+class _NamePromptDialog extends StatefulWidget {
+  const _NamePromptDialog({required this.title, this.initial});
+
+  final String title;
+  final String? initial;
+
+  @override
+  State<_NamePromptDialog> createState() => _NamePromptDialogState();
+}
+
+/// Looks up one row's rendered name without the collection package: the
+/// dialog selects strings per row, and this stays a plain loop so no new
+/// dependency edge is introduced.
+String? _nameFor(List<ProfileEntity> profiles, String id) {
+  for (final profile in profiles) {
+    if (profile.id == id) {
+      return profile.name;
+    }
+  }
+  return null;
+}
+
+class _NamePromptDialogState extends State<_NamePromptDialog> {
+  late final TextEditingController _controller = TextEditingController(
+    text: widget.initial ?? '',
+  );
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(widget.title),
+      content: TextField(
+        controller: _controller,
+        autofocus: true,
+        decoration: const InputDecoration(labelText: 'Name'),
+        onSubmitted: (value) => Navigator.of(context).pop(value),
+      ),
+      actions: <Widget>[
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.of(context).pop(_controller.text),
+          child: const Text('Save'),
+        ),
+      ],
     );
   }
 }
