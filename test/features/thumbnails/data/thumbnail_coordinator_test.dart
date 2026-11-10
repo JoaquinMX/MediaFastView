@@ -122,6 +122,18 @@ class _CountingCache extends ThumbnailDiskCache {
   }
 }
 
+class _NeverReadCache extends ThumbnailDiskCache {
+  _NeverReadCache({required super.directoryResolver});
+
+  int reads = 0;
+
+  @override
+  Future<File?> read(ThumbnailRequest request) {
+    reads += 1;
+    return Completer<File?>().future;
+  }
+}
+
 ThumbnailRequest _diskRequest(String path) {
   return ThumbnailRequest(
     path: path,
@@ -485,6 +497,67 @@ void main() {
       expect(result.payload, isA<FileThumbnailPayload>());
     },
   );
+
+  test('disk lookups arm no zone timer unless a timeout is supplied', () async {
+    final neverCache = _NeverReadCache(
+      directoryResolver: () async => temporaryDirectory,
+    );
+    final defaultCoordinator = ThumbnailCoordinator(
+      generator: generator,
+      cache: neverCache,
+    );
+    addTearDown(defaultCoordinator.dispose);
+    // Opt-in contract: the default is null (pre-R1 behavior).
+    expect(defaultCoordinator.diskLookupTimeout, isNull);
+
+    ZoneSpecification countingSpec(void Function() onTimer) {
+      return ZoneSpecification(
+        createTimer: (self, parent, zone, duration, callback) {
+          onTimer();
+          return parent.createTimer(zone, duration, callback);
+        },
+        createPeriodicTimer: (self, parent, zone, period, callback) {
+          onTimer();
+          return parent.createPeriodicTimer(zone, period, callback);
+        },
+      );
+    }
+
+    final request = _diskRequest('/library/default-no-timer.jpg');
+    var defaultTimerCount = 0;
+    late final Future<ThumbnailResult> defaultPending;
+    runZoned(() {
+      defaultPending = defaultCoordinator.load(request);
+    }, zoneSpecification: countingSpec(() => defaultTimerCount += 1));
+
+    // Real prod path exercised: the shared read started...
+    expect(neverCache.reads, 1);
+    // ...without arming any zone timer.
+    expect(defaultTimerCount, 0);
+    unawaited(defaultPending.then((_) {}, onError: (_) {}));
+
+    // Positive control: an explicit timeout arms exactly one zone timer and
+    // bounds the wedged lookup, proving this test observes timer creation
+    // instead of passing vacuously.
+    final timedCoordinator = ThumbnailCoordinator(
+      generator: generator,
+      cache: neverCache,
+      diskLookupTimeout: const Duration(milliseconds: 50),
+    );
+    addTearDown(timedCoordinator.dispose);
+    expect(
+      timedCoordinator.diskLookupTimeout,
+      const Duration(milliseconds: 50),
+    );
+    var timedTimerCount = 0;
+    late final Future<ThumbnailResult> timedPending;
+    runZoned(() {
+      timedPending = timedCoordinator.load(request);
+    }, zoneSpecification: countingSpec(() => timedTimerCount += 1));
+    expect(neverCache.reads, 2);
+    expect(timedTimerCount, 1);
+    await expectLater(timedPending, throwsA(isA<TimeoutException>()));
+  });
 
   test('dispose drops in-flight disk lookups', () async {
     final gatedCache = _GatedReadCache(

@@ -50,7 +50,7 @@ class ThumbnailCoordinator {
     Uuid uuid = const Uuid(),
     this.maximumConcurrent = 2,
     this.maximumBackgroundConcurrent = 1,
-    this.diskLookupTimeout = const Duration(seconds: 10),
+    this.diskLookupTimeout,
   }) : _generator = generator,
        _cache = cache,
        _uuid = uuid;
@@ -61,10 +61,16 @@ class ThumbnailCoordinator {
   final int maximumConcurrent;
   final int maximumBackgroundConcurrent;
 
-  /// Bounds a shared disk lookup. A never-settling cache read fails (and
-  /// releases its key) after this duration so later loads retry instead of
-  /// wedging on the stale entry forever.
-  final Duration diskLookupTimeout;
+  /// Opt-in bound for a shared disk lookup. When non-null, a never-settling
+  /// cache read fails (and releases its key) after this duration so later
+  /// loads retry instead of wedging on the stale entry forever.
+  ///
+  /// Defaults to null (no timeout): `Future.timeout` arms a zone Timer
+  /// immediately, which pollutes FakeAsync zones for downstream widget-test
+  /// consumers with in-flight lookups. `dispose()` always clears
+  /// `_inflightDiskReads` as the always-on wedge protection; pass an explicit
+  /// timeout only when the caller needs a time bound as well.
+  final Duration? diskLookupTimeout;
 
   final List<_ThumbnailJob> _visibleQueue = <_ThumbnailJob>[];
   final List<_ThumbnailJob> _backgroundQueue = <_ThumbnailJob>[];
@@ -141,28 +147,35 @@ class ThumbnailCoordinator {
   /// Shares one disk read between concurrent equivalent loads. Each caller
   /// awaits the same future, so a cache hit resolves for everyone without
   /// creating a generation job (and without consuming a decoder slot), while
-  /// per-subscriber cancellation still applies after the await. The shared
-  /// lookup is bounded by [diskLookupTimeout]: on timeout the key is dropped
-  /// so a wedged read cannot pin the key forever and later loads retry.
+  /// per-subscriber cancellation still applies after the await. When
+  /// [diskLookupTimeout] is non-null the shared lookup is bounded by it: on
+  /// timeout the key is dropped so a wedged read cannot pin the key forever
+  /// and later loads retry. When null (the default) no zone Timer is armed.
   Future<File?> _sharedDiskLookup(ThumbnailRequest request) {
     final lookupKey = 'disk:${_cache.keyFor(request)}';
     final ongoing = _inflightDiskReads[lookupKey];
     if (ongoing != null) {
       return ongoing;
     }
+    final Future<File?> read = _cache.read(request);
+    final Duration? bound = diskLookupTimeout;
     late final Future<File?> lookup;
-    lookup = _cache.read(request).timeout(
-      diskLookupTimeout,
-      onTimeout: () {
-        if (identical(_inflightDiskReads[lookupKey], lookup)) {
-          _inflightDiskReads.remove(lookupKey);
-        }
-        throw TimeoutException(
-          'Thumbnail disk lookup timed out',
-          diskLookupTimeout,
-        );
-      },
-    );
+    if (bound == null) {
+      lookup = read;
+    } else {
+      lookup = read.timeout(
+        bound,
+        onTimeout: () {
+          if (identical(_inflightDiskReads[lookupKey], lookup)) {
+            _inflightDiskReads.remove(lookupKey);
+          }
+          throw TimeoutException(
+            'Thumbnail disk lookup timed out',
+            bound,
+          );
+        },
+      );
+    }
     _inflightDiskReads[lookupKey] = lookup;
     // Detach cleanup from the shared future so a throwing lookup does not
     // surface as an unhandled error here; every awaiting caller still
@@ -386,7 +399,8 @@ class ThumbnailCoordinator {
     _isDisposed = true;
     // Drop shared lookups: a never-settling read must not wedge its key
     // forever. Callers already holding the shared future still observe its
-    // own outcome (including the lookup timeout); later loads re-resolve.
+    // own outcome (including the opt-in lookup timeout when one is
+    // configured); later loads re-resolve.
     _inflightDiskReads.clear();
     final jobs = List<_ThumbnailJob>.from(_jobs.values);
     _visibleQueue.clear();
