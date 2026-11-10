@@ -57,6 +57,77 @@ class _FailingMediaDataSource extends IsarMediaDataSource {
   }
 }
 
+/// Shared gate proving per-removed-profile cleanup stays sequential.
+///
+/// The first media tag-batch blocks on [gate] while the test asserts the
+/// second profile's directory tag-batch has not started. A concurrent
+/// implementation (e.g. `Future.wait` over removed profiles) would let the
+/// second profile's read-modify-write interleave with the first and fail the
+/// barrier assertion.
+class _CleanupBarrier {
+  final Completer<void> entered = Completer<void>();
+  final Completer<void> gate = Completer<void>();
+  int mediaCalls = 0;
+}
+
+/// Records each profile's directory tag-batch in [events].
+class _RecordingDirectoryTagSource extends IsarDirectoryDataSource {
+  _RecordingDirectoryTagSource(
+    super.database, {
+    required super.profileId,
+    required super.directoryStoreBuilder,
+    required super.tagStoreBuilder,
+    required this.events,
+  });
+
+  final List<String> events;
+
+  @override
+  Future<BatchUpdateResult> updateDirectoryTagsBatch(
+    Map<String, List<String>> directoryTags,
+  ) async {
+    events.add('dir-tags:$profileId');
+    return super.updateDirectoryTagsBatch(directoryTags);
+  }
+}
+
+/// Records each profile's media tag-batch in [events], blocking the first
+/// call on [barrier] so the test can pin the sequential barrier.
+class _SequentialMediaTagSource extends IsarMediaDataSource {
+  _SequentialMediaTagSource(
+    super.database, {
+    required super.profileId,
+    required super.mediaStoreBuilder,
+    required super.directoryStoreBuilder,
+    required super.tagStoreBuilder,
+    required this.events,
+    required this.barrier,
+  });
+
+  final List<String> events;
+  final _CleanupBarrier barrier;
+
+  @override
+  Future<BatchUpdateResult> updateMediaTagsBatch(
+    Map<String, List<String>> mediaTags,
+  ) async {
+    barrier.mediaCalls++;
+    final isFirst = barrier.mediaCalls == 1;
+    events.add('media-tags:$profileId:start');
+    try {
+      if (isFirst) {
+        if (!barrier.entered.isCompleted) {
+          barrier.entered.complete();
+        }
+        await barrier.gate.future;
+      }
+      return await super.updateMediaTagsBatch(mediaTags);
+    } finally {
+      events.add('media-tags:$profileId:end');
+    }
+  }
+}
+
 void main() {
   late FakeIsarDatabase database;
   late InMemoryDirectoryCollectionStore directoryStore;
@@ -323,6 +394,107 @@ void main() {
         equals(<String>['profile-b']),
         reason: 'membership persistence precedes ancillary cleanup',
       );
+    },
+  );
+
+  test(
+    'runs per-removed-profile tag cleanup strictly in sequence',
+    () async {
+      await seedTag('tag-a', 'profile-a');
+      await seedTag('tag-b', 'profile-b');
+      await seedTag('tag-c', 'profile-c');
+      await seedDirectory(
+        id: 'dir1',
+        path: '/library/dir1',
+        profileIds: <String>['profile-a', 'profile-b', 'profile-c'],
+        tagIds: <String>['tag-a', 'tag-b', 'tag-c'],
+      );
+      await seedMedia(
+        'media-1',
+        'dir1',
+        tagIds: <String>['tag-a', 'tag-b', 'tag-c'],
+      );
+
+      final events = <String>[];
+      final barrier = _CleanupBarrier();
+      ProfileScopedSources recordingSources(String profileId) {
+        final intact = sourcesFor(profileId);
+        return ProfileScopedSources(
+          directories: _RecordingDirectoryTagSource(
+            database,
+            profileId: profileId,
+            directoryStoreBuilder: (_) => directoryStore,
+            tagStoreBuilder: (_) => tagStore,
+            events: events,
+          ),
+          media: _SequentialMediaTagSource(
+            database,
+            profileId: profileId,
+            mediaStoreBuilder: (_) => mediaStore,
+            directoryStoreBuilder: (_) => directoryStore,
+            tagStoreBuilder: (_) => tagStore,
+            events: events,
+            barrier: barrier,
+          ),
+          tags: intact.tags,
+          favorites: intact.favorites,
+          filters: intact.filters,
+        );
+      }
+
+      final pending = SetDirectoryProfilesUseCase(
+        recordingSources,
+      )('/library/dir1', <String>{'profile-c'});
+
+      await barrier.entered.future;
+      // Let any incorrectly concurrent work start: with a sequential
+      // `for` + await, nothing for the second profile may have begun while
+      // the first profile's media write is still gated.
+      for (var i = 0; i < 10; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      final dirTags =
+          events.where((event) => event.startsWith('dir-tags:')).toList();
+      expect(
+        dirTags,
+        hasLength(1),
+        reason:
+            'profile N+1 must not start before profile N media-tags completes',
+      );
+      final firstProfile = dirTags.single.substring('dir-tags:'.length);
+      expect(events, contains('media-tags:$firstProfile:start'));
+      expect(events, isNot(contains('media-tags:$firstProfile:end')));
+
+      barrier.gate.complete();
+      await pending;
+
+      final dirOrder =
+          events
+              .where((event) => event.startsWith('dir-tags:'))
+              .map((event) => event.substring('dir-tags:'.length))
+              .toList(growable: false);
+      expect(dirOrder, hasLength(2));
+      final secondProfile = dirOrder.firstWhere((id) => id != firstProfile);
+      expect(
+        events,
+        equals(<String>[
+          'dir-tags:$firstProfile',
+          'media-tags:$firstProfile:start',
+          'media-tags:$firstProfile:end',
+          'dir-tags:$secondProfile',
+          'media-tags:$secondProfile:start',
+          'media-tags:$secondProfile:end',
+        ]),
+        reason:
+            'each profile cleans directory tags then media tags, and the '
+            'next profile starts only after the previous media write finishes',
+      );
+      final cleaned = await directoryStore.getByDirectoryId('dir1');
+      expect(cleaned, isNotNull);
+      expect(cleaned!.tagIds, equals(<String>['tag-c']));
+      final media = await mediaStore.getByMediaId('media-1');
+      expect(media, isNotNull);
+      expect(media!.tagIds, equals(<String>['tag-c']));
     },
   );
 }

@@ -20,6 +20,9 @@ class _StubIsar implements Isar {
   bool get isOpen => true;
 
   @override
+  Future<bool> close({bool deleteFromDisk = false}) async => true;
+
+  @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
@@ -169,6 +172,7 @@ class _Harness {
           return stubIsar;
         },
     migrate: (Isar isar, Future<void> Function() backUp) async {
+      events.add('migrate');
       migrationRan = true;
     },
   );
@@ -227,6 +231,9 @@ void main() {
       'resolves the stored id when it names a profile, without writing',
       () async {
         final harness = _Harness(stored: 'p-second');
+        addTearDown(() {
+          unawaited(harness.database.close());
+        });
         await harness.seedTwoProfiles();
 
         final resolved = await harness.bootstrap.resolve();
@@ -255,6 +262,9 @@ void main() {
       'falls back to the first profile in switcher order when absent',
       () async {
         final harness = _Harness();
+        addTearDown(() {
+          unawaited(harness.database.close());
+        });
         await harness.seedTwoProfiles();
 
         final resolved = await harness.bootstrap.resolve();
@@ -268,6 +278,9 @@ void main() {
 
     test('treats an empty stored id like an absent one', () async {
       final harness = _Harness(stored: '');
+      addTearDown(() {
+        unawaited(harness.database.close());
+      });
       await harness.seedTwoProfiles();
 
       final resolved = await harness.bootstrap.resolve();
@@ -279,6 +292,9 @@ void main() {
 
     test('falls back when the stored id names a deleted profile', () async {
       final harness = _Harness(stored: 'p-second');
+      addTearDown(() {
+        unawaited(harness.database.close());
+      });
       await harness.seedTwoProfiles();
       await harness.collectionStore.deleteById(profileCollectionId('p-second'));
 
@@ -298,6 +314,9 @@ void main() {
       'creates exactly one default profile when the store is empty',
       () async {
         final harness = _Harness();
+        addTearDown(() {
+          unawaited(harness.database.close());
+        });
 
         final resolved = await harness.bootstrap.resolve();
 
@@ -321,6 +340,9 @@ void main() {
 
     test('runs the stored-id read with the profile load, after open', () async {
       final harness = _Harness(stored: 'p-first');
+      addTearDown(() {
+        unawaited(harness.database.close());
+      });
       await harness.seedTwoProfiles();
       // Hold `open()` shut: nothing may start before the migration barrier.
       harness.openGate = Completer<void>();
@@ -344,6 +366,14 @@ void main() {
       );
       expect(harness.collectionStore.getAllFinished, isFalse);
       expect(
+        harness.events,
+        contains('migrate'),
+        reason:
+            'the migration must emit an event, otherwise the ordering '
+            'asserts below compare indexOf == -1 and pass vacuously',
+      );
+      expect(harness.events.indexOf('migrate'), isNot(-1));
+      expect(
         harness.events.indexOf('migrate'),
         lessThan(harness.events.indexOf('profiles.getAll')),
       );
@@ -359,6 +389,9 @@ void main() {
 
     test('surfaces a failure loading profiles', () async {
       final harness = _Harness();
+      addTearDown(() {
+        unawaited(harness.database.close());
+      });
       await harness.seedTwoProfiles();
       final failure = StateError('profiles unavailable');
       harness.collectionStore.getAllError = failure;
@@ -377,6 +410,9 @@ void main() {
 
     test('surfaces a failure reading the stored id', () async {
       final harness = _Harness();
+      addTearDown(() {
+        unawaited(harness.database.close());
+      });
       await harness.seedProfile(
         'p-only',
         sortOrder: 0,
@@ -402,6 +438,9 @@ void main() {
     test('when both operations fail, the first failure in time surfaces and '
         'both are observed', () async {
       final harness = _Harness();
+      addTearDown(() {
+        unawaited(harness.database.close());
+      });
       await harness.seedTwoProfiles();
       // Block the profile load so the store read is guaranteed to fail first
       // in time; temporal order, not list order, decides what surfaces.
