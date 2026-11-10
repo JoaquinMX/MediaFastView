@@ -129,16 +129,26 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
   Future<void> refreshSettings() {
     // Settle in-flight mutations first so the reload observes them, but bound
     // the wait so a never-settling write cannot make Retry inert.
+    // When the bound elapses with mutations still pending, the loaded
+    // snapshot may be a torn mid-write triple, so it is not adopted as the
+    // confirmed baseline; the user retries after the queue settles.
+    var writesSettled = true;
     Future<void> settledWrites() =>
         _writeQueue.then<void>((_) {}, onError: (_) {}).timeout(
           const Duration(seconds: 5),
           onTimeout: () {
+            writesSettled = false;
             LoggingService.instance.error(
               'Refresh proceeding with unsettled writes.',
             );
           },
         );
-    final task = settledWrites().then((_) => _reloadSettings());
+    final task = settledWrites().then((_) async {
+      if (!writesSettled && _pendingMutations.isNotEmpty) {
+        return;
+      }
+      await _reloadSettings();
+    });
     _writeQueue = task.then<void>((_) {}, onError: (_) {});
     return task;
   }
@@ -412,6 +422,9 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
   ) {
     final current = state.valueOrNull;
     if (current == null) {
+      LoggingService.instance.debug(
+        'Skipping playback update: settings not yet loaded.',
+      );
       return Future.value();
     }
     AppSettings mapper(AppSettings settings) => settings.copyWith(

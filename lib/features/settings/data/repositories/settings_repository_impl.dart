@@ -256,10 +256,6 @@ class SettingsRepositoryImpl implements SettingsRepository {
 /// expected type, otherwise null so each field falls back independently
 /// instead of failing the whole load on a wrong-typed entry.
 T? _typed<T extends Object>(SharedPreferences prefs, String key) {
-  try {
-    final value = prefs.get(key);
-    return value is T ? value : null;
-  } catch (_) {
-    return null;
-  }
+  final value = prefs.get(key);
+  return value is T ? value : null;
 }

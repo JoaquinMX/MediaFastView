@@ -141,10 +141,16 @@ void main() {
       // Two acknowledgements are not enough: the save must wait for all three.
       writeGates[_autoplayKey]!.complete();
       writeGates[_loopKey]!.complete();
-      await _waitFor(
-        () => backing.containsKey(_autoplayKey) && backing.containsKey(_loopKey),
-      );
-      await _pumpEventLoop();
+      // Deterministic: await the completed gate futures, then pump the event
+      // loop so the two gated writes apply. No wall-clock polling: the third
+      // write stays gated, so the save cannot settle yet.
+      await Future.wait([
+        writeGates[_autoplayKey]!.future,
+        writeGates[_loopKey]!.future,
+      ]);
+      await _pumpEventLoop(20);
+      expect(backing[_autoplayKey], isTrue);
+      expect(backing[_loopKey], isTrue);
       expect(settled, isFalse);
 
       writeGates[_startMutedKey]!.complete();

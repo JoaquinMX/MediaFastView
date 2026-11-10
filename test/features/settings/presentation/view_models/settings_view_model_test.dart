@@ -402,4 +402,47 @@ void main() {
     expect(_published(container).playbackSettings.loopVideos, isTrue);
     expect(fake.persisted.playbackSettings.loopVideos, isTrue);
   });
+
+  test('refresh with unsettled writes does not adopt the torn snapshot',
+      () async {
+    final fake = _FakeSettingsRepository();
+    fake.saveGates['savePlaybackSettings'] = Completer<void>();
+    final container = _makeContainer(fake);
+    final notifier = await _readyNotifier(container);
+    final loadsBeforeRefresh = fake.loadCalls;
+
+    final update = notifier.updateAutoplayVideos(true);
+    expect(_published(container).playbackSettings.autoplayVideos, isTrue);
+
+    // Simulate a torn mid-write triple visible on disk while the write hangs:
+    // loop/startMuted were never chosen by the user.
+    fake.persisted = fake.persisted.copyWith(
+      playbackSettings: const PlaybackSettings(
+        autoplayVideos: true,
+        loopVideos: true,
+        startMuted: true,
+      ),
+    );
+
+    // The 5s settle bound elapses with the write still gated; the reload is
+    // skipped so the torn snapshot is never adopted as confirmed.
+    await notifier.refreshSettings();
+
+    expect(fake.loadCalls, loadsBeforeRefresh);
+    expect(_published(container).playbackSettings.autoplayVideos, isTrue);
+    expect(_published(container).playbackSettings.loopVideos, isFalse);
+    expect(_published(container).playbackSettings.startMuted, isFalse);
+
+    fake.saveGates['savePlaybackSettings']!.complete();
+    await update;
+
+    // The hung write persisted from the original confirmed baseline, so the
+    // never-chosen torn values did not leak into disk or the UI.
+    expect(_published(container).playbackSettings.autoplayVideos, isTrue);
+    expect(_published(container).playbackSettings.loopVideos, isFalse);
+    expect(_published(container).playbackSettings.startMuted, isFalse);
+    expect(fake.persisted.playbackSettings.autoplayVideos, isTrue);
+    expect(fake.persisted.playbackSettings.loopVideos, isFalse);
+    expect(fake.persisted.playbackSettings.startMuted, isFalse);
+  });
 }

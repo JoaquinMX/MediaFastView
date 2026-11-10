@@ -135,6 +135,7 @@ void main() {
 
   test('every valid theme index round-trips', () async {
     for (final mode in ThemeMode.values) {
+      SharedPreferences.resetStatic();
       SharedPreferences.setMockInitialValues(<String, Object>{
         'theme_mode': mode.index,
       });
