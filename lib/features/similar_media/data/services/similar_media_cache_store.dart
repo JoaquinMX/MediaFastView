@@ -2,6 +2,7 @@ import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
@@ -32,8 +33,15 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
   final Directory? _rootDirectory;
   final Future<Directory> Function() _directoryResolver;
   final int maximumEntries;
-  final LinkedHashMap<String, Map<String, dynamic>> _memory = LinkedHashMap();
-  final Map<String, Map<String, dynamic>> _volatileFailures = {};
+
+  /// Single bounded working set of validated typed outcomes. Resident reads
+  /// clone the canonical entry so callers never observe or mutate shared
+  /// bytes and no repeated base64 decoding or subject-map rebuild is needed.
+  final LinkedHashMap<String, Object> _memory = LinkedHashMap();
+
+  /// Session-only failures whose disk commit failed. Unbounded by design so a
+  /// transient storage outage keeps suppressing retries for the session.
+  final Map<String, SimilarMediaCachedFailure> _volatileFailures = {};
   final Map<String, Future<void>> _operations = {};
   final Map<String, int> _generations = {};
   final Set<String> _deletedProfiles = {};
@@ -52,11 +60,15 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
     int? timestampMs,
     String? recipe,
   }) => _synchronized(profileId, () async {
-    final row = await _read(profileId, path, timestampMs);
-    if (!_matches(row, fingerprint, recipe) || row!['kind'] != 'description') {
+    final outcome = await _read(profileId, path, timestampMs);
+    if (outcome is! SimilarMediaCachedDescription) {
       return null;
     }
-    return _descriptionFromJson(row);
+    if (outcome.fingerprint != fingerprint ||
+        (recipe != null && outcome.recipe != recipe)) {
+      return null;
+    }
+    return _cloneDescription(outcome);
   });
 
   @override
@@ -67,11 +79,15 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
     int? timestampMs,
     String? recipe,
   }) => _synchronized(profileId, () async {
-    final row = await _read(profileId, path, timestampMs);
-    if (!_matches(row, fingerprint, recipe) || row!['kind'] != 'failure') {
+    final outcome = await _read(profileId, path, timestampMs);
+    if (outcome is! SimilarMediaCachedFailure) {
       return null;
     }
-    return _failureFromJson(row);
+    if (outcome.fingerprint != fingerprint ||
+        (recipe != null && outcome.recipe != recipe)) {
+      return null;
+    }
+    return _cloneFailure(outcome);
   });
 
   @override
@@ -86,11 +102,12 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
       if (!_valid(profileId, generation, isStillValid)) {
         return;
       }
-      final row = _descriptionToJson(description);
+      final canonical = _cloneDescription(description);
+      final row = _descriptionToJson(canonical);
       if (_descriptionFromJson(row) == null) {
         throw const FormatException('Incomplete similarity descriptor.');
       }
-      await _commit(profileId, row, generation, isStillValid);
+      await _commit(profileId, row, canonical, generation, isStillValid);
     });
   }
 
@@ -106,37 +123,16 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
       if (!_valid(profileId, generation, isStillValid)) {
         return;
       }
+      final canonical = _cloneFailure(failure);
       await _commit(
         profileId,
-        _failureToJson(failure),
+        _failureToJson(canonical),
+        canonical,
         generation,
         isStillValid,
       );
     });
   }
-
-  Future<void> removeFailure({
-    required String profileId,
-    required String path,
-    required String fingerprint,
-    int? timestampMs,
-  }) => _synchronized(profileId, () async {
-    final row = await _read(profileId, path, timestampMs);
-    if (row?['kind'] != 'failure' || row?['fingerprint'] != fingerprint) {
-      return;
-    }
-    final key = _key(profileId, path, timestampMs);
-    _memory.remove(key);
-    _volatileFailures.remove(key);
-    try {
-      final file = await _fileFor(profileId, path, timestampMs);
-      if (await file.exists()) {
-        await file.delete();
-      }
-    } catch (error) {
-      _warn(profileId, 'Could not remove the cached failure: $error');
-    }
-  });
 
   /// Clears app-owned analysis and invalidates writes already in flight.
   Future<void> clearProfile(String profileId) {
@@ -163,7 +159,7 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
     return clearProfile(profileId);
   }
 
-  Future<Map<String, dynamic>?> _read(
+  Future<Object?> _read(
     String profileId,
     String path,
     int? timestampMs,
@@ -195,8 +191,16 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
           decoded['version'] != 1) {
         throw const FormatException('Invalid similarity cache identity.');
       }
-      _remember(key, decoded);
-      return decoded;
+      final Object? outcome = switch (decoded['kind']) {
+        'description' => _descriptionFromJson(decoded),
+        'failure' => _failureFromJson(decoded),
+        _ => null,
+      };
+      if (outcome == null) {
+        return null;
+      }
+      _remember(key, outcome);
+      return outcome;
     } catch (error) {
       _warn(
         profileId,
@@ -209,6 +213,7 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
   Future<void> _commit(
     String profileId,
     Map<String, dynamic> row,
+    Object outcome,
     int generation,
     bool Function()? isStillValid,
   ) async {
@@ -216,12 +221,21 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
     if (!valid()) {
       return;
     }
-    final path = row['path'] as String;
-    final timestamp = row['timestampMs'] as int?;
-    final key = _key(profileId, path, timestamp);
+    final String outcomePath;
+    final int? outcomeTimestamp;
+    if (outcome is SimilarMediaCachedDescription) {
+      outcomePath = outcome.path;
+      outcomeTimestamp = outcome.timestampMs;
+    } else if (outcome is SimilarMediaCachedFailure) {
+      outcomePath = outcome.path;
+      outcomeTimestamp = outcome.timestampMs;
+    } else {
+      return;
+    }
+    final key = _key(profileId, outcomePath, outcomeTimestamp);
     File? temporary;
     try {
-      final file = await _fileFor(profileId, path, timestamp);
+      final file = await _fileFor(profileId, outcomePath, outcomeTimestamp);
       final contents = await _encodeCacheRecord(row);
       if (contents.length > _maximumRecordBytes) {
         throw const FormatException(
@@ -254,12 +268,12 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
         return;
       }
       _volatileFailures.remove(key);
-      _remember(key, row);
+      _remember(key, outcome);
     } catch (error) {
       if (valid()) {
-        _remember(key, row);
-        if (row['kind'] == 'failure') {
-          _volatileFailures[key] = row;
+        _remember(key, outcome);
+        if (outcome is SimilarMediaCachedFailure) {
+          _volatileFailures[key] = outcome;
         } else {
           _volatileFailures.remove(key);
         }
@@ -282,22 +296,13 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
     }
   }
 
-  void _remember(String key, Map<String, dynamic> row) {
+  void _remember(String key, Object outcome) {
     _memory.remove(key);
-    _memory[key] = row;
+    _memory[key] = outcome;
     while (_memory.length > maximumEntries) {
       _memory.remove(_memory.keys.first);
     }
   }
-
-  bool _matches(
-    Map<String, dynamic>? row,
-    String fingerprint,
-    String? recipe,
-  ) =>
-      row != null &&
-      row['fingerprint'] == fingerprint &&
-      (recipe == null || row['recipe'] == recipe);
 
   bool _valid(
     String profileId,
@@ -366,22 +371,63 @@ Future<String> _encodeCacheRecord(Map<String, dynamic> row) =>
 Future<dynamic> _decodeCacheRecord(String contents) =>
     Isolate.run(() => jsonDecode(contents));
 
-Map<String, dynamic> _descriptionToJson(SimilarMediaCachedDescription value) =>
-    {
-      'version': 1,
-      'kind': 'description',
-      'path': p.normalize(p.absolute(value.path)),
-      'fingerprint': value.fingerprint,
-      'recipe': value.recipe,
-      'timestampMs': value.timestampMs,
-      'durationMs': value.descriptor.durationMs,
-      'visualDescriptors': value.descriptor.visualDescriptors
-          .map(base64Encode)
+/// Defensive copy with a normalized path. The canonical bytes stay private:
+/// callers can neither poison the working set through write arguments nor
+/// through bytes returned from reads.
+SimilarMediaCachedDescription _cloneDescription(
+  SimilarMediaCachedDescription value,
+) {
+  return SimilarMediaCachedDescription(
+    path: p.normalize(p.absolute(value.path)),
+    fingerprint: value.fingerprint,
+    recipe: value.recipe,
+    timestampMs: value.timestampMs,
+    descriptor: SimilarMediaDescriptor(
+      recipe: value.descriptor.recipe,
+      visualDescriptors: value.descriptor.visualDescriptors
+          .map(Uint8List.fromList)
           .toList(),
-      'frameTimestampsMs': value.descriptor.frameTimestampsMs,
-      'frameSubjects': value.descriptor.frameSubjects,
-      'subjects': value.descriptor.subjects,
-    };
+      subjects: Map<String, double>.of(value.descriptor.subjects),
+      frameTimestampsMs: List<int?>.of(value.descriptor.frameTimestampsMs),
+      frameSubjects: value.descriptor.frameSubjects
+          .map(Map<String, double>.of)
+          .toList(),
+      timestampMs: value.descriptor.timestampMs,
+      durationMs: value.descriptor.durationMs,
+    ),
+  );
+}
+
+SimilarMediaCachedFailure _cloneFailure(SimilarMediaCachedFailure value) {
+  return SimilarMediaCachedFailure(
+    path: p.normalize(p.absolute(value.path)),
+    fingerprint: value.fingerprint,
+    recipe: value.recipe,
+    timestampMs: value.timestampMs,
+    message: value.message,
+    attemptedAt: value.attemptedAt,
+    stage: value.stage,
+    nativeErrorDomain: value.nativeErrorDomain,
+    nativeErrorCode: value.nativeErrorCode,
+    diagnosticDetails: value.diagnosticDetails,
+  );
+}
+
+Map<String, dynamic> _descriptionToJson(SimilarMediaCachedDescription value) => {
+  'version': 1,
+  'kind': 'description',
+  'path': p.normalize(p.absolute(value.path)),
+  'fingerprint': value.fingerprint,
+  'recipe': value.recipe,
+  'timestampMs': value.timestampMs,
+  'durationMs': value.descriptor.durationMs,
+  'visualDescriptors': value.descriptor.visualDescriptors
+      .map(base64Encode)
+      .toList(),
+  'frameTimestampsMs': value.descriptor.frameTimestampsMs,
+  'frameSubjects': value.descriptor.frameSubjects,
+  'subjects': value.descriptor.subjects,
+};
 
 SimilarMediaCachedDescription? _descriptionFromJson(Map<String, dynamic> row) {
   try {
@@ -475,12 +521,3 @@ SimilarMediaCachedFailure? _failureFromJson(Map<String, dynamic> row) {
     return null;
   }
 }
-
-/// Builds a cache fingerprint from file metadata and the requested source
-/// frame. The frame selection is part of identity so a full video and a
-/// current-frame query cannot reuse one another's descriptors.
-String similarMediaFingerprint({
-  required int size,
-  required DateTime lastModified,
-  int? timestampMs,
-}) => '$size:${lastModified.microsecondsSinceEpoch}:${timestampMs ?? 'all'}';
