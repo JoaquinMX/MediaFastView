@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_fast_view/features/favorites/domain/entities/favorite_item_type.dart';
@@ -7,6 +8,7 @@ import 'package:media_fast_view/features/media_library/domain/entities/media_ent
 import 'package:media_fast_view/features/media_library/domain/entities/tag_entity.dart';
 import 'package:media_fast_view/features/media_library/domain/repositories/media_repository.dart';
 import 'package:media_fast_view/features/media_library/domain/repositories/tag_repository.dart';
+import 'package:media_fast_view/features/sidecar/data/sidecar_file_service.dart';
 import 'package:media_fast_view/features/sidecar/domain/entities/sidecar_backup.dart';
 import 'package:media_fast_view/features/sidecar/domain/entities/sidecar_file_entry.dart';
 import 'package:media_fast_view/features/sidecar/domain/entities/sidecar_file_stat.dart';
@@ -1033,7 +1035,11 @@ void main() {
       );
       final result = await useCase(backup: backup, rootMappings: mappings);
       expect(directories.updateDirectoryTagsBatchCallCount, 1);
-      expect(result.failures, contains(rootB.id));
+      // Failures stay path-typed like every other entry: the batch key is a
+      // directory id, but the reported failure must be the display path.
+      expect(result.failures, contains('/b'));
+      expect(result.failures, isNot(contains(rootB.id)));
+      expect(result.failures.every((f) => f.startsWith('/')), isTrue);
       expect(result.favoritesApplied, 0);
       expect(favorites.added, isEmpty);
       expect(media.upserted, isNotEmpty);
@@ -1119,6 +1125,47 @@ void main() {
       expect(mediaRepository.upserted, isEmpty);
       expect(favoritesRepository.added, isEmpty);
       expect(tagRepository.created, isEmpty);
+    },
+  );
+
+  test(
+    'statFile maps unreadable-parent OS errors to missing, not throw',
+    () async {
+      // Truth check for the file-service comment: dart:io converts every
+      // non-success OS stat response (here, a permission-denied parent) to
+      // notFound, so the production statFile returns null and the file lands
+      // in `missing` (filesNotFound), never in a folder-level failure.
+      final tempRoot = await Directory.systemTemp.createTemp(
+        'sidecar_stat_',
+      );
+      // Restore permissions first so cleanup can never strand a chmod-000
+      // directory, even if an assertion below fails.
+      addTearDown(() async {
+        try {
+          await Process.run('chmod', <String>['755', tempRoot.path]);
+        } catch (_) {
+          // Best effort: deletion below still attempted.
+        }
+        if (await tempRoot.exists()) {
+          await tempRoot.delete(recursive: true);
+        }
+      });
+      final locked = await Directory('${tempRoot.path}/locked').create();
+      final file = File('${locked.path}/a.jpg');
+      await file.writeAsBytes(<int>[1]);
+      await Process.run('chmod', <String>['000', locked.path]);
+      try {
+        final stat = await const BookmarkSidecarFileService().statFile(
+          file.path,
+        );
+        expect(
+          stat,
+          isNull,
+          reason: 'OS stat errors classify as notFound/missing',
+        );
+      } finally {
+        await Process.run('chmod', <String>['755', locked.path]);
+      }
     },
   );
 }

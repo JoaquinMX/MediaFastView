@@ -68,12 +68,13 @@ class BookmarkSidecarFileService implements SidecarFileService {
     // Single metadata call: FileStat.stat follows links and reports a
     // notFound type instead of throwing when the target is absent, so one
     // call covers missing paths, directories, and symlinks.
-    // Classification note: unlike the old File.exists() check, which
-    // swallowed most OS errors as false (missing), a folder-level failure
-    // here (e.g. permission-denied parents, ELOOP) surfaces as a thrown
-    // FileSystemException rather than a silent null. The outcome stays
-    // fail-safe — the caller records a per-folder failure instead of
-    // treating the file as silently missing.
+    // Classification note: dart:io maps every non-success OS stat response
+    // (absent targets, permission-denied parents, ELOOP) to
+    // FileSystemEntityType.notFound, so statFile() returns null and the
+    // caller counts the file in `missing` (filesNotFound). No folder-level
+    // failure entry is recorded. This matches the old exists()+stat()
+    // outcome; only the earlier claim of a thrown FileSystemException
+    // fail-safe signal was wrong.
     final stat = await FileStat.stat(filePath);
     switch (stat.type) {
       case FileSystemEntityType.file:

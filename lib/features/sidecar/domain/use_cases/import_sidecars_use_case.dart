@@ -386,7 +386,14 @@ class ImportSidecarsUseCase {
         if (remaining.isNotEmpty) {
           // Any other failure must neither read as success nor allow the
           // favorites below to be written after a partial tag update.
-          failures.addAll(remaining.keys);
+          // Batch keys are directory ids while every other failures entry
+          // is an absolute folder/root path, so map ids back to their
+          // display paths. Fall back to the raw id only if it no longer
+          // resolves to a tracked root (removed concurrently), since an
+          // opaque id is still better than dropping the failure.
+          for (final id in remaining.keys) {
+            failures.add(currentRootsById[id]?.path ?? id);
+          }
           return SidecarImportResult(
             manifestsRead: folderDataByPath.length,
             filesLinked: filesLinked,
