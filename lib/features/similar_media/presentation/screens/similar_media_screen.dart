@@ -38,8 +38,20 @@ class SimilarMediaScreen extends ConsumerStatefulWidget {
 class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
   bool _isDragging = false;
   bool _didStartInitialSource = false;
-  final Set<String> _collectionSelection = <String>{};
+  final ValueNotifier<Set<String>> _selection =
+      ValueNotifier<Set<String>>(<String>{});
   String? _selectionQueryKey;
+
+  List<SimilarMediaMatch>? _cachedMatches;
+  List<String>? _cachedStableIds;
+  bool? _cachedSort;
+  MediaType? _cachedFilter;
+  bool _cachedFilterSet = false;
+  SimilarMediaMode? _cachedMode;
+  String? _cachedSourcePath;
+  int? _cachedRunId;
+  List<SimilarMediaMatch> _cachedDisplayed =
+      const <SimilarMediaMatch>[];
 
   SimilarMediaViewModel get _viewModel =>
       ref.read(similarMediaViewModelProvider.notifier);
@@ -57,6 +69,12 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
         unawaited(_viewModel.start(source));
       }
     });
+  }
+
+  @override
+  void dispose() {
+    _selection.dispose();
+    super.dispose();
   }
 
   Future<void> _chooseSource() async {
@@ -112,15 +130,22 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
       context: context,
       builder: (context) => Consumer(
         builder: (context, ref, _) {
-          final state = ref.watch(similarMediaViewModelProvider);
+          final isLoading = ref.watch(
+            similarMediaViewModelProvider.select(
+              (state) => state.isHistoryLoading,
+            ),
+          );
+          final history = ref.watch(
+            similarMediaViewModelProvider.select((state) => state.history),
+          );
           return AlertDialog(
             title: const Text('Similarity history'),
             content: SizedBox(
               width: 520,
               height: 420,
-              child: state.isHistoryLoading
+              child: isLoading
                   ? const Center(child: CircularProgressIndicator())
-                  : state.history.isEmpty
+                  : history.isEmpty
                   ? const Center(
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
@@ -135,9 +160,9 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
                       ),
                     )
                   : ListView.builder(
-                      itemCount: state.history.length,
+                      itemCount: history.length,
                       itemBuilder: (context, index) {
-                        final snapshot = state.history[index];
+                        final snapshot = history[index];
                         final completion = snapshot.isComplete
                             ? 'Complete'
                             : 'Partial';
@@ -293,68 +318,243 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
     );
   }
 
+  List<SimilarMediaMatch> _displayedFor({
+    required List<SimilarMediaMatch> matches,
+    required List<String> stableIds,
+    required bool sortClosestFirst,
+    required MediaType? filter,
+    required SimilarMediaMode mode,
+    required String? sourcePath,
+    required int runId,
+  }) {
+    if (identical(matches, _cachedMatches) &&
+        identical(stableIds, _cachedStableIds) &&
+        _cachedSort == sortClosestFirst &&
+        _cachedFilterSet &&
+        _cachedFilter == filter &&
+        _cachedMode == mode &&
+        _cachedSourcePath == sourcePath &&
+        _cachedRunId == runId) {
+      return _cachedDisplayed;
+    }
+    final current = <String, SimilarMediaMatch>{
+      for (final match in matches) match.media.id: match,
+    };
+    final seen = <String>{};
+    final ordered = <SimilarMediaMatch>[];
+    for (final id in stableIds) {
+      final replacement = current[id];
+      if (replacement != null && seen.add(replacement.media.id)) {
+        ordered.add(replacement);
+      }
+    }
+    for (final match in matches) {
+      if (seen.add(match.media.id)) {
+        ordered.add(match);
+      }
+    }
+    final visible = filter == null
+        ? <SimilarMediaMatch>[...ordered]
+        : ordered.where((match) => match.media.type == filter).toList();
+    if (sortClosestFirst) {
+      // Dart List.sort is not stable: pre-sort positions break equal-distance
+      // ties so displayed order keeps earlier-discovered matches first,
+      // matching the stable discovery order the ranking path preserves.
+      final positions = <String, int>{};
+      for (var index = 0; index < visible.length; index++) {
+        positions.putIfAbsent(visible[index].media.id, () => index);
+      }
+      visible.sort((first, second) {
+        final byDistance = first.distance.compareTo(second.distance);
+        if (byDistance != 0) {
+          return byDistance;
+        }
+        return positions[first.media.id]!.compareTo(
+          positions[second.media.id]!,
+        );
+      });
+    }
+    final result = List<SimilarMediaMatch>.unmodifiable(visible);
+    _cachedMatches = matches;
+    _cachedStableIds = stableIds;
+    _cachedSort = sortClosestFirst;
+    _cachedFilter = filter;
+    _cachedFilterSet = true;
+    _cachedMode = mode;
+    _cachedSourcePath = sourcePath;
+    _cachedRunId = runId;
+    _cachedDisplayed = result;
+    return result;
+  }
+
   @override
   Widget build(BuildContext context) {
-    final state = ref.watch(similarMediaViewModelProvider);
-    final modeState = state.modeState(state.selectedMode);
-    final source = state.source?.media;
-    final selectionKey =
-        '${modeState.query?.source.path}|${state.selectedMode.name}|${modeState.runId}';
-    if (_selectionQueryKey != selectionKey) {
-      _selectionQueryKey = selectionKey;
-      _collectionSelection.clear();
+    final queryKey = ref.watch(
+      similarMediaViewModelProvider.select((state) {
+        final modeState = state.modes[state.selectedMode];
+        return '${modeState?.query?.source.path}|'
+            '${state.selectedMode.name}|${modeState?.runId}';
+      }),
+    );
+    if (_selectionQueryKey != queryKey) {
+      _selectionQueryKey = queryKey;
+      if (_selection.value.isNotEmpty) {
+        _selection.value = <String>{};
+      }
     }
-    final displayed = _displayMatches(modeState, state.displayFilter);
-    final saveMatches = _collectionSelection.isEmpty
-        ? displayed
-        : modeState.matches
-              .where((match) => _collectionSelection.contains(match.media.id))
-              .toList();
     return Scaffold(
       appBar: AppBar(
-        leading: _viewModel.canGoBack
-            ? IconButton(
-                tooltip: 'Back to previous search',
-                onPressed: _viewModel.back,
-                icon: const Icon(Icons.arrow_back),
-              )
-            : null,
+        leading: Consumer(
+          builder: (context, ref, _) {
+            ref.watch(
+              similarMediaViewModelProvider.select(
+                (state) => (
+                  state.source,
+                  state.isShowingHistory,
+                ),
+              ),
+            );
+            final canGoBack = ref
+                .read(similarMediaViewModelProvider.notifier)
+                .canGoBack;
+            if (!canGoBack) {
+              return const SizedBox.shrink();
+            }
+            return IconButton(
+              tooltip: 'Back to previous search',
+              onPressed: ref.read(similarMediaViewModelProvider.notifier).back,
+              icon: const Icon(Icons.arrow_back),
+            );
+          },
+        ),
         title: const Text('Search for Similar Media'),
         actions: [
-          IconButton(
-            tooltip: _collectionSelection.isEmpty
-                ? 'Save displayed results (${saveMatches.length})'
-                : 'Save to collection (${saveMatches.length} selected)',
-            icon: const Icon(Icons.create_new_folder_outlined),
-            onPressed: saveMatches.isEmpty
-                ? null
-                : () => unawaited(
-                    saveToCollection(
-                      context,
-                      ref,
-                      items: saveMatches.map(
-                        (match) => CollectionSelectionItem(
-                          match.media,
-                          timestampMs: match.candidateTimestampMs,
-                        ),
-                      ),
-                      source: 'Similar Media',
-                      displayedResults: _collectionSelection.isEmpty,
-                      partialResults:
-                          !modeState.progress.isComplete ||
-                          modeState.issues.isNotEmpty,
-                      resultLimit: modeState.query?.resultLimit ?? 100,
-                    ),
-                  ),
+          Consumer(
+            builder: (context, ref, _) {
+              final selectedMode = ref.watch(
+                similarMediaViewModelProvider.select(
+                  (state) => state.selectedMode,
+                ),
+              );
+              final displayFilter = ref.watch(
+                similarMediaViewModelProvider.select(
+                  (state) => state.displayFilter,
+                ),
+              );
+              final matches = ref.watch(
+                similarMediaViewModelProvider.select(
+                  (state) => state.modes[state.selectedMode]?.matches,
+                ),
+              );
+              final stableIds = ref.watch(
+                similarMediaViewModelProvider.select(
+                  (state) => state.modes[state.selectedMode]?.stableMatchIds,
+                ),
+              );
+              final sortClosestFirst = ref.watch(
+                similarMediaViewModelProvider.select(
+                  (state) =>
+                      state.modes[state.selectedMode]?.sortClosestFirst ??
+                      false,
+                ),
+              );
+              final runId = ref.watch(
+                similarMediaViewModelProvider.select(
+                  (state) => state.modes[state.selectedMode]?.runId,
+                ),
+              );
+              final sourcePath = ref.watch(
+                similarMediaViewModelProvider.select(
+                  (state) => state.source?.path,
+                ),
+              );
+              final progressComplete = ref.watch(
+                similarMediaViewModelProvider.select(
+                  (state) =>
+                      state
+                          .modes[state.selectedMode]
+                          ?.progress
+                          .isComplete ??
+                      false,
+                ),
+              );
+              final hasIssues = ref.watch(
+                similarMediaViewModelProvider.select(
+                  (state) =>
+                      (state.modes[state.selectedMode]?.issues.isNotEmpty ??
+                      false),
+                ),
+              );
+              final resultLimit = ref.watch(
+                similarMediaViewModelProvider.select(
+                  (state) => state.modes[state.selectedMode]?.query?.resultLimit,
+                ),
+              );
+              final displayed = _displayedFor(
+                matches: matches ?? const <SimilarMediaMatch>[],
+                stableIds: stableIds ?? const <String>[],
+                sortClosestFirst: sortClosestFirst,
+                filter: displayFilter,
+                mode: selectedMode,
+                sourcePath: sourcePath,
+                runId: runId ?? 0,
+              );
+              return ValueListenableBuilder<Set<String>>(
+                valueListenable: _selection,
+                builder: (context, selection, _) {
+                  final saveMatches = selection.isEmpty
+                      ? displayed
+                      : displayed
+                            .where(
+                              (match) => selection.contains(match.media.id),
+                            )
+                            .toList(growable: false);
+                  return IconButton(
+                    tooltip: selection.isEmpty
+                        ? 'Save displayed results (${saveMatches.length})'
+                        : 'Save to collection (${saveMatches.length} selected)',
+                    icon: const Icon(Icons.create_new_folder_outlined),
+                    onPressed: saveMatches.isEmpty
+                        ? null
+                        : () => unawaited(
+                            saveToCollection(
+                              context,
+                              ref,
+                              items: saveMatches.map(
+                                (match) => CollectionSelectionItem(
+                                  match.media,
+                                  timestampMs: match.candidateTimestampMs,
+                                ),
+                              ),
+                              source: 'Similar Media',
+                              displayedResults: selection.isEmpty,
+                              partialResults:
+                                  !progressComplete || hasIssues,
+                              resultLimit: resultLimit ?? 100,
+                            ),
+                          ),
+                  );
+                },
+              );
+            },
           ),
-          IconButton(
-            tooltip: 'Similarity history',
-            onPressed: _showHistory,
-            icon: Badge(
-              isLabelVisible: state.history.isNotEmpty,
-              label: Text('${state.history.length}'),
-              child: const Icon(Icons.history),
-            ),
+          Consumer(
+            builder: (context, ref, _) {
+              final historyCount = ref.watch(
+                similarMediaViewModelProvider.select(
+                  (state) => state.history.length,
+                ),
+              );
+              return IconButton(
+                tooltip: 'Similarity history',
+                onPressed: _showHistory,
+                icon: Badge(
+                  isLabelVisible: historyCount > 0,
+                  label: Text('$historyCount'),
+                  child: const Icon(Icons.history),
+                ),
+              );
+            },
           ),
           const SizedBox(width: 8),
         ],
@@ -365,7 +565,7 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
         onDragDone: _handleDrop,
         child: Stack(
           children: [
-            _buildBody(state, modeState, source),
+            _buildBody(),
             if (_isDragging)
               Positioned.fill(
                 child: ColoredBox(
@@ -383,69 +583,200 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
     );
   }
 
-  Widget _buildBody(
-    SimilarMediaViewState state,
-    SimilarMediaModeState modeState,
-    ImageLookupSource? source,
-  ) {
+  Widget _buildBody() {
     return LayoutBuilder(
       builder: (context, constraints) {
         final width = constraints.maxWidth;
         final padding = width < 400 ? 12.0 : 20.0;
         return CustomScrollView(
           slivers: [
-            SliverPadding(
-              padding: EdgeInsets.fromLTRB(padding, padding, padding, 0),
-              sliver: SliverToBoxAdapter(
-                child: SimilarMediaSourceHeader(
-                  source: source,
-                  mode: state.selectedMode,
-                  onChoose: _chooseSource,
-                  timestampMs: state.source?.timestampMs,
-                ),
-              ),
+            Consumer(
+              builder: (context, ref, _) {
+                final source = ref.watch(
+                  similarMediaViewModelProvider.select(
+                    (state) => state.source?.media,
+                  ),
+                );
+                final selectedMode = ref.watch(
+                  similarMediaViewModelProvider.select(
+                    (state) => state.selectedMode,
+                  ),
+                );
+                final timestampMs = ref.watch(
+                  similarMediaViewModelProvider.select(
+                    (state) => state.source?.timestampMs,
+                  ),
+                );
+                return SliverPadding(
+                  padding: EdgeInsets.fromLTRB(padding, padding, padding, 0),
+                  sliver: SliverToBoxAdapter(
+                    child: SimilarMediaSourceHeader(
+                      source: source,
+                      mode: selectedMode,
+                      onChoose: _chooseSource,
+                      timestampMs: timestampMs,
+                    ),
+                  ),
+                );
+              },
             ),
-            if (source != null) ...[
-              SliverPadding(
-                padding: EdgeInsets.fromLTRB(padding, 14, padding, 0),
-                sliver: SliverToBoxAdapter(
-                  child: _buildControls(state, modeState),
-                ),
-              ),
-              SliverPadding(
-                padding: EdgeInsets.fromLTRB(padding, 12, padding, 0),
-                sliver: SliverToBoxAdapter(child: _buildStatus(modeState)),
-              ),
-              if (modeState.issues.isNotEmpty)
-                SliverPadding(
+            Consumer(
+              builder: (context, ref, _) {
+                final hasSource = ref.watch(
+                  similarMediaViewModelProvider.select(
+                    (state) => state.source != null,
+                  ),
+                );
+                if (!hasSource) {
+                  return const SliverPadding(padding: EdgeInsets.zero);
+                }
+                return SliverPadding(
+                  padding: EdgeInsets.fromLTRB(padding, 14, padding, 0),
+                  sliver: SliverToBoxAdapter(child: _buildControls()),
+                );
+              },
+            ),
+            Consumer(
+              builder: (context, ref, _) {
+                final hasSource = ref.watch(
+                  similarMediaViewModelProvider.select(
+                    (state) => state.source != null,
+                  ),
+                );
+                if (!hasSource) {
+                  return const SliverPadding(padding: EdgeInsets.zero);
+                }
+                return SliverPadding(
+                  padding: EdgeInsets.fromLTRB(padding, 12, padding, 0),
+                  sliver: SliverToBoxAdapter(child: _buildStatus()),
+                );
+              },
+            ),
+            Consumer(
+              builder: (context, ref, _) {
+                final hasSource = ref.watch(
+                  similarMediaViewModelProvider.select(
+                    (state) => state.source != null,
+                  ),
+                );
+                if (!hasSource) {
+                  return const SliverPadding(padding: EdgeInsets.zero);
+                }
+                final issues = ref.watch(
+                  similarMediaViewModelProvider.select(
+                    (state) =>
+                        state.modes[state.selectedMode]?.issues ??
+                        const <SimilarMediaIssue>[],
+                  ),
+                );
+                if (issues.isEmpty) {
+                  return const SliverPadding(padding: EdgeInsets.zero);
+                }
+                final isHistorySnapshot = ref.watch(
+                  similarMediaViewModelProvider.select(
+                    (state) =>
+                        state
+                            .modes[state.selectedMode]
+                            ?.isHistorySnapshot ??
+                        false,
+                  ),
+                );
+                return SliverPadding(
                   padding: EdgeInsets.fromLTRB(padding, 10, padding, 0),
                   sliver: SliverToBoxAdapter(
                     child: SimilarMediaIssueReport(
-                      issues: modeState.issues,
-                      allowRetry: !modeState.isHistorySnapshot,
-                      onRetry: modeState.isHistorySnapshot
+                      issues: issues,
+                      allowRetry: !isHistorySnapshot,
+                      onRetry: isHistorySnapshot
                           ? null
                           : () => unawaited(_viewModel.retry()),
                       onInspect: _showIssue,
                     ),
                   ),
-                ),
-              if (_displayMatches(modeState, state.displayFilter).isNotEmpty)
-                _buildResults(
-                  _displayMatches(modeState, state.displayFilter),
-                  state.source!,
-                  width,
-                  padding,
-                )
-              else if (!modeState.isBusy &&
-                  modeState.phase != SimilarMediaModePhase.failed)
-                SliverPadding(
-                  padding: EdgeInsets.all(padding),
-                  sliver: SliverToBoxAdapter(
-                    child: _buildEmptyResults(state.selectedMode),
+                );
+              },
+            ),
+            Consumer(
+              builder: (context, ref, _) {
+                final hasSource = ref.watch(
+                  similarMediaViewModelProvider.select(
+                    (state) => state.source != null,
                   ),
-                ),
-            ],
+                );
+                if (!hasSource) {
+                  return const SliverPadding(padding: EdgeInsets.zero);
+                }
+                final selectedMode = ref.watch(
+                  similarMediaViewModelProvider.select(
+                    (state) => state.selectedMode,
+                  ),
+                );
+                final displayFilter = ref.watch(
+                  similarMediaViewModelProvider.select(
+                    (state) => state.displayFilter,
+                  ),
+                );
+                final matches = ref.watch(
+                  similarMediaViewModelProvider.select(
+                    (state) => state.modes[state.selectedMode]?.matches,
+                  ),
+                );
+                final stableIds = ref.watch(
+                  similarMediaViewModelProvider.select(
+                    (state) => state.modes[state.selectedMode]?.stableMatchIds,
+                  ),
+                );
+                final sortClosestFirst = ref.watch(
+                  similarMediaViewModelProvider.select(
+                    (state) =>
+                        state.modes[state.selectedMode]?.sortClosestFirst ??
+                        false,
+                  ),
+                );
+                final runId = ref.watch(
+                  similarMediaViewModelProvider.select(
+                    (state) => state.modes[state.selectedMode]?.runId,
+                  ),
+                );
+                final sourcePath = ref.watch(
+                  similarMediaViewModelProvider.select(
+                    (state) => state.source?.path,
+                  ),
+                );
+                final source = ref.watch(
+                  similarMediaViewModelProvider.select(
+                    (state) => state.source,
+                  ),
+                );
+                final phase = ref.watch(
+                  similarMediaViewModelProvider.select(
+                    (state) => state.modes[state.selectedMode]?.phase,
+                  ),
+                );
+                final displayed = _displayedFor(
+                  matches: matches ?? const <SimilarMediaMatch>[],
+                  stableIds: stableIds ?? const <String>[],
+                  sortClosestFirst: sortClosestFirst,
+                  filter: displayFilter,
+                  mode: selectedMode,
+                  sourcePath: sourcePath,
+                  runId: runId ?? 0,
+                );
+                if (displayed.isNotEmpty) {
+                  return _buildResults(displayed, source!, width, padding);
+                }
+                final isBusy = phase == SimilarMediaModePhase.running;
+                if (!isBusy && phase != SimilarMediaModePhase.failed) {
+                  return SliverPadding(
+                    padding: EdgeInsets.all(padding),
+                    sliver: SliverToBoxAdapter(
+                      child: _buildEmptyResults(selectedMode),
+                    ),
+                  );
+                }
+                return const SliverPadding(padding: EdgeInsets.zero);
+              },
+            ),
             const SliverPadding(padding: EdgeInsets.only(bottom: 24)),
           ],
         );
@@ -453,175 +784,242 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
     );
   }
 
-  Widget _buildControls(
-    SimilarMediaViewState state,
-    SimilarMediaModeState modeState,
-  ) {
-    final mode = state.selectedMode;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        SimilarMediaModeBar(
-          mode: mode,
-          enabled: !modeState.isHistorySnapshot,
-          onChanged: (value) => unawaited(_selectMode(value)),
-        ),
-        const SizedBox(height: 6),
-        Text(
-          similarMediaModeHelp(mode),
-          style: Theme.of(context).textTheme.bodySmall?.copyWith(
-            color: Theme.of(context).colorScheme.onSurfaceVariant,
+  Widget _buildControls() {
+    return Consumer(
+      builder: (context, ref, _) {
+        final mode = ref.watch(
+          similarMediaViewModelProvider.select(
+            (state) => state.selectedMode,
           ),
-        ),
-        const SizedBox(height: 12),
-        SimilarMediaFilterBar(
-          filter: state.displayFilter,
-          onChanged: (value) => unawaited(_viewModel.setDisplayFilter(value)),
-        ),
-        const SizedBox(height: 6),
-        Text(
-          'Showing up to 100 closest files. The filter changes this display only.',
-          style: Theme.of(context).textTheme.labelSmall?.copyWith(
-            color: Theme.of(context).colorScheme.onSurfaceVariant,
+        );
+        final filter = ref.watch(
+          similarMediaViewModelProvider.select(
+            (state) => state.displayFilter,
           ),
-        ),
-      ],
+        );
+        final isHistorySnapshot = ref.watch(
+          similarMediaViewModelProvider.select(
+            (state) =>
+                state.modes[state.selectedMode]?.isHistorySnapshot ?? false,
+          ),
+        );
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            SimilarMediaModeBar(
+              mode: mode,
+              enabled: !isHistorySnapshot,
+              onChanged: (value) => unawaited(_selectMode(value)),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              similarMediaModeHelp(mode),
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 12),
+            SimilarMediaFilterBar(
+              filter: filter,
+              onChanged: (value) => unawaited(_viewModel.setDisplayFilter(value)),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              'Showing up to 100 closest files. The filter changes this display only.',
+              style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                color: Theme.of(context).colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ],
+        );
+      },
     );
   }
 
-  Widget _buildStatus(SimilarMediaModeState modeState) {
-    final progress = modeState.progress;
-    final query = modeState.query;
-    final status = switch (modeState.phase) {
-      SimilarMediaModePhase.running => _modeStatus(
-        modeState.query?.mode ?? SimilarMediaMode.visual,
-      ),
-      SimilarMediaModePhase.stopped =>
-        modeState.isHistorySnapshot
-            ? 'History snapshot · Partial results'
-            : 'Search stopped · Results kept',
-      SimilarMediaModePhase.complete =>
-        modeState.isHistorySnapshot
-            ? 'History snapshot · Search complete'
-            : 'Search complete',
-      SimilarMediaModePhase.failed => 'Search needs attention',
-      SimilarMediaModePhase.idle => 'Ready to search',
-    };
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Wrap(
-              alignment: WrapAlignment.spaceBetween,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              spacing: 8,
-              runSpacing: 8,
+  Widget _buildStatus() {
+    return Consumer(
+      builder: (context, ref, _) {
+        final phase = ref.watch(
+          similarMediaViewModelProvider.select(
+            (state) => state.modes[state.selectedMode]?.phase,
+          ),
+        );
+        final progress = ref.watch(
+          similarMediaViewModelProvider.select(
+            (state) =>
+                state.modes[state.selectedMode]?.progress,
+          ),
+        );
+        final query = ref.watch(
+          similarMediaViewModelProvider.select(
+            (state) => state.modes[state.selectedMode]?.query,
+          ),
+        );
+        final isHistorySnapshot = ref.watch(
+          similarMediaViewModelProvider.select(
+            (state) =>
+                state.modes[state.selectedMode]?.isHistorySnapshot ?? false,
+          ),
+        );
+        final isBusy = ref.watch(
+          similarMediaViewModelProvider.select(
+            (state) =>
+                state.modes[state.selectedMode]?.isBusy ?? false,
+          ),
+        );
+        final matchCount = ref.watch(
+          similarMediaViewModelProvider.select(
+            (state) => state.modes[state.selectedMode]?.matches.length ?? 0,
+          ),
+        );
+        final hasMultipleMatches = ref.watch(
+          similarMediaViewModelProvider.select(
+            (state) =>
+                (state.modes[state.selectedMode]?.matches.length ?? 0) > 1,
+          ),
+        );
+        final sortClosestFirst = ref.watch(
+          similarMediaViewModelProvider.select(
+            (state) =>
+                state.modes[state.selectedMode]?.sortClosestFirst ?? false,
+          ),
+        );
+        final effectivePhase = phase ?? SimilarMediaModePhase.idle;
+        final status = switch (effectivePhase) {
+          SimilarMediaModePhase.running => _modeStatus(
+            query?.mode ?? SimilarMediaMode.visual,
+          ),
+          SimilarMediaModePhase.stopped => isHistorySnapshot
+              ? 'History snapshot · Partial results'
+              : 'Search stopped · Results kept',
+          SimilarMediaModePhase.complete => isHistorySnapshot
+              ? 'History snapshot · Search complete'
+              : 'Search complete',
+          SimilarMediaModePhase.failed => 'Search needs attention',
+          SimilarMediaModePhase.idle => 'Ready to search',
+        };
+        return Card(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(status, style: Theme.of(context).textTheme.titleSmall),
-                if (modeState.isBusy) ...[
-                  OutlinedButton.icon(
-                    onPressed: _viewModel.stop,
-                    icon: const Icon(Icons.stop_circle_outlined),
-                    label: const Text('Stop and keep results'),
+                Wrap(
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    Text(status, style: Theme.of(context).textTheme.titleSmall),
+                    if (isBusy) ...[
+                      OutlinedButton.icon(
+                        onPressed: _viewModel.stop,
+                        icon: const Icon(Icons.stop_circle_outlined),
+                        label: const Text('Stop and keep results'),
+                      ),
+                      TextButton(
+                        onPressed: () => Navigator.maybePop(context),
+                        child: const Text('Run in background'),
+                      ),
+                    ] else if (effectivePhase == SimilarMediaModePhase.stopped &&
+                        !isHistorySnapshot)
+                      FilledButton.tonalIcon(
+                        onPressed: () {
+                          final source = ref
+                              .read(similarMediaViewModelProvider)
+                              .source;
+                          if (source != null) {
+                            unawaited(
+                              _viewModel.start(
+                                source,
+                                preserveNavigation: true,
+                              ),
+                            );
+                          }
+                        },
+                        icon: const Icon(Icons.play_arrow),
+                        label: const Text('Resume'),
+                      ),
+                    if (isHistorySnapshot && query != null)
+                      FilledButton.tonalIcon(
+                        onPressed: () {
+                          unawaited(
+                            _viewModel.start(
+                              query.source,
+                              mode: query.mode,
+                              retryFailed: true,
+                              preserveNavigation: true,
+                            ),
+                          );
+                        },
+                        icon: const Icon(Icons.refresh),
+                        label: const Text('Search again'),
+                      ),
+                    if (effectivePhase == SimilarMediaModePhase.complete &&
+                        hasMultipleMatches &&
+                        !sortClosestFirst)
+                      TextButton.icon(
+                        onPressed: _viewModel.sortClosestFirst,
+                        icon: const Icon(Icons.sort),
+                        label: const Text('Sort closest first'),
+                      ),
+                  ],
+                ),
+                if ((progress?.total ?? 0) > 0) ...[
+                  const SizedBox(height: 9),
+                  LinearProgressIndicator(
+                    value: (progress?.isComplete ?? false)
+                        ? 1
+                        : progress!.fraction,
                   ),
-                  TextButton(
-                    onPressed: () => Navigator.maybePop(context),
-                    child: const Text('Run in background'),
+                  const SizedBox(height: 5),
+                  Text(
+                    '${progress!.processed} of ${progress.total} media checked${matchCount == 0 ? '' : ' · $matchCount results'}',
+                    style: Theme.of(context).textTheme.bodySmall,
                   ),
-                ] else if (modeState.phase == SimilarMediaModePhase.stopped &&
-                    !modeState.isHistorySnapshot)
-                  FilledButton.tonalIcon(
-                    onPressed: () {
-                      final source = ref
-                          .read(similarMediaViewModelProvider)
-                          .source;
-                      if (source != null) {
-                        unawaited(
-                          _viewModel.start(source, preserveNavigation: true),
-                        );
-                      }
-                    },
-                    icon: const Icon(Icons.play_arrow),
-                    label: const Text('Resume'),
+                ],
+                if (query != null) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    'Current result limit: ${query.resultLimit}',
+                    style: Theme.of(context).textTheme.bodySmall,
                   ),
-                if (modeState.isHistorySnapshot && query != null)
-                  FilledButton.tonalIcon(
-                    onPressed: () {
-                      unawaited(
-                        _viewModel.start(
-                          query.source,
-                          mode: query.mode,
-                          retryFailed: true,
-                          preserveNavigation: true,
-                        ),
-                      );
-                    },
-                    icon: const Icon(Icons.refresh),
-                    label: const Text('Search again'),
+                  Text(
+                    'Source: ${query.source.path}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.labelSmall,
                   ),
-                if (modeState.phase == SimilarMediaModePhase.complete &&
-                    modeState.matches.length > 1 &&
-                    !modeState.sortClosestFirst)
-                  TextButton.icon(
-                    onPressed: _viewModel.sortClosestFirst,
-                    icon: const Icon(Icons.sort),
-                    label: const Text('Sort closest first'),
+                ],
+                if (progress?.currentMediaPath != null) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    'Checking: ${progress?.currentMediaName ?? progress?.currentMediaPath}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.labelSmall,
                   ),
+                  Text(
+                    progress!.currentMediaPath!,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.labelSmall,
+                  ),
+                ],
+                if (progress?.storageWarning != null) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    progress!.storageWarning!,
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: Theme.of(context).colorScheme.error,
+                    ),
+                  ),
+                ],
               ],
             ),
-            if (progress.total > 0) ...[
-              const SizedBox(height: 9),
-              LinearProgressIndicator(
-                value: progress.isComplete ? 1 : progress.fraction,
-              ),
-              const SizedBox(height: 5),
-              Text(
-                '${progress.processed} of ${progress.total} media checked${modeState.matches.isEmpty ? '' : ' · ${modeState.matches.length} results'}',
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
-            ],
-            if (query != null) ...[
-              const SizedBox(height: 4),
-              Text(
-                'Current result limit: ${query.resultLimit}',
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
-              Text(
-                'Source: ${query.source.path}',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.labelSmall,
-              ),
-            ],
-            if (progress.currentMediaPath != null) ...[
-              const SizedBox(height: 4),
-              Text(
-                'Checking: ${progress.currentMediaName ?? progress.currentMediaPath}',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.labelSmall,
-              ),
-              Text(
-                progress.currentMediaPath!,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.labelSmall,
-              ),
-            ],
-            if (progress.storageWarning != null) ...[
-              const SizedBox(height: 6),
-              Text(
-                progress.storageWarning!,
-                style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                  color: Theme.of(context).colorScheme.error,
-                ),
-              ),
-            ],
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 
@@ -642,37 +1040,12 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
       padding: EdgeInsets.fromLTRB(padding, 14, padding, 0),
       sliver: SliverGrid(
         delegate: SliverChildBuilderDelegate(
-          (context, index) => Stack(
-            children: <Widget>[
-              SimilarMediaResultCard(
-                match: matches[index],
-                onCompare: () =>
-                    unawaited(_showCompare(matches[index], source)),
-                onSearchSimilar: () =>
-                    unawaited(_searchSimilarTo(matches[index])),
-              ),
-              Positioned(
-                top: 4,
-                right: 4,
-                child: Tooltip(
-                  message: 'Select for collection',
-                  child: Checkbox(
-                    semanticLabel:
-                        'Select ${matches[index].media.name} for collection',
-                    value: _collectionSelection.contains(
-                      matches[index].media.id,
-                    ),
-                    onChanged: (selected) => setState(() {
-                      if (selected == true) {
-                        _collectionSelection.add(matches[index].media.id);
-                      } else {
-                        _collectionSelection.remove(matches[index].media.id);
-                      }
-                    }),
-                  ),
-                ),
-              ),
-            ],
+          (context, index) => _SelectableResultTile(
+            match: matches[index],
+            source: source,
+            selection: _selection,
+            onCompare: (match) => unawaited(_showCompare(match, source)),
+            onSearchSimilar: (match) => unawaited(_searchSimilarTo(match)),
           ),
           childCount: matches.length,
         ),
@@ -684,38 +1057,6 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
         ),
       ),
     );
-  }
-
-  List<SimilarMediaMatch> _displayMatches(
-    SimilarMediaModeState modeState,
-    MediaType? displayFilter,
-  ) {
-    final current = <String, SimilarMediaMatch>{
-      for (final match in modeState.matches) match.media.id: match,
-    };
-    final seen = <String>{};
-    final ordered = <SimilarMediaMatch>[];
-    for (final id in modeState.stableMatchIds) {
-      final replacement = current[id];
-      if (replacement != null) {
-        ordered.add(replacement);
-        seen.add(replacement.media.id);
-      }
-    }
-    for (final match in modeState.matches) {
-      if (seen.add(match.media.id)) {
-        ordered.add(match);
-      }
-    }
-    final visible = displayFilter == null
-        ? <SimilarMediaMatch>[...ordered]
-        : ordered.where((match) => match.media.type == displayFilter).toList();
-    if (modeState.sortClosestFirst) {
-      visible.sort(
-        (first, second) => first.distance.compareTo(second.distance),
-      );
-    }
-    return visible;
   }
 
   Widget _buildEmptyResults(SimilarMediaMode mode) {
@@ -736,4 +1077,93 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
 
   String _formatDate(DateTime value) =>
       '${value.month}/${value.day}/${value.year}';
+}
+
+class _SelectableResultTile extends StatefulWidget {
+  const _SelectableResultTile({
+    required this.match,
+    required this.source,
+    required this.selection,
+    required this.onCompare,
+    required this.onSearchSimilar,
+  });
+
+  final SimilarMediaMatch match;
+  final SimilarMediaSource source;
+  final ValueNotifier<Set<String>> selection;
+  final void Function(SimilarMediaMatch match) onCompare;
+  final void Function(SimilarMediaMatch match) onSearchSimilar;
+
+  @override
+  State<_SelectableResultTile> createState() => _SelectableResultTileState();
+}
+
+class _SelectableResultTileState extends State<_SelectableResultTile> {
+  late bool _selected;
+
+  @override
+  void initState() {
+    super.initState();
+    _selected = widget.selection.value.contains(widget.match.media.id);
+    widget.selection.addListener(_onSelectionChanged);
+  }
+
+  @override
+  void didUpdateWidget(_SelectableResultTile oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.selection, widget.selection)) {
+      oldWidget.selection.removeListener(_onSelectionChanged);
+      widget.selection.addListener(_onSelectionChanged);
+    }
+    if (oldWidget.match.media.id != widget.match.media.id) {
+      _selected = widget.selection.value.contains(widget.match.media.id);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.selection.removeListener(_onSelectionChanged);
+    super.dispose();
+  }
+
+  void _onSelectionChanged() {
+    final now = widget.selection.value.contains(widget.match.media.id);
+    if (now != _selected) {
+      setState(() => _selected = now);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final match = widget.match;
+    return Stack(
+      children: <Widget>[
+        SimilarMediaResultCard(
+          match: match,
+          onCompare: () => widget.onCompare(match),
+          onSearchSimilar: () => widget.onSearchSimilar(match),
+        ),
+        Positioned(
+          top: 4,
+          right: 4,
+          child: Tooltip(
+            message: 'Select for collection',
+            child: Checkbox(
+              semanticLabel: 'Select ${match.media.name} for collection',
+              value: _selected,
+              onChanged: (selected) {
+                final next = Set<String>.of(widget.selection.value);
+                if (selected == true) {
+                  next.add(match.media.id);
+                } else {
+                  next.remove(match.media.id);
+                }
+                widget.selection.value = next;
+              },
+            ),
+          ),
+        ),
+      ],
+    );
+  }
 }

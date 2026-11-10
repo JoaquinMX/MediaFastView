@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -45,6 +46,135 @@ void main() {
           isNotNull,
         );
       }
+    },
+  );
+
+  test(
+    'volatile failure suppression stays bounded while retaining recent entries',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'similar-volatile-bound-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final occupied = File('${root.path}/occupied');
+      await occupied.writeAsString('Not a directory.');
+      const maximumEntries = 2;
+      final store = SimilarMediaCacheStore(
+        rootDirectory: Directory(occupied.path),
+        maximumEntries: maximumEntries,
+      );
+      const limit = maximumEntries * 4;
+      const total = limit + 4;
+      for (var index = 0; index < total; index++) {
+        await store.writeFailure(
+          profileId: 'travel',
+          failure: SimilarMediaCachedFailure(
+            path: '/volatile$index.mp4',
+            fingerprint: 'v1',
+            recipe: 'recipe1',
+            message: 'Cannot open video.',
+            attemptedAt: DateTime.utc(2026, 10, 5),
+          ),
+        );
+      }
+      // The oldest insertions are evicted so memory cannot grow per file.
+      for (var index = 0; index < total - limit; index++) {
+        expect(
+          await store.readFailure(
+            profileId: 'travel',
+            path: '/volatile$index.mp4',
+            fingerprint: 'v1',
+            recipe: 'recipe1',
+          ),
+          isNull,
+          reason: 'Volatile entry $index should have been evicted.',
+        );
+      }
+      // Recent failures still suppress retries for the session.
+      for (var index = total - limit; index < total; index++) {
+        expect(
+          await store.readFailure(
+            profileId: 'travel',
+            path: '/volatile$index.mp4',
+            fingerprint: 'v1',
+            recipe: 'recipe1',
+          ),
+          isNotNull,
+          reason: 'Recent volatile entry $index must still suppress.',
+        );
+      }
+    },
+  );
+
+  test(
+    'oversized records are rejected without poisoning the prior entry',
+    () async {
+      final root = await Directory.systemTemp.createTemp('similar-oversized-');
+      addTearDown(() => root.delete(recursive: true));
+      final store = SimilarMediaCacheStore(rootDirectory: root);
+      await store.writeDescription(
+        profileId: 'travel',
+        description: _description(path: '/video.mp4', bytes: [1, 2, 3]),
+      );
+      // Built in-memory: no multi-MB media files are written to disk. The
+      // base64 expansion pushes the encoded record past the 8MiB guard.
+      final huge = Uint8List(7 * 1024 * 1024);
+      await store.writeDescription(
+        profileId: 'travel',
+        description: SimilarMediaCachedDescription(
+          path: '/huge.mp4',
+          fingerprint: 'v1',
+          recipe: 'recipe1',
+          descriptor: SimilarMediaDescriptor(
+            recipe: 'recipe1',
+            visualDescriptors: [huge],
+            subjects: const {'coast': 0.8},
+          ),
+        ),
+      );
+      // Rejection is signaled without throwing: the record never reaches
+      // disk and a storage warning is recorded.
+      expect(store.warningFor('travel'), contains('exceeds its limit'));
+      final prior = await store.readDescription(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+        recipe: 'recipe1',
+      );
+      expect(prior, isNotNull);
+      expect(prior!.descriptor.visualDescriptors.single, [1, 2, 3]);
+      // The rejected record never reaches disk.
+      final reopened = SimilarMediaCacheStore(rootDirectory: root);
+      expect(
+        await reopened.readDescription(
+          profileId: 'travel',
+          path: '/huge.mp4',
+          fingerprint: 'v1',
+          recipe: 'recipe1',
+        ),
+        isNull,
+      );
+      expect(
+        await reopened.readDescription(
+          profileId: 'travel',
+          path: '/video.mp4',
+          fingerprint: 'v1',
+          recipe: 'recipe1',
+        ),
+        isNotNull,
+      );
+      // The store is not poisoned: the rejected key accepts a later write.
+      await reopened.writeDescription(
+        profileId: 'travel',
+        description: _description(path: '/huge.mp4', bytes: [4, 5]),
+      );
+      final recovered = await reopened.readDescription(
+        profileId: 'travel',
+        path: '/huge.mp4',
+        fingerprint: 'v1',
+        recipe: 'recipe1',
+      );
+      expect(recovered!.descriptor.visualDescriptors.single, [4, 5]);
     },
   );
 
@@ -357,6 +487,534 @@ void main() {
       );
     },
   );
+
+  test('warm resident reads survive disk deletion without re-decoding', () async {
+    final root = await Directory.systemTemp.createTemp('similar-warm-');
+    addTearDown(() => root.delete(recursive: true));
+    final store = SimilarMediaCacheStore(rootDirectory: root);
+    await store.writeDescription(
+      profileId: 'travel',
+      description: _description(
+        path: '/warm.mp4',
+        bytes: [1, 2, 3, 4],
+      ),
+    );
+    final first = await store.readDescription(
+      profileId: 'travel',
+      path: '/warm.mp4',
+      fingerprint: 'v1',
+      recipe: 'recipe1',
+    );
+    expect(first, isNotNull);
+    expect(first!.descriptor.visualDescriptors.single, [1, 2, 3, 4]);
+    expect(first.descriptor.subjects['coast'], 0.8);
+    await _deleteDiskJsonFiles(root);
+    final second = await store.readDescription(
+      profileId: 'travel',
+      path: '/warm.mp4',
+      fingerprint: 'v1',
+      recipe: 'recipe1',
+    );
+    expect(second, isNotNull);
+    expect(second!.descriptor.visualDescriptors.single, [1, 2, 3, 4]);
+    expect(second.descriptor.subjects['coast'], 0.8);
+    // Defensive copies: repeated warm hits are equal but never identical,
+    // so callers cannot poison the canonical bytes.
+    expect(identical(first, second), isFalse);
+    expect(
+      identical(
+        first.descriptor.visualDescriptors.single,
+        second.descriptor.visualDescriptors.single,
+      ),
+      isFalse,
+    );
+    final cold = SimilarMediaCacheStore(rootDirectory: root);
+    expect(
+      await cold.readDescription(
+        profileId: 'travel',
+        path: '/warm.mp4',
+        fingerprint: 'v1',
+        recipe: 'recipe1',
+      ),
+      isNull,
+    );
+  });
+
+  test('caller byte mutation cannot poison later resident reads', () async {
+    final root = await Directory.systemTemp.createTemp('similar-bytes-');
+    addTearDown(() => root.delete(recursive: true));
+    final store = SimilarMediaCacheStore(rootDirectory: root);
+    final mutable = Uint8List.fromList([1, 2, 3]);
+    await store.writeDescription(
+      profileId: 'travel',
+      description: SimilarMediaCachedDescription(
+        path: '/video.mp4',
+        fingerprint: 'v1',
+        recipe: 'recipe1',
+        descriptor: SimilarMediaDescriptor(
+          recipe: 'recipe1',
+          visualDescriptors: [mutable],
+          subjects: const {'coast': 0.8},
+        ),
+      ),
+    );
+    mutable[0] = 99;
+    mutable[1] = 99;
+    final first = await store.readDescription(
+      profileId: 'travel',
+      path: '/video.mp4',
+      fingerprint: 'v1',
+      recipe: 'recipe1',
+    );
+    expect(first!.descriptor.visualDescriptors.single, [1, 2, 3]);
+    first.descriptor.visualDescriptors.single[0] = 77;
+    first.descriptor.visualDescriptors.single[1] = 77;
+    final second = await store.readDescription(
+      profileId: 'travel',
+      path: '/video.mp4',
+      fingerprint: 'v1',
+      recipe: 'recipe1',
+    );
+    expect(second!.descriptor.visualDescriptors.single, [1, 2, 3]);
+  });
+
+  test('latest outcome replaces the previous resident entry', () async {
+    final root = await Directory.systemTemp.createTemp('similar-replace-');
+    addTearDown(() => root.delete(recursive: true));
+    final store = SimilarMediaCacheStore(rootDirectory: root);
+    await store.writeFailure(profileId: 'travel', failure: _failure());
+    expect(
+      await store.readFailure(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+      ),
+      isNotNull,
+    );
+    await store.writeDescription(
+      profileId: 'travel',
+      description: _description(path: '/video.mp4', bytes: [5, 6]),
+    );
+    expect(
+      await store.readFailure(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+      ),
+      isNull,
+    );
+    final described = await store.readDescription(
+      profileId: 'travel',
+      path: '/video.mp4',
+      fingerprint: 'v1',
+    );
+    expect(described!.descriptor.visualDescriptors.single, [5, 6]);
+    await store.writeFailure(profileId: 'travel', failure: _failure());
+    expect(
+      await store.readDescription(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+      ),
+      isNull,
+    );
+    expect(
+      await store.readFailure(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+      ),
+      isNotNull,
+    );
+  });
+
+  test('fingerprint and recipe changes invalidate resident entries', () async {
+    final root = await Directory.systemTemp.createTemp('similar-match-');
+    addTearDown(() => root.delete(recursive: true));
+    final store = SimilarMediaCacheStore(rootDirectory: root);
+    await store.writeDescription(
+      profileId: 'travel',
+      description: _description(path: '/video.mp4', bytes: [7]),
+    );
+    expect(
+      await store.readDescription(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+        recipe: 'recipe1',
+      ),
+      isNotNull,
+    );
+    expect(
+      await store.readDescription(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v2',
+        recipe: 'recipe1',
+      ),
+      isNull,
+    );
+    expect(
+      await store.readDescription(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+        recipe: 'recipe2',
+      ),
+      isNull,
+    );
+    // A null recipe query matches any stored recipe.
+    expect(
+      await store.readDescription(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+      ),
+      isNotNull,
+    );
+    await store.writeFailure(profileId: 'travel', failure: _failure());
+    expect(
+      await store.readFailure(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+        recipe: 'recipe2',
+      ),
+      isNull,
+    );
+    expect(
+      await store.readFailure(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'other',
+      ),
+      isNull,
+    );
+  });
+
+  test('timestamp and profile isolate resident entries', () async {
+    final root = await Directory.systemTemp.createTemp('similar-isolate-');
+    addTearDown(() => root.delete(recursive: true));
+    final store = SimilarMediaCacheStore(rootDirectory: root);
+    await store.writeDescription(
+      profileId: 'travel',
+      description: SimilarMediaCachedDescription(
+        path: '/video.mp4',
+        fingerprint: 'v1',
+        recipe: 'recipe1',
+        timestampMs: 100,
+        descriptor: SimilarMediaDescriptor(
+          recipe: 'recipe1',
+          visualDescriptors: [
+            Uint8List.fromList([9]),
+          ],
+          subjects: const {'coast': 0.8},
+          timestampMs: 100,
+        ),
+      ),
+    );
+    expect(
+      await store.readDescription(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+        timestampMs: 100,
+      ),
+      isNotNull,
+    );
+    expect(
+      await store.readDescription(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+        timestampMs: 200,
+      ),
+      isNull,
+    );
+    expect(
+      await store.readDescription(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+      ),
+      isNull,
+    );
+    expect(
+      await store.readDescription(
+        profileId: 'other-profile',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+        timestampMs: 100,
+      ),
+      isNull,
+    );
+  });
+
+  test('corrupted records recover on the next write', () async {
+    final root = await Directory.systemTemp.createTemp('similar-corrupt-');
+    addTearDown(() => root.delete(recursive: true));
+    final store = SimilarMediaCacheStore(rootDirectory: root);
+    await store.writeDescription(
+      profileId: 'travel',
+      description: _description(path: '/video.mp4', bytes: [1]),
+    );
+    await _corruptFirstJsonFile(root);
+    final cold = SimilarMediaCacheStore(rootDirectory: root);
+    expect(
+      await cold.readDescription(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+      ),
+      isNull,
+    );
+    expect(cold.warningFor('travel'), isNotNull);
+    await cold.writeDescription(
+      profileId: 'travel',
+      description: _description(path: '/video.mp4', bytes: [2]),
+    );
+    final recovered = await cold.readDescription(
+      profileId: 'travel',
+      path: '/video.mp4',
+      fingerprint: 'v1',
+    );
+    expect(recovered!.descriptor.visualDescriptors.single, [2]);
+    final reopened = SimilarMediaCacheStore(rootDirectory: root);
+    expect(
+      (await reopened.readDescription(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+      ))!
+          .descriptor
+          .visualDescriptors
+          .single,
+      [2],
+    );
+  });
+
+  test('working set stays bounded while disk retains evicted entries',
+      () async {
+    final root = await Directory.systemTemp.createTemp('similar-lru-');
+    addTearDown(() => root.delete(recursive: true));
+    const maximumEntries = 2;
+    final store = SimilarMediaCacheStore(
+      rootDirectory: root,
+      maximumEntries: maximumEntries,
+    );
+    for (var index = 0; index < 4; index++) {
+      await store.writeDescription(
+        profileId: 'travel',
+        description: _description(
+          path: '/photos/$index.jpg',
+          fingerprint: 'version-$index',
+          bytes: [index, 1],
+        ),
+      );
+    }
+    // Evict from memory by removing every disk record: only the bounded
+    // resident working set can still answer.
+    await _deleteDiskJsonFiles(root);
+    var residentHits = 0;
+    for (var index = 0; index < 4; index++) {
+      final cached = await store.readDescription(
+        profileId: 'travel',
+        path: '/photos/$index.jpg',
+        fingerprint: 'version-$index',
+      );
+      if (cached != null) {
+        residentHits++;
+        expect(cached.descriptor.visualDescriptors.single.first, index);
+      }
+    }
+    expect(residentHits, maximumEntries);
+    // A fresh store with intact disk still serves every evicted entry.
+    final intactRoot = await Directory.systemTemp.createTemp('similar-lru-2-');
+    addTearDown(() => intactRoot.delete(recursive: true));
+    final intact = SimilarMediaCacheStore(
+      rootDirectory: intactRoot,
+      maximumEntries: maximumEntries,
+    );
+    for (var index = 0; index < 4; index++) {
+      await intact.writeDescription(
+        profileId: 'travel',
+        description: _description(
+          path: '/photos/$index.jpg',
+          fingerprint: 'version-$index',
+          bytes: [index, 1],
+        ),
+      );
+    }
+    final reopened = SimilarMediaCacheStore(
+      rootDirectory: intactRoot,
+      maximumEntries: maximumEntries,
+    );
+    for (var index = 0; index < 4; index++) {
+      expect(
+        await reopened.readDescription(
+          profileId: 'travel',
+          path: '/photos/$index.jpg',
+          fingerprint: 'version-$index',
+        ),
+        isNotNull,
+        reason: 'Disk entry $index must survive working-set eviction.',
+      );
+    }
+  });
+
+  test('over-long failure strings are bounded in resident and disk copies',
+      () async {
+    final root = await Directory.systemTemp.createTemp(
+      'similar-failure-bounds-',
+    );
+    addTearDown(() => root.delete(recursive: true));
+    final store = SimilarMediaCacheStore(rootDirectory: root);
+    final longMessage = 'm' * 2500;
+    final longDomain = 'd' * 300;
+    final longDetails = 'x' * 9000;
+    await store.writeFailure(
+      profileId: 'travel',
+      failure: SimilarMediaCachedFailure(
+        path: '/video.mp4',
+        fingerprint: 'v1',
+        recipe: 'recipe1',
+        message: longMessage,
+        attemptedAt: DateTime.utc(2026, 10, 5),
+        nativeErrorDomain: longDomain,
+        nativeErrorCode: 1,
+        diagnosticDetails: longDetails,
+      ),
+    );
+    final resident = await store.readFailure(
+      profileId: 'travel',
+      path: '/video.mp4',
+      fingerprint: 'v1',
+      recipe: 'recipe1',
+    );
+    expect(resident, isNotNull);
+    expect(resident!.message, hasLength(2000));
+    expect(resident.message, longMessage.substring(0, 2000));
+    expect(resident.nativeErrorDomain, hasLength(200));
+    expect(resident.nativeErrorDomain, longDomain.substring(0, 200));
+    expect(resident.diagnosticDetails, hasLength(8000));
+    expect(resident.diagnosticDetails, longDetails.substring(0, 8000));
+    final reopened = SimilarMediaCacheStore(rootDirectory: root);
+    final fromDisk = await reopened.readFailure(
+      profileId: 'travel',
+      path: '/video.mp4',
+      fingerprint: 'v1',
+      recipe: 'recipe1',
+    );
+    expect(fromDisk, isNotNull);
+    expect(fromDisk!.message, hasLength(2000));
+    expect(fromDisk.nativeErrorDomain, hasLength(200));
+    expect(fromDisk.diagnosticDetails, hasLength(8000));
+  });
+
+  test(
+    'hand-edited over-long failure fields are bounded on the read path',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'similar-failure-read-bounds-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final store = SimilarMediaCacheStore(rootDirectory: root);
+      await store.writeFailure(profileId: 'travel', failure: _failure());
+      // Simulate a hand-edited/corrupt record: rewrite the persisted row
+      // with unbounded native strings (staying under the 8MiB record guard
+      // so the read path accepts and must bound it).
+      final file = await _singleJsonFile(root);
+      final row =
+          jsonDecode(await file.readAsString()) as Map<String, dynamic>;
+      final longDomain = 'd' * 5000;
+      final longDetails = 'x' * 70000;
+      row['nativeErrorDomain'] = longDomain;
+      row['diagnosticDetails'] = longDetails;
+      await file.writeAsString(jsonEncode(row), flush: true);
+
+      final reopened = SimilarMediaCacheStore(rootDirectory: root);
+      final fromDisk = await reopened.readFailure(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+        recipe: 'recipe1',
+      );
+      expect(fromDisk, isNotNull);
+      expect(fromDisk!.nativeErrorDomain, hasLength(200));
+      expect(fromDisk.nativeErrorDomain, longDomain.substring(0, 200));
+      expect(fromDisk.diagnosticDetails, hasLength(8000));
+      expect(fromDisk.diagnosticDetails, longDetails.substring(0, 8000));
+      // The canonical resident entry is bounded too: a second public read
+      // served from memory observes the same bounds.
+      final resident = await reopened.readFailure(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+        recipe: 'recipe1',
+      );
+      expect(resident, isNotNull);
+      expect(resident!.nativeErrorDomain, hasLength(200));
+      expect(resident.nativeErrorDomain, longDomain.substring(0, 200));
+      expect(resident.diagnosticDetails, hasLength(8000));
+      expect(resident.diagnosticDetails, longDetails.substring(0, 8000));
+    },
+  );
+
+  test('clear and delete invalidate resident descriptions', () async {    final root = await Directory.systemTemp.createTemp('similar-clear-2-');
+    addTearDown(() => root.delete(recursive: true));
+    final store = SimilarMediaCacheStore(rootDirectory: root);
+    await store.writeDescription(
+      profileId: 'travel',
+      description: _description(path: '/video.mp4', bytes: [3]),
+    );
+    expect(
+      await store.readDescription(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+      ),
+      isNotNull,
+    );
+    await store.clearProfile('travel');
+    expect(
+      await store.readDescription(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+      ),
+      isNull,
+    );
+    await store.writeDescription(
+      profileId: 'travel',
+      description: _description(path: '/video.mp4', bytes: [4]),
+    );
+    expect(
+      await store.readDescription(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+      ),
+      isNotNull,
+    );
+    await store.deleteProfile('travel');
+    expect(
+      await store.readDescription(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+      ),
+      isNull,
+    );
+    final reopened = SimilarMediaCacheStore(rootDirectory: root);
+    expect(
+      await reopened.readDescription(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+      ),
+      isNull,
+    );
+  });
 }
 
 SimilarMediaCachedFailure _failure() => SimilarMediaCachedFailure(
@@ -370,3 +1028,49 @@ SimilarMediaCachedFailure _failure() => SimilarMediaCachedFailure(
   nativeErrorCode: -11829,
   diagnosticDetails: 'Underlying error: -12848',
 );
+
+SimilarMediaCachedDescription _description({
+  required String path,
+  required List<int> bytes,
+  String fingerprint = 'v1',
+  String recipe = 'recipe1',
+  int? timestampMs,
+}) => SimilarMediaCachedDescription(
+  path: path,
+  fingerprint: fingerprint,
+  recipe: recipe,
+  timestampMs: timestampMs,
+  descriptor: SimilarMediaDescriptor(
+    recipe: recipe,
+    visualDescriptors: [Uint8List.fromList(bytes)],
+    subjects: const {'coast': 0.8},
+    timestampMs: timestampMs,
+  ),
+);
+
+Future<void> _deleteDiskJsonFiles(Directory root) async {
+  await for (final entity in root.list(recursive: true, followLinks: false)) {
+    if (entity is File && entity.path.endsWith('.json')) {
+      await entity.delete();
+    }
+  }
+}
+
+Future<void> _corruptFirstJsonFile(Directory root) async {
+  await for (final entity in root.list(recursive: true, followLinks: false)) {
+    if (entity is File && entity.path.endsWith('.json')) {
+      await entity.writeAsString('{corrupted', flush: true);
+      return;
+    }
+  }
+  throw StateError('Expected a cache record to corrupt.');
+}
+
+Future<File> _singleJsonFile(Directory root) async {
+  await for (final entity in root.list(recursive: true, followLinks: false)) {
+    if (entity is File && entity.path.endsWith('.json')) {
+      return entity;
+    }
+  }
+  throw StateError('Expected a cache record to edit.');
+}
