@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 
 import '../../domain/entities/media_analysis_preparation.dart';
 import '../../domain/entities/media_analysis_request.dart';
@@ -10,8 +11,11 @@ class MediaAnalysisInferenceScheduler {
   static final MediaAnalysisInferenceScheduler shared =
       MediaAnalysisInferenceScheduler();
 
-  final List<_ScheduledInference<Object?>> _queue =
-      <_ScheduledInference<Object?>>[];
+  /// Insertion-ordered queue keyed by [order]. [LinkedHashMap.remove] is
+  /// expected-O(1), so both cancellation removal and winner removal avoid
+  /// linear scans.
+  final LinkedHashMap<int, _ScheduledInference<Object?>> _queue =
+      LinkedHashMap<int, _ScheduledInference<Object?>>();
   bool _isRunning = false;
   int _nextOrder = 0;
 
@@ -30,12 +34,13 @@ class MediaAnalysisInferenceScheduler {
       if (task.isRunning || task.completer.isCompleted) {
         return;
       }
-      _queue.remove(task);
+      // Expected-O(1) removal via entry handle; no linear scan.
+      _queue.remove(task.order);
       task.completer.completeError(const MediaAnalysisCancelledException());
       _pump();
     });
     task.removeCancellationListener = removeCancellationListener;
-    _queue.add(task as _ScheduledInference<Object?>);
+    _queue[task.order] = task as _ScheduledInference<Object?>;
     _pump();
     return task.completer.future.whenComplete(() {
       task.removeCancellationListener?.call();
@@ -47,15 +52,24 @@ class MediaAnalysisInferenceScheduler {
       return;
     }
     while (_queue.isNotEmpty) {
-      _queue.sort((first, second) {
-        final priorityOrder = first.priority().index.compareTo(
-          second.priority().index,
-        );
-        return priorityOrder == 0
-            ? first.order.compareTo(second.order)
-            : priorityOrder;
-      });
-      final task = _queue.removeAt(0);
+      // Single linear pass: each live task's priority callback is evaluated
+      // at most once per dispatch, so a subscriber that attaches foreground
+      // priority to shared work promotes queued work dynamically. Foreground
+      // (index 0) beats background (index 1); ties keep insertion order.
+      _ScheduledInference<Object?>? best;
+      int bestPriorityIndex = MediaAnalysisPriority.values.length;
+      for (final task in _queue.values) {
+        final priorityIndex = task.priority().index;
+        if (best == null ||
+            priorityIndex < bestPriorityIndex ||
+            (priorityIndex == bestPriorityIndex && task.order < best.order)) {
+          best = task;
+          bestPriorityIndex = priorityIndex;
+        }
+      }
+      // Expected-O(1) winner removal via key handle.
+      _queue.remove(best!.order);
+      final task = best;
       if (task.cancellation.isCancelled) {
         if (!task.completer.isCompleted) {
           task.completer.completeError(const MediaAnalysisCancelledException());
