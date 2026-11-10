@@ -14,6 +14,9 @@ import '../../../media_library/domain/entities/media_entity.dart';
 /// It keeps the [`SlideshowViewModel`] informed about playback progress and
 /// notifies when the current video has finished so the carousel can advance to
 /// the following media item.
+/// Playback speed used when the platform rejects the requested speed.
+const double _kFallbackPlaybackSpeed = 1.0;
+
 class SlideshowVideoPlayer extends StatefulWidget {
   const SlideshowVideoPlayer({
     super.key,
@@ -51,11 +54,31 @@ class _SlideshowVideoPlayerState extends State<SlideshowVideoPlayer> {
   PlaybackSpeedApplier? _playbackSpeedApplier;
   bool _hasCompleted = false;
 
+  /// Generation guard for async controller initialization. Each
+  /// [_initializeController] run captures the generation it started with and
+  /// abandons its work (disposing the controller it created) when a newer
+  /// run has superseded it, so a stale `initialize()` future can never
+  /// clobber the active controller, leak listeners, or call `play()` after a
+  /// path change, seek-notifier replacement, or dispose.
+  int _initGeneration = 0;
+
+  /// The seek notifier currently observed. Tracked so a replaced notifier is
+  /// detached (no stale seeks, no listener leak).
+  ValueNotifier<Duration?>? _observedSeekNotifier;
+
+  /// Last samples forwarded to the view model. Unchanged decoder samples are
+  /// suppressed here (the view model additionally suppresses and coalesces),
+  /// keeping progress publications proportional to actual playback movement.
+  Duration? _sentPosition;
+  Duration? _sentDuration;
+  double? _sentProgress;
+
   VideoPlayerController? get _activeController => _controller;
 
   @override
   void initState() {
     super.initState();
+    _observedSeekNotifier = widget.seekNotifier;
     widget.seekNotifier.addListener(_onSeekRequested);
     unawaited(_initializeController());
   }
@@ -63,6 +86,12 @@ class _SlideshowVideoPlayerState extends State<SlideshowVideoPlayer> {
   @override
   void didUpdateWidget(SlideshowVideoPlayer oldWidget) {
     super.didUpdateWidget(oldWidget);
+
+    if (widget.seekNotifier != oldWidget.seekNotifier) {
+      oldWidget.seekNotifier.removeListener(_onSeekRequested);
+      widget.seekNotifier.addListener(_onSeekRequested);
+      _observedSeekNotifier = widget.seekNotifier;
+    }
 
     if (widget.media.path != oldWidget.media.path) {
       unawaited(_initializeController());
@@ -95,29 +124,133 @@ class _SlideshowVideoPlayerState extends State<SlideshowVideoPlayer> {
   }
 
   Future<void> _initializeController() async {
-    final previousController = _activeController;
+    final generation = ++_initGeneration;
+    final previousController = _controller;
+    _controller = null;
     _playbackSpeedApplier?.dispose();
     _playbackSpeedApplier = null;
-    previousController?.removeListener(_onVideoUpdate);
-    await previousController?.dispose();
+    if (previousController != null) {
+      previousController.removeListener(_onVideoUpdate);
+      // Teardown never stalls (re)init: the platform controller's disposal
+      // awaits its event-subscription cancel, which has no prompt completion
+      // guarantee (notably under flutter_test's fake async), while the
+      // generation guard below already protects against stale continuations.
+      // Listener removal above is synchronous, so no further widget callbacks
+      // can fire after this point.
+      unawaited(
+        previousController.dispose().then(
+          (_) {},
+          onError: (Object error) {
+            LoggingService.instance.error(
+              'Failed to dispose previous slideshow video for '
+              '${widget.media.path}: $error',
+            );
+          },
+        ),
+      );
+    }
+    if (!mounted || generation != _initGeneration) {
+      return;
+    }
 
     _hasCompleted = false;
+    _sentPosition = null;
+    _sentDuration = null;
+    _sentProgress = null;
     final controller = VideoPlayerController.file(File(widget.media.path));
     _controller = controller;
 
     try {
       await controller.initialize();
+      if (!mounted ||
+          generation != _initGeneration ||
+          !identical(_controller, controller)) {
+        // Same no-stall teardown rationale as above: a superseded controller
+        // is abandoned here and must not block its generation's successor.
+        unawaited(
+          controller.dispose().then(
+            (_) {},
+            onError: (Object error) {
+              LoggingService.instance.error(
+                'Failed to dispose superseded slideshow video for '
+                '${widget.media.path}: $error',
+              );
+            },
+          ),
+        );
+        return;
+      }
       await controller.setVolume(widget.isMuted ? 0.0 : 1.0);
       await controller.setLooping(widget.isVideoLooping);
       final initialPlaybackSpeed = await _applyInitialPlaybackSpeed(controller);
+      if (!mounted ||
+          generation != _initGeneration ||
+          !identical(_controller, controller)) {
+        // Same no-stall teardown rationale as above: a superseded controller
+        // is abandoned here and must not block its generation's successor.
+        unawaited(
+          controller.dispose().then(
+            (_) {},
+            onError: (Object error) {
+              LoggingService.instance.error(
+                'Failed to dispose superseded slideshow video for '
+                '${widget.media.path}: $error',
+              );
+            },
+          ),
+        );
+        return;
+      }
+      var effectiveSpeed = initialPlaybackSpeed.speed;
+      var speedRejected = initialPlaybackSpeed.wasRejected;
       _playbackSpeedApplier = _createPlaybackSpeedApplier(
         controller,
-        initialPlaybackSpeed.speed,
+        effectiveSpeed,
       );
       controller.addListener(_onVideoUpdate);
 
+      // Consume a seek requested while no controller was attached instead of
+      // dropping it, then clear the slot.
+      final pendingSeek = widget.seekNotifier.value;
+      if (pendingSeek != null) {
+        await controller.seekTo(pendingSeek);
+        widget.seekNotifier.value = null;
+      }
+
       if (widget.isPlaying) {
-        await controller.play();
+        try {
+          await controller.play();
+        } catch (error, stackTrace) {
+          // The platform applies the playback speed lazily when playback
+          // starts, so a rejected speed surfaces here — after the platform
+          // has already accepted the play request — rather than at
+          // setPlaybackSpeed time. A retry after restoring 1.0
+          // distinguishes the two cases: if playback now proceeds, the
+          // failure was the speed (fall back, report, continue init);
+          // otherwise it is a genuine playback failure and the original
+          // error is rethrown.
+          var recovered = false;
+          if (widget.playbackSpeed != _kFallbackPlaybackSpeed) {
+            try {
+              await controller.setPlaybackSpeed(_kFallbackPlaybackSpeed);
+              await controller.play();
+              recovered = true;
+            } catch (_) {
+              // Fall through to rethrow the original play failure below.
+            }
+          }
+          if (!recovered) {
+            rethrow;
+          }
+          _reportPlaybackSpeedRejection(
+            widget.playbackSpeed,
+            _kFallbackPlaybackSpeed,
+            error,
+            stackTrace,
+          );
+          effectiveSpeed = _kFallbackPlaybackSpeed;
+          speedRejected = true;
+        }
       }
 
       widget.onProgress(0.0);
@@ -126,11 +259,15 @@ class _SlideshowVideoPlayerState extends State<SlideshowVideoPlayer> {
         setState(() {});
       }
 
-      if (!initialPlaybackSpeed.wasRejected &&
-          widget.playbackSpeed != initialPlaybackSpeed.speed) {
+      if (!speedRejected && widget.playbackSpeed != effectiveSpeed) {
         _playbackSpeedApplier?.request(widget.playbackSpeed);
       }
     } catch (error) {
+      if (!identical(_controller, controller)) {
+        // A newer generation owns [_controller]; this controller is already
+        // disposed or abandoned, so there is nothing to report against.
+        return;
+      }
       LoggingService.instance.error(
         'Failed to initialize slideshow video for ${widget.media.path}: $error',
       );
@@ -141,7 +278,7 @@ class _SlideshowVideoPlayerState extends State<SlideshowVideoPlayer> {
     VideoPlayerController controller,
   ) async {
     final requestedSpeed = widget.playbackSpeed;
-    const fallbackSpeed = 1.0;
+    const fallbackSpeed = _kFallbackPlaybackSpeed;
 
     try {
       await controller.setPlaybackSpeed(requestedSpeed);
@@ -212,13 +349,25 @@ class _SlideshowVideoPlayerState extends State<SlideshowVideoPlayer> {
     final duration = value.duration;
     final position = value.position;
 
-    widget.onPositionUpdate?.call(position);
-    widget.onDurationUpdate?.call(duration);
+    // Suppress unchanged samples so decoder-rate listener traffic does not
+    // become progress publications when playback has not moved.
+    if (position != _sentPosition) {
+      _sentPosition = position;
+      widget.onPositionUpdate?.call(position);
+    }
+    if (duration != _sentDuration) {
+      _sentDuration = duration;
+      widget.onDurationUpdate?.call(duration);
+    }
 
     if (duration > Duration.zero) {
       final progress = (position.inMilliseconds / duration.inMilliseconds)
-          .clamp(0.0, 1.0);
-      widget.onProgress(progress.toDouble());
+          .clamp(0.0, 1.0)
+          .toDouble();
+      if (progress != _sentProgress) {
+        _sentProgress = progress;
+        widget.onProgress(progress);
+      }
     }
 
     final hasFinished = duration > Duration.zero && position >= duration;
@@ -227,7 +376,10 @@ class _SlideshowVideoPlayerState extends State<SlideshowVideoPlayer> {
         hasFinished &&
         !_hasCompleted) {
       _hasCompleted = true;
-      widget.onProgress(1.0);
+      if (1.0 != _sentProgress) {
+        _sentProgress = 1.0;
+        widget.onProgress(1.0);
+      }
       widget.onCompleted();
     } else if (!hasFinished) {
       _hasCompleted = false;
@@ -236,17 +388,45 @@ class _SlideshowVideoPlayerState extends State<SlideshowVideoPlayer> {
 
   void _onSeekRequested() {
     final position = widget.seekNotifier.value;
-    if (position != null && _controller != null) {
-      _controller!.seekTo(position);
-      widget.seekNotifier.value = null; // Reset
+    final controller = _activeController;
+    if (position == null) return;
+    if (controller == null || !controller.value.isInitialized) {
+      // No attached controller yet: leave the value in place; the pending
+      // init consumes it (see [_initializeController]).
+      return;
     }
+    controller.seekTo(position);
+    widget.seekNotifier.value = null; // Reset
   }
 
   @override
   void dispose() {
-    widget.seekNotifier.removeListener(_onSeekRequested);
+    // Invalidate in-flight inits first so their continuations abandon
+    // controller creation instead of touching a defunct state.
+    _initGeneration++;
+    _observedSeekNotifier?.removeListener(_onSeekRequested);
+    _observedSeekNotifier = null;
     _playbackSpeedApplier?.dispose();
-    _controller?.dispose();
+    _playbackSpeedApplier = null;
+    final controller = _controller;
+    _controller = null;
+    controller?.removeListener(_onVideoUpdate);
+    // Same no-stall rationale as the init paths, with the same logged
+    // onError convention: disposal must never throw out of dispose().
+    final toDispose = controller;
+    if (toDispose != null) {
+      unawaited(
+        toDispose.dispose().then(
+          (_) {},
+          onError: (Object error) {
+            LoggingService.instance.error(
+              'Failed to dispose slideshow video for '
+              '${widget.media.path}: $error',
+            );
+          },
+        ),
+      );
+    }
     super.dispose();
   }
 

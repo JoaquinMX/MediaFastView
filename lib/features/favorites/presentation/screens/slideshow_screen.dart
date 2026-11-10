@@ -33,6 +33,10 @@ class _SlideshowScreenState extends ConsumerState<SlideshowScreen> {
   Duration _controlsHideDelay = AppConfig.defaultSlideshowControlsHideDelay;
   final ValueNotifier<Duration?> _seekNotifier = ValueNotifier(null);
 
+  /// View-model handle captured at init for dispose-time cleanup that must
+  /// not re-read (and thereby resurrect) the auto-dispose family provider.
+  late final SlideshowViewModel _viewModel;
+
   @override
   void initState() {
     super.initState();
@@ -43,9 +47,10 @@ class _SlideshowScreenState extends ConsumerState<SlideshowScreen> {
     _restartControlsHideTimer();
 
     // Set up seeking callback
-    ref
-        .read(slideshowViewModelProvider(widget.mediaList).notifier)
-        .onSeekRequested = (position) {
+    _viewModel = ref.read(
+      slideshowViewModelProvider(widget.mediaList).notifier,
+    );
+    _viewModel.onSeekRequested = (position) {
       _seekNotifier.value = position;
     };
   }
@@ -54,6 +59,11 @@ class _SlideshowScreenState extends ConsumerState<SlideshowScreen> {
   void dispose() {
     _controlsHideTimer?.cancel();
     _focusNode.dispose();
+    // Screen-owned seek notifier: detach the view-model callback first so a
+    // late seek can never touch the disposed notifier, then dispose it along
+    // with any pending seek value.
+    _viewModel.onSeekRequested = null;
+    _seekNotifier.dispose();
     // Restore system UI
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     super.dispose();
@@ -61,10 +71,12 @@ class _SlideshowScreenState extends ConsumerState<SlideshowScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final state = ref.watch(slideshowViewModelProvider(widget.mediaList));
-    final slideshowViewModel = ref.read(
-      slideshowViewModelProvider(widget.mediaList).notifier,
-    );
+    // Intentionally no whole-state `ref.watch` here: a state subscription
+    // above the Scaffold would rebuild the scaffold, the media content, and
+    // the overlay on every 100ms progress tick. Structural and progress
+    // subscriptions live in [_SlideshowMediaHost] and [_SlideshowOverlayHost]
+    // below, which select [SlideshowStateSelectors.structuralKey] and
+    // [SlideshowStateSelectors.progressKey] respectively.
     ref.listen<Duration>(slideshowControlsHideDelayProvider, (previous, next) {
       _controlsHideDelay = next;
       _restartControlsHideTimer();
@@ -85,14 +97,18 @@ class _SlideshowScreenState extends ConsumerState<SlideshowScreen> {
           child: Stack(
             fit: StackFit.expand,
             children: [
-              // Main content area
-              _buildSlideshowContent(state, slideshowViewModel),
+              // Main content area (structural subscription only).
+              _SlideshowMediaHost(
+                mediaList: widget.mediaList,
+                seekNotifier: _seekNotifier,
+                onToggleControls: _toggleControlsVisibility,
+                onPlaybackSpeedRejected: _handlePlaybackSpeedRejected,
+              ),
 
-              // Controls overlay
+              // Controls overlay (structural shell + live progress islands).
               if (_areControlsVisible)
-                SlideshowOverlay(
-                  state: state,
-                  viewModel: slideshowViewModel,
+                _SlideshowOverlayHost(
+                  mediaList: widget.mediaList,
                   onClose: () => Navigator.of(context).pop(),
                   onPlayPause: _handlePlayPause,
                   onDelete: Platform.isMacOS ? _handleDeleteCurrentMedia : null,
@@ -103,71 +119,6 @@ class _SlideshowScreenState extends ConsumerState<SlideshowScreen> {
       ),
     );
   }
-
-  Widget _buildSlideshowContent(
-    SlideshowState state,
-    SlideshowViewModel viewModel,
-  ) {
-    final currentMedia = viewModel.currentMedia;
-
-    if (currentMedia == null) {
-      return const Center(
-        child: Text(
-          'No media to display',
-          style: TextStyle(color: Colors.white),
-        ),
-      );
-    }
-
-    return GestureDetector(
-      onTap: _toggleControlsVisibility,
-      child: Container(
-        color: Colors.black,
-        child: Center(child: _buildMediaContent(currentMedia, viewModel)),
-      ),
-    );
-  }
-
-  Widget _buildMediaContent(MediaEntity media, SlideshowViewModel viewModel) {
-    if (media.type.isTimeBased) {
-      return SlideshowVideoPlayer(
-        media: media,
-        isPlaying: viewModel.isPlaying,
-        isMuted: viewModel.isMuted,
-        isVideoLooping: viewModel.isVideoLooping,
-        playbackSpeed: viewModel.playbackSpeed,
-        onProgress: viewModel.updateProgress,
-        onCompleted: viewModel.nextItem,
-        seekNotifier: _seekNotifier,
-        onPositionUpdate: viewModel.updateVideoPosition,
-        onDurationUpdate: viewModel.updateVideoDuration,
-        onPlaybackSpeedRejected: _handlePlaybackSpeedRejected,
-      );
-    }
-
-    return SizedBox.expand(
-      child: ZoomPanViewer(
-        minScale: 1.0,
-        maxScale: 4.0,
-        child: Image.file(
-          File(media.path),
-          fit: BoxFit.contain,
-          errorBuilder: (context, error, stackTrace) {
-            return Container(
-              decoration: BoxDecoration(
-                color: Colors.grey[800],
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: const Center(
-                child: Icon(Icons.image, size: 64, color: Colors.white),
-              ),
-            );
-          },
-        ),
-      ),
-    );
-  }
-
   void _toggleControlsVisibility() {
     if (_areControlsVisible) {
       _controlsHideTimer?.cancel();
@@ -324,5 +275,207 @@ class _SlideshowScreenState extends ConsumerState<SlideshowScreen> {
       default:
         return KeyEventResult.ignored;
     }
+  }
+}
+
+
+/// Decode policy for full-screen still images.
+///
+/// Replaces unbounded `Image.file` decoding with an explicit
+/// viewport/DPR/zoom-aware budget via Flutter's image cache facilities:
+///
+/// * The decode width derives from the current viewport width, the device
+///   pixel ratio, and the [ZoomPanViewer] zoom headroom (max 4x), so a 4x
+///   pinch-zoom still resolves detail instead of magnifying a 1024px-class
+///   thumbnail ceiling (which is unsuitable as zoomed full-screen content).
+/// * The longest side is capped at [maxDecodeExtent] to bound GPU/RAM cost to
+///   a single visible image; eviction is left to the framework `ImageCache`
+///   LRU. No whole-list prefetch and no global `ImageCache` changes.
+/// * The cache key incorporates the file path and `lastModified` (revision
+///   invalidation) plus the computed decode width, and deliberately excludes
+///   playback progress, so progress ticks never re-key or re-decode the image.
+abstract final class SlideshowImagePolicy {
+  /// Zoom headroom matching `ZoomPanViewer(maxScale: 4.0)` in slideshow use.
+  static const double zoomHeadroom = 4.0;
+
+  /// Longest-side decode cap bounding per-image memory.
+  static const int maxDecodeExtent = 4096;
+
+  /// Smallest decode width requested; avoids pointless tiny decodes when the
+  /// viewport reports empty/degenerate sizes (e.g. during layout warm-up).
+  static const int minDecodeWidth = 512;
+
+  static int resolveCacheWidth(Size viewport, double devicePixelRatio) {
+    if (viewport.isEmpty) return minDecodeWidth;
+    final physicalWidth = viewport.width * devicePixelRatio;
+    if (!physicalWidth.isFinite || physicalWidth <= 0) {
+      return minDecodeWidth;
+    }
+    final requested = (physicalWidth * zoomHeadroom).ceil();
+    return requested.clamp(minDecodeWidth, maxDecodeExtent);
+  }
+}
+
+/// Structural media host: rebuilds only when
+/// [SlideshowStateSelectors.structuralKey] changes (navigation, tag
+/// revision, deletion, shuffle, playback toggles). Progress ticks update
+/// [SlideshowStateSelectors.progressKey] only, which this widget never
+/// selects, so the media content is never rebuilt by ticks.
+class _SlideshowMediaHost extends ConsumerWidget {
+  const _SlideshowMediaHost({
+    required this.mediaList,
+    required this.seekNotifier,
+    required this.onToggleControls,
+    required this.onPlaybackSpeedRejected,
+  });
+
+  final List<MediaEntity> mediaList;
+  final ValueNotifier<Duration?> seekNotifier;
+  final VoidCallback onToggleControls;
+  final void Function(double attemptedSpeed, double fallbackSpeed)
+  onPlaybackSpeedRejected;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    // Structural subscription: `currentIndex` alone is insufficient (tag
+    // revisions, deletions and shuffle reorders keep the index), so the key
+    // carries `structureRevision` (see `SlideshowStateSelectors`).
+    ref.watch(
+      slideshowViewModelProvider(mediaList).select((s) => s.structuralKey),
+    );
+    final viewModel = ref.read(
+      slideshowViewModelProvider(mediaList).notifier,
+    );
+    final currentMedia = viewModel.currentMedia;
+
+    if (currentMedia == null) {
+      return const Center(
+        child: Text(
+          'No media to display',
+          style: TextStyle(color: Colors.white),
+        ),
+      );
+    }
+
+    return GestureDetector(
+      onTap: onToggleControls,
+      child: Container(
+        color: Colors.black,
+        child: Center(child: _buildMediaContent(viewModel, currentMedia)),
+      ),
+    );
+  }
+
+  Widget _buildMediaContent(SlideshowViewModel viewModel, MediaEntity media) {
+    if (media.type.isTimeBased) {
+      return SlideshowVideoPlayer(
+        media: media,
+        isPlaying: viewModel.isPlaying,
+        isMuted: viewModel.isMuted,
+        isVideoLooping: viewModel.isVideoLooping,
+        playbackSpeed: viewModel.playbackSpeed,
+        onProgress: viewModel.updateProgress,
+        onCompleted: viewModel.nextItem,
+        seekNotifier: seekNotifier,
+        onPositionUpdate: viewModel.updateVideoPosition,
+        onDurationUpdate: viewModel.updateVideoDuration,
+        onPlaybackSpeedRejected: onPlaybackSpeedRejected,
+      );
+    }
+
+    return _SlideshowStillImage(media: media);
+  }
+}
+
+/// Structural overlay host: snapshots the current (structural) state for the
+/// overlay shell and hands the family argument down so the overlay's live
+/// progress islands can subscribe to
+/// [SlideshowStateSelectors.progressKey] independently.
+///
+/// The snapshot is read (not watched) after the structural select, so this
+/// host rebuilds exactly when structural state changes and never on ticks.
+/// Progress islands inside [SlideshowOverlay] rebuild on their own.
+class _SlideshowOverlayHost extends ConsumerWidget {
+  const _SlideshowOverlayHost({
+    required this.mediaList,
+    required this.onClose,
+    required this.onPlayPause,
+    required this.onDelete,
+  });
+
+  final List<MediaEntity> mediaList;
+  final VoidCallback onClose;
+  final VoidCallback onPlayPause;
+  final VoidCallback? onDelete;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    ref.watch(
+      slideshowViewModelProvider(mediaList).select((s) => s.structuralKey),
+    );
+    final viewModel = ref.read(
+      slideshowViewModelProvider(mediaList).notifier,
+    );
+    final snapshot = ref.read(slideshowViewModelProvider(mediaList));
+    return SlideshowOverlay(
+      state: snapshot,
+      viewModel: viewModel,
+      mediaList: mediaList,
+      onClose: onClose,
+      onPlayPause: onPlayPause,
+      onDelete: onDelete,
+    );
+  }
+}
+
+/// Still-image cell with an explicit decode budget.
+///
+/// Aspect ratio is preserved via [BoxFit.contain]; load failures render the
+/// same grey placeholder as before. The cache identity
+/// (`ValueKey` of path + revision + decode width) is stable across progress
+/// ticks and invalidates on media replacement/tag-driven revision bumps that
+/// change the file (path/`lastModified`), while viewport resizes recompute
+/// the width through [SlideshowImagePolicy].
+class _SlideshowStillImage extends StatelessWidget {
+  const _SlideshowStillImage({required this.media});
+
+  final MediaEntity media;
+
+  @override
+  Widget build(BuildContext context) {
+    final viewport = MediaQuery.sizeOf(context);
+    final devicePixelRatio = MediaQuery.devicePixelRatioOf(context);
+    final cacheWidth = SlideshowImagePolicy.resolveCacheWidth(
+      viewport,
+      devicePixelRatio,
+    );
+    return SizedBox.expand(
+      child: ZoomPanViewer(
+        minScale: 1.0,
+        maxScale: 4.0,
+        child: Image.file(
+          File(media.path),
+          key: ValueKey<String>(
+            'slideshow-still:${media.path}:'
+            '${media.lastModified.microsecondsSinceEpoch}:$cacheWidth',
+          ),
+          fit: BoxFit.contain,
+          gaplessPlayback: true,
+          filterQuality: FilterQuality.high,
+          cacheWidth: cacheWidth,
+          errorBuilder: (context, error, stackTrace) {
+            return Container(
+              decoration: BoxDecoration(
+                color: Colors.grey[800],
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: const Center(
+                child: Icon(Icons.image, size: 64, color: Colors.white),
+              ),
+            );
+          },
+        ),
+      ),
+    );
   }
 }

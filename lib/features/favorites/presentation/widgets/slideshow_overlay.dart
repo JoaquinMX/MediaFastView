@@ -24,6 +24,47 @@ final _slideshowTagsProvider = FutureProvider.autoDispose<List<TagEntity>>((
   return lookup.getAllTags();
 });
 
+/// Live image progress bar for the slideshow overlay.
+///
+/// Subscribes to [SlideshowStateSelectors.progressKey] only, so 100ms ticks
+/// move the bar without rebuilding the structural shell (tags, favorite
+/// button, counters, playback buttons). Used as
+/// [MediaPlaybackData.progressBuilder]; the shell keeps passing the stale
+/// snapshot `progress`, which is only a fallback for legacy direct use
+/// without a family argument. Video modes are unaffected: their internal
+/// bar is hidden (`showProgressBar: false`) in favour of the dedicated
+/// progress islands.
+class _LiveImageProgressBar extends ConsumerWidget {
+  const _LiveImageProgressBar({
+    required this.mediaList,
+    required this.snapshotProgress,
+    required this.style,
+  });
+
+  final List<MediaEntity>? mediaList;
+  final double snapshotProgress;
+  final MediaPlaybackControlStyle style;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final list = mediaList;
+    var progress = snapshotProgress;
+    if (list != null) {
+      final key = ref.watch(
+        slideshowViewModelProvider(list).select((s) => s.progressKey),
+      );
+      if (key case (double live, _, _)) {
+        progress = live;
+      }
+    }
+    return LinearProgressIndicator(
+      value: progress.clamp(0.0, 1.0),
+      backgroundColor: style.progressBackgroundColor,
+      valueColor: AlwaysStoppedAnimation<Color>(style.progressColor),
+    );
+  }
+}
+
 class SlideshowOverlay extends ConsumerWidget {
   const SlideshowOverlay({
     super.key,
@@ -32,6 +73,7 @@ class SlideshowOverlay extends ConsumerWidget {
     required this.onClose,
     required this.onPlayPause,
     this.onDelete,
+    this.mediaList,
   });
 
   final SlideshowState state;
@@ -42,6 +84,15 @@ class SlideshowOverlay extends ConsumerWidget {
   /// Invoked to delete the current media item. When null, the delete control
   /// is hidden (e.g. on platforms that don't support deletion).
   final VoidCallback? onDelete;
+
+  /// Family argument of [slideshowViewModelProvider] for this slideshow.
+  ///
+  /// When provided, tick-driven progress controls subscribe to
+  /// [SlideshowStateSelectors.progressKey] independently, so progress ticks
+  /// update the seek/progress indicators without rebuilding the structural
+  /// shell (tags, favorite button, counters). When null, progress controls
+  /// fall back to the [state] snapshot (legacy direct use).
+  final List<MediaEntity>? mediaList;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -155,6 +206,12 @@ class SlideshowOverlay extends ConsumerWidget {
               playbackSpeed: playbackSpeed,
               playbackSpeedOptions: PlaybackSpeedPolicy.presets,
               progress: progress,
+              progressBuilder: (context, snapshotProgress, style) =>
+                  _LiveImageProgressBar(
+                mediaList: mediaList,
+                snapshotProgress: snapshotProgress,
+                style: style,
+              ),
               minDuration: AppConfig.slideshowMinDuration,
               maxDuration: AppConfig.slideshowMaxDuration,
               currentItemDuration: imageDisplayDuration,
@@ -191,13 +248,19 @@ class SlideshowOverlay extends ConsumerWidget {
             ),
           ),
           // Row 2: Conditional (video progress or empty)
+          //
+          // Live progress island: [_LiveVideoSeekBar] subscribes to
+          // progressKey independently so ticks move the seek bar without
+          // rebuilding the structural shell (tags, favorite button,
+          // counters) above.
           Positioned(
             bottom: 128,
             left: 16,
             right: 16,
             child: isVideo
-                ? _SeekableVideoProgressBar(
-                    progress:
+                ? _LiveVideoSeekBar(
+                    mediaList: mediaList,
+                    snapshotProgress:
                         state is SlideshowPlaying &&
                             (state as SlideshowPlaying)
                                     .totalDuration
@@ -210,10 +273,10 @@ class SlideshowOverlay extends ConsumerWidget {
                                   .totalDuration
                                   .inMilliseconds
                         : 0.0,
-                    onSeek: viewModel.seekVideo,
-                    totalDuration: state is SlideshowPlaying
+                    snapshotDuration: state is SlideshowPlaying
                         ? (state as SlideshowPlaying).totalDuration
                         : Duration.zero,
+                    onSeek: viewModel.seekVideo,
                   )
                 : SizedBox(height: 48), // Empty space, same height
           ),
@@ -325,7 +388,45 @@ class SlideshowOverlay extends ConsumerWidget {
       );
     }
 
-    return BaseMediaViewerOverlay.slideshow(
+    final bottomControlsSnapshot = isVideo
+        ? VideoBottomControlsConfig(
+            showRow1: false, // Hide counter (shown in overlay)
+            showRow2: true, // Show progress bar
+            showRow3: false, // Hide primary controls (shown in overlay)
+            showRow4: false, // Hide secondary row
+            showShuffleInRow4: true,
+            showVideoLoopInRow4: true,
+            isFullScreen: false,
+            currentIndex: viewModel.currentIndex,
+            totalItems: viewModel.totalItems,
+            videoProgress: progress,
+            onSeek: viewModel.seekVideo,
+            totalDuration: state is SlideshowPlaying
+                ? (state as SlideshowPlaying).totalDuration
+                : Duration.zero,
+            isPlaying: isPlaying,
+            onPlayPause: onPlayPause,
+            onNext: viewModel.nextItem,
+            onPrevious: viewModel.previousItem,
+            isLooping: isLooping,
+            onToggleLoop: viewModel.toggleLoop,
+            isMuted: isMuted,
+            onToggleMute: viewModel.toggleMute,
+            isShuffleEnabled: isShuffleEnabled,
+            onToggleShuffle: viewModel.toggleShuffle,
+            isVideoLooping: isVideoLooping,
+            onToggleVideoLoop: viewModel.toggleVideoLoop,
+            playbackSpeed: playbackSpeed,
+            onPlaybackSpeedSelected: viewModel.setPlaybackSpeed,
+            playbackSpeedOptions: PlaybackSpeedPolicy.presets,
+          )
+        : null;
+    // The structural shell never subscribes to progress: the tick-driven
+    // `videoProgress`/`totalDuration` above are snapshot values feeding
+    // hidden bars (`showProgressBar: false`). The visible row-2 seek bar is
+    // rendered by [_LiveVideoBottomControls] as a sibling island with its own
+    // progressKey subscription.
+    final shell = BaseMediaViewerOverlay.slideshow(
       media: viewModel.currentMedia,
       tags: tags,
       selectedTagIds: viewModel.currentMedia?.tagIds.toSet() ?? const {},
@@ -361,6 +462,12 @@ class SlideshowOverlay extends ConsumerWidget {
         playbackSpeed: playbackSpeed,
         playbackSpeedOptions: PlaybackSpeedPolicy.presets,
         progress: progress,
+        progressBuilder: (context, snapshotProgress, style) =>
+            _LiveImageProgressBar(
+          mediaList: mediaList,
+          snapshotProgress: snapshotProgress,
+          style: style,
+        ),
         minDuration: AppConfig.slideshowMinDuration,
         maxDuration: AppConfig.slideshowMaxDuration,
         currentItemDuration: imageDisplayDuration,
@@ -379,41 +486,29 @@ class SlideshowOverlay extends ConsumerWidget {
       showPlaybackForImages:
           true, // Restore overlay controls for images in non-compact view
       footer: _ControlsHint(delay: delay),
-      showBottomControls:
-          isVideo, // Show 3-row layout for videos in non-compact view
-      bottomControlsConfig: isVideo
-          ? VideoBottomControlsConfig(
-              showRow1: false, // Hide counter (shown in overlay)
-              showRow2: true, // Show progress bar
-              showRow3: false, // Hide primary controls (shown in overlay)
-              showRow4: false, // Hide secondary row
-              showShuffleInRow4: true,
-              showVideoLoopInRow4: true,
-              isFullScreen: false,
-              currentIndex: viewModel.currentIndex,
-              totalItems: viewModel.totalItems,
-              videoProgress: progress,
-              onSeek: viewModel.seekVideo,
-              totalDuration: state is SlideshowPlaying
-                  ? (state as SlideshowPlaying).totalDuration
-                  : Duration.zero,
-              isPlaying: isPlaying,
-              onPlayPause: onPlayPause,
-              onNext: viewModel.nextItem,
-              onPrevious: viewModel.previousItem,
-              isLooping: isLooping,
-              onToggleLoop: viewModel.toggleLoop,
-              isMuted: isMuted,
-              onToggleMute: viewModel.toggleMute,
-              isShuffleEnabled: isShuffleEnabled,
-              onToggleShuffle: viewModel.toggleShuffle,
-              isVideoLooping: isVideoLooping,
-              onToggleVideoLoop: viewModel.toggleVideoLoop,
-              playbackSpeed: playbackSpeed,
-              onPlaybackSpeedSelected: viewModel.setPlaybackSpeed,
-              playbackSpeedOptions: PlaybackSpeedPolicy.presets,
-            )
-          : null,
+      showBottomControls: false,
+      bottomControlsConfig: null,
+    );
+    final liveList = mediaList;
+    if (!isVideo || bottomControlsSnapshot == null) {
+      return shell;
+    }
+    // Live progress island as a layout-equivalent sibling: `VideoBottomControls`
+    // renders its own Stack of Positioned rows, so hoisting it one level
+    // preserves positioning while isolating its rebuilds from the shell.
+    if (liveList == null) {
+      return Stack(
+        children: [shell, VideoBottomControls(config: bottomControlsSnapshot)],
+      );
+    }
+    return Stack(
+      children: [
+        shell,
+        _LiveVideoBottomControls(
+          mediaList: liveList,
+          snapshot: bottomControlsSnapshot,
+        ),
+      ],
     );
   }
 
@@ -480,7 +575,6 @@ class _SeekableVideoProgressBar extends StatefulWidget {
   final double progress;
   final ValueChanged<Duration> onSeek;
   final Duration totalDuration;
-
   @override
   State<_SeekableVideoProgressBar> createState() =>
       _SeekableVideoProgressBarState();
@@ -602,6 +696,116 @@ class _SeekableVideoProgressBarState extends State<_SeekableVideoProgressBar> {
           final seekPosition = Duration(milliseconds: posMs.round());
           widget.onSeek(seekPosition);
         },
+      ),
+    );
+  }
+}
+
+/// Live video seek bar for the compact layout.
+///
+/// Subscribes to [SlideshowStateSelectors.progressKey] only, mirroring the
+/// snapshot derivation (position/duration ratio, 0 when unknown) from live
+/// state. Structural rebuilds never reach this widget; progress ticks rebuild
+/// only this island. Falls back to snapshot values when [mediaList] is null
+/// (legacy direct overlay use without a provider family argument).
+class _LiveVideoSeekBar extends ConsumerWidget {
+  const _LiveVideoSeekBar({
+    required this.mediaList,
+    required this.snapshotProgress,
+    required this.snapshotDuration,
+    required this.onSeek,
+  });
+
+  final List<MediaEntity>? mediaList;
+  final double snapshotProgress;
+  final Duration snapshotDuration;
+  final ValueChanged<Duration> onSeek;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final list = mediaList;
+    if (list == null) {
+      return _SeekableVideoProgressBar(
+        progress: snapshotProgress,
+        onSeek: onSeek,
+        totalDuration: snapshotDuration,
+      );
+    }
+    final key = ref.watch(
+      slideshowViewModelProvider(list).select((s) => s.progressKey),
+    );
+    var progress = snapshotProgress;
+    var duration = snapshotDuration;
+    if (key case (double _, Duration position, Duration total)) {
+      duration = total;
+      progress = total.inMilliseconds > 0
+          ? (position.inMilliseconds / total.inMilliseconds).clamp(0.0, 1.0)
+          : 0.0;
+    }
+    return _SeekableVideoProgressBar(
+      progress: progress,
+      onSeek: onSeek,
+      totalDuration: duration,
+    );
+  }
+}
+
+/// Live row-2 video bottom controls for the non-compact layout.
+///
+/// Watches [SlideshowStateSelectors.progressKey] and rebuilds
+/// [VideoBottomControls] with live `videoProgress`/`totalDuration` while
+/// every structural field (index, totals, toggles, callbacks) stays pinned
+/// to the structural snapshot, so ticks never rebuild tags, the favorite
+/// button, or the overlay shell.
+class _LiveVideoBottomControls extends ConsumerWidget {
+  const _LiveVideoBottomControls({
+    required this.mediaList,
+    required this.snapshot,
+  });
+
+  final List<MediaEntity> mediaList;
+  final VideoBottomControlsConfig snapshot;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final key = ref.watch(
+      slideshowViewModelProvider(mediaList).select((s) => s.progressKey),
+    );
+    var videoProgress = snapshot.videoProgress;
+    var totalDuration = snapshot.totalDuration;
+    if (key case (double p, _, Duration total)) {
+      videoProgress = p;
+      totalDuration = total;
+    }
+    return VideoBottomControls(
+      config: VideoBottomControlsConfig(
+        showRow1: snapshot.showRow1,
+        showRow2: snapshot.showRow2,
+        showRow3: snapshot.showRow3,
+        showRow4: snapshot.showRow4,
+        showShuffleInRow4: snapshot.showShuffleInRow4,
+        showVideoLoopInRow4: snapshot.showVideoLoopInRow4,
+        isFullScreen: snapshot.isFullScreen,
+        currentIndex: snapshot.currentIndex,
+        totalItems: snapshot.totalItems,
+        videoProgress: videoProgress,
+        onSeek: snapshot.onSeek,
+        totalDuration: totalDuration,
+        isPlaying: snapshot.isPlaying,
+        onPlayPause: snapshot.onPlayPause,
+        onNext: snapshot.onNext,
+        onPrevious: snapshot.onPrevious,
+        isLooping: snapshot.isLooping,
+        onToggleLoop: snapshot.onToggleLoop,
+        isMuted: snapshot.isMuted,
+        onToggleMute: snapshot.onToggleMute,
+        isShuffleEnabled: snapshot.isShuffleEnabled,
+        onToggleShuffle: snapshot.onToggleShuffle,
+        isVideoLooping: snapshot.isVideoLooping,
+        onToggleVideoLoop: snapshot.onToggleVideoLoop,
+        playbackSpeed: snapshot.playbackSpeed,
+        onPlaybackSpeedSelected: snapshot.onPlaybackSpeedSelected,
+        playbackSpeedOptions: snapshot.playbackSpeedOptions,
       ),
     );
   }

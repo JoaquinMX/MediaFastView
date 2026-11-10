@@ -36,6 +36,7 @@ class MediaPlaybackData {
     this.playbackSpeed,
     this.playbackSpeedOptions = PlaybackSpeedPolicy.presets,
     this.progress,
+    this.progressBuilder,
     this.minDuration = const Duration(seconds: 1),
     this.maxDuration = const Duration(seconds: 10),
     this.currentItemDuration = const Duration(seconds: 5),
@@ -50,6 +51,7 @@ class MediaPlaybackData {
   final double? playbackSpeed;
   final List<double> playbackSpeedOptions;
   final double? progress;
+  final MediaPlaybackProgressBuilder? progressBuilder;
   final Duration minDuration;
   final Duration maxDuration;
   final Duration currentItemDuration;
@@ -430,6 +432,7 @@ class _PlaybackSection extends StatelessWidget {
       onDurationSelected: onDurationSelected,
       onPlaybackSpeedSelected: onPlaybackSpeedSelected,
       onSeek: onSeek,
+      progressBuilder: playback.progressBuilder,
       visibility: visibility ?? const MediaPlaybackControlVisibility(),
       availability: availability ?? const MediaPlaybackControlAvailability(),
       style: style ?? const MediaPlaybackControlStyle(),
