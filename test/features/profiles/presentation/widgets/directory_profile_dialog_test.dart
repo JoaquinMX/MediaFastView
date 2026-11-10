@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:media_fast_view/core/error/app_error.dart';
 import 'package:media_fast_view/features/favorites/data/isar/isar_favorites_data_source.dart';
 import 'package:media_fast_view/features/media_library/data/isar/directory_collection.dart';
 import 'package:media_fast_view/features/media_library/data/isar/isar_directory_data_source.dart';
@@ -53,6 +54,25 @@ class _CountingSetDirectoryProfiles implements SetDirectoryProfilesUseCase {
   Future<void> call(String directoryPath, Set<String> profileIds) async {
     calls += 1;
     await _delegate(directoryPath, profileIds);
+  }
+}
+
+/// Fails the membership write with a [PersistenceError] after the gate opens,
+/// so the dialog's persistence-failure path is observed through the real
+/// dialog without touching storage.
+class _FailingSetDirectoryProfiles implements SetDirectoryProfilesUseCase {
+  _FailingSetDirectoryProfiles(this.entered, this.gate);
+
+  final Completer<void> entered;
+  final Completer<void> gate;
+
+  @override
+  Future<void> call(String directoryPath, Set<String> profileIds) async {
+    if (!entered.isCompleted) {
+      entered.complete();
+    }
+    await gate.future;
+    throw const PersistenceError('simulated storage failure');
   }
 }
 
@@ -496,6 +516,58 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
       expect(fixture.setProfiles.calls, 1);
+      expect(await fixture.storedMembership(), <String>{'pa'});
+    });
+
+    testWidgets(
+        'a persistence failure shows a retry snackbar and keeps the dialog '
+        'open with save re-enabled', (tester) async {
+      final fixture = _DirectoryFixture();
+      await fixture.seedProfiles([
+        _profile('pa', 'Alpha'),
+        _profile('pb', 'Beta'),
+      ]);
+      await fixture.seedDirectory(
+        path: '/library/dir1',
+        profileIds: <String>['pa'],
+      );
+      final entered = Completer<void>();
+      final gate = Completer<void>();
+      final container = fixture.container(
+        activeId: 'pa',
+        extra: <Override>[
+          setDirectoryProfilesUseCaseProvider.overrideWithValue(
+            _FailingSetDirectoryProfiles(entered, gate),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      await fixture.pumpDialog(tester, container, _directory(<String>['pa']));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Beta'));
+      await tester.pump();
+      expect(_checkboxValue(tester, 'Beta'), isTrue);
+
+      await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+      await tester.pump();
+      await entered.future;
+      expect(_saveEnabled(tester), isFalse);
+
+      // The write fails once the gate opens: the generic retry snackbar
+      // appears, the dialog stays open, and saving resets so Save works again.
+      gate.complete();
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(
+        find.text('Could not save changes. Please try again.'),
+        findsOneWidget,
+      );
+      expect(find.text('simulated storage failure'), findsNothing);
+      expect(find.byType(DirectoryProfileDialog), findsOneWidget);
+      expect(_saveEnabled(tester), isTrue);
       expect(await fixture.storedMembership(), <String>{'pa'});
     });
   });

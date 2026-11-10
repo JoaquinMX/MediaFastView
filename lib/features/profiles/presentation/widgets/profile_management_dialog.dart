@@ -5,6 +5,7 @@ import '../../../../shared/providers/active_profile_provider.dart';
 import '../../../../shared/providers/profile_providers.dart';
 import '../../domain/entities/profile_entity.dart';
 import '../../../../core/error/app_error.dart';
+import '../../../../core/services/logging_service.dart';
 import '../../domain/profile_validation.dart';
 
 /// Create, rename and delete profiles.
@@ -169,7 +170,8 @@ class ProfileManagementDialog extends ConsumerWidget {
           context,
         ).showSnackBar(SnackBar(content: Text(error.message)));
       }
-    } on PersistenceError {
+    } on PersistenceError catch (error) {
+      LoggingService.instance.warning('Profile save failed: $error');
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(

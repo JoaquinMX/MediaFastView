@@ -17,6 +17,7 @@ import 'package:media_fast_view/features/profiles/domain/use_cases/delete_profil
 import 'package:media_fast_view/features/profiles/domain/use_cases/get_profiles_use_case.dart';
 import 'package:media_fast_view/features/profiles/domain/use_cases/rename_profile_use_case.dart';
 import 'package:media_fast_view/core/error/app_error.dart';
+import 'package:media_fast_view/core/services/logging_service.dart';
 import 'package:media_fast_view/features/profiles/presentation/widgets/profile_management_dialog.dart';
 import 'package:media_fast_view/features/tagging/data/isar/isar_saved_filter_data_source.dart';
 import 'package:media_fast_view/features/tagging/data/isar/isar_tag_data_source.dart';
@@ -78,6 +79,17 @@ class _FailingSaveRepository implements ProfileRepository {
 
   @override
   Future<void> removeProfile(String id) => _delegate.removeProfile(id);
+}
+
+/// Captures log records written through [LoggingService], so tests can assert
+/// that a failure path logs instead of staying silent in the console.
+class _CapturingLogOutput implements LogOutput {
+  final List<String> messages = <String>[];
+
+  @override
+  void write(LogLevel level, String message, Map<String, dynamic>? context) {
+    messages.add('$level: $message');
+  }
 }
 
 ProfileEntity _profile(String id, String name, [int sortOrder = 0]) {
@@ -610,6 +622,9 @@ void main() {
         ],
       );
       addTearDown(container.dispose);
+      final logs = _CapturingLogOutput();
+      LoggingService.instance.addOutput(logs);
+      addTearDown(() => LoggingService.instance.removeOutput(logs));
 
       await fixture.pumpDialog(tester, container);
       await tester.pumpAndSettle();
@@ -622,11 +637,19 @@ void main() {
 
       // The storage failure is reported generically instead of dying in the
       // console; the internal message never leaks to the UI.
+      expect(tester.takeException(), isNull);
       expect(
         find.text('Could not save changes. Please try again.'),
         findsOneWidget,
       );
       expect(find.text('simulated storage failure'), findsNothing);
+      // The failure is also logged so the silent-snackbar path leaves a trace.
+      expect(
+        logs.messages.any(
+          (message) => message.contains('simulated storage failure'),
+        ),
+        isTrue,
+      );
       expect((await fixture.storedProfiles()), hasLength(1));
     });
   });

@@ -40,7 +40,8 @@ class ProfileBootstrap {
   /// barrier above has passed. [Future.wait] joins both outcomes: a failure in
   /// either operation throws, and both are always observed — never abandoned
   /// or left to surface as an unhandled async error. When both fail, the first
-  /// failure in time is the one that surfaces.
+  /// failure in time is the one that surfaces. [Future.wait] defaults to
+  /// `eagerError: false`, so the throw waits for both operations to complete.
   Future<String> resolve() async {
     await _database.open();
 

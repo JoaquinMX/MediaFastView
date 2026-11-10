@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../../core/error/app_error.dart';
 import '../../../../shared/providers/profile_providers.dart';
 import '../../../../shared/providers/repository_providers.dart';
 import '../../../media_library/domain/entities/directory_entity.dart';
@@ -130,6 +131,16 @@ class _DirectoryProfileDialogState
       ScaffoldMessenger.of(
         context,
       ).showSnackBar(SnackBar(content: Text(error.message)));
+      return;
+    } on PersistenceError {
+      if (!mounted) {
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Could not save changes. Please try again.'),
+        ),
+      );
       return;
     } finally {
       if (mounted) {
