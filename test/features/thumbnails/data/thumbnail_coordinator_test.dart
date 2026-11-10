@@ -93,6 +93,58 @@ class _ProgressGenerator extends _ControlledGenerator
   }
 }
 
+class _GatedReadCache extends ThumbnailDiskCache {
+  _GatedReadCache({required super.directoryResolver, this.gateFirstRead = false});
+
+  final bool gateFirstRead;
+  final Completer<File?> gate = Completer<File?>();
+  int reads = 0;
+
+  @override
+  Future<File?> read(ThumbnailRequest request) {
+    reads += 1;
+    if (gateFirstRead && reads == 1) {
+      return gate.future;
+    }
+    return super.read(request);
+  }
+}
+
+class _CountingCache extends ThumbnailDiskCache {
+  _CountingCache({required super.directoryResolver});
+
+  int reads = 0;
+
+  @override
+  Future<File?> read(ThumbnailRequest request) {
+    reads += 1;
+    return super.read(request);
+  }
+}
+
+class _NeverReadCache extends ThumbnailDiskCache {
+  _NeverReadCache({required super.directoryResolver});
+
+  int reads = 0;
+
+  @override
+  Future<File?> read(ThumbnailRequest request) {
+    reads += 1;
+    return Completer<File?>().future;
+  }
+}
+
+ThumbnailRequest _diskRequest(String path) {
+  return ThumbnailRequest(
+    path: path,
+    mediaType: MediaType.image,
+    sourceSize: 10,
+    sourceLastModified: DateTime.utc(2025),
+    thumbnailSize: ThumbnailSize.medium,
+    diskCacheEnabled: true,
+  );
+}
+
 ThumbnailRequest _request(String path) {
   return ThumbnailRequest(
     path: path,
@@ -262,4 +314,281 @@ void main() {
       await Future<void>.delayed(Duration.zero);
     },
   );
+
+  test(
+    'coalesces concurrent disk lookups into one read and one generation',
+    () async {
+      final countingCache = _CountingCache(
+        directoryResolver: () async => temporaryDirectory,
+      );
+      final diskCoordinator = ThumbnailCoordinator(
+        generator: generator,
+        cache: countingCache,
+      );
+      addTearDown(diskCoordinator.dispose);
+
+      final request = _diskRequest('/library/shared-miss.jpg');
+      final futures = <Future<ThumbnailResult>>[
+        for (var i = 0; i < 5; i++) diskCoordinator.load(request),
+      ];
+      // Real disk I/O backs the shared lookup; wait until it resolves and
+      // the single generation starts instead of assuming one event-loop
+      // turn is enough.
+      for (
+        var i = 0;
+        i < 100 && generator.generations.isEmpty;
+        i++
+      ) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+
+      expect(countingCache.reads, 1);
+      expect(generator.generations, hasLength(1));
+      generator.complete(0);
+
+      final results = await Future.wait(futures);
+      expect(results, hasLength(5));
+      for (final result in results) {
+        expect(result.isCacheHit, isFalse);
+        expect(result.payload, isA<FileThumbnailPayload>());
+      }
+    },
+  );
+
+  test(
+    'serves concurrent cache hits from one lookup without native work',
+    () async {
+      final countingCache = _CountingCache(
+        directoryResolver: () async => temporaryDirectory,
+      );
+      final diskCoordinator = ThumbnailCoordinator(
+        generator: generator,
+        cache: countingCache,
+      );
+      addTearDown(diskCoordinator.dispose);
+
+      final request = _diskRequest('/library/shared-hit.jpg');
+      final written = await countingCache.write(
+        request,
+        List<int>.filled(16, 7),
+      );
+      countingCache.reads = 0;
+
+      final futures = <Future<ThumbnailResult>>[
+        for (var i = 0; i < 5; i++) diskCoordinator.load(request),
+      ];
+      final results = await Future.wait(futures);
+
+      expect(countingCache.reads, 1);
+      expect(generator.generations, isEmpty);
+      for (final result in results) {
+        expect(result.isCacheHit, isTrue);
+        final payload = result.payload;
+        expect(payload, isA<FileThumbnailPayload>());
+        expect(
+          (payload as FileThumbnailPayload).path,
+          written.path,
+        );
+        expect(await File(payload.path).exists(), isTrue);
+      }
+    },
+  );
+
+  test(
+    'cancelling one disk-lookup subscriber leaves the other unaffected',
+    () async {
+      final countingCache = _CountingCache(
+        directoryResolver: () async => temporaryDirectory,
+      );
+      final diskCoordinator = ThumbnailCoordinator(
+        generator: generator,
+        cache: countingCache,
+      );
+      addTearDown(diskCoordinator.dispose);
+
+      final request = _diskRequest('/library/shared-cancel.jpg');
+      await countingCache.write(request, List<int>.filled(16, 7));
+
+      final cancellationToken = ThumbnailCancellationToken();
+      final first = diskCoordinator.load(
+        request,
+        cancellationToken: cancellationToken,
+      );
+      final second = diskCoordinator.load(request);
+      cancellationToken.cancel();
+
+      await expectLater(
+        first,
+        throwsA(isA<ThumbnailCancelledException>()),
+      );
+      final result = await second;
+      expect(result.isCacheHit, isTrue);
+      expect(generator.generations, isEmpty);
+    },
+  );
+
+  test(
+    'cancelling one generation subscriber leaves the other unaffected',
+    () async {
+      final cancellationToken = ThumbnailCancellationToken();
+      final request = _request('/library/shared-generation.jpg');
+      final first = coordinator.load(
+        request,
+        cancellationToken: cancellationToken,
+      );
+      final second = coordinator.load(request);
+      await Future<void>.delayed(Duration.zero);
+      expect(generator.generations, hasLength(1));
+
+      cancellationToken.cancel();
+      await expectLater(
+        first,
+        throwsA(isA<ThumbnailCancelledException>()),
+      );
+      expect(generator.cancelledRequestIds, isEmpty);
+
+      generator.complete(0);
+      final result = await second;
+      expect(result.isCacheHit, isFalse);
+    },
+  );
+
+  test(
+    'a timed-out disk lookup releases its key so later loads retry',
+    () async {
+      const lookupTimeout = Duration(milliseconds: 50);
+      final gatedCache = _GatedReadCache(
+        directoryResolver: () async => temporaryDirectory,
+        gateFirstRead: true,
+      );
+      final retryCoordinator = ThumbnailCoordinator(
+        generator: generator,
+        cache: gatedCache,
+        diskLookupTimeout: lookupTimeout,
+      );
+      addTearDown(retryCoordinator.dispose);
+
+      final request = _diskRequest('/library/wedged-lookup.jpg');
+      final stopwatch = Stopwatch()..start();
+      final wedged = retryCoordinator.load(request);
+      await expectLater(wedged, throwsA(isA<TimeoutException>()));
+      // The lookup was bounded instead of hanging forever.
+      expect(stopwatch.elapsed, greaterThanOrEqualTo(lookupTimeout));
+      expect(gatedCache.reads, 1);
+
+      // The key was dropped on timeout: unblock the cache and retry. The
+      // second load re-resolves (instead of reusing the wedged future) and
+      // proceeds to generation.
+      gatedCache.gate.complete(null);
+      final retried = retryCoordinator.load(request);
+      for (
+        var i = 0;
+        i < 100 && generator.generations.isEmpty;
+        i++
+      ) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(gatedCache.reads, 2);
+      expect(generator.generations, hasLength(1));
+      generator.complete(0);
+
+      final result = await retried;
+      expect(result.isCacheHit, isFalse);
+      expect(result.payload, isA<FileThumbnailPayload>());
+    },
+  );
+
+  test('disk lookups arm no zone timer unless a timeout is supplied', () async {
+    final neverCache = _NeverReadCache(
+      directoryResolver: () async => temporaryDirectory,
+    );
+    final defaultCoordinator = ThumbnailCoordinator(
+      generator: generator,
+      cache: neverCache,
+    );
+    addTearDown(defaultCoordinator.dispose);
+    // Opt-in contract: the default is null (pre-R1 behavior).
+    expect(defaultCoordinator.diskLookupTimeout, isNull);
+
+    ZoneSpecification countingSpec(void Function() onTimer) {
+      return ZoneSpecification(
+        createTimer: (self, parent, zone, duration, callback) {
+          onTimer();
+          return parent.createTimer(zone, duration, callback);
+        },
+        createPeriodicTimer: (self, parent, zone, period, callback) {
+          onTimer();
+          return parent.createPeriodicTimer(zone, period, callback);
+        },
+      );
+    }
+
+    final request = _diskRequest('/library/default-no-timer.jpg');
+    var defaultTimerCount = 0;
+    late final Future<ThumbnailResult> defaultPending;
+    runZoned(() {
+      defaultPending = defaultCoordinator.load(request);
+    }, zoneSpecification: countingSpec(() => defaultTimerCount += 1));
+
+    // Real prod path exercised: the shared read started...
+    expect(neverCache.reads, 1);
+    // ...without arming any zone timer.
+    expect(defaultTimerCount, 0);
+    unawaited(defaultPending.then((_) {}, onError: (_) {}));
+
+    // Positive control: an explicit timeout arms exactly one zone timer and
+    // bounds the wedged lookup, proving this test observes timer creation
+    // instead of passing vacuously.
+    final timedCoordinator = ThumbnailCoordinator(
+      generator: generator,
+      cache: neverCache,
+      diskLookupTimeout: const Duration(milliseconds: 50),
+    );
+    addTearDown(timedCoordinator.dispose);
+    expect(
+      timedCoordinator.diskLookupTimeout,
+      const Duration(milliseconds: 50),
+    );
+    var timedTimerCount = 0;
+    late final Future<ThumbnailResult> timedPending;
+    runZoned(() {
+      timedPending = timedCoordinator.load(request);
+    }, zoneSpecification: countingSpec(() => timedTimerCount += 1));
+    expect(neverCache.reads, 2);
+    expect(timedTimerCount, 1);
+    await expectLater(timedPending, throwsA(isA<TimeoutException>()));
+  });
+
+  test('dispose drops in-flight disk lookups', () async {
+    final gatedCache = _GatedReadCache(
+      directoryResolver: () async => temporaryDirectory,
+      gateFirstRead: true,
+    );
+    final disposingCoordinator = ThumbnailCoordinator(
+      generator: generator,
+      cache: gatedCache,
+      diskLookupTimeout: const Duration(milliseconds: 50),
+    );
+
+    final request = _diskRequest('/library/dispose-during-lookup.jpg');
+    final pending = disposingCoordinator.load(request);
+    final pendingExpectation = expectLater(
+      pending,
+      throwsA(isA<TimeoutException>()),
+    );
+
+    // Dispose must return promptly even with a lookup in flight, and must
+    // not leave the key wedged behind.
+    await disposingCoordinator.dispose().timeout(
+      const Duration(seconds: 5),
+    );
+    await pendingExpectation;
+    expect(gatedCache.reads, 1);
+
+    // The coordinator is shut down: new loads are rejected immediately.
+    await expectLater(
+      disposingCoordinator.load(request),
+      throwsA(isA<ThumbnailCancelledException>()),
+    );
+  });
 }

@@ -31,7 +31,7 @@ MediaEntity _video() {
   );
 }
 
-Widget _subject() {
+Widget _subject({BoxFit fit = BoxFit.cover}) {
   return MaterialApp(
     home: Scaffold(
       body: SizedBox(
@@ -39,6 +39,7 @@ Widget _subject() {
         height: 80,
         child: MediaThumbnail(
           media: _video(),
+          fit: fit,
           placeholderBuilder: (_) => const ColoredBox(
             key: Key('thumbnail-loading'),
             color: Colors.grey,
@@ -102,5 +103,308 @@ void main() {
     await tester.pump();
 
     expect(find.byKey(const Key('thumbnail-error')), findsOneWidget);
+  });
+
+  group('thumbnail sizing helpers', () {
+    test('uses the longest finite layout edge', () {
+      expect(
+        longestFiniteLogicalEdge(
+          const BoxConstraints(maxWidth: 120, maxHeight: 80),
+        ),
+        120,
+      );
+      expect(
+        longestFiniteLogicalEdge(
+          const BoxConstraints(maxWidth: 80, maxHeight: 200),
+        ),
+        200,
+      );
+    });
+
+    test('falls back per missing edge instead of inventing 512', () {
+      // Only the width is bounded: the height must not pull the bucket up
+      // to the unbounded fallback.
+      expect(
+        longestFiniteLogicalEdge(const BoxConstraints(maxWidth: 120)),
+        120,
+      );
+      expect(
+        longestFiniteLogicalEdge(const BoxConstraints(maxHeight: 80)),
+        80,
+      );
+    });
+
+    test('falls back to 512 logical pixels when nothing is finite', () {
+      expect(
+        longestFiniteLogicalEdge(const BoxConstraints()),
+        unboundedThumbnailLogicalEdge,
+      );
+      expect(unboundedThumbnailLogicalEdge, 512);
+    });
+
+    test('selects the 256/512/1024 buckets from physical pixels', () {
+      expect(thumbnailBucketFor(120, 1), ThumbnailSize.small);
+      expect(thumbnailBucketFor(256, 1), ThumbnailSize.small);
+      expect(thumbnailBucketFor(120, 3), ThumbnailSize.medium);
+      expect(thumbnailBucketFor(512, 1), ThumbnailSize.medium);
+      expect(thumbnailBucketFor(171, 3), ThumbnailSize.large);
+      expect(thumbnailBucketFor(2000, 1), ThumbnailSize.large);
+    });
+
+    test('scales the decode clamp to the layout box at the bucket', () {
+      // 120x80 at DPR 1 → 120 physical → small bucket, long edge decodes
+      // at 256 while the short edge follows the box aspect.
+      expect(
+        thumbnailDecodeSize(
+          constraints: BoxConstraints.tightFor(width: 120, height: 80),
+          devicePixelRatio: 1,
+          bucket: ThumbnailSize.small,
+        ),
+        (width: 256, height: 171),
+      );
+      // 120x80 at DPR 3 → 360 physical → medium bucket.
+      expect(
+        thumbnailDecodeSize(
+          constraints: BoxConstraints.tightFor(width: 120, height: 80),
+          devicePixelRatio: 3,
+          bucket: ThumbnailSize.medium,
+        ),
+        (width: 512, height: 341),
+      );
+    });
+
+    test('bounds unbounded layouts by the square bucket', () {
+      expect(
+        thumbnailDecodeSize(
+          constraints: const BoxConstraints(),
+          devicePixelRatio: 1,
+          bucket: ThumbnailSize.medium,
+        ),
+        (width: 512, height: 512),
+      );
+      expect(
+        thumbnailDecodeSize(
+          constraints: const BoxConstraints(maxWidth: 120),
+          devicePixelRatio: 1,
+          bucket: ThumbnailSize.small,
+        ),
+        (width: 256, height: 256),
+      );
+    });
+  });
+
+  testWidgets('clamps the decode to the bucket without changing fit', (
+    tester,
+  ) async {
+    final result = Completer<ThumbnailResult>();
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: <Override>[
+          thumbnailDiskCacheEnabledProvider.overrideWithValue(false),
+          thumbnailProvider.overrideWith((ref, request) => result.future),
+        ],
+        child: _subject(),
+      ),
+    );
+    result.complete(
+      ThumbnailResult(
+        payload: MemoryThumbnailPayload(_transparentPng),
+        isCacheHit: false,
+      ),
+    );
+    await tester.pump();
+
+    // Default test DPR is 3: 120 logical pixels select the medium bucket and
+    // the 120x80 box decodes at 512x341.
+    final image = tester.widget<Image>(find.byType(Image));
+    expect(image.fit, BoxFit.cover);
+    expect(image.gaplessPlayback, isTrue);
+    final resize = image.image as ResizeImage;
+    expect(resize.policy, ResizeImagePolicy.fit);
+    expect(resize.width, 512);
+    expect(resize.height, 341);
+  });
+
+  testWidgets('selects the small bucket at DPR 1', (tester) async {
+    final result = Completer<ThumbnailResult>();
+    ThumbnailRequest? capturedRequest;
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: <Override>[
+          thumbnailDiskCacheEnabledProvider.overrideWithValue(false),
+          thumbnailProvider.overrideWith((ref, request) {
+            capturedRequest = request;
+            return result.future;
+          }),
+        ],
+        child: MediaQuery(
+          data: const MediaQueryData(devicePixelRatio: 1),
+          child: _subject(),
+        ),
+      ),
+    );
+    expect(capturedRequest?.thumbnailSize, ThumbnailSize.small);
+
+    result.complete(
+      ThumbnailResult(
+        payload: MemoryThumbnailPayload(_transparentPng),
+        isCacheHit: false,
+      ),
+    );
+    await tester.pump();
+
+    final resize =
+        tester.widget<Image>(find.byType(Image)).image as ResizeImage;
+    expect(resize.width, 256);
+    expect(resize.height, 171);
+  });
+
+  testWidgets('honours a custom fit on the decoded image', (tester) async {
+    final result = Completer<ThumbnailResult>();
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: <Override>[
+          thumbnailDiskCacheEnabledProvider.overrideWithValue(false),
+          thumbnailProvider.overrideWith((ref, request) => result.future),
+        ],
+        child: _subject(fit: BoxFit.contain),
+      ),
+    );
+    result.complete(
+      ThumbnailResult(
+        payload: MemoryThumbnailPayload(_transparentPng),
+        isCacheHit: false,
+      ),
+    );
+    await tester.pump();
+
+    expect(tester.widget<Image>(find.byType(Image)).fit, BoxFit.contain);
+  });
+
+  testWidgets('image updates do not rebuild surrounding layout work', (
+    tester,
+  ) async {
+    final result = Completer<ThumbnailResult>();
+    var outerBuilds = 0;
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: <Override>[
+          thumbnailDiskCacheEnabledProvider.overrideWithValue(false),
+          thumbnailProvider.overrideWith((ref, request) => result.future),
+        ],
+        child: MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (context) {
+                outerBuilds += 1;
+                return SizedBox(
+                  width: 120,
+                  height: 80,
+                  child: MediaThumbnail(
+                    media: _video(),
+                    placeholderBuilder: (_) => const ColoredBox(
+                      key: Key('thumbnail-loading'),
+                      color: Colors.grey,
+                    ),
+                    errorBuilder: (_) => const ColoredBox(
+                      key: Key('thumbnail-error'),
+                      color: Colors.red,
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+    expect(outerBuilds, 1);
+    expect(find.byKey(const Key('thumbnail-loading')), findsOneWidget);
+
+    result.complete(
+      ThumbnailResult(
+        payload: MemoryThumbnailPayload(_transparentPng),
+        isCacheHit: false,
+      ),
+    );
+    await tester.pump();
+
+    expect(find.byType(Image), findsOneWidget);
+    expect(outerBuilds, 1);
+  });
+
+  testWidgets('refreshing the thumbnail refetches without touching layout', (
+    tester,
+  ) async {
+    final first = Completer<ThumbnailResult>();
+    var loads = 0;
+    var outerBuilds = 0;
+    final container = ProviderContainer(
+      overrides: <Override>[
+        thumbnailDiskCacheEnabledProvider.overrideWithValue(false),
+        thumbnailProvider.overrideWith((ref, request) {
+          loads += 1;
+          if (loads == 1) {
+            return first.future;
+          }
+          return Future.value(
+            ThumbnailResult(
+              payload: MemoryThumbnailPayload(_transparentPng),
+              isCacheHit: false,
+            ),
+          );
+        }),
+      ],
+    );
+    addTearDown(container.dispose);
+
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (context) {
+                outerBuilds += 1;
+                return SizedBox(
+                  width: 120,
+                  height: 80,
+                  child: MediaThumbnail(
+                    media: _video(),
+                    placeholderBuilder: (_) => const ColoredBox(
+                      color: Colors.grey,
+                    ),
+                    errorBuilder: (_) =>
+                        const ColoredBox(color: Colors.red),
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+    first.complete(
+      ThumbnailResult(
+        payload: MemoryThumbnailPayload(_transparentPng),
+        isCacheHit: false,
+      ),
+    );
+    await tester.pump();
+    expect(find.byType(Image), findsOneWidget);
+    expect(loads, 1);
+    expect(outerBuilds, 1);
+
+    container.invalidate(thumbnailProvider);
+    await tester.pump();
+    await tester.pump();
+
+    expect(loads, 2);
+    expect(find.byType(Image), findsOneWidget);
+    expect(outerBuilds, 1);
   });
 }

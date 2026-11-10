@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:uuid/uuid.dart';
 import 'package:media_fast_view/features/thumbnails/data/native_thumbnail_generator.dart';
@@ -49,6 +50,7 @@ class ThumbnailCoordinator {
     Uuid uuid = const Uuid(),
     this.maximumConcurrent = 2,
     this.maximumBackgroundConcurrent = 1,
+    this.diskLookupTimeout,
   }) : _generator = generator,
        _cache = cache,
        _uuid = uuid;
@@ -59,9 +61,22 @@ class ThumbnailCoordinator {
   final int maximumConcurrent;
   final int maximumBackgroundConcurrent;
 
+  /// Opt-in bound for a shared disk lookup. When non-null, a never-settling
+  /// cache read fails (and releases its key) after this duration so later
+  /// loads retry instead of wedging on the stale entry forever.
+  ///
+  /// Defaults to null (no timeout): `Future.timeout` arms a zone Timer
+  /// immediately, which pollutes FakeAsync zones for downstream widget-test
+  /// consumers with in-flight lookups. `dispose()` always clears
+  /// `_inflightDiskReads` as the always-on wedge protection; pass an explicit
+  /// timeout only when the caller needs a time bound as well.
+  final Duration? diskLookupTimeout;
+
   final List<_ThumbnailJob> _visibleQueue = <_ThumbnailJob>[];
   final List<_ThumbnailJob> _backgroundQueue = <_ThumbnailJob>[];
   final Map<String, _ThumbnailJob> _jobs = <String, _ThumbnailJob>{};
+  final Map<String, Future<File?>> _inflightDiskReads =
+      <String, Future<File?>>{};
   int _activeCount = 0;
   int _activeBackgroundCount = 0;
   bool _isDisposed = false;
@@ -109,7 +124,7 @@ class ThumbnailCoordinator {
     }
 
     if (request.diskCacheEnabled) {
-      final cached = await _cache.read(request);
+      final cached = await _sharedDiskLookup(request);
       if (_isDisposed || cancellationToken?.isCancelled == true) {
         throw const ThumbnailCancelledException();
       }
@@ -127,6 +142,56 @@ class ThumbnailCoordinator {
       cancellationToken: cancellationToken,
       onProgress: onProgress,
     );
+  }
+
+  /// Shares one disk read between concurrent equivalent loads. Each caller
+  /// awaits the same future, so a cache hit resolves for everyone without
+  /// creating a generation job (and without consuming a decoder slot), while
+  /// per-subscriber cancellation still applies after the await. When
+  /// [diskLookupTimeout] is non-null the shared lookup is bounded by it: on
+  /// timeout the key is dropped so a wedged read cannot pin the key forever
+  /// and later loads retry. When null (the default) no zone Timer is armed.
+  Future<File?> _sharedDiskLookup(ThumbnailRequest request) {
+    final lookupKey = 'disk:${_cache.keyFor(request)}';
+    final ongoing = _inflightDiskReads[lookupKey];
+    if (ongoing != null) {
+      return ongoing;
+    }
+    final Future<File?> read = _cache.read(request);
+    final Duration? bound = diskLookupTimeout;
+    late final Future<File?> lookup;
+    if (bound == null) {
+      lookup = read;
+    } else {
+      lookup = read.timeout(
+        bound,
+        onTimeout: () {
+          if (identical(_inflightDiskReads[lookupKey], lookup)) {
+            _inflightDiskReads.remove(lookupKey);
+          }
+          throw TimeoutException(
+            'Thumbnail disk lookup timed out',
+            bound,
+          );
+        },
+      );
+    }
+    _inflightDiskReads[lookupKey] = lookup;
+    // Detach cleanup from the shared future so a throwing lookup does not
+    // surface as an unhandled error here; every awaiting caller still
+    // observes the original result through [lookup].
+    unawaited(
+      lookup.then((_) {
+        if (identical(_inflightDiskReads[lookupKey], lookup)) {
+          _inflightDiskReads.remove(lookupKey);
+        }
+      }, onError: (_) {
+        if (identical(_inflightDiskReads[lookupKey], lookup)) {
+          _inflightDiskReads.remove(lookupKey);
+        }
+      }),
+    );
+    return lookup;
   }
 
   Future<ThumbnailResult> _enqueue(
@@ -332,6 +397,11 @@ class ThumbnailCoordinator {
       return;
     }
     _isDisposed = true;
+    // Drop shared lookups: a never-settling read must not wedge its key
+    // forever. Callers already holding the shared future still observe its
+    // own outcome (including the opt-in lookup timeout when one is
+    // configured); later loads re-resolve.
+    _inflightDiskReads.clear();
     final jobs = List<_ThumbnailJob>.from(_jobs.values);
     _visibleQueue.clear();
     _backgroundQueue.clear();
