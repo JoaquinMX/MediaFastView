@@ -1,4 +1,7 @@
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
+import 'package:media_fast_view/core/services/isar_database.dart';
 import 'package:media_fast_view/features/media_library/data/isar/directory_collection.dart';
 import 'package:media_fast_view/features/media_library/data/isar/media_collection.dart';
 import 'package:media_fast_view/features/media_library/data/models/directory_model.dart';
@@ -9,8 +12,11 @@ import 'package:media_fast_view/features/tagging/data/isar/isar_tag_data_source.
 import 'package:media_fast_view/features/tagging/data/isar/tag_collection.dart';
 
 import '../../../../helpers/in_memory_isar_stores.dart';
+import 'real_isar_test_support.dart';
 
 void main() {
+  setUpAll(ensureIsarCoreInitialized);
+
   group('IsarTagDataSource', () {
     late FakeIsarDatabase database;
     late InMemoryTagCollectionStore tagStore;
@@ -117,6 +123,23 @@ void main() {
       expect(tags, equals(<TagModel>[tagB]));
     });
 
+    test('removeTag refuses a row whose tagId differs from the derived key',
+        () async {
+      final key = tagCollectionIdFromTagId('tag-1');
+      tagStore.seedAt(key, _buildTag('other-tag').toCollection());
+      expect((await tagStore.getById(key))?.tagId, 'other-tag');
+
+      await dataSource.removeTag('tag-1');
+
+      expect((await tagStore.getById(key))?.tagId, 'other-tag');
+      expect(
+        (await tagStore.getByProfileId('profile-1'))
+            .map((tag) => tag.tagId)
+            .toList(),
+        <String>['other-tag'],
+      );
+    });
+
     test('getTagsForMedia resolves tag models in stored order', () async {
       final tagA = _buildTag('tag-a');
       final tagB = _buildTag('tag-b');
@@ -164,6 +187,185 @@ void main() {
       final tags = await dataSource.getTagsForDirectory('unknown');
 
       expect(tags, isEmpty);
+    });
+
+    test('getTags orders names with case-sensitive Dart comparison', () async {
+      await _seedTags(<TagModel>[
+        _buildTag('tag-cherry').copyWith(name: 'cherry'),
+        _buildTag('tag-banana').copyWith(name: 'banana'),
+        _buildTag('tag-apple').copyWith(name: 'Apple'),
+      ]);
+
+      final tags = await dataSource.getTags();
+
+      // Dart code-unit order ('A' < 'b' < 'c'): a database sort must never
+      // silently replace this.
+      expect(
+        tags.map((tag) => tag.name).toList(),
+        <String>['Apple', 'banana', 'cherry'],
+      );
+    });
+
+    test('getTags returns only this profile tags', () async {
+      await _seedTags(<TagModel>[_buildTag('tag-1')]);
+      await tagStore.put(
+        _buildTag('tag-foreign').copyWith(profileId: 'profile-2').toCollection(),
+      );
+
+      final tags = await dataSource.getTags();
+
+      expect(tags.map((tag) => tag.id).toList(), <String>['tag-1']);
+    });
+
+    test('getTagsForMedia drops tags owned by another profile', () async {
+      final own = _buildTag('tag-own');
+      final foreign = _buildTag('tag-foreign').copyWith(
+        profileId: 'profile-2',
+      );
+      await _seedTags(<TagModel>[own]);
+      await tagStore.put(foreign.toCollection());
+
+      final media = _buildMedia(
+        'media-1',
+        'dir-1',
+        tagIds: <String>[foreign.id, own.id],
+      );
+      await mediaStore.put(media.toCollection());
+
+      final tags = await dataSource.getTagsForMedia(media.id);
+
+      expect(tags, equals(<TagModel>[own]));
+    });
+
+    test('getTagsForMedia skips tag ids with no stored row', () async {
+      final own = _buildTag('tag-own');
+      await _seedTags(<TagModel>[own]);
+
+      final media = _buildMedia(
+        'media-1',
+        'dir-1',
+        tagIds: <String>['missing', own.id],
+      );
+      await mediaStore.put(media.toCollection());
+
+      final tags = await dataSource.getTagsForMedia(media.id);
+
+      expect(tags, equals(<TagModel>[own]));
+    });
+
+    test('returns empty list when media not found', () async {
+      final tags = await dataSource.getTagsForMedia('unknown');
+
+      expect(tags, isEmpty);
+    });
+
+    test('saveTags with an empty list clears only this profile tags',
+        () async {
+      await dataSource.saveTags(<TagModel>[_buildTag('tag-1')]);
+      await tagStore.put(
+        _buildTag('tag-foreign').copyWith(profileId: 'profile-2').toCollection(),
+      );
+
+      await dataSource.saveTags(const <TagModel>[]);
+
+      expect(await dataSource.getTags(), isEmpty);
+      expect(
+        (await tagStore.getByProfileId('profile-2'))
+            .map((tag) => tag.tagId)
+            .toList(),
+        <String>['tag-foreign'],
+      );
+    });
+
+    test('clearTags preserves another profile tags', () async {
+      await dataSource.saveTags(<TagModel>[_buildTag('tag-1')]);
+      await tagStore.put(
+        _buildTag('tag-foreign').copyWith(profileId: 'profile-2').toCollection(),
+      );
+
+      await dataSource.clearTags();
+
+      expect(await dataSource.getTags(), isEmpty);
+      expect(
+        (await tagStore.getByProfileId('profile-2'))
+            .map((tag) => tag.tagId)
+            .toList(),
+        <String>['tag-foreign'],
+      );
+    });
+  });
+
+  group('IsarTagDataSource removeTag ownership guard (real Isar)', () {
+    late Directory directory;
+    late IsarDatabase database;
+    late IsarTagDataSource dataSource;
+    late IsarTagDataSource foreignDataSource;
+
+    TagModel tag(String id, String profileId) {
+      return TagModel(
+        id: id,
+        profileId: profileId,
+        name: 'Tag $id',
+        color: 0xFF112233,
+        createdAt: DateTime.utc(2024, 1, 1),
+      );
+    }
+
+    setUp(() async {
+      directory = await Directory.systemTemp.createTemp('tag-remove-guard-');
+      database = IsarDatabase(
+        schemas: const [
+          TagCollectionSchema,
+          MediaCollectionSchema,
+          DirectoryCollectionSchema,
+        ],
+        name: 'tag-remove-guard',
+        directoryResolver: () async => directory,
+      );
+      dataSource = IsarTagDataSource(database, profileId: 'profile-1');
+      foreignDataSource = IsarTagDataSource(database, profileId: 'profile-2');
+    });
+
+    tearDown(() async {
+      await database.close();
+      if (await directory.exists()) {
+        await directory.delete(recursive: true);
+      }
+    });
+
+    test('removes a tag owned by this profile', () async {
+      await dataSource.addTag(tag('tag-own', 'profile-1'));
+      await dataSource.addTag(tag('tag-keep', 'profile-1'));
+
+      await dataSource.removeTag('tag-own');
+
+      expect(
+        (await dataSource.getTags()).map((tag) => tag.id).toList(),
+        <String>['tag-keep'],
+      );
+    });
+
+    test('leaves a foreign-profile tag intact', () async {
+      await foreignDataSource.addTag(tag('tag-foreign', 'profile-2'));
+
+      await dataSource.removeTag('tag-foreign');
+
+      expect(
+        (await foreignDataSource.getTags()).map((tag) => tag.id).toList(),
+        <String>['tag-foreign'],
+      );
+      expect(await dataSource.getTags(), isEmpty);
+    });
+
+    test('missing id is a no-op that keeps existing tags', () async {
+      await dataSource.addTag(tag('tag-own', 'profile-1'));
+
+      await dataSource.removeTag('missing');
+
+      expect(
+        (await dataSource.getTags()).map((tag) => tag.id).toList(),
+        <String>['tag-own'],
+      );
     });
   });
 }

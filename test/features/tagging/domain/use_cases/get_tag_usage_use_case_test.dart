@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_fast_view/features/media_library/domain/entities/directory_entity.dart';
 import 'package:media_fast_view/features/media_library/domain/entities/media_entity.dart';
@@ -141,6 +143,66 @@ void main() {
       seed(mediaItems: [media('m1', ['orphan'])]);
 
       expect(await useCase(), isEmpty);
+    });
+
+    test('starts all three reads before any completes', () async {
+      // Completer control: nothing is released until every read has started,
+      // proving the three fetches run in one concurrent group.
+      final tagsCompleter = Completer<List<TagEntity>>();
+      final mediaCompleter = Completer<List<MediaEntity>>();
+      final directoriesCompleter = Completer<List<DirectoryEntity>>();
+      when(tagRepository.getTags())
+          .thenAnswer((_) => tagsCompleter.future);
+      when(mediaRepository.getAllMedia())
+          .thenAnswer((_) => mediaCompleter.future);
+      when(directoryRepository.getDirectories())
+          .thenAnswer((_) => directoriesCompleter.future);
+
+      final future = useCase();
+
+      verify(tagRepository.getTags()).called(1);
+      verify(mediaRepository.getAllMedia()).called(1);
+      verify(directoryRepository.getDirectories()).called(1);
+
+      directoriesCompleter.complete([directory('d1', ['beach'])]);
+      mediaCompleter.complete([
+        media('m1', ['beach']),
+        media('m2', ['beach', 'orphan']),
+      ]);
+      tagsCompleter.complete([tag('beach')]);
+
+      final usage = await future;
+
+      expect(usage.keys, ['beach']);
+      expect(usage['beach'], const TagUsage(mediaCount: 2, directoryCount: 1));
+      verifyNoMoreInteractions(tagRepository);
+      verifyNoMoreInteractions(mediaRepository);
+      verifyNoMoreInteractions(directoryRepository);
+    });
+
+    test('a failing dependency surfaces instead of partial counts', () async {
+      final tagsCompleter = Completer<List<TagEntity>>();
+      final mediaCompleter = Completer<List<MediaEntity>>();
+      final directoriesCompleter = Completer<List<DirectoryEntity>>();
+      when(tagRepository.getTags())
+          .thenAnswer((_) => tagsCompleter.future);
+      when(mediaRepository.getAllMedia())
+          .thenAnswer((_) => mediaCompleter.future);
+      when(directoryRepository.getDirectories())
+          .thenAnswer((_) => directoriesCompleter.future);
+
+      final future = useCase();
+
+      verify(tagRepository.getTags()).called(1);
+      verify(mediaRepository.getAllMedia()).called(1);
+      verify(directoryRepository.getDirectories()).called(1);
+
+      // Every started read is observed: the losers still complete normally.
+      mediaCompleter.complete([media('m1', ['beach'])]);
+      directoriesCompleter.complete([directory('d1', ['beach'])]);
+      tagsCompleter.completeError(Exception('tags unavailable'));
+
+      await expectLater(future, throwsA(isA<Exception>()));
     });
   });
 

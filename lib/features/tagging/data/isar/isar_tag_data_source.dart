@@ -44,8 +44,8 @@ class IsarTagDataSource {
 
   /// Retrieves this profile's tags.
   Future<List<TagModel>> getTags() async {
-    await _ensureReady();
     try {
+      await _ensureReady();
       final collections = await _tagStore.getByProfileId(profileId);
       collections.sort((a, b) => a.name.compareTo(b.name));
       return collections
@@ -93,11 +93,24 @@ class IsarTagDataSource {
     }, 'Failed to update tag');
   }
 
-  /// Removes the tag identified by [id].
+  /// Removes the tag identified by [id] when this profile owns it.
+  ///
+  /// Missing rows and rows owned by another profile are a no-op: tag ids are
+  /// UUIDs, but the delete still verifies ownership inside the same write
+  /// transaction rather than trusting the bare id-derived key.
   Future<void> removeTag(String id) async {
     await _executeSafely(() async {
       await _tagStore.writeTxn(() async {
-        await _tagStore.deleteById(tagCollectionIdFromTagId(id));
+        final key = tagCollectionIdFromTagId(id);
+        final existing = await _tagStore.getById(key);
+        // The Isar id is a hash of the tag id, so confirm the row is really
+        // this tag — and that it belongs to this profile — before deleting.
+        if (existing == null ||
+            existing.tagId != id ||
+            existing.profileId != profileId) {
+          return;
+        }
+        await _tagStore.deleteById(key);
       });
     }, 'Failed to remove tag');
   }
@@ -120,8 +133,8 @@ class IsarTagDataSource {
 
   /// Resolves the tags assigned to the media entry identified by [mediaId].
   Future<List<TagModel>> getTagsForMedia(String mediaId) async {
-    await _ensureReady();
     try {
+      await _ensureReady();
       final media = await _mediaStore.getByMediaId(mediaId);
       if (media == null || media.tagIds.isEmpty) {
         return const <TagModel>[];
@@ -137,8 +150,8 @@ class IsarTagDataSource {
 
   /// Resolves the tags assigned to the directory identified by [directoryId].
   Future<List<TagModel>> getTagsForDirectory(String directoryId) async {
-    await _ensureReady();
     try {
+      await _ensureReady();
       final directory = await _directoryStore.getByDirectoryId(directoryId);
       if (directory == null || directory.tagIds.isEmpty) {
         return const <TagModel>[];
@@ -265,7 +278,7 @@ class IsarTagCollectionStore implements TagCollectionStore {
 
   @override
   Future<List<TagCollection>> getByProfileId(String profileId) {
-    return _collection.filter().profileIdEqualTo(profileId).findAll();
+    return _collection.where().profileIdEqualTo(profileId).findAll();
   }
 
   @override
@@ -290,7 +303,7 @@ class IsarTagCollectionStore implements TagCollectionStore {
 
   @override
   Future<void> deleteByProfileId(String profileId) async {
-    await _collection.filter().profileIdEqualTo(profileId).deleteAll();
+    await _collection.where().profileIdEqualTo(profileId).deleteAll();
   }
 
   @override
@@ -298,7 +311,7 @@ class IsarTagCollectionStore implements TagCollectionStore {
 
   @override
   Future<TagCollection?> getByTagId(String tagId) {
-    return _collection.filter().tagIdEqualTo(tagId).findFirst();
+    return _collection.where().tagIdEqualTo(tagId).findFirst();
   }
 
   @override

@@ -29,10 +29,16 @@ class GetTagUsageUseCase {
   /// Tags nothing references come back as [TagUsage.none] rather than missing,
   /// so the UI can say "Unused" instead of showing nothing.
   Future<Map<String, TagUsage>> call() async {
-    final List<TagEntity> tags = await _tagRepository.getTags();
-    final List<MediaEntity> media = await _mediaRepository.getAllMedia();
+    // One concurrent group: all three independent reads start together.
+    final results = await Future.wait([
+      _tagRepository.getTags(),
+      _mediaRepository.getAllMedia(),
+      _directoryRepository.getDirectories(),
+    ]);
+    final List<TagEntity> tags = results[0] as List<TagEntity>;
+    final List<MediaEntity> media = results[1] as List<MediaEntity>;
     final List<DirectoryEntity> directories =
-        await _directoryRepository.getDirectories();
+        results[2] as List<DirectoryEntity>;
 
     final usage = <String, TagUsage>{
       for (final tag in tags) tag.id: TagUsage.none,

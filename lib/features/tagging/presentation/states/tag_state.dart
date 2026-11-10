@@ -25,7 +25,7 @@ class TagLoaded extends TagState {
           _listEquals(tags, other.tags);
 
   @override
-  int get hashCode => tags.hashCode;
+  int get hashCode => Object.hashAll(tags);
 
   bool _listEquals(List<TagEntity> a, List<TagEntity> b) {
     if (a.length != b.length) return false;

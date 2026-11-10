@@ -1,6 +1,8 @@
 import 'dart:collection';
 
 import '../../../../core/utils/batch_update_result.dart';
+import '../../../media_library/domain/entities/directory_entity.dart';
+import '../../../media_library/domain/entities/media_entity.dart';
 import '../../../media_library/domain/repositories/directory_repository.dart';
 import '../../../media_library/domain/repositories/media_repository.dart';
 import '../entities/tag_entity.dart';
@@ -62,9 +64,14 @@ class MergeTagsUseCase {
       throw const TagValidationException('A tag cannot be merged into itself');
     }
 
-    final media = await _mediaRepository.filterMediaByTags([source.id]);
-    final directories =
-        await _directoryRepository.filterDirectoriesByTags([source.id]);
+    // Both discovery reads are independent, so they run in one concurrent
+    // group. The mutation phases below stay serial and ordered.
+    final discovered = await Future.wait([
+      _mediaRepository.filterMediaByTags([source.id]),
+      _directoryRepository.filterDirectoriesByTags([source.id]),
+    ]);
+    final media = discovered[0] as List<MediaEntity>;
+    final directories = discovered[1] as List<DirectoryEntity>;
 
     // Per-item payloads. Deliberately NOT AssignTagUseCase.setTagsForMedia,
     // which applies one tag list to every item — that would wipe whatever else

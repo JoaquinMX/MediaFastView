@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -25,6 +24,7 @@ import '../widgets/saved_filter_chip_strip.dart';
 import '../../../favorites/presentation/screens/slideshow_screen.dart';
 import '../../../favorites/presentation/view_models/favorites_view_model.dart';
 import '../../../full_screen/presentation/screens/full_screen_viewer_screen.dart';
+import '../../../media_library/domain/entities/directory_entity.dart';
 import '../../../media_library/domain/entities/directory_tree_node.dart';
 import '../../../media_library/domain/entities/media_entity.dart';
 import '../../../media_library/presentation/widgets/media_grid_item.dart';
@@ -41,7 +41,7 @@ import '../../../../shared/utils/directory_tree_builder.dart';
 /// What the tag, media-type and directory filters derive from the library.
 ///
 /// Cached across rebuilds so that selecting tiles — which changes none of it —
-/// does not pay for it again. See `_TagsScreenState._filterView`.
+/// does not pay for it again. See [_TagsLoadedBodyState._filterView].
 class _TagsFilterView {
   const _TagsFilterView({
     required this.selectedSections,
@@ -56,6 +56,768 @@ class _TagsFilterView {
   final List<TagDirectoryContent> selectedDirectories;
 }
 
+/// The filter inputs a rebuild depends on.
+///
+/// Everything the filter view derives, and nothing the grid selection owns.
+/// `selectedMediaIds` and `isSelectionMode` are deliberately absent: they
+/// change on every pointer move of a marquee drag, and they change nothing in
+/// the headers, the directory tree, or the derived media list.
+///
+/// Record `==` compares the collection fields by identity and the rest by
+/// value. The view model reuses the same immutable bucket instances
+/// (`identical`) for fields a selection edit does not touch, so a selection
+/// toggle yields an equal record and no rebuild; any filter edit hands over a
+/// new bucket (or a different [sectionsMeta]) and rebuilds.
+///
+/// [sectionsMeta] fingerprints the displayed tag metadata — id, name, colour,
+/// item count, favorites flag, and per-directory name/count — rather than just
+/// ids. `TagEntity` equality is id-only, so an id-only selector would miss a
+/// rename or recolour that keeps every id; the fingerprint observes it.
+typedef _TagsFilterDeps = ({
+  List<TagSection> sections,
+  String sectionsMeta,
+  Set<String> selectedTagIds,
+  Set<String> optionalTagIds,
+  Set<String> excludedTagIds,
+  TagFilterMode filterMode,
+  TagMediaTypeFilter mediaTypeFilter,
+  TagSelectionMode selectionMode,
+  List<DirectoryEntity> libraryDirectories,
+  Set<String> selectedDirectoryPaths,
+  Map<String, MediaEntity> mediaById,
+});
+
+/// 0 loading, 1 loaded, 2 empty, 3 error. Screen-status boundary: the body
+/// switches on this alone, so selection toggles never touch loading/empty.
+int _tagsStatusKind(TagsState state) {
+  if (state is TagsLoading) {
+    return 0;
+  }
+  if (state is TagsLoaded) {
+    return 1;
+  }
+  if (state is TagsEmpty) {
+    return 2;
+  }
+  return 3;
+}
+
+String _tagsErrorMessage(TagsState state) {
+  if (state is TagsError) {
+    return state.message;
+  }
+  return '';
+}
+
+_TagsFilterDeps _tagsFilterDeps(TagsState state) {
+  if (state is! TagsLoaded) {
+    return (
+      sections: const <TagSection>[],
+      sectionsMeta: '',
+      selectedTagIds: const <String>{},
+      optionalTagIds: const <String>{},
+      excludedTagIds: const <String>{},
+      filterMode: TagFilterMode.any,
+      mediaTypeFilter: TagMediaTypeFilter.all,
+      selectionMode: TagSelectionMode.required,
+      libraryDirectories: const <DirectoryEntity>[],
+      selectedDirectoryPaths: const <String>{},
+      mediaById: const <String, MediaEntity>{},
+    );
+  }
+  return (
+    sections: state.sections,
+    sectionsMeta: _sectionsDisplayFingerprint(state.sections),
+    selectedTagIds: state.selectedTagIds,
+    optionalTagIds: state.optionalTagIds,
+    excludedTagIds: state.excludedTagIds,
+    filterMode: state.filterMode,
+    mediaTypeFilter: state.mediaTypeFilter,
+    selectionMode: state.selectionMode,
+    libraryDirectories: state.libraryDirectories,
+    selectedDirectoryPaths: state.selectedDirectoryPaths,
+    mediaById: state.mediaById,
+  );
+}
+
+/// Displayed tag metadata, not just ids (see [_TagsFilterDeps]).
+String _sectionsDisplayFingerprint(List<TagSection> sections) {
+  final buffer = StringBuffer();
+  for (final section in sections) {
+    buffer.write(section.id);
+    buffer.write('\x00');
+    buffer.write(section.name);
+    buffer.write('\x00');
+    buffer.write(section.color);
+    buffer.write('\x00');
+    buffer.write(section.itemCount);
+    buffer.write('\x00');
+    buffer.write(section.isFavorites);
+    buffer.write('\x00');
+    buffer.write(section.directories.length);
+    for (final content in section.directories) {
+      buffer.write('\x00');
+      buffer.write(content.directory.id);
+      buffer.write('\x00');
+      buffer.write(content.directory.name);
+      buffer.write('\x00');
+      buffer.write(content.mediaIds.length);
+    }
+    buffer.write('\x01');
+  }
+  return buffer.toString();
+}
+
+List<TagSection> _resolveFilterSections(
+  List<TagSection> allSections,
+  List<TagSection> requiredSections,
+  List<TagSection> optionalSections,
+  bool hasSelectedTags,
+) {
+  if (hasSelectedTags) {
+    return _mergeSections(requiredSections, optionalSections);
+  }
+  return allSections;
+}
+
+List<TagSection> _mergeSections(
+  List<TagSection> requiredSections,
+  List<TagSection> optionalSections,
+) {
+  final map = <String, TagSection>{
+    for (final section in requiredSections) section.id: section,
+  };
+  for (final section in optionalSections) {
+    map.putIfAbsent(section.id, () => section);
+  }
+  return map.values.toList();
+}
+
+List<TagSection> _filterSectionsByDirectory(
+  List<TagSection> sections,
+  Set<String> selectedDirectoryPaths,
+  Map<String, MediaEntity> mediaById,
+) {
+  if (selectedDirectoryPaths.isEmpty) {
+    return sections;
+  }
+
+  bool isInSelectedDirectory(String mediaId) {
+    final media = mediaById[mediaId];
+    return media != null &&
+        _isInSelectedDirectory(media, selectedDirectoryPaths);
+  }
+
+  final filtered = <TagSection>[];
+
+  for (final section in sections) {
+    final filteredDirectories = section.directories
+        .map(
+          (content) => TagDirectoryContent(
+            directory: content.directory,
+            mediaIds: content.mediaIds
+                .where(isInSelectedDirectory)
+                .toList(growable: false),
+          ),
+        )
+        .where((content) => content.mediaIds.isNotEmpty)
+        .toList();
+
+    final filteredMedia = section.mediaIds
+        .where(isInSelectedDirectory)
+        .toList();
+
+    if (filteredDirectories.isEmpty && filteredMedia.isEmpty) {
+      continue;
+    }
+
+    filtered.add(
+      TagSection(
+        id: section.id,
+        name: section.name,
+        isFavorites: section.isFavorites,
+        directories: filteredDirectories,
+        mediaIds: filteredMedia,
+        itemCount:
+            filteredMedia.length +
+            filteredDirectories.fold<int>(
+              0,
+              (sum, entry) => sum + entry.mediaIds.length,
+            ),
+        color: section.color,
+      ),
+    );
+  }
+
+  return filtered;
+}
+
+List<MediaEntity> _filterMediaByDirectory(
+  List<MediaEntity> media,
+  Set<String> selectedDirectoryPaths,
+) {
+  if (selectedDirectoryPaths.isEmpty) {
+    return media;
+  }
+
+  return media
+      .where((item) => _isInSelectedDirectory(item, selectedDirectoryPaths))
+      .toList();
+}
+
+/// A media item matches when the directory it sits *directly* in is selected.
+///
+/// Selecting a folder cascades over its subtree in the view model, so this
+/// stays a single set lookup rather than an ancestor walk per item.
+bool _isInSelectedDirectory(
+  MediaEntity media,
+  Set<String> selectedDirectoryPaths,
+) {
+  return selectedDirectoryPaths.contains(p.dirname(p.normalize(media.path)));
+}
+
+List<MediaEntity> _filterMediaByType(
+  List<MediaEntity> media,
+  TagMediaTypeFilter filter,
+) {
+  return media.where((item) {
+    switch (filter) {
+      case TagMediaTypeFilter.images:
+        return item.type == MediaType.image;
+      case TagMediaTypeFilter.videos:
+        return item.type == MediaType.video;
+      case TagMediaTypeFilter.audio:
+        return item.type == MediaType.audio;
+      case TagMediaTypeFilter.all:
+        return item.type == MediaType.image ||
+            item.type == MediaType.video ||
+            item.type == MediaType.audio;
+    }
+  }).toList();
+}
+
+List<MediaEntity> _collectMediaFromSections(
+  List<TagSection> allSections,
+  List<TagSection> requiredSections,
+  List<TagSection> optionalSections,
+  TagFilterMode filterMode,
+  Set<String> excludedTagIds,
+  Map<String, MediaEntity> mediaById,
+) {
+  if (allSections.isEmpty) {
+    return const <MediaEntity>[];
+  }
+
+  final excludedSet = excludedTagIds;
+  final requiredIds = {for (final section in requiredSections) section.id};
+  final optionalIds = {for (final section in optionalSections) section.id};
+  final hasRequired = requiredSections.isNotEmpty;
+  final hasOptional = optionalSections.isNotEmpty;
+
+  final sectionsToScan = filterMode.isHybrid
+      ? _resolveFilterSections(
+          allSections,
+          requiredSections,
+          optionalSections,
+          hasRequired || hasOptional,
+        )
+      : (hasRequired ? requiredSections : allSections);
+
+  if (sectionsToScan.isEmpty) {
+    return const <MediaEntity>[];
+  }
+
+  final matchedMediaById = <String, MediaEntity>{};
+  final requiredCount = <String, int>{};
+  final optionalCount = <String, int>{};
+
+  for (final section in sectionsToScan) {
+    final seenInSection = <String>{};
+    for (final mediaId in section.allMediaIds) {
+      final media = mediaById[mediaId];
+      if (media == null) {
+        continue;
+      }
+      if (excludedSet.isNotEmpty && media.tagIds.any(excludedSet.contains)) {
+        continue;
+      }
+      matchedMediaById[media.id] = media;
+      if (seenInSection.add(media.id)) {
+        if (requiredIds.contains(section.id)) {
+          requiredCount.update(
+            media.id,
+            (value) => value + 1,
+            ifAbsent: () => 1,
+          );
+        }
+        if (optionalIds.contains(section.id)) {
+          optionalCount.update(
+            media.id,
+            (value) => value + 1,
+            ifAbsent: () => 1,
+          );
+        }
+      }
+    }
+  }
+
+  if (!filterMode.isHybrid) {
+    final requireAll = hasRequired && filterMode.matchesAll;
+    if (!requireAll) {
+      return matchedMediaById.values.toList();
+    }
+
+    final requiredMatches = requiredSections.length;
+    return requiredCount.entries
+        .where((entry) => entry.value == requiredMatches)
+        .map((entry) => matchedMediaById[entry.key]!)
+        .toList();
+  }
+
+  return matchedMediaById.values.where((media) {
+    final mediaId = media.id;
+    if (hasRequired) {
+      if ((requiredCount[mediaId] ?? 0) != requiredSections.length) {
+        return false;
+      }
+    }
+    if (hasOptional) {
+      if ((optionalCount[mediaId] ?? 0) == 0) {
+        return false;
+      }
+    }
+    return true;
+  }).toList();
+}
+
+List<TagDirectoryContent> _collectDirectoriesFromSections(
+  List<TagSection> sections,
+  Set<String> excludedTagIds,
+  Map<String, MediaEntity> mediaById,
+) {
+  if (sections.isEmpty) {
+    return const <TagDirectoryContent>[];
+  }
+
+  final excludedSet = excludedTagIds;
+  final map = <String, TagDirectoryContent>{};
+  for (final section in sections) {
+    for (final directoryContent in section.directories) {
+      if (excludedSet.isNotEmpty &&
+          directoryContent.directory.tagIds.any(excludedSet.contains)) {
+        continue;
+      }
+      final filteredMediaIds = directoryContent.mediaIds
+          .where((mediaId) {
+            final media = mediaById[mediaId];
+            if (media == null) {
+              return false;
+            }
+            if (excludedSet.isEmpty) {
+              return true;
+            }
+            return !media.tagIds.any(excludedSet.contains);
+          })
+          .toList(growable: false);
+      if (filteredMediaIds.isEmpty) {
+        continue;
+      }
+      map.update(
+        directoryContent.directory.id,
+        (existing) {
+          final merged = <String>{...existing.mediaIds, ...filteredMediaIds};
+          return TagDirectoryContent(
+            directory: directoryContent.directory,
+            mediaIds: merged.toList(growable: false),
+          );
+        },
+        ifAbsent: () => TagDirectoryContent(
+          directory: directoryContent.directory,
+          mediaIds: filteredMediaIds,
+        ),
+      );
+    }
+  }
+
+  final directories = map.values.toList()
+    ..sort((a, b) => a.directory.name.compareTo(b.directory.name));
+  return directories;
+}
+
+/// Drops keys for media the filters no longer show, so the map the marquee
+/// scans does not grow without bound.
+void _pruneMediaItemKeys(
+  Map<String, GlobalKey> keys,
+  Iterable<MediaEntity> media,
+) {
+  final visibleIds = media.map((item) => item.id).toSet();
+  keys.removeWhere((id, _) => !visibleIds.contains(id));
+}
+
+bool _hasSelection(int selectedCount, int optionalCount) {
+  return selectedCount + optionalCount > 0;
+}
+
+void _openFullScreen(
+  BuildContext context,
+  List<MediaEntity> mediaList,
+  MediaEntity media,
+) {
+  if (media.type == MediaType.directory) {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (context) => FullScreenViewerScreen(
+          directoryPath: media.path,
+          directoryName: media.name,
+          bookmarkData: media.bookmarkData,
+        ),
+      ),
+    );
+    return;
+  }
+
+  final directoryPath = p.dirname(media.path);
+  Navigator.of(context).push(
+    MaterialPageRoute(
+      builder: (context) => FullScreenViewerScreen(
+        directoryPath: directoryPath,
+        directoryName: p.basename(directoryPath),
+        initialMediaId: media.id,
+        mediaList: mediaList,
+      ),
+    ),
+  );
+}
+
+void _openDirectoryFullScreen(
+  BuildContext context,
+  TagDirectoryContent directoryContent,
+) {
+  Navigator.of(context).push(
+    MaterialPageRoute(
+      builder: (context) => FullScreenViewerScreen(
+        directoryPath: directoryContent.directory.path,
+        directoryName: directoryContent.directory.name,
+        bookmarkData: directoryContent.directory.bookmarkData,
+        initialMediaId: directoryContent.mediaIds.isNotEmpty
+            ? directoryContent.mediaIds.first
+            : null,
+      ),
+    ),
+  );
+}
+
+void _startSlideshow(BuildContext context, List<MediaEntity> media) {
+  Navigator.of(context).push(
+    MaterialPageRoute(
+      builder: (context) => SlideshowScreen(mediaList: media),
+    ),
+  );
+}
+
+Future<void> _assignTagsToSelection(
+  BuildContext context,
+  WidgetRef ref,
+) async {
+  final viewModel = ref.read(tagsViewModelProvider.notifier);
+  final count = viewModel.selectedMedia().length;
+
+  final applied = await BulkTagAssignmentDialog.show(
+    context,
+    title: 'Assign Tags ($count selected)',
+    description:
+        'Choose the tags that should be applied to every selected media item. '
+        'Existing tags will be replaced.',
+    initialTagIds: viewModel.commonTagIdsForSelection(),
+    onTagsAssigned: viewModel.applyTagsToSelection,
+  );
+
+  if (!context.mounted || !applied) {
+    return;
+  }
+
+  ScaffoldMessenger.of(context).showSnackBar(
+    SnackBar(content: Text('Updated tags for $count media items')),
+  );
+}
+
+Future<void> _toggleFavoritesForSelection(
+  BuildContext context,
+  WidgetRef ref,
+) async {
+  final selection = ref.read(tagsViewModelProvider.notifier).selectedMedia();
+  if (selection.isEmpty) {
+    return;
+  }
+
+  await ref
+      .read(favoritesViewModelProvider.notifier)
+      .toggleFavoritesForMedia(selection);
+
+  if (!context.mounted) {
+    return;
+  }
+  await ref.read(tagsViewModelProvider.notifier).refreshFavorites();
+}
+
+Future<void> _transferSelection(
+  BuildContext context,
+  WidgetRef ref,
+  TransferMode mode,
+) async {
+  final selection = ref.read(tagsViewModelProvider.notifier).selectedMedia();
+  if (selection.isEmpty) {
+    return;
+  }
+
+  // The mutation bus listener in build() rebuilds the sections afterwards, so
+  // the moved items leave the grid on their own.
+  await pickDestinationAndTransferMediaBatch(context, selection, mode: mode);
+}
+
+Future<void> _deleteSelection(BuildContext context, WidgetRef ref) async {
+  final selection = ref.read(tagsViewModelProvider.notifier).selectedMedia();
+  if (selection.isEmpty) {
+    return;
+  }
+
+  await confirmAndDeleteMediaBatch(context, selection);
+
+  if (!context.mounted) {
+    return;
+  }
+  // Whatever survived is no longer selected — the reload prunes the ids, but
+  // leaving selection mode on with nothing in it would strand the app bar.
+  ref.read(tagsViewModelProvider.notifier).clearMediaSelection();
+}
+
+SavedFilterEntity? _appliedFilter(WidgetRef ref) {
+  final state = ref.read(tagsViewModelProvider);
+  if (state is! TagsLoaded || state.appliedFilterId == null) {
+    return null;
+  }
+  final filters = ref.read(savedFiltersProvider).valueOrNull ?? const [];
+  return filters.where((filter) => filter.id == state.appliedFilterId).firstOrNull;
+}
+
+/// The bookmark menu: save the current query, or update the one applied.
+Future<void> _showSavedFilterMenu(BuildContext context, WidgetRef ref) async {
+  final viewModel = ref.read(tagsViewModelProvider.notifier);
+  final applied = _appliedFilter(ref);
+  final isModified = viewModel.isAppliedFilterModified;
+
+  final action = await showMenu<String>(
+    context: context,
+    position: UiPosition.contextMenu,
+    items: [
+      const PopupMenuItem(value: 'save', child: Text('Save current filter…')),
+      if (applied != null && isModified)
+        PopupMenuItem(
+          value: 'update',
+          child: Text('Update "${applied.name}"'),
+        ),
+    ],
+  );
+
+  if (action == null || !context.mounted) {
+    return;
+  }
+
+  if (action == 'save') {
+    await _saveCurrentFilter(context, ref);
+  } else {
+    await _updateFilterFromCurrent(context, ref, applied!);
+  }
+}
+
+Future<void> _saveCurrentFilter(BuildContext context, WidgetRef ref) async {
+  final viewModel = ref.read(tagsViewModelProvider.notifier);
+  final definition = viewModel.currentFilter();
+
+  // A filter that selects nothing is the unfiltered view with a name on it.
+  if (definition.isEmpty) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text(
+          'Select at least one tag or directory before saving a filter',
+        ),
+      ),
+    );
+    return;
+  }
+
+  final saved = await SaveFilterDialog.show(context, definition: definition);
+  if (saved == null || !context.mounted) {
+    return;
+  }
+
+  // The filter we just saved becomes the applied one, and is not "modified".
+  viewModel.setAppliedFilter(saved.id);
+  ScaffoldMessenger.of(
+    context,
+  ).showSnackBar(SnackBar(content: Text('Saved filter "${saved.name}"')));
+}
+
+/// Overwrites [filter]'s query with whatever the tab is showing now.
+Future<void> _updateFilterFromCurrent(
+  BuildContext context,
+  WidgetRef ref,
+  SavedFilterEntity filter,
+) async {
+  final viewModel = ref.read(tagsViewModelProvider.notifier);
+  final definition = viewModel.currentFilter();
+  if (definition.isEmpty) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Select at least one tag or directory first'),
+      ),
+    );
+    return;
+  }
+
+  final messenger = ScaffoldMessenger.of(context);
+  try {
+    await ref.read(saveFilterUseCaseProvider)(
+      name: filter.name,
+      definition: definition,
+      existingId: filter.id,
+    );
+  } catch (error) {
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text('Failed to update filter: $error'),
+        backgroundColor: Colors.red,
+      ),
+    );
+    return;
+  }
+
+  ref.invalidate(savedFiltersProvider);
+  // Re-baseline: the applied filter now matches what is on screen.
+  viewModel.setAppliedFilter(filter.id);
+  messenger.showSnackBar(SnackBar(content: Text('Updated "${filter.name}"')));
+}
+
+void _applySavedFilter(
+  BuildContext context,
+  WidgetRef ref,
+  SavedFilterEntity filter,
+) {
+  final result = ref.read(tagsViewModelProvider.notifier).applySavedFilter(filter);
+
+  if (result.isIntact) {
+    return;
+  }
+
+  // A saved filter outlives the things it names. Say what was dropped rather
+  // than quietly showing the wrong results.
+  ScaffoldMessenger.of(context).showSnackBar(
+    SnackBar(
+      content: Text(
+        '${result.describeDropped()} in "${filter.name}" no longer exist '
+        'and were skipped',
+      ),
+    ),
+  );
+}
+
+Future<void> _handleSavedFilterAction(
+  BuildContext context,
+  WidgetRef ref,
+  SavedFilterEntity filter,
+  SavedFilterAction action,
+) async {
+  switch (action) {
+    case SavedFilterAction.update:
+      await _updateFilterFromCurrent(context, ref, filter);
+    case SavedFilterAction.rename:
+      final renamed = await SaveFilterDialog.show(
+        context,
+        definition: filter.definition,
+        existing: filter,
+      );
+      if (renamed != null && context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Renamed to "${renamed.name}"')),
+        );
+      }
+    case SavedFilterAction.delete:
+      await _deleteSavedFilter(context, ref, filter);
+  }
+}
+
+Future<void> _deleteSavedFilter(
+  BuildContext context,
+  WidgetRef ref,
+  SavedFilterEntity filter,
+) async {
+  final confirmed = await ConfirmationDialog.show(
+    context: context,
+    title: 'Delete filter',
+    content:
+        'Delete "${filter.name}"? The tags and media it selects are not '
+        'affected — only the saved query is removed.',
+    confirmText: 'Delete',
+    confirmColor: Colors.red,
+  );
+
+  if (confirmed != true || !context.mounted) {
+    return;
+  }
+
+  final messenger = ScaffoldMessenger.of(context);
+  try {
+    await ref.read(deleteSavedFilterUseCaseProvider)(filter.id);
+  } catch (error) {
+    if (!context.mounted) {
+      return;
+    }
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text('Failed to delete filter: $error'),
+        backgroundColor: Colors.red,
+      ),
+    );
+    return;
+  }
+
+  ref.invalidate(savedFiltersProvider);
+
+  if (!context.mounted) {
+    return;
+  }
+  // The applied filter is gone; the query stays on screen, it is just no
+  // longer "a saved filter".
+  final viewModel = ref.read(tagsViewModelProvider.notifier);
+  if (viewModel.appliedFilterId == filter.id) {
+    viewModel.setAppliedFilter(null);
+  }
+}
+
+/// Opens the manage-tags dialog, then reloads so a rename or recolour is
+/// reflected in the chips and the sections re-sort by the new name.
+Future<void> _showTagManagement(BuildContext context, WidgetRef ref) async {
+  await TagManagementDialog.show(context);
+  if (!context.mounted) {
+    return;
+  }
+  await ref.read(tagsViewModelProvider.notifier).refreshTags();
+}
+
+void _showColumnSelector(BuildContext context, WidgetRef ref) {
+  final currentColumns = ref.read(gridColumnsProvider);
+  showDialog(
+    context: context,
+    builder: (context) => ColumnSelectorPopup(
+      currentColumns: currentColumns,
+      onColumnsSelected: (columns) {
+        ref.read(gridColumnsProvider.notifier).setColumns(columns);
+        Navigator.of(context).pop();
+      },
+    ),
+  );
+}
+
 class TagsScreen extends ConsumerStatefulWidget {
   const TagsScreen({super.key});
 
@@ -68,11 +830,11 @@ class _TagsScreenState extends ConsumerState<TagsScreen> {
   String _searchQuery = '';
 
   /// Media id to the key on its tile, so the marquee can find it on screen.
+  ///
+  /// Shared by reference with [_TagsLoadedBody]: the same map object survives
+  /// every selection toggle (the loaded body never recreates it), so each
+  /// media id keeps the same [GlobalKey] and scrolling never loses tiles.
   final Map<String, GlobalKey> _mediaItemKeys = <String, GlobalKey>{};
-
-  /// The last derived filter view, and the state it came from. See [_filterView].
-  _TagsFilterView? _filterViewCache;
-  TagsLoaded? _filterViewFrom;
 
   /// Holds the keyboard focus for the tab, so the [Shortcuts] above it are on
   /// the path a key event walks up. See [_takeFocusOnTabChange].
@@ -123,10 +885,6 @@ class _TagsScreenState extends ConsumerState<TagsScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final state = ref.watch(tagsViewModelProvider);
-    final viewModel = ref.read(tagsViewModelProvider.notifier);
-    final gridColumns = ref.watch(gridColumnsProvider);
-
     // Deleting or moving an item from this grid used to leave its tile behind:
     // nothing here ever refreshed. The rows have already been rewritten by the
     // time this fires, so re-reading them is enough — and it sets no loading
@@ -137,8 +895,9 @@ class _TagsScreenState extends ConsumerState<TagsScreen> {
 
     _takeFocusOnTabChange();
 
-    final isSelecting = state is TagsLoaded && state.isSelectionMode;
-
+    // Deliberately watches nothing from the tags view model: selection toggles
+    // must not rebuild this level at all, or every filter header would rebuild
+    // with it. Status, app bar, and content subscribe narrowly below.
     return Shortcuts(
       shortcuts: <LogicalKeySet, Intent>{
         LogicalKeySet(LogicalKeyboardKey.escape):
@@ -156,44 +915,12 @@ class _TagsScreenState extends ConsumerState<TagsScreen> {
         child: Focus(
           focusNode: _focusNode,
           child: Scaffold(
-            appBar: isSelecting
-                ? _buildSelectionAppBar(state, viewModel)
-                : AppBar(
-                    title: const ProfileSwitcher(fallbackTitle: 'Tags'),
-                    actions: [
-                      IconButton(
-                        icon: const Icon(Icons.bookmark_outline),
-                        tooltip: 'Saved filters',
-                        onPressed: () => _showSavedFilterMenu(state, viewModel),
-                      ),
-                      IconButton(
-                        icon: const Icon(Icons.sell_outlined),
-                        tooltip: 'Manage tags',
-                        onPressed: _showTagManagement,
-                      ),
-                      IconButton(
-                        icon: const Icon(Icons.refresh),
-                        tooltip: 'Reload tags',
-                        onPressed: viewModel.loadTags,
-                      ),
-                      IconButton(
-                        icon: const Icon(Icons.view_module),
-                        tooltip: 'Change grid columns',
-                        onPressed: () =>
-                            _showColumnSelector(context, gridColumns),
-                      ),
-                    ],
-                  ),
-            body: switch (state) {
-              TagsLoading() => const Center(child: CircularProgressIndicator()),
-              TagsLoaded loaded => _buildContent(
-                loaded,
-                viewModel,
-                gridColumns,
-              ),
-              TagsEmpty() => _buildEmpty(viewModel),
-              TagsError(:final message) => _buildError(message, viewModel),
-            },
+            appBar: const _TagsAppBar(),
+            body: _TagsBody(
+              searchQuery: _searchQuery,
+              searchController: _searchController,
+              mediaItemKeys: _mediaItemKeys,
+            ),
           ),
         ),
       ),
@@ -205,6 +932,274 @@ class _TagsScreenState extends ConsumerState<TagsScreen> {
       _searchQuery = _searchController.text;
     });
   }
+}
+
+/// Selection controls boundary.
+///
+/// Watches only whether selection mode is on and how many media are selected —
+/// the two displayed facts the app bar owns. Toggling one tile changes the
+/// count (so this rebuilds, as it should) while the filter headers below do
+/// not subscribe to either and stay put.
+class _TagsAppBar extends ConsumerWidget implements PreferredSizeWidget {
+  const _TagsAppBar();
+
+  @override
+  Size get preferredSize => const Size.fromHeight(kToolbarHeight);
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final selection = ref.watch(
+      tagsViewModelProvider.select(
+        (state) => state is TagsLoaded
+            ? (state.isSelectionMode, state.selectedMediaIds.length)
+            : (false, 0),
+      ),
+    );
+    final isSelecting = selection.$1;
+    if (!isSelecting) {
+      return AppBar(
+        title: const ProfileSwitcher(fallbackTitle: 'Tags'),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.bookmark_outline),
+            tooltip: 'Saved filters',
+            onPressed: () => _showSavedFilterMenu(context, ref),
+          ),
+          IconButton(
+            icon: const Icon(Icons.sell_outlined),
+            tooltip: 'Manage tags',
+            onPressed: () => _showTagManagement(context, ref),
+          ),
+          IconButton(
+            icon: const Icon(Icons.refresh),
+            tooltip: 'Reload tags',
+            onPressed: () =>
+                ref.read(tagsViewModelProvider.notifier).loadTags(),
+          ),
+          IconButton(
+            icon: const Icon(Icons.view_module),
+            tooltip: 'Change grid columns',
+            onPressed: () => _showColumnSelector(context, ref),
+          ),
+        ],
+      );
+    }
+
+    final count = selection.$2;
+    final theme = Theme.of(context);
+    return AppBar(
+      leading: IconButton(
+        icon: const Icon(Icons.close),
+        tooltip: 'Clear selection',
+        onPressed: () =>
+            ref.read(tagsViewModelProvider.notifier).clearMediaSelection(),
+      ),
+      title: Text('$count selected', style: theme.textTheme.titleLarge),
+      actions: [
+        TextButton.icon(
+          onPressed: count == 0
+              ? null
+              : () => unawaited(_assignTagsToSelection(context, ref)),
+          icon: const Icon(Icons.tag),
+          label: const Text('Assign Tags'),
+        ),
+        TextButton.icon(
+          onPressed: count == 0
+              ? null
+              : () => unawaited(_toggleFavoritesForSelection(context, ref)),
+          icon: const Icon(Icons.favorite),
+          label: const Text('Favorite'),
+        ),
+        if (Platform.isMacOS) ...[
+          MenuAnchor(
+            menuChildren: [
+              MenuItemButton(
+                onPressed: () =>
+                    unawaited(_transferSelection(context, ref, TransferMode.move)),
+                child: const Text('Move to…'),
+              ),
+              MenuItemButton(
+                onPressed: () =>
+                    unawaited(_transferSelection(context, ref, TransferMode.copy)),
+                child: const Text('Copy to…'),
+              ),
+            ],
+            builder: (context, controller, _) => TextButton.icon(
+              onPressed: count == 0
+                  ? null
+                  : () => controller.isOpen
+                        ? controller.close()
+                        : controller.open(),
+              icon: const Icon(Icons.drive_file_move_outline),
+              label: const Text('Move'),
+            ),
+          ),
+          TextButton.icon(
+            onPressed: count == 0
+                ? null
+                : () => unawaited(_deleteSelection(context, ref)),
+            icon: const Icon(Icons.delete_outline),
+            label: const Text('Delete'),
+            style: TextButton.styleFrom(
+              foregroundColor: theme.colorScheme.error,
+            ),
+          ),
+        ],
+        const SizedBox(width: 8),
+      ],
+    );
+  }
+}
+
+/// Screen-status boundary.
+///
+/// Switches on the loading/loaded/empty/error kind (plus the error message,
+/// the only displayed metadata an error owns). Selection edits never change
+/// the kind, so they never rebuild this level.
+class _TagsBody extends ConsumerWidget {
+  const _TagsBody({
+    required this.searchQuery,
+    required this.searchController,
+    required this.mediaItemKeys,
+  });
+
+  final String searchQuery;
+  final TextEditingController searchController;
+  final Map<String, GlobalKey> mediaItemKeys;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final kind = ref.watch(tagsViewModelProvider.select(_tagsStatusKind));
+    return switch (kind) {
+      0 => const Center(child: CircularProgressIndicator()),
+      2 => const _TagsEmptyView(),
+      3 => const _TagsErrorView(),
+      _ => _TagsLoadedBody(
+          searchQuery: searchQuery,
+          searchController: searchController,
+          mediaItemKeys: mediaItemKeys,
+        ),
+    };
+  }
+}
+
+class _TagsEmptyView extends ConsumerWidget {
+  const _TagsEmptyView();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    return Center(
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          const Icon(Icons.label_off, size: 64, color: Colors.grey),
+          const SizedBox(height: 16),
+          const Text('No tags or favorites found yet'),
+          const SizedBox(height: 8),
+          const Text(
+            'Create tags or favorite media items to organize your library.',
+            textAlign: TextAlign.center,
+          ),
+          const SizedBox(height: 16),
+          ElevatedButton(
+            onPressed: () =>
+                ref.read(tagsViewModelProvider.notifier).loadTags(),
+            child: const Text('Refresh'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _TagsErrorView extends ConsumerWidget {
+  const _TagsErrorView();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final message = ref.watch(tagsViewModelProvider.select(_tagsErrorMessage));
+    return Center(
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          const Icon(Icons.error, size: 64, color: Colors.red),
+          const SizedBox(height: 16),
+          Text('Error: $message'),
+          const SizedBox(height: 16),
+          ElevatedButton(
+            onPressed: () =>
+                ref.read(tagsViewModelProvider.notifier).loadTags(),
+            child: const Text('Retry'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Saved-filter strip boundary.
+///
+/// Watches the saved-filter list (its own provider) plus the applied filter id
+/// (the only tags state the strip displays). Selection edits change neither.
+class _TagsSavedStrip extends ConsumerWidget {
+  const _TagsSavedStrip();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final savedFilters =
+        ref.watch(savedFiltersProvider).valueOrNull ?? const [];
+    if (savedFilters.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    final appliedFilterId = ref.watch(
+      tagsViewModelProvider.select(
+        (state) => state is TagsLoaded ? state.appliedFilterId : null,
+      ),
+    );
+    return SavedFilterChipStrip(
+      filters: savedFilters,
+      appliedFilterId: appliedFilterId,
+      onApply: (filter) => _applySavedFilter(context, ref, filter),
+      onClear: () =>
+          ref.read(tagsViewModelProvider.notifier).clearSavedFilter(),
+      onAction: (filter, action) =>
+          _handleSavedFilterAction(context, ref, filter, action),
+    );
+  }
+}
+
+/// Filter-headers + marquee + populated-grid boundary.
+///
+/// Watches only [_tagsFilterDeps] — every filter input, none of the selection
+/// state — so toggling one tile in settled selection mode does not rebuild
+/// this level at all: zero filter-header and directory-tree rebuilds. The
+/// derived [_TagsFilterView] is cached with identity-based invalidation (the
+/// same references the view model reuses for untouched buckets hit the cache).
+///
+/// The marquee subscribes to selection through a nested [Consumer] whose
+/// scroll-view `child` is built once per filter change and reused: the marquee
+/// rebuilds on every drag update while the cached headers and grid shell do
+/// not. Tiles subscribe per media id in [_TagsMediaTile], so only the
+/// affected tile rebuilds.
+class _TagsLoadedBody extends ConsumerStatefulWidget {
+  const _TagsLoadedBody({
+    required this.searchQuery,
+    required this.searchController,
+    required this.mediaItemKeys,
+  });
+
+  final String searchQuery;
+  final TextEditingController searchController;
+  final Map<String, GlobalKey> mediaItemKeys;
+
+  @override
+  ConsumerState<_TagsLoadedBody> createState() => _TagsLoadedBodyState();
+}
+
+class _TagsLoadedBodyState extends ConsumerState<_TagsLoadedBody> {
+  /// The last derived filter view, and the deps it came from. See [_filterView].
+  _TagsFilterView? _filterViewCache;
+  _TagsFilterDeps? _filterViewFromDeps;
 
   /// Everything the filters derive from the library, cached between rebuilds.
   ///
@@ -213,16 +1208,16 @@ class _TagsScreenState extends ConsumerState<TagsScreen> {
   /// selected**. Recomputing it per frame made marquee-dragging crawl: at 20k
   /// media the directory facet and the directory filter alone cost ~21ms, and
   /// the frame budget is 16.7ms.
-  _TagsFilterView _filterView(TagsLoaded state) {
+  _TagsFilterView _filterView(_TagsFilterDeps deps) {
     final cached = _filterViewCache;
-    if (cached != null && _sameFilterInputs(_filterViewFrom!, state)) {
+    if (cached != null && _filterViewFromDeps == deps) {
       return cached;
     }
 
-    final sections = state.sections;
-    final selectedTagIds = state.selectedTagIds;
-    final optionalTagIds = state.optionalTagIds;
-    final excludedTagIds = state.excludedTagIds;
+    final sections = deps.sections;
+    final selectedTagIds = deps.selectedTagIds;
+    final optionalTagIds = deps.optionalTagIds;
+    final excludedTagIds = deps.excludedTagIds;
     final selectedSections = sections
         .where((section) => selectedTagIds.contains(section.id))
         .toList();
@@ -236,23 +1231,23 @@ class _TagsScreenState extends ConsumerState<TagsScreen> {
       sections,
       selectedSections,
       optionalSections,
-      state.filterMode,
+      deps.filterMode,
       excludedTagIds,
-      state.mediaById,
+      deps.mediaById,
     );
     // The directory facet is built *before* the directory filter is applied.
     // Counting the already-narrowed set instead would collapse every other
     // folder to zero the moment you picked one, leaving no way to widen back.
     final mediaMatchingType = _filterMediaByType(
       aggregatedMedia,
-      state.mediaTypeFilter,
+      deps.mediaTypeFilter,
     );
     final directoryTree = buildDirectoryTree(
-      roots: state.libraryDirectories,
+      roots: deps.libraryDirectories,
       media: mediaMatchingType,
     );
 
-    final selectedDirectoryPaths = state.selectedDirectoryPaths;
+    final selectedDirectoryPaths = deps.selectedDirectoryPaths;
     final filteredMedia = _filterMediaByDirectory(
       mediaMatchingType,
       selectedDirectoryPaths,
@@ -263,24 +1258,23 @@ class _TagsScreenState extends ConsumerState<TagsScreen> {
       selectedSections,
       optionalSections,
       hasSelectedTags,
-      excludedTagIds.isEmpty,
     );
     final sectionsForDirectories = selectedDirectoryPaths.isEmpty
         ? resolvedSections
         : _filterSectionsByDirectory(
             resolvedSections,
             selectedDirectoryPaths,
-            state.mediaById,
+            deps.mediaById,
           );
     final selectedDirectories = _collectDirectoriesFromSections(
       sectionsForDirectories,
       excludedTagIds,
-      state.mediaById,
+      deps.mediaById,
     );
 
     // The marquee scans these keys, so they follow the result set — and pruning
     // them is itself O(media), so it belongs behind the cache too.
-    _pruneMediaItemKeys(filteredMedia);
+    _pruneMediaItemKeys(widget.mediaItemKeys, filteredMedia);
 
     final view = _TagsFilterView(
       selectedSections: selectedSections,
@@ -288,105 +1282,54 @@ class _TagsScreenState extends ConsumerState<TagsScreen> {
       directoryTree: directoryTree,
       selectedDirectories: selectedDirectories,
     );
-    _filterViewFrom = state;
+    _filterViewFromDeps = deps;
     _filterViewCache = view;
     return view;
   }
 
-  /// Whether [next] would derive the same filter view as [previous].
-  ///
-  /// Only the inputs the pipeline actually reads. `selectedMediaIds` and
-  /// `isSelectionMode` are deliberately absent: they change on every pointer move
-  /// of a marquee drag, and they change nothing here.
-  ///
-  /// `identical` on the collections is enough because `copyWith` passes the same
-  /// references through for fields it does not touch.
-  bool _sameFilterInputs(TagsLoaded previous, TagsLoaded next) {
-    return identical(previous.sections, next.sections) &&
-        identical(previous.mediaById, next.mediaById) &&
-        identical(previous.libraryDirectories, next.libraryDirectories) &&
-        previous.filterMode == next.filterMode &&
-        previous.mediaTypeFilter == next.mediaTypeFilter &&
-        setEquals(previous.selectedTagIds, next.selectedTagIds) &&
-        setEquals(previous.optionalTagIds, next.optionalTagIds) &&
-        setEquals(previous.excludedTagIds, next.excludedTagIds) &&
-        setEquals(previous.selectedDirectoryPaths, next.selectedDirectoryPaths);
-  }
-
-  Widget _buildContent(
-    TagsLoaded state,
-    TagsViewModel viewModel,
-    int gridColumns,
-  ) {
-    final view = _filterView(state);
-
-    final sections = state.sections;
-    final selectedTagIds = state.selectedTagIds;
-    final optionalTagIds = state.optionalTagIds;
-    final excludedTagIds = state.excludedTagIds;
-    final selectedDirectoryPaths = state.selectedDirectoryPaths;
-
-    final selectedSections = view.selectedSections;
-    final filteredMedia = view.filteredMedia;
-    final directoryTree = view.directoryTree;
-    final selectedDirectories = view.selectedDirectories;
-
-    final savedFilters =
-        ref.watch(savedFiltersProvider).valueOrNull ?? const [];
+  @override
+  Widget build(BuildContext context) {
+    final deps = ref.watch(tagsViewModelProvider.select(_tagsFilterDeps));
+    final gridColumns = ref.watch(gridColumnsProvider);
+    final view = _filterView(deps);
 
     final headerWidgets = <Widget>[
-      if (savedFilters.isNotEmpty) ...[
-        SavedFilterChipStrip(
-          filters: savedFilters,
-          appliedFilterId: state.appliedFilterId,
-          onApply: (filter) => _applySavedFilter(viewModel, filter),
-          onClear: viewModel.clearSavedFilter,
-          onAction: (filter, action) =>
-              _handleSavedFilterAction(viewModel, filter, action),
-        ),
-        const SizedBox(height: 12),
-      ],
+      const _TagsSavedStrip(),
+      const SizedBox(height: 12),
       _buildSearchField(),
       const SizedBox(height: 12),
-      _buildDirectoryFilter(state, viewModel, directoryTree),
+      _buildDirectoryFilter(view, deps),
       const SizedBox(height: 12),
-      _buildTagSelectionChips(state, viewModel, sections),
+      _buildTagSelectionChips(deps),
       const SizedBox(height: 12),
-      _buildFilterModeToggle(state, viewModel),
-      if (state.filterMode.isHybrid) ...[
+      _buildFilterModeToggle(deps),
+      if (deps.filterMode.isHybrid) ...[
         const SizedBox(height: 12),
-        _buildSelectionModeToggle(state, viewModel),
+        _buildSelectionModeToggle(deps),
       ],
       const SizedBox(height: 12),
-      _buildMediaTypeFilter(state, viewModel),
+      _buildMediaTypeFilter(deps),
       const SizedBox(height: 24),
     ];
 
-    if (selectedSections.isEmpty &&
-        excludedTagIds.isEmpty &&
-        selectedDirectoryPaths.isEmpty) {
+    if (view.selectedSections.isEmpty &&
+        deps.excludedTagIds.isEmpty &&
+        deps.selectedDirectoryPaths.isEmpty) {
       headerWidgets.add(_buildSelectionPlaceholder());
     } else {
       headerWidgets.addAll([
-        _buildSelectionSummary(
-          filteredMedia,
-          viewModel,
-          state.filterMode,
-          selectedTagIds.length,
-          optionalTagIds.length,
-          excludedTagIds.length,
-        ),
+        _buildSelectionSummary(view, deps),
         const SizedBox(height: 12),
       ]);
 
-      if (selectedDirectories.isNotEmpty) {
+      if (view.selectedDirectories.isNotEmpty) {
         headerWidgets.addAll([
-          _buildDirectorySection(selectedDirectories),
+          _buildDirectorySection(view.selectedDirectories),
           const SizedBox(height: 24),
         ]);
       }
 
-      if (filteredMedia.isEmpty) {
+      if (view.filteredMedia.isEmpty) {
         headerWidgets.add(_buildNoResultsMessage());
       } else {
         headerWidgets.add(const SizedBox(height: 12));
@@ -400,54 +1343,87 @@ class _TagsScreenState extends ConsumerState<TagsScreen> {
       ),
     ];
 
-    final hasDirectoryFilter = selectedDirectoryPaths.isNotEmpty;
+    final hasDirectoryFilter = deps.selectedDirectoryPaths.isNotEmpty;
 
-    if (filteredMedia.isNotEmpty &&
-        (selectedSections.isNotEmpty ||
-            excludedTagIds.isNotEmpty ||
+    if (view.filteredMedia.isNotEmpty &&
+        (view.selectedSections.isNotEmpty ||
+            deps.excludedTagIds.isNotEmpty ||
             hasDirectoryFilter)) {
       slivers.add(
         SliverPadding(
           padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-          sliver: _buildMediaGrid(
-            filteredMedia,
-            filteredMedia,
-            gridColumns,
-            state,
-            viewModel,
+          sliver: SliverGrid(
+            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: gridColumns,
+              crossAxisSpacing: 12,
+              mainAxisSpacing: 12,
+              childAspectRatio: 1,
+            ),
+            delegate: SliverChildBuilderDelegate((context, index) {
+              final mediaItem = view.filteredMedia[index];
+              return _TagsMediaTile(
+                media: mediaItem,
+                collection: view.filteredMedia,
+                mediaItemKeys: widget.mediaItemKeys,
+              );
+            }, childCount: view.filteredMedia.length),
           ),
         ),
       );
     } else {
       // Nothing to select, so let go of any keys the last result set left behind.
-      _pruneMediaItemKeys(const []);
+      _pruneMediaItemKeys(widget.mediaItemKeys, const <MediaEntity>[]);
     }
 
-    return RefreshIndicator(
-      onRefresh: viewModel.loadTags,
+    final scrollChild = RefreshIndicator(
+      onRefresh: () => ref.read(tagsViewModelProvider.notifier).loadTags(),
       // The marquee wraps the whole scroll view because the grid is one sliver
       // among the filter cards. It scopes itself to the grid: a drag that starts
       // above the first tile — over the tag chips or the directory tree — is not
       // a rubber-band.
-      child: MediaMarqueeSelector(
-        itemKeys: _mediaItemKeys,
-        selection: state.selectedMediaIds,
-        isSelectionMode: state.isSelectionMode,
-        onSelectionChanged: (ids) =>
-            viewModel.selectMediaRange(ids, append: false),
-        onEnableSelectionMode: viewModel.enableMediaSelectionMode,
-        onClearSelection: viewModel.clearMediaSelection,
-        child: CustomScrollView(
-          physics: const AlwaysScrollableScrollPhysics(),
-          slivers: slivers,
-        ),
+      child: CustomScrollView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        slivers: slivers,
       ),
+    );
+
+    // Marquee-handling boundary: subscribes to the selection the marquee
+    // reports on, while `child` (headers + grid shell above) is built once per
+    // filter change and reused — so drag updates rebuild the marquee overlay,
+    // never the headers.
+    return Consumer(
+      builder: (context, ref, child) {
+        final selection = ref.watch(
+          tagsViewModelProvider.select(
+            (state) => state is TagsLoaded
+                ? state.selectedMediaIds
+                : const <String>{},
+          ),
+        );
+        final isSelectionMode = ref.watch(
+          tagsViewModelProvider.select(
+            (state) => state is TagsLoaded && state.isSelectionMode,
+          ),
+        );
+        final viewModel = ref.read(tagsViewModelProvider.notifier);
+        return MediaMarqueeSelector(
+          itemKeys: widget.mediaItemKeys,
+          selection: selection,
+          isSelectionMode: isSelectionMode,
+          onSelectionChanged: (ids) =>
+              viewModel.selectMediaRange(ids, append: false),
+          onEnableSelectionMode: viewModel.enableMediaSelectionMode,
+          onClearSelection: viewModel.clearMediaSelection,
+          child: child!,
+        );
+      },
+      child: scrollChild,
     );
   }
 
   Widget _buildSearchField() {
     return TextField(
-      controller: _searchController,
+      controller: widget.searchController,
       decoration: const InputDecoration(
         labelText: 'Search tags',
         prefixIcon: Icon(Icons.search),
@@ -457,16 +1433,15 @@ class _TagsScreenState extends ConsumerState<TagsScreen> {
   }
 
   Widget _buildDirectoryFilter(
-    TagsLoaded state,
-    TagsViewModel viewModel,
-    List<DirectoryTreeNode> directoryTree,
+    _TagsFilterView view,
+    _TagsFilterDeps deps,
   ) {
-    if (directoryTree.isEmpty) {
+    if (view.directoryTree.isEmpty) {
       return const SizedBox.shrink();
     }
 
     final theme = Theme.of(context);
-    final selected = state.selectedDirectoryPaths;
+    final selected = deps.selectedDirectoryPaths;
 
     return Card(
       elevation: 1,
@@ -481,16 +1456,20 @@ class _TagsScreenState extends ConsumerState<TagsScreen> {
                 Text('Filter by directory', style: theme.textTheme.titleMedium),
                 if (selected.isNotEmpty)
                   TextButton(
-                    onPressed: viewModel.clearDirectorySelection,
+                    onPressed: () => ref
+                        .read(tagsViewModelProvider.notifier)
+                        .clearDirectorySelection(),
                     child: const Text('Clear directory filter'),
                   ),
               ],
             ),
             const SizedBox(height: 4),
             DirectoryFilterTree(
-              nodes: directoryTree,
+              nodes: view.directoryTree,
               selectedPaths: selected,
-              onToggle: viewModel.toggleDirectorySelection,
+              onToggle: (path) => ref
+                  .read(tagsViewModelProvider.notifier)
+                  .toggleDirectorySelection(path),
             ),
             if (selected.isEmpty)
               Padding(
@@ -509,13 +1488,9 @@ class _TagsScreenState extends ConsumerState<TagsScreen> {
     );
   }
 
-  Widget _buildTagSelectionChips(
-    TagsLoaded state,
-    TagsViewModel viewModel,
-    List<TagSection> sections,
-  ) {
-    final query = _searchQuery.trim().toLowerCase();
-    final filteredSections = sections.where((section) {
+  Widget _buildTagSelectionChips(_TagsFilterDeps deps) {
+    final query = widget.searchQuery.trim().toLowerCase();
+    final filteredSections = deps.sections.where((section) {
       if (query.isEmpty) {
         return true;
       }
@@ -535,9 +1510,9 @@ class _TagsScreenState extends ConsumerState<TagsScreen> {
       );
     }
 
-    final selectedTagIds = state.selectedTagIds;
-    final optionalTagIds = state.optionalTagIds;
-    final excludedTagIds = state.excludedTagIds;
+    final selectedTagIds = deps.selectedTagIds;
+    final optionalTagIds = deps.optionalTagIds;
+    final excludedTagIds = deps.excludedTagIds;
 
     return Card(
       elevation: 1,
@@ -560,10 +1535,12 @@ class _TagsScreenState extends ConsumerState<TagsScreen> {
             }
 
             return GestureDetector(
-              onLongPress: () =>
-                  viewModel.setTagExcluded(section.id, !isExcluded),
-              onSecondaryTap: () =>
-                  viewModel.setTagExcluded(section.id, !isExcluded),
+              onLongPress: () => ref
+                  .read(tagsViewModelProvider.notifier)
+                  .setTagExcluded(section.id, !isExcluded),
+              onSecondaryTap: () => ref
+                  .read(tagsViewModelProvider.notifier)
+                  .setTagExcluded(section.id, !isExcluded),
               child: FilterChip(
                 label: Text(labelText.toString()),
                 avatar: section.isFavorites
@@ -597,8 +1574,9 @@ class _TagsScreenState extends ConsumerState<TagsScreen> {
                         ).colorScheme.onSecondaryContainer,
                       )
                     : null,
-                onSelected: (selected) =>
-                    viewModel.setTagSelected(section.id, selected),
+                onSelected: (selected) => ref
+                    .read(tagsViewModelProvider.notifier)
+                    .setTagSelected(section.id, selected),
               ),
             );
           }).toList(),
@@ -647,14 +1625,15 @@ class _TagsScreenState extends ConsumerState<TagsScreen> {
   }
 
   Widget _buildSelectionSummary(
-    List<MediaEntity> aggregatedMedia,
-    TagsViewModel viewModel,
-    TagFilterMode filterMode,
-    int selectedTagCount,
-    int optionalTagCount,
-    int excludedTagCount,
+    _TagsFilterView view,
+    _TagsFilterDeps deps,
   ) {
     final theme = Theme.of(context);
+    final aggregatedMedia = view.filteredMedia;
+    final filterMode = deps.filterMode;
+    final selectedTagCount = deps.selectedTagIds.length;
+    final optionalTagCount = deps.optionalTagIds.length;
+    final excludedTagCount = deps.excludedTagIds.length;
     final filterDescription = switch (filterMode) {
       TagFilterMode.hybrid => 'Hybrid match',
       _ when filterMode.matchesAll => 'Matching all selected tags',
@@ -685,7 +1664,7 @@ class _TagsScreenState extends ConsumerState<TagsScreen> {
               Text(
                 [
                   if (filterMode.isHybrid &&
-                      hasSelection(selectedTagCount, optionalTagCount))
+                      _hasSelection(selectedTagCount, optionalTagCount))
                     filterDescription,
                   if (filterMode.isHybrid && requiredDescription != null)
                     requiredDescription,
@@ -694,11 +1673,11 @@ class _TagsScreenState extends ConsumerState<TagsScreen> {
                   if (!filterMode.isHybrid && selectedTagCount > 0)
                     selectedTagCount <= 1
                         ? filterDescription
-                        : '$filterDescription (${selectedTagCount} tags)',
+                        : '$filterDescription ($selectedTagCount tags)',
                   if (!filterMode.isHybrid && selectedTagCount == 0)
                     'No tags selected',
                   if (filterMode.isHybrid &&
-                      !hasSelection(selectedTagCount, optionalTagCount))
+                      !_hasSelection(selectedTagCount, optionalTagCount))
                     'No tags selected',
                   if (exclusionDescription != null) exclusionDescription,
                 ].where((text) => text.isNotEmpty).join(' • '),
@@ -710,21 +1689,18 @@ class _TagsScreenState extends ConsumerState<TagsScreen> {
           ),
         ),
         TextButton(
-          onPressed: viewModel.clearSelection,
+          onPressed: () =>
+              ref.read(tagsViewModelProvider.notifier).clearSelection(),
           child: const Text('Clear selection'),
         ),
         if (aggregatedMedia.isNotEmpty)
           IconButton(
             icon: const Icon(Icons.slideshow),
             tooltip: 'Start slideshow',
-            onPressed: () => _startSlideshow(aggregatedMedia),
+            onPressed: () => _startSlideshow(context, aggregatedMedia),
           ),
       ],
     );
-  }
-
-  bool hasSelection(int selectedCount, int optionalCount) {
-    return selectedCount + optionalCount > 0;
   }
 
   Widget _buildNoResultsMessage() {
@@ -753,288 +1729,7 @@ class _TagsScreenState extends ConsumerState<TagsScreen> {
     );
   }
 
-  List<MediaEntity> _filterMediaByType(
-    List<MediaEntity> media,
-    TagMediaTypeFilter filter,
-  ) {
-    return media.where((item) {
-      switch (filter) {
-        case TagMediaTypeFilter.images:
-          return item.type == MediaType.image;
-        case TagMediaTypeFilter.videos:
-          return item.type == MediaType.video;
-        case TagMediaTypeFilter.audio:
-          return item.type == MediaType.audio;
-        case TagMediaTypeFilter.all:
-          return item.type == MediaType.image ||
-              item.type == MediaType.video ||
-              item.type == MediaType.audio;
-      }
-    }).toList();
-  }
-
-  List<TagSection> _resolveFilterSections(
-    List<TagSection> allSections,
-    List<TagSection> requiredSections,
-    List<TagSection> optionalSections,
-    bool hasSelectedTags,
-    bool excludedIsEmpty,
-  ) {
-    if (hasSelectedTags) {
-      return _mergeSections(requiredSections, optionalSections);
-    }
-    if (excludedIsEmpty) {
-      return allSections;
-    }
-    return allSections;
-  }
-
-  List<TagSection> _mergeSections(
-    List<TagSection> requiredSections,
-    List<TagSection> optionalSections,
-  ) {
-    final map = <String, TagSection>{
-      for (final section in requiredSections) section.id: section,
-    };
-    for (final section in optionalSections) {
-      map.putIfAbsent(section.id, () => section);
-    }
-    return map.values.toList();
-  }
-
-  List<TagSection> _filterSectionsByDirectory(
-    List<TagSection> sections,
-    Set<String> selectedDirectoryPaths,
-    Map<String, MediaEntity> mediaById,
-  ) {
-    if (selectedDirectoryPaths.isEmpty) {
-      return sections;
-    }
-
-    bool isInSelectedDirectory(String mediaId) {
-      final media = mediaById[mediaId];
-      return media != null &&
-          _isInSelectedDirectory(media, selectedDirectoryPaths);
-    }
-
-    final filtered = <TagSection>[];
-
-    for (final section in sections) {
-      final filteredDirectories = section.directories
-          .map(
-            (content) => TagDirectoryContent(
-              directory: content.directory,
-              mediaIds: content.mediaIds
-                  .where(isInSelectedDirectory)
-                  .toList(growable: false),
-            ),
-          )
-          .where((content) => content.mediaIds.isNotEmpty)
-          .toList();
-
-      final filteredMedia = section.mediaIds
-          .where(isInSelectedDirectory)
-          .toList();
-
-      if (filteredDirectories.isEmpty && filteredMedia.isEmpty) {
-        continue;
-      }
-
-      filtered.add(
-        TagSection(
-          id: section.id,
-          name: section.name,
-          isFavorites: section.isFavorites,
-          directories: filteredDirectories,
-          mediaIds: filteredMedia,
-          itemCount:
-              filteredMedia.length +
-              filteredDirectories.fold<int>(
-                0,
-                (sum, entry) => sum + entry.mediaIds.length,
-              ),
-          color: section.color,
-        ),
-      );
-    }
-
-    return filtered;
-  }
-
-  List<MediaEntity> _filterMediaByDirectory(
-    List<MediaEntity> media,
-    Set<String> selectedDirectoryPaths,
-  ) {
-    if (selectedDirectoryPaths.isEmpty) {
-      return media;
-    }
-
-    return media
-        .where((item) => _isInSelectedDirectory(item, selectedDirectoryPaths))
-        .toList();
-  }
-
-  /// A media item matches when the directory it sits *directly* in is selected.
-  ///
-  /// Selecting a folder cascades over its subtree in the view model, so this
-  /// stays a single set lookup rather than an ancestor walk per item.
-  bool _isInSelectedDirectory(
-    MediaEntity media,
-    Set<String> selectedDirectoryPaths,
-  ) {
-    return selectedDirectoryPaths.contains(p.dirname(p.normalize(media.path)));
-  }
-
-  List<MediaEntity> _collectMediaFromSections(
-    List<TagSection> allSections,
-    List<TagSection> requiredSections,
-    List<TagSection> optionalSections,
-    TagFilterMode filterMode,
-    Set<String> excludedTagIds,
-    Map<String, MediaEntity> mediaById,
-  ) {
-    if (allSections.isEmpty) {
-      return const <MediaEntity>[];
-    }
-
-    final excludedSet = excludedTagIds;
-    final requiredIds = {for (final section in requiredSections) section.id};
-    final optionalIds = {for (final section in optionalSections) section.id};
-    final hasRequired = requiredSections.isNotEmpty;
-    final hasOptional = optionalSections.isNotEmpty;
-
-    final sectionsToScan = filterMode.isHybrid
-        ? _resolveFilterSections(
-            allSections,
-            requiredSections,
-            optionalSections,
-            hasRequired || hasOptional,
-            excludedTagIds.isEmpty,
-          )
-        : (hasRequired ? requiredSections : allSections);
-
-    if (sectionsToScan.isEmpty) {
-      return const <MediaEntity>[];
-    }
-
-    final matchedMediaById = <String, MediaEntity>{};
-    final requiredCount = <String, int>{};
-    final optionalCount = <String, int>{};
-
-    for (final section in sectionsToScan) {
-      final seenInSection = <String>{};
-      for (final mediaId in section.allMediaIds) {
-        final media = mediaById[mediaId];
-        if (media == null) {
-          continue;
-        }
-        if (excludedSet.isNotEmpty && media.tagIds.any(excludedSet.contains)) {
-          continue;
-        }
-        matchedMediaById[media.id] = media;
-        if (seenInSection.add(media.id)) {
-          if (requiredIds.contains(section.id)) {
-            requiredCount.update(
-              media.id,
-              (value) => value + 1,
-              ifAbsent: () => 1,
-            );
-          }
-          if (optionalIds.contains(section.id)) {
-            optionalCount.update(
-              media.id,
-              (value) => value + 1,
-              ifAbsent: () => 1,
-            );
-          }
-        }
-      }
-    }
-
-    if (!filterMode.isHybrid) {
-      final requireAll = hasRequired && filterMode.matchesAll;
-      if (!requireAll) {
-        return matchedMediaById.values.toList();
-      }
-
-      final requiredMatches = requiredSections.length;
-      return requiredCount.entries
-          .where((entry) => entry.value == requiredMatches)
-          .map((entry) => matchedMediaById[entry.key]!)
-          .toList();
-    }
-
-    return matchedMediaById.values.where((media) {
-      final mediaId = media.id;
-      if (hasRequired) {
-        if ((requiredCount[mediaId] ?? 0) != requiredSections.length) {
-          return false;
-        }
-      }
-      if (hasOptional) {
-        if ((optionalCount[mediaId] ?? 0) == 0) {
-          return false;
-        }
-      }
-      return true;
-    }).toList();
-  }
-
-  List<TagDirectoryContent> _collectDirectoriesFromSections(
-    List<TagSection> sections,
-    Set<String> excludedTagIds,
-    Map<String, MediaEntity> mediaById,
-  ) {
-    if (sections.isEmpty) {
-      return const <TagDirectoryContent>[];
-    }
-
-    final excludedSet = excludedTagIds;
-    final map = <String, TagDirectoryContent>{};
-    for (final section in sections) {
-      for (final directoryContent in section.directories) {
-        if (excludedSet.isNotEmpty &&
-            directoryContent.directory.tagIds.any(excludedSet.contains)) {
-          continue;
-        }
-        final filteredMediaIds = directoryContent.mediaIds
-            .where((mediaId) {
-              final media = mediaById[mediaId];
-              if (media == null) {
-                return false;
-              }
-              if (excludedSet.isEmpty) {
-                return true;
-              }
-              return !media.tagIds.any(excludedSet.contains);
-            })
-            .toList(growable: false);
-        if (filteredMediaIds.isEmpty) {
-          continue;
-        }
-        map.update(
-          directoryContent.directory.id,
-          (existing) {
-            final merged = <String>{...existing.mediaIds, ...filteredMediaIds};
-            return TagDirectoryContent(
-              directory: directoryContent.directory,
-              mediaIds: merged.toList(growable: false),
-            );
-          },
-          ifAbsent: () => TagDirectoryContent(
-            directory: directoryContent.directory,
-            mediaIds: filteredMediaIds,
-          ),
-        );
-      }
-    }
-
-    final directories = map.values.toList()
-      ..sort((a, b) => a.directory.name.compareTo(b.directory.name));
-    return directories;
-  }
-
-  Widget _buildFilterModeToggle(TagsLoaded state, TagsViewModel viewModel) {
+  Widget _buildFilterModeToggle(_TagsFilterDeps deps) {
     return Card(
       elevation: 1,
       child: Padding(
@@ -1052,14 +1747,16 @@ class _TagsScreenState extends ConsumerState<TagsScreen> {
               children: TagFilterMode.values.map((mode) {
                 return ChoiceChip(
                   label: Text(mode.label),
-                  selected: state.filterMode == mode,
-                  onSelected: (_) => viewModel.setFilterMode(mode),
+                  selected: deps.filterMode == mode,
+                  onSelected: (_) => ref
+                      .read(tagsViewModelProvider.notifier)
+                      .setFilterMode(mode),
                 );
               }).toList(),
             ),
             const SizedBox(height: 8),
             Text(
-              state.filterMode.helperText,
+              deps.filterMode.helperText,
               style: Theme.of(context).textTheme.bodySmall?.copyWith(
                 color: Theme.of(context).colorScheme.onSurfaceVariant,
               ),
@@ -1070,7 +1767,7 @@ class _TagsScreenState extends ConsumerState<TagsScreen> {
     );
   }
 
-  Widget _buildSelectionModeToggle(TagsLoaded state, TagsViewModel viewModel) {
+  Widget _buildSelectionModeToggle(_TagsFilterDeps deps) {
     return Card(
       elevation: 1,
       child: Padding(
@@ -1088,14 +1785,16 @@ class _TagsScreenState extends ConsumerState<TagsScreen> {
               children: TagSelectionMode.values.map((mode) {
                 return ChoiceChip(
                   label: Text(mode.label),
-                  selected: state.selectionMode == mode,
-                  onSelected: (_) => viewModel.setSelectionMode(mode),
+                  selected: deps.selectionMode == mode,
+                  onSelected: (_) => ref
+                      .read(tagsViewModelProvider.notifier)
+                      .setSelectionMode(mode),
                 );
               }).toList(),
             ),
             const SizedBox(height: 8),
             Text(
-              state.selectionMode.helperText,
+              deps.selectionMode.helperText,
               style: Theme.of(context).textTheme.bodySmall?.copyWith(
                 color: Theme.of(context).colorScheme.onSurfaceVariant,
               ),
@@ -1106,7 +1805,7 @@ class _TagsScreenState extends ConsumerState<TagsScreen> {
     );
   }
 
-  Widget _buildMediaTypeFilter(TagsLoaded state, TagsViewModel viewModel) {
+  Widget _buildMediaTypeFilter(_TagsFilterDeps deps) {
     return Card(
       elevation: 1,
       child: Padding(
@@ -1119,11 +1818,13 @@ class _TagsScreenState extends ConsumerState<TagsScreen> {
             Wrap(
               spacing: 12,
               children: TagMediaTypeFilter.values.map((filter) {
-                final isSelected = state.mediaTypeFilter == filter;
+                final isSelected = deps.mediaTypeFilter == filter;
                 return ChoiceChip(
                   label: Text(filter.label),
                   selected: isSelected,
-                  onSelected: (_) => viewModel.setMediaTypeFilter(filter),
+                  onSelected: (_) => ref
+                      .read(tagsViewModelProvider.notifier)
+                      .setMediaTypeFilter(filter),
                 );
               }).toList(),
             ),
@@ -1152,7 +1853,7 @@ class _TagsScreenState extends ConsumerState<TagsScreen> {
                     (content) => TagDirectoryChip(
                       directory: content.directory,
                       mediaCount: content.mediaIds.length,
-                      onTap: () => _openDirectoryFullScreen(content),
+                      onTap: () => _openDirectoryFullScreen(context, content),
                     ),
                   )
                   .toList(),
@@ -1162,487 +1863,61 @@ class _TagsScreenState extends ConsumerState<TagsScreen> {
       ),
     );
   }
+}
 
-  SliverGrid _buildMediaGrid(
-    List<MediaEntity> collection,
-    List<MediaEntity> media,
-    int columns,
-    TagsLoaded state,
-    TagsViewModel viewModel,
-  ) {
-    return SliverGrid(
-      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: columns,
-        crossAxisSpacing: 12,
-        mainAxisSpacing: 12,
-        childAspectRatio: 1,
-      ),
-      delegate: SliverChildBuilderDelegate((context, index) {
-        final mediaItem = media[index];
-        return _buildMediaTile(mediaItem, collection, state, viewModel);
-      }, childCount: media.length),
-    );
-  }
+/// Per-media selection boundary.
+///
+/// Subscribes to exactly two displayed booleans for one media id — whether the
+/// grid is in selection mode, and whether this id is selected — so toggling an
+/// unrelated tile leaves this tile untouched. The set itself is never watched:
+/// `contains` folds it to a `bool` with value equality.
+///
+/// Displayed media metadata (thumbnail, name) arrives through [media], which
+/// refreshes when the filter deps above rebuild — never on selection toggles.
+/// `TagEntity`/`MediaEntity` equality is id-only, so watching the entity (or
+/// the id list) would miss renames; this watches the derived booleans plus the
+/// filter-driven [media] prop instead.
+class _TagsMediaTile extends ConsumerWidget {
+  const _TagsMediaTile({
+    required this.media,
+    required this.collection,
+    required this.mediaItemKeys,
+  });
 
-  /// Drops keys for media the filters no longer show, so the map the marquee
-  /// scans does not grow without bound.
-  void _pruneMediaItemKeys(Iterable<MediaEntity> media) {
-    final visibleIds = media.map((item) => item.id).toSet();
-    _mediaItemKeys.removeWhere((id, _) => !visibleIds.contains(id));
-  }
+  final MediaEntity media;
+  final List<MediaEntity> collection;
+  final Map<String, GlobalKey> mediaItemKeys;
 
-  /// The app bar shown while media is selected, mirroring the Library grid's.
-  AppBar _buildSelectionAppBar(TagsLoaded state, TagsViewModel viewModel) {
-    final theme = Theme.of(context);
-    final count = state.selectedMediaIds.length;
-    final selection = viewModel.selectedMedia();
-
-    return AppBar(
-      leading: IconButton(
-        icon: const Icon(Icons.close),
-        tooltip: 'Clear selection',
-        onPressed: viewModel.clearMediaSelection,
-      ),
-      title: Text('$count selected', style: theme.textTheme.titleLarge),
-      actions: [
-        TextButton.icon(
-          onPressed: count == 0
-              ? null
-              : () => unawaited(_assignTagsToSelection(viewModel)),
-          icon: const Icon(Icons.tag),
-          label: const Text('Assign Tags'),
-        ),
-        TextButton.icon(
-          onPressed: count == 0
-              ? null
-              : () => unawaited(_toggleFavoritesForSelection(selection)),
-          icon: const Icon(Icons.favorite),
-          label: const Text('Favorite'),
-        ),
-        if (Platform.isMacOS) ...[
-          MenuAnchor(
-            menuChildren: [
-              MenuItemButton(
-                onPressed: () =>
-                    unawaited(_transferSelection(selection, TransferMode.move)),
-                child: const Text('Move to…'),
-              ),
-              MenuItemButton(
-                onPressed: () =>
-                    unawaited(_transferSelection(selection, TransferMode.copy)),
-                child: const Text('Copy to…'),
-              ),
-            ],
-            builder: (context, controller, _) => TextButton.icon(
-              onPressed: count == 0
-                  ? null
-                  : () => controller.isOpen
-                        ? controller.close()
-                        : controller.open(),
-              icon: const Icon(Icons.drive_file_move_outline),
-              label: const Text('Move'),
-            ),
-          ),
-          TextButton.icon(
-            onPressed: count == 0
-                ? null
-                : () => unawaited(_deleteSelection(selection)),
-            icon: const Icon(Icons.delete_outline),
-            label: const Text('Delete'),
-            style: TextButton.styleFrom(
-              foregroundColor: theme.colorScheme.error,
-            ),
-          ),
-        ],
-        const SizedBox(width: 8),
-      ],
-    );
-  }
-
-  Future<void> _assignTagsToSelection(TagsViewModel viewModel) async {
-    final count = viewModel.selectedMedia().length;
-
-    final applied = await BulkTagAssignmentDialog.show(
-      context,
-      title: 'Assign Tags ($count selected)',
-      description:
-          'Choose the tags that should be applied to every selected media item. '
-          'Existing tags will be replaced.',
-      initialTagIds: viewModel.commonTagIdsForSelection(),
-      onTagsAssigned: viewModel.applyTagsToSelection,
-    );
-
-    if (!mounted || !applied) {
-      return;
-    }
-
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text('Updated tags for $count media items')),
-    );
-  }
-
-  Future<void> _toggleFavoritesForSelection(List<MediaEntity> selection) async {
-    if (selection.isEmpty) {
-      return;
-    }
-
-    await ref
-        .read(favoritesViewModelProvider.notifier)
-        .toggleFavoritesForMedia(selection);
-
-    if (!mounted) {
-      return;
-    }
-    await ref.read(tagsViewModelProvider.notifier).refreshFavorites();
-  }
-
-  Future<void> _transferSelection(
-    List<MediaEntity> selection,
-    TransferMode mode,
-  ) async {
-    if (selection.isEmpty) {
-      return;
-    }
-
-    // The mutation bus listener in build() rebuilds the sections afterwards, so
-    // the moved items leave the grid on their own.
-    await pickDestinationAndTransferMediaBatch(context, selection, mode: mode);
-  }
-
-  Future<void> _deleteSelection(List<MediaEntity> selection) async {
-    if (selection.isEmpty) {
-      return;
-    }
-
-    await confirmAndDeleteMediaBatch(context, selection);
-
-    if (!mounted) {
-      return;
-    }
-    // Whatever survived is no longer selected — the reload prunes the ids, but
-    // leaving selection mode on with nothing in it would strand the app bar.
-    ref.read(tagsViewModelProvider.notifier).clearMediaSelection();
-  }
-
-  // ---------------------------------------------------------------------------
-  // Saved filters
-  // ---------------------------------------------------------------------------
-
-  /// The bookmark menu: save the current query, or update the one applied.
-  Future<void> _showSavedFilterMenu(
-    TagsState state,
-    TagsViewModel viewModel,
-  ) async {
-    final applied = _appliedFilter(state);
-    final isModified = viewModel.isAppliedFilterModified;
-
-    final action = await showMenu<String>(
-      context: context,
-      position: UiPosition.contextMenu,
-      items: [
-        const PopupMenuItem(value: 'save', child: Text('Save current filter…')),
-        if (applied != null && isModified)
-          PopupMenuItem(
-            value: 'update',
-            child: Text('Update "${applied.name}"'),
-          ),
-      ],
-    );
-
-    if (action == null || !mounted) {
-      return;
-    }
-
-    if (action == 'save') {
-      await _saveCurrentFilter(viewModel);
-    } else {
-      await _updateFilterFromCurrent(viewModel, applied!);
-    }
-  }
-
-  SavedFilterEntity? _appliedFilter(TagsState state) {
-    if (state is! TagsLoaded || state.appliedFilterId == null) {
-      return null;
-    }
-    final filters = ref.read(savedFiltersProvider).valueOrNull ?? const [];
-    return filters
-        .where((filter) => filter.id == state.appliedFilterId)
-        .firstOrNull;
-  }
-
-  Future<void> _saveCurrentFilter(TagsViewModel viewModel) async {
-    final definition = viewModel.currentFilter();
-
-    // A filter that selects nothing is the unfiltered view with a name on it.
-    if (definition.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            'Select at least one tag or directory before saving a filter',
-          ),
-        ),
-      );
-      return;
-    }
-
-    final saved = await SaveFilterDialog.show(context, definition: definition);
-    if (saved == null || !mounted) {
-      return;
-    }
-
-    // The filter we just saved becomes the applied one, and is not "modified".
-    viewModel.setAppliedFilter(saved.id);
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(SnackBar(content: Text('Saved filter "${saved.name}"')));
-  }
-
-  /// Overwrites [filter]'s query with whatever the tab is showing now.
-  Future<void> _updateFilterFromCurrent(
-    TagsViewModel viewModel,
-    SavedFilterEntity filter,
-  ) async {
-    final definition = viewModel.currentFilter();
-    if (definition.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Select at least one tag or directory first'),
-        ),
-      );
-      return;
-    }
-
-    final messenger = ScaffoldMessenger.of(context);
-    try {
-      await ref.read(saveFilterUseCaseProvider)(
-        name: filter.name,
-        definition: definition,
-        existingId: filter.id,
-      );
-    } catch (error) {
-      messenger.showSnackBar(
-        SnackBar(
-          content: Text('Failed to update filter: $error'),
-          backgroundColor: Colors.red,
-        ),
-      );
-      return;
-    }
-
-    ref.invalidate(savedFiltersProvider);
-    // Re-baseline: the applied filter now matches what is on screen.
-    viewModel.setAppliedFilter(filter.id);
-    messenger.showSnackBar(SnackBar(content: Text('Updated "${filter.name}"')));
-  }
-
-  void _applySavedFilter(TagsViewModel viewModel, SavedFilterEntity filter) {
-    final result = viewModel.applySavedFilter(filter);
-
-    if (result.isIntact) {
-      return;
-    }
-
-    // A saved filter outlives the things it names. Say what was dropped rather
-    // than quietly showing the wrong results.
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          '${result.describeDropped()} in "${filter.name}" no longer exist '
-          'and were skipped',
-        ),
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final selection = ref.watch(
+      tagsViewModelProvider.select(
+        (state) => state is TagsLoaded
+            ? (state.isSelectionMode, state.selectedMediaIds.contains(media.id))
+            : (false, false),
       ),
     );
-  }
-
-  Future<void> _handleSavedFilterAction(
-    TagsViewModel viewModel,
-    SavedFilterEntity filter,
-    SavedFilterAction action,
-  ) async {
-    switch (action) {
-      case SavedFilterAction.update:
-        await _updateFilterFromCurrent(viewModel, filter);
-      case SavedFilterAction.rename:
-        final renamed = await SaveFilterDialog.show(
-          context,
-          definition: filter.definition,
-          existing: filter,
-        );
-        if (renamed != null && mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Renamed to "${renamed.name}"')),
-          );
-        }
-      case SavedFilterAction.delete:
-        await _deleteSavedFilter(viewModel, filter);
-    }
-  }
-
-  Future<void> _deleteSavedFilter(
-    TagsViewModel viewModel,
-    SavedFilterEntity filter,
-  ) async {
-    final confirmed = await ConfirmationDialog.show(
-      context: context,
-      title: 'Delete filter',
-      content:
-          'Delete "${filter.name}"? The tags and media it selects are not '
-          'affected — only the saved query is removed.',
-      confirmText: 'Delete',
-      confirmColor: Colors.red,
-    );
-
-    if (confirmed != true || !mounted) {
-      return;
-    }
-
-    await ref.read(deleteSavedFilterUseCaseProvider)(filter.id);
-    ref.invalidate(savedFiltersProvider);
-
-    if (!mounted) {
-      return;
-    }
-    // The applied filter is gone; the query stays on screen, it is just no
-    // longer "a saved filter".
-    if (viewModel.appliedFilterId == filter.id) {
-      viewModel.setAppliedFilter(null);
-    }
-  }
-
-  /// Opens the manage-tags dialog, then reloads so a rename or recolour is
-  /// reflected in the chips and the sections re-sort by the new name.
-  Future<void> _showTagManagement() async {
-    await TagManagementDialog.show(context);
-    if (!mounted) {
-      return;
-    }
-    await ref.read(tagsViewModelProvider.notifier).refreshTags();
-  }
-
-  void _showColumnSelector(BuildContext context, int currentColumns) {
-    showDialog(
-      context: context,
-      builder: (context) => ColumnSelectorPopup(
-        currentColumns: currentColumns,
-        onColumnsSelected: (columns) {
-          ref.read(gridColumnsProvider.notifier).setColumns(columns);
-          Navigator.of(context).pop();
-        },
-      ),
-    );
-  }
-
-  Widget _buildMediaTile(
-    MediaEntity media,
-    List<MediaEntity> collection,
-    TagsLoaded state,
-    TagsViewModel viewModel,
-  ) {
-    final isSelected = state.selectedMediaIds.contains(media.id);
+    final isSelectionMode = selection.$1;
+    final isSelected = selection.$2;
 
     return MediaGridItem(
-      key: _mediaItemKeys.putIfAbsent(media.id, GlobalKey.new),
+      key: mediaItemKeys.putIfAbsent(media.id, GlobalKey.new),
       media: media,
       // While selecting, a tap picks the item rather than opening it — the same
       // bargain the Library grid makes.
-      onTap: state.isSelectionMode
-          ? () => viewModel.toggleMediaSelection(media.id)
-          : () => _openFullScreen(collection, media),
-      onFavoriteToggle: (_) => viewModel.refreshFavorites(),
-      onSelectionToggle: () => viewModel.toggleMediaSelection(media.id),
+      onTap: isSelectionMode
+          ? () => ref
+                .read(tagsViewModelProvider.notifier)
+                .toggleMediaSelection(media.id)
+          : () => _openFullScreen(context, collection, media),
+      onFavoriteToggle: (_) => unawaited(
+        ref.read(tagsViewModelProvider.notifier).refreshFavorites(),
+      ),
+      onSelectionToggle: () => ref
+          .read(tagsViewModelProvider.notifier)
+          .toggleMediaSelection(media.id),
       isSelected: isSelected,
-      isSelectionMode: state.isSelectionMode,
-    );
-  }
-
-  Widget _buildError(String message, TagsViewModel viewModel) {
-    return Center(
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          const Icon(Icons.error, size: 64, color: Colors.red),
-          const SizedBox(height: 16),
-          Text('Error: $message'),
-          const SizedBox(height: 16),
-          ElevatedButton(
-            onPressed: viewModel.loadTags,
-            child: const Text('Retry'),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildEmpty(TagsViewModel viewModel) {
-    return Center(
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          const Icon(Icons.label_off, size: 64, color: Colors.grey),
-          const SizedBox(height: 16),
-          const Text('No tags or favorites found yet'),
-          const SizedBox(height: 8),
-          const Text(
-            'Create tags or favorite media items to organize your library.',
-            textAlign: TextAlign.center,
-          ),
-          const SizedBox(height: 16),
-          ElevatedButton(
-            onPressed: viewModel.loadTags,
-            child: const Text('Refresh'),
-          ),
-        ],
-      ),
-    );
-  }
-
-  void _openFullScreen(List<MediaEntity> mediaList, MediaEntity media) {
-    if (media.type == MediaType.directory) {
-      Navigator.of(context).push(
-        MaterialPageRoute(
-          builder: (context) => FullScreenViewerScreen(
-            directoryPath: media.path,
-            directoryName: media.name,
-            bookmarkData: media.bookmarkData,
-          ),
-        ),
-      );
-      return;
-    }
-
-    final directoryPath = p.dirname(media.path);
-    Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (context) => FullScreenViewerScreen(
-          directoryPath: directoryPath,
-          directoryName: p.basename(directoryPath),
-          initialMediaId: media.id,
-          mediaList: mediaList,
-        ),
-      ),
-    );
-  }
-
-  void _openDirectoryFullScreen(TagDirectoryContent directoryContent) {
-    Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (context) => FullScreenViewerScreen(
-          directoryPath: directoryContent.directory.path,
-          directoryName: directoryContent.directory.name,
-          bookmarkData: directoryContent.directory.bookmarkData,
-          initialMediaId: directoryContent.mediaIds.isNotEmpty
-              ? directoryContent.mediaIds.first
-              : null,
-        ),
-      ),
-    );
-  }
-
-  void _startSlideshow(List<MediaEntity> media) {
-    Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (context) => SlideshowScreen(mediaList: media),
-      ),
+      isSelectionMode: isSelectionMode,
     );
   }
 }

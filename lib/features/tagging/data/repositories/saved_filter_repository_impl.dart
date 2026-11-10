@@ -16,8 +16,8 @@ class SavedFilterRepositoryImpl implements SavedFilterRepository {
 
   @override
   Future<SavedFilterEntity?> getFilterById(String id) async {
-    final filters = await getFilters();
-    return filters.where((filter) => filter.id == id).firstOrNull;
+    final model = await _dataSource.getFilterById(id);
+    return model == null ? null : _modelToEntity(model);
   }
 
   @override
