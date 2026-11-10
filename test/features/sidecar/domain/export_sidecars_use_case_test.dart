@@ -11,6 +11,7 @@ import 'package:media_fast_view/features/media_library/domain/entities/tag_entit
 import 'package:media_fast_view/features/media_library/domain/repositories/directory_repository.dart';
 import 'package:media_fast_view/features/media_library/domain/repositories/media_repository.dart';
 import 'package:media_fast_view/features/media_library/domain/repositories/tag_repository.dart';
+import 'package:media_fast_view/features/sidecar/domain/entities/sidecar_backup.dart';
 import 'package:media_fast_view/features/sidecar/domain/use_cases/export_sidecars_use_case.dart';
 
 // Local test doubles (the shared sidecar fakes are intentionally not used).
@@ -794,4 +795,63 @@ void main() {
       expect(tags.calls, 1);
     },
   );
+
+  test('skips unsafe file names and reports their folder as a failure',
+      () async {
+    // Hardening: the decoder fails the whole backup when any embedded file
+    // name is unsafe, so export must skip those entries and report their
+    // folder instead of producing an archive the importer rejects in full.
+    MediaEntity evil(String id, String name) {
+      return MediaEntity(
+        id: id,
+        path: '/lib/a/evil.jpg',
+        name: name,
+        type: MediaType.image,
+        size: 100,
+        lastModified: DateTime.fromMillisecondsSinceEpoch(1000),
+        tagIds: const <String>['t-family'],
+        directoryId: 'dir-/lib/a',
+      );
+    }
+
+    final directories = _LocalDirectoryRepository([_root('/lib')]);
+    final media = _LocalMediaRepository([
+      _media('m-good', '/lib/a', 'GOOD.jpg', tagIds: ['t-family']),
+      evil('m-evil', '../evil'),
+      evil('m-slash', 'a/b'),
+    ]);
+    final favorites = _LocalFavoritesRepository(const []);
+    final tags = _LocalTagRepository([family]);
+
+    final preparation = await makeUseCase(
+      media: media,
+      directories: directories,
+      favorites: favorites,
+      tags: tags,
+    )();
+
+    final manifests =
+        preparation.backup.roots.single.manifestsByRelativeFolder;
+    expect(manifests['a']!.files.keys, <String>['GOOD.jpg']);
+    expect(manifests['a']!.files, isNot(contains('../evil')));
+    expect(manifests['a']!.files, isNot(contains('a/b')));
+    // The skipped folder is reported with the existing path-typed shape.
+    expect(preparation.result.failures, <String>['/lib/a']);
+    // The rest of the backup survives a decoder round-trip: without the
+    // skip, the decoder would reject the whole archive (null).
+    final decoded = SidecarBackup.fromJson(
+      Map<String, dynamic>.from(preparation.backup.toJson()),
+    );
+    expect(decoded, isNotNull);
+    expect(
+      decoded!.roots.single.manifestsByRelativeFolder['a']!.files.keys,
+      <String>['GOOD.jpg'],
+    );
+    expect(preparation.result.filesCovered, 1);
+    expect(preparation.result.manifestsSaved, 1);
+    expect(directories.calls, 1);
+    expect(media.calls, 1);
+    expect(favorites.calls, 1);
+    expect(tags.calls, 1);
+  });
 }

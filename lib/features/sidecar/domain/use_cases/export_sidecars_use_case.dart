@@ -134,12 +134,21 @@ class ExportSidecarsUseCase {
     final manifestsByFolder = <String, SidecarManifest>{};
     final sortedCandidateFolders = candidateFolders.toList()..sort();
     var processed = 0;
+    // Folders that lost at least one file entry to an unsafe file name. The
+    // decoder rejects a whole backup when any embedded file name is unsafe,
+    // so export skips those entries and reports their folder here instead of
+    // producing an archive the importer would refuse in full.
+    final unsafeNameFolders = <String>{};
 
     for (final folder in sortedCandidateFolders) {
       final vocab = <String, SidecarTagDef>{};
       final files = <String, SidecarFileEntry>{};
 
       for (final media in mediaByFolder[folder] ?? const <MediaEntity>[]) {
+        if (!SidecarBackupRoot.isSafeFileName(media.name)) {
+          unsafeNameFolders.add(folder);
+          continue;
+        }
         final tagNames = <String>[];
         for (final tagId in media.tagIds) {
           final tag = tagsById[tagId];
@@ -214,6 +223,14 @@ class ExportSidecarsUseCase {
         root.id,
         () => <String, SidecarManifest>{},
       )[portableRelativeFolder] = entry.value;
+    }
+
+    // Folders rejected for unsafe file names are reported even when their
+    // manifest never reached the root-assignment loop (empty after skips).
+    for (final folder in sortedCandidateFolders) {
+      if (unsafeNameFolders.contains(folder) && !failures.contains(folder)) {
+        failures.add(folder);
+      }
     }
 
     final backupRoots = <SidecarBackupRoot>[

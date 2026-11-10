@@ -721,6 +721,58 @@ void main() {
   );
 
   test(
+    'prepare does not auto-map a relative saved root to an absolute current root',
+    () async {
+      // Parity with the pre-change p.equals scan: p.equals is
+      // normalize-equality on POSIX, so a relative saved path must not match
+      // an absolute current path even when they share a cwd-resolved
+      // spelling. Reachable only via a hand-crafted backup (real exports
+      // always write absolute stored paths).
+      final currentRoot = DirectoryEntity(
+        id: 'id-only',
+        path: '/photos',
+        name: 'photos',
+        thumbnailPath: null,
+        tagIds: const <String>[],
+        lastModified: DateTime(2020),
+      );
+      final directoryRepository = FakeDirectoryRepository(
+        <DirectoryEntity>[currentRoot],
+      );
+      final mediaRepository = FakeMediaRepository();
+      final tagRepository = FakeTagRepository();
+      final useCase = ImportSidecarsUseCase(
+        directoryRepository: directoryRepository,
+        mediaRepository: mediaRepository,
+        favoritesRepository: FakeFavoritesRepository(),
+        tagRepository: tagRepository,
+        createTagUseCase: CreateTagUseCase(tagRepository),
+        assignTagUseCase: AssignTagUseCase(
+          directoryRepository: directoryRepository,
+          mediaRepository: mediaRepository,
+        ),
+        sidecarRepository: FakeSidecarRepository(),
+      );
+      final backup = SidecarBackup(
+        generatedAt: DateTime(2026),
+        roots: const <SidecarBackupRoot>[
+          SidecarBackupRoot(
+            originalPath: 'photos',
+            name: 'photos',
+            manifestsByRelativeFolder: <String, SidecarManifest>{},
+          ),
+        ],
+      );
+
+      final preparation = await useCase.prepare(backup);
+
+      expect(preparation.automaticRootMappings, isEmpty);
+      expect(preparation.unmatchedRoots, hasLength(1));
+      expect(preparation.unmatchedRoots.single.originalPath, 'photos');
+    },
+  );
+
+  test(
     'uses the default extension resolver and skips missing/unsupported files',
     () async {
       final root = DirectoryEntity(
