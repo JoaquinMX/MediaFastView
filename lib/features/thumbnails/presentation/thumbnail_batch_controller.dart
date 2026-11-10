@@ -86,8 +86,7 @@ class ThumbnailBatchController extends Notifier<ThumbnailBatchProgress> {
     } finally {
       if (identical(_cancellationToken, cancellationToken)) {
         _cancellationToken = null;
-        ref.read(directoryPreviewCatalogInvalidatorProvider).invalidateAll();
-        ref.invalidate(thumbnailCacheUsageProvider);
+        _refreshAfterBatch();
       }
     }
   }
@@ -106,12 +105,30 @@ class ThumbnailBatchController extends Notifier<ThumbnailBatchProgress> {
     }
     try {
       await ref.read(thumbnailDiskCacheProvider).clear();
-      ref.invalidate(thumbnailProvider);
-      ref.read(directoryPreviewCatalogInvalidatorProvider).invalidateAll();
-      ref.invalidate(thumbnailCacheUsageProvider);
-      return true;
     } catch (_) {
       return false;
+    }
+    try {
+      ref.invalidate(thumbnailProvider);
+    } catch (_) {
+      // Thumbnail views are auto-disposed; missing them is not a failure.
+    }
+    _refreshAfterBatch();
+    return true;
+  }
+
+  /// Post-batch catalog refreshes are best-effort: the controller may have
+  /// been disposed while the batch or cache clear was in flight.
+  void _refreshAfterBatch() {
+    try {
+      ref.read(directoryPreviewCatalogInvalidatorProvider).invalidateAll();
+    } catch (_) {
+      return;
+    }
+    try {
+      ref.invalidate(thumbnailCacheUsageProvider);
+    } catch (_) {
+      // The usage probe is auto-disposed; missing it is not a batch failure.
     }
   }
 }

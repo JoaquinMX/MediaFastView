@@ -1,3 +1,4 @@
+import 'package:media_fast_view/features/media_library/domain/entities/directory_entity.dart';
 import 'package:media_fast_view/features/media_library/domain/entities/media_entity.dart';
 import 'package:media_fast_view/features/media_library/domain/repositories/directory_repository.dart';
 import 'package:media_fast_view/features/media_library/domain/repositories/media_repository.dart';
@@ -32,9 +33,45 @@ class GenerateThumbnailsUseCase {
     required ThumbnailCancellationToken cancellationToken,
     ThumbnailBatchProgressCallback? onProgress,
   }) async {
-    final allMedia = await _mediaRepository.getAllMedia();
+    if (cancellationToken.isCancelled) {
+      return _finishCancelled(total: 0, onProgress: onProgress);
+    }
+
+    final List<MediaEntity> allMedia;
+    try {
+      allMedia = await _mediaRepository.getAllMedia();
+    } on ThumbnailCancelledException {
+      return _finishCancelled(total: 0, onProgress: onProgress);
+    }
+    if (cancellationToken.isCancelled) {
+      return _finishCancelled(
+        total: allMedia.where(_supportsThumbnails).length,
+        onProgress: onProgress,
+      );
+    }
+
     final media = allMedia.where(_supportsThumbnails).toList(growable: false);
-    final directories = await _directoryRepository.getDirectories();
+    if (media.isEmpty) {
+      return _finishEmpty(
+        cancellationToken: cancellationToken,
+        onProgress: onProgress,
+      );
+    }
+    if (cancellationToken.isCancelled) {
+      return _finishCancelled(total: media.length, onProgress: onProgress);
+    }
+
+    final List<DirectoryEntity> directories;
+    try {
+      directories = await _directoryRepository.getDirectories();
+    } on ThumbnailCancelledException {
+      return _finishCancelled(total: media.length, onProgress: onProgress);
+    }
+    if (cancellationToken.isCancelled) {
+      return _finishCancelled(total: media.length, onProgress: onProgress);
+    }
+
+    var sawCancellationException = false;
     var progress = ThumbnailBatchProgress(
       status: ThumbnailBatchStatus.running,
       total: media.length,
@@ -80,6 +117,7 @@ class GenerateThumbnailsUseCase {
           );
         }
       } on ThumbnailCancelledException {
+        sawCancellationException = true;
         break;
       } catch (_) {
         progress = progress.copyWith(
@@ -90,18 +128,68 @@ class GenerateThumbnailsUseCase {
       onProgress?.call(progress);
     }
 
+    await _trimBestEffort();
+    final cancelled =
+        cancellationToken.isCancelled || sawCancellationException;
+    progress = progress.copyWith(
+      status: cancelled
+          ? ThumbnailBatchStatus.cancelled
+          : ThumbnailBatchStatus.completed,
+      clearCurrentName: true,
+    );
+    onProgress?.call(progress);
+    return progress;
+  }
+
+  /// Emits a zero-work batch without touching the directory repository.
+  Future<ThumbnailBatchProgress> _finishEmpty({
+    required ThumbnailCancellationToken cancellationToken,
+    ThumbnailBatchProgressCallback? onProgress,
+  }) async {
+    var progress = const ThumbnailBatchProgress(
+      status: ThumbnailBatchStatus.running,
+      total: 0,
+      completed: 0,
+      generated: 0,
+      cacheHits: 0,
+      failed: 0,
+    );
+    onProgress?.call(progress);
+    await _trimBestEffort();
+    progress = progress.copyWith(
+      status: cancellationToken.isCancelled
+          ? ThumbnailBatchStatus.cancelled
+          : ThumbnailBatchStatus.completed,
+      clearCurrentName: true,
+    );
+    onProgress?.call(progress);
+    return progress;
+  }
+
+  Future<ThumbnailBatchProgress> _finishCancelled({
+    required int total,
+    ThumbnailBatchProgressCallback? onProgress,
+  }) async {
+    await _trimBestEffort();
+    final progress = ThumbnailBatchProgress(
+      status: ThumbnailBatchStatus.cancelled,
+      total: total,
+      completed: 0,
+      generated: 0,
+      cacheHits: 0,
+      failed: 0,
+    );
+    onProgress?.call(progress);
+    return progress;
+  }
+
+  Future<void> _trimBestEffort() async {
     try {
       await _cache.trim();
     } catch (_) {
       // Trimming is best-effort and should not discard an otherwise accurate
       // batch summary.
     }
-    final finalStatus = cancellationToken.isCancelled
-        ? ThumbnailBatchStatus.cancelled
-        : ThumbnailBatchStatus.completed;
-    progress = progress.copyWith(status: finalStatus, clearCurrentName: true);
-    onProgress?.call(progress);
-    return progress;
   }
 
   bool _supportsThumbnails(MediaEntity media) {
