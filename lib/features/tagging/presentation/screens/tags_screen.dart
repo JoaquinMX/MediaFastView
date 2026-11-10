@@ -769,6 +769,9 @@ Future<void> _deleteSavedFilter(
   try {
     await ref.read(deleteSavedFilterUseCaseProvider)(filter.id);
   } catch (error) {
+    if (!context.mounted) {
+      return;
+    }
     messenger.showSnackBar(
       SnackBar(
         content: Text('Failed to delete filter: $error'),

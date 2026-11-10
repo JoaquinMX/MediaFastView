@@ -58,10 +58,13 @@ class DirectorySelectionIndex {
   /// Every known path, including roots and nested descendants.
   Set<String> get allPaths => _allPaths;
 
-  /// The subtree rooted at [normalizedPath], inclusive.
+  /// The subtree rooted at [normalizedPath], inclusive, for any KNOWN path.
   ///
   /// Costs O(subtree): only descendants are visited. Returns an empty set
-  /// for paths the library knows nothing about. Callers must pass a
+  /// for paths the library knows nothing about — even when known descendants
+  /// exist below them, where a raw transitive `isWithin` scan would still
+  /// match those descendants. That gap is prod-unreachable: callers only pass
+  /// paths drawn from the ancestor-closed known set. Callers must pass a
   /// normalized path, matching how the view model normalizes on toggle.
   Set<String> subtreeOf(String normalizedPath) {
     if (!_allPaths.contains(normalizedPath)) {

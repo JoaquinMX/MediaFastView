@@ -219,7 +219,9 @@ void main() {
         createdAt: DateTime.utc(2023),
       ),
     );
-    final before = (await repository.getFilters())
+    final beforeChanged = (await repository.getFilters())
+        .firstWhere((filter) => filter.id == 'changed');
+    final beforeUntouched = (await repository.getFilters())
         .firstWhere((filter) => filter.id == 'untouched');
     store.putAllCalls = 0;
     store.putCalls = 0;
@@ -233,15 +235,22 @@ void main() {
     expect(after, hasLength(2));
     final changed = after.firstWhere((filter) => filter.id == 'changed');
     expect(changed.definition.requiredTagIds, {'tag-target'});
+    // The rewrite stamps the filter it touched: its updatedAt never moves
+    // backwards relative to its own pre-rewrite value.
     expect(
-      changed.updatedAt.millisecondsSinceEpoch,
-      greaterThanOrEqualTo(before.updatedAt.millisecondsSinceEpoch),
+      changed.updatedAt.microsecondsSinceEpoch,
+      greaterThanOrEqualTo(beforeChanged.updatedAt.microsecondsSinceEpoch),
     );
-    // The untouched filter is re-read byte-identical: no silent rewrite.
+    // The untouched filter is re-read byte-identical: same instant, same
+    // definition, same name — no silent rewrite.
+    final untouched = after.firstWhere((filter) => filter.id == 'untouched');
     expect(
-      after.firstWhere((filter) => filter.id == 'untouched').updatedAt,
-      before.updatedAt,
+      untouched.updatedAt.microsecondsSinceEpoch,
+      beforeUntouched.updatedAt.microsecondsSinceEpoch,
     );
+    expect(untouched.definition, beforeUntouched.definition);
+    expect(untouched.name, beforeUntouched.name);
+    expect(untouched.createdAt, beforeUntouched.createdAt);
     expect(store.putAllCalls, 1);
     expect(store.putCalls, 0);
   });
@@ -278,6 +287,7 @@ void main() {
     );
     await repository.saveFilter(_entity('other', required: {'tag-keep'}));
     store.putAllCalls = 0;
+    store.putCalls = 0;
 
     await repository.removeTagId('tag-gone');
 
@@ -289,5 +299,6 @@ void main() {
     // Emptied filters are kept, not deleted.
     expect(await repository.getFilterById('other'), isNotNull);
     expect(store.putAllCalls, 1);
+    expect(store.putCalls, 0);
   });
 }

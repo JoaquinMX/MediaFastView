@@ -1,4 +1,7 @@
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
+import 'package:media_fast_view/core/services/isar_database.dart';
 import 'package:media_fast_view/features/tagging/data/isar/isar_saved_filter_data_source.dart';
 import 'package:media_fast_view/features/tagging/data/isar/saved_filter_collection.dart';
 import 'package:media_fast_view/features/tagging/data/models/saved_filter_model.dart';
@@ -7,6 +10,7 @@ import 'package:media_fast_view/features/tagging/domain/enums/tag_media_type_fil
 
 import '../../../../helpers/in_memory_isar_stores.dart';
 import '../../../../helpers/isar_id.dart';
+import 'real_isar_test_support.dart';
 
 SavedFilterModel _filter(
   String id, {
@@ -29,6 +33,8 @@ SavedFilterModel _filter(
 }
 
 void main() {
+  setUpAll(ensureIsarCoreInitialized);
+
   late FakeIsarDatabase database;
   late InMemorySavedFilterCollectionStore store;
   late IsarSavedFilterDataSource dataSource;
@@ -168,6 +174,73 @@ void main() {
             .map((filter) => filter.filterId)
             .toList(),
         ['filter-foreign'],
+      );
+    });
+  });
+
+  group('IsarSavedFilterDataSource removeFilter ownership guard (real Isar)',
+      () {
+    late Directory directory;
+    late IsarDatabase database;
+    late IsarSavedFilterDataSource dataSource;
+    late IsarSavedFilterDataSource foreignDataSource;
+
+    setUp(() async {
+      directory =
+          await Directory.systemTemp.createTemp('saved-filter-remove-guard-');
+      database = IsarDatabase(
+        schemas: const [SavedFilterCollectionSchema],
+        name: 'saved-filter-remove-guard',
+        directoryResolver: () async => directory,
+      );
+      dataSource = IsarSavedFilterDataSource(database, profileId: 'profile-1');
+      foreignDataSource = IsarSavedFilterDataSource(
+        database,
+        profileId: 'profile-2',
+      );
+    });
+
+    tearDown(() async {
+      await database.close();
+      if (await directory.exists()) {
+        await directory.delete(recursive: true);
+      }
+    });
+
+    test('removes a filter owned by this profile', () async {
+      await dataSource.saveFilter(_filter('filter-own'));
+      await dataSource.saveFilter(_filter('filter-keep', name: 'Keep'));
+
+      await dataSource.removeFilter('filter-own');
+
+      expect(
+        (await dataSource.getFilters()).map((filter) => filter.id).toList(),
+        ['filter-keep'],
+      );
+    });
+
+    test('leaves a foreign-profile filter intact', () async {
+      await foreignDataSource.saveFilter(_filter('filter-foreign'));
+
+      await dataSource.removeFilter('filter-foreign');
+
+      expect(
+        (await foreignDataSource.getFilters())
+            .map((filter) => filter.id)
+            .toList(),
+        ['filter-foreign'],
+      );
+      expect(await dataSource.getFilters(), isEmpty);
+    });
+
+    test('missing id is a no-op that keeps existing filters', () async {
+      await dataSource.saveFilter(_filter('filter-own'));
+
+      await dataSource.removeFilter('missing');
+
+      expect(
+        (await dataSource.getFilters()).map((filter) => filter.id).toList(),
+        ['filter-own'],
       );
     });
   });

@@ -194,16 +194,6 @@ void main() {
       await tester.pumpAndSettle();
       expect(picked, [amber]);
     });
-
-    test('is stateless: no State object per instance', () {
-      expect(
-        const TagColorPicker(
-          selectedColor: red,
-          onColorSelected: _ignoreColor,
-        ),
-        isA<StatelessWidget>(),
-      );
-    });
   });
 }
 

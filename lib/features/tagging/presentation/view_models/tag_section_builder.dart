@@ -74,9 +74,13 @@ bool _hasTopAncestor(String path, Map<String, DirectoryEntity> topByPath) {
 /// each bucket therefore arrives already ordered — no per-bucket re-sorts.
 /// Assembly walks T tags x R roots in display order and appends each root's
 /// bucket (O(1) map lookup per pair), so grouping costs O(M + A + T*R + G)
-/// for M media, A tag assignments, T tags, R roots, and G nonempty groups,
-/// excluding root resolution, the tag name sort, and the emitted section
-/// lists themselves.
+/// for M media, A tag assignments, T tags, R roots, and G nonempty groups
+/// (the per-group section/directory wrappers). Excluded from that bound are
+/// the inner media-id lists themselves, the caller's per-media root
+/// resolution, the tag display-name sort feeding [buildSections], the O(D log
+/// D) length-then-index and display-name sorts over D directories in
+/// [extractTopLevelDirectories], and the O(K*depth) selection-index build
+/// over K known paths.
 class TagSectionGrouping {
   /// Roots must already be in display order; their buckets assemble in it.
   TagSectionGrouping({required List<DirectoryEntity> rootsInDisplayOrder})

@@ -1,4 +1,7 @@
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
+import 'package:media_fast_view/core/services/isar_database.dart';
 import 'package:media_fast_view/features/media_library/data/isar/directory_collection.dart';
 import 'package:media_fast_view/features/media_library/data/isar/media_collection.dart';
 import 'package:media_fast_view/features/media_library/data/models/directory_model.dart';
@@ -9,8 +12,11 @@ import 'package:media_fast_view/features/tagging/data/isar/isar_tag_data_source.
 import 'package:media_fast_view/features/tagging/data/isar/tag_collection.dart';
 
 import '../../../../helpers/in_memory_isar_stores.dart';
+import 'real_isar_test_support.dart';
 
 void main() {
+  setUpAll(ensureIsarCoreInitialized);
+
   group('IsarTagDataSource', () {
     late FakeIsarDatabase database;
     late InMemoryTagCollectionStore tagStore;
@@ -268,6 +274,80 @@ void main() {
             .map((tag) => tag.tagId)
             .toList(),
         <String>['tag-foreign'],
+      );
+    });
+  });
+
+  group('IsarTagDataSource removeTag ownership guard (real Isar)', () {
+    late Directory directory;
+    late IsarDatabase database;
+    late IsarTagDataSource dataSource;
+    late IsarTagDataSource foreignDataSource;
+
+    TagModel tag(String id, String profileId) {
+      return TagModel(
+        id: id,
+        profileId: profileId,
+        name: 'Tag $id',
+        color: 0xFF112233,
+        createdAt: DateTime.utc(2024, 1, 1),
+      );
+    }
+
+    setUp(() async {
+      directory = await Directory.systemTemp.createTemp('tag-remove-guard-');
+      database = IsarDatabase(
+        schemas: const [
+          TagCollectionSchema,
+          MediaCollectionSchema,
+          DirectoryCollectionSchema,
+        ],
+        name: 'tag-remove-guard',
+        directoryResolver: () async => directory,
+      );
+      dataSource = IsarTagDataSource(database, profileId: 'profile-1');
+      foreignDataSource = IsarTagDataSource(database, profileId: 'profile-2');
+    });
+
+    tearDown(() async {
+      await database.close();
+      if (await directory.exists()) {
+        await directory.delete(recursive: true);
+      }
+    });
+
+    test('removes a tag owned by this profile', () async {
+      await dataSource.addTag(tag('tag-own', 'profile-1'));
+      await dataSource.addTag(tag('tag-keep', 'profile-1'));
+
+      await dataSource.removeTag('tag-own');
+
+      expect(
+        (await dataSource.getTags()).map((tag) => tag.id).toList(),
+        <String>['tag-keep'],
+      );
+    });
+
+    test('leaves a foreign-profile tag intact', () async {
+      await foreignDataSource.addTag(tag('tag-foreign', 'profile-2'));
+
+      await dataSource.removeTag('tag-foreign');
+
+      expect(
+        (await foreignDataSource.getTags()).map((tag) => tag.id).toList(),
+        <String>['tag-foreign'],
+      );
+      expect(await dataSource.getTags(), isEmpty);
+    });
+
+    test('missing id is a no-op that keeps existing tags', () async {
+      await dataSource.addTag(tag('tag-own', 'profile-1'));
+
+      await dataSource.removeTag('missing');
+
+      expect(
+        (await dataSource.getTags()).map((tag) => tag.id).toList(),
+        <String>['tag-own'],
       );
     });
   });

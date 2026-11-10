@@ -39,8 +39,8 @@ class IsarSavedFilterDataSource {
 
   /// This profile's filters, oldest first.
   Future<List<SavedFilterModel>> getFilters() async {
-    await _ensureReady();
     try {
+      await _ensureReady();
       final collections = await _store.getByProfileId(profileId);
       collections.sort((a, b) => a.createdAt.compareTo(b.createdAt));
       return collections
@@ -99,10 +99,25 @@ class IsarSavedFilterDataSource {
     }, 'Failed to save filters');
   }
 
+  /// Removes the filter identified by [id] when this profile owns it.
+  ///
+  /// Missing rows and rows owned by another profile are a no-op: the delete
+  /// verifies ownership inside the same write transaction rather than
+  /// trusting the bare id-derived key.
   Future<void> removeFilter(String id) async {
     await _executeSafely(() async {
       await _store.writeTxn(() async {
-        await _store.deleteById(savedFilterCollectionId(id));
+        final key = savedFilterCollectionId(id);
+        final existing = await _store.getById(key);
+        // The Isar id is a hash of the filter id, so confirm the row is
+        // really this filter — and that it belongs to this profile — before
+        // deleting, mirroring the [getFilterById] guard.
+        if (existing == null ||
+            existing.filterId != id ||
+            existing.profileId != profileId) {
+          return;
+        }
+        await _store.deleteById(key);
       });
     }, 'Failed to remove filter');
   }

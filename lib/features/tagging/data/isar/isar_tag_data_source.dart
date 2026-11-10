@@ -44,8 +44,8 @@ class IsarTagDataSource {
 
   /// Retrieves this profile's tags.
   Future<List<TagModel>> getTags() async {
-    await _ensureReady();
     try {
+      await _ensureReady();
       final collections = await _tagStore.getByProfileId(profileId);
       collections.sort((a, b) => a.name.compareTo(b.name));
       return collections
@@ -93,11 +93,20 @@ class IsarTagDataSource {
     }, 'Failed to update tag');
   }
 
-  /// Removes the tag identified by [id].
+  /// Removes the tag identified by [id] when this profile owns it.
+  ///
+  /// Missing rows and rows owned by another profile are a no-op: tag ids are
+  /// UUIDs, but the delete still verifies ownership inside the same write
+  /// transaction rather than trusting the bare id-derived key.
   Future<void> removeTag(String id) async {
     await _executeSafely(() async {
       await _tagStore.writeTxn(() async {
-        await _tagStore.deleteById(tagCollectionIdFromTagId(id));
+        final key = tagCollectionIdFromTagId(id);
+        final existing = await _tagStore.getById(key);
+        if (existing == null || existing.profileId != profileId) {
+          return;
+        }
+        await _tagStore.deleteById(key);
       });
     }, 'Failed to remove tag');
   }

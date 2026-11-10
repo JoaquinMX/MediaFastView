@@ -18,9 +18,10 @@ void _ignoreSelection(List<String> _) {}
 /// Stateful host: TagFilterChips takes the selection as input, so the harness
 /// feeds each callback payload back in — exactly like production use.
 class _FilterHarness extends StatefulWidget {
-  const _FilterHarness({required this.tags});
+  const _FilterHarness({required this.tags, this.maxChipsToShow});
 
   final List<TagEntity> tags;
+  final int? maxChipsToShow;
 
   @override
   State<_FilterHarness> createState() => _FilterHarnessState();
@@ -46,6 +47,7 @@ class _FilterHarnessState extends State<_FilterHarness> {
               events.add(List<String>.of(next));
               setState(() => selection = next);
             },
+            maxChipsToShow: widget.maxChipsToShow,
           ),
         ),
       ),
@@ -82,39 +84,40 @@ void main() {
     ),
   ];
 
-  testWidgets('SelectableTagChipStrip exposes overflow and selection callbacks',
+  testWidgets('TagFilterChips wires overflow and selection through the strip',
       (tester) async {
-    bool overflowTapped = false;
-    List<String>? latestSelection;
-
     await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: SelectableTagChipStrip(
-            tags: tags,
-            selectedTagIds: const [],
-            onSelectionChanged: (selection) => latestSelection = selection,
-            maxChipsToShow: 1,
-            onOverflowPressed: () => overflowTapped = true,
-          ),
-        ),
-      ),
+      _FilterHarness(tags: tags, maxChipsToShow: 1),
     );
-
-    // Verify overflow indicator shown when tags exceed maxChipsToShow
-    expect(find.text('+1'), findsOneWidget);
-
-    // Tap overflow indicator
-    await tester.tap(find.text('+1'));
     await tester.pumpAndSettle();
 
-    expect(overflowTapped, isTrue);
+    // Two tags with one shown inline: TagFilterChips must pass the cap
+    // through and arm the overflow chip (the strip-level overflow mechanics
+    // already live in selectable_tag_chip_strip_test).
+    expect(find.text('Tag One'), findsOneWidget);
+    expect(find.text('Tag Two'), findsNothing);
+    expect(find.text('+1'), findsOneWidget);
 
-    // Select a tag from the visible chip
+    // Tapping the overflow chip opens the all-tags dialog TagFilterChips
+    // wires up — the FilterChips-specific half of the overflow path.
+    await tester.tap(find.text('+1'));
+    await tester.pumpAndSettle();
+    expect(find.text('Filter by Tags'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(find.text('Filter by Tags'), findsNothing);
+
+    // The visible chip still selects through the FilterChips callback path.
     await tester.tap(find.text('Tag One'));
     await tester.pumpAndSettle();
 
-    expect(latestSelection, equals(['tag-1']));
+    final harness = tester.state<_FilterHarnessState>(
+      find.byType(_FilterHarness),
+    );
+    expect(harness.events, [
+      ['tag-1'],
+    ]);
+    expect(_chipSelected(tester, 'Tag One'), isTrue);
   });
 
   testWidgets('TagFilterChips handles loading state',
