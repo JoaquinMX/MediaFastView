@@ -18,9 +18,11 @@ TagEntity tagDef(String id) => TagEntity(
     );
 
 class _FakeDirectories implements DirectoryRepository {
-  _FakeDirectories(this.directories);
+  _FakeDirectories(this.directories, [Map<String, String>? failures])
+      : failures = failures ?? const <String, String>{};
 
   List<DirectoryEntity> directories;
+  final Map<String, String> failures;
   int batchCalls = 0;
   Map<String, List<String>>? lastPayload;
 
@@ -34,14 +36,25 @@ class _FakeDirectories implements DirectoryRepository {
   ) async {
     batchCalls++;
     lastPayload = Map<String, List<String>>.from(directoryTags);
+    final failureReasons = <String, String>{};
+    final successfulIds = <String>[];
     for (final entry in directoryTags.entries) {
+      final reason = failures[entry.key];
+      if (reason != null) {
+        failureReasons[entry.key] = reason;
+        continue;
+      }
       final index = directories.indexWhere((d) => d.id == entry.key);
       if (index >= 0) {
         directories[index] =
             directories[index].copyWith(tagIds: List<String>.from(entry.value));
       }
+      successfulIds.add(entry.key);
     }
-    return BatchUpdateResult(successfulIds: directoryTags.keys.toList());
+    return BatchUpdateResult(
+      successfulIds: successfulIds,
+      failureReasons: failureReasons,
+    );
   }
 
   @override
@@ -87,9 +100,11 @@ class _FakeDirectories implements DirectoryRepository {
 }
 
 class _FakeMedia implements MediaRepository {
-  _FakeMedia(this.items);
+  _FakeMedia(this.items, [Map<String, String>? failures])
+      : failures = failures ?? const <String, String>{};
 
   List<MediaEntity> items;
+  final Map<String, String> failures;
   int batchCalls = 0;
   Map<String, List<String>>? lastPayload;
 
@@ -103,14 +118,25 @@ class _FakeMedia implements MediaRepository {
   ) async {
     batchCalls++;
     lastPayload = Map<String, List<String>>.from(mediaTags);
+    final failureReasons = <String, String>{};
+    final successfulIds = <String>[];
     for (final entry in mediaTags.entries) {
+      final reason = failures[entry.key];
+      if (reason != null) {
+        failureReasons[entry.key] = reason;
+        continue;
+      }
       final index = items.indexWhere((m) => m.id == entry.key);
       if (index >= 0) {
         items[index] =
             items[index].copyWith(tagIds: List<String>.from(entry.value));
       }
+      successfulIds.add(entry.key);
     }
-    return BatchUpdateResult(successfulIds: mediaTags.keys.toList());
+    return BatchUpdateResult(
+      successfulIds: successfulIds,
+      failureReasons: failureReasons,
+    );
   }
 
   @override
@@ -273,6 +299,86 @@ void main() {
 
       expect(directories.batchCalls, 0);
       expect(mediaItems.batchCalls, 0);
+    });
+
+    test('directory batch partial failure throws and keeps definitions',
+        () async {
+      final directories = _FakeDirectories(
+        [directory('d-ok', ['a']), directory('d-bad', ['a'])],
+        const {'d-bad': 'disk error'},
+      );
+      final mediaItems = _FakeMedia([media('m-ok', ['a'])]);
+      final tags = FakeTagRepository([tagDef('a'), tagDef('b')]);
+      final useCase = ClearTagAssignmentsUseCase(
+        directoryRepository: directories,
+        mediaRepository: mediaItems,
+      );
+
+      ClearTagAssignmentsException? caught;
+      try {
+        await useCase();
+      } on ClearTagAssignmentsException catch (error) {
+        caught = error;
+      }
+      expect(caught, isNotNull);
+      expect(caught!.directoryFailures, {'d-bad': 'disk error'});
+      expect(caught.failedIds, contains('d-bad'));
+      expect(caught.toString(), contains('d-bad'));
+      // Both batches are attempted in order even when the first fails.
+      expect(directories.batchCalls, 1);
+      expect(mediaItems.batchCalls, 1);
+      // Successful rows were cleared through the real fake state; the failed
+      // row retains its references, so definitions must stay.
+      expect(
+        directories.directories
+            .firstWhere((d) => d.id == 'd-ok')
+            .tagIds,
+        isEmpty,
+      );
+      expect(
+        directories.directories
+            .firstWhere((d) => d.id == 'd-bad')
+            .tagIds,
+        ['a'],
+      );
+      expect(mediaItems.items.single.tagIds, isEmpty);
+      expect(tags.tags.map((t) => t.id), ['a', 'b']);
+    });
+
+    test('media batch partial failure throws and keeps definitions', () async {
+      final directories = _FakeDirectories([directory('d-ok', ['a'])]);
+      final mediaItems = _FakeMedia(
+        [media('m-ok', ['a']), media('m-bad', ['b'])],
+        const {'m-bad': 'locked row'},
+      );
+      final tags = FakeTagRepository([tagDef('a'), tagDef('b')]);
+      final useCase = ClearTagAssignmentsUseCase(
+        directoryRepository: directories,
+        mediaRepository: mediaItems,
+      );
+
+      ClearTagAssignmentsException? caught;
+      try {
+        await useCase();
+      } on ClearTagAssignmentsException catch (error) {
+        caught = error;
+      }
+      expect(caught, isNotNull);
+      expect(caught!.mediaFailures, {'m-bad': 'locked row'});
+      expect(caught.failedIds, contains('m-bad'));
+      expect(caught.toString(), contains('m-bad'));
+      expect(directories.batchCalls, 1);
+      expect(mediaItems.batchCalls, 1);
+      expect(directories.directories.single.tagIds, isEmpty);
+      expect(
+        mediaItems.items.firstWhere((m) => m.id == 'm-ok').tagIds,
+        isEmpty,
+      );
+      expect(
+        mediaItems.items.firstWhere((m) => m.id == 'm-bad').tagIds,
+        ['b'],
+      );
+      expect(tags.tags.map((t) => t.id), ['a', 'b']);
     });
   });
 }

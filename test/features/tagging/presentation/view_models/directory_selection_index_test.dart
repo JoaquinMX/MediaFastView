@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_fast_view/features/tagging/presentation/view_models/directory_selection_index.dart';
+import 'package:path/path.dart' as p;
 
 void main() {
   group('DirectorySelectionIndex', () {
@@ -115,6 +116,41 @@ void main() {
       final subtree = index.subtreeOf('/Root');
       expect(subtree, known);
       expect(subtree.length, 201);
+    });
+
+    test('a gapped set still resolves the full transitive subtree', () {
+      // /Photos/2024 is NOT known: the old isWithin scan still treated the
+      // Trips subtree as part of /Photos. The index must match that scan
+      // without assuming ancestor-closed input.
+      final known = <String>{
+        '/Photos',
+        '/Photos/2024/Trips',
+        '/Photos/2024/Trips/Alps',
+        '/Photos/Archive',
+      };
+      final index = DirectorySelectionIndex.build(known);
+
+      Set<String> oldScan(String root) => known
+          .where((candidate) => candidate == root || p.isWithin(root, candidate))
+          .toSet();
+
+      expect(index.subtreeOf('/Photos'), oldScan('/Photos'));
+      expect(
+        index.subtreeOf('/Photos'),
+        {
+          '/Photos',
+          '/Photos/2024/Trips',
+          '/Photos/2024/Trips/Alps',
+          '/Photos/Archive',
+        },
+      );
+      // The intermediate gap is unknown, so it enumerates to nothing while
+      // the known descendant below it still resolves to itself.
+      expect(index.subtreeOf('/Photos/2024'), isEmpty);
+      expect(
+        index.subtreeOf('/Photos/2024/Trips'),
+        {'/Photos/2024/Trips', '/Photos/2024/Trips/Alps'},
+      );
     });
   });
 }

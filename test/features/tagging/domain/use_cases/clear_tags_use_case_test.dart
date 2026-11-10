@@ -11,10 +11,12 @@ import 'package:media_fast_view/features/tagging/domain/use_cases/clear_tag_assi
 import 'package:media_fast_view/features/tagging/domain/use_cases/clear_tags_use_case.dart';
 
 class _FakeDirectories implements DirectoryRepository {
-  _FakeDirectories(this.directories, this.log);
+  _FakeDirectories(this.directories, this.log, [Map<String, String>? failures])
+      : failures = failures ?? const <String, String>{};
 
   List<DirectoryEntity> directories;
   final List<String> log;
+  final Map<String, String> failures;
   int batchCalls = 0;
 
   @override
@@ -27,14 +29,25 @@ class _FakeDirectories implements DirectoryRepository {
   ) async {
     batchCalls++;
     log.add('directories:${directoryTags.keys.join(',')}');
+    final failureReasons = <String, String>{};
+    final successfulIds = <String>[];
     for (final entry in directoryTags.entries) {
+      final reason = failures[entry.key];
+      if (reason != null) {
+        failureReasons[entry.key] = reason;
+        continue;
+      }
       final index = directories.indexWhere((d) => d.id == entry.key);
       if (index >= 0) {
         directories[index] =
             directories[index].copyWith(tagIds: List<String>.from(entry.value));
       }
+      successfulIds.add(entry.key);
     }
-    return BatchUpdateResult(successfulIds: directoryTags.keys.toList());
+    return BatchUpdateResult(
+      successfulIds: successfulIds,
+      failureReasons: failureReasons,
+    );
   }
 
   @override
@@ -80,10 +93,12 @@ class _FakeDirectories implements DirectoryRepository {
 }
 
 class _FakeMedia implements MediaRepository {
-  _FakeMedia(this.items, this.log);
+  _FakeMedia(this.items, this.log, [Map<String, String>? failures])
+      : failures = failures ?? const <String, String>{};
 
   List<MediaEntity> items;
   final List<String> log;
+  final Map<String, String> failures;
   int batchCalls = 0;
 
   @override
@@ -96,14 +111,25 @@ class _FakeMedia implements MediaRepository {
   ) async {
     batchCalls++;
     log.add('media:${mediaTags.keys.join(',')}');
+    final failureReasons = <String, String>{};
+    final successfulIds = <String>[];
     for (final entry in mediaTags.entries) {
+      final reason = failures[entry.key];
+      if (reason != null) {
+        failureReasons[entry.key] = reason;
+        continue;
+      }
       final index = items.indexWhere((m) => m.id == entry.key);
       if (index >= 0) {
         items[index] =
             items[index].copyWith(tagIds: List<String>.from(entry.value));
       }
+      successfulIds.add(entry.key);
     }
-    return BatchUpdateResult(successfulIds: mediaTags.keys.toList());
+    return BatchUpdateResult(
+      successfulIds: successfulIds,
+      failureReasons: failureReasons,
+    );
   }
 
   @override
@@ -273,6 +299,59 @@ void main() {
       expect(directories.batchCalls, 0);
       expect(mediaItems.batchCalls, 0);
       expect(log, ['clearTags']);
+      expect(tags.tags, isEmpty);
+    });
+
+    test('a failed assignment batch aborts before definitions are deleted',
+        () async {
+      final log = <String>[];
+      final directories = _FakeDirectories(
+        [directory('d1', ['a'])],
+        log,
+        const {'d1': 'disk error'},
+      );
+      final mediaItems = _FakeMedia([media('m1', ['a'])], log);
+      final tags = _FakeTags([tagDef('a'), tagDef('b')], log);
+      final useCase = ClearTagsUseCase(
+        tagRepository: tags,
+        clearTagAssignmentsUseCase: ClearTagAssignmentsUseCase(
+          directoryRepository: directories,
+          mediaRepository: mediaItems,
+        ),
+      );
+
+      await expectLater(useCase(), throwsA(isA<ClearTagAssignmentsException>()));
+
+      // Definitions survive because the failed directory row still references
+      // them; clearTags was never reached.
+      expect(log.contains('clearTags'), isFalse);
+      expect(tags.tags.map((t) => t.id), ['a', 'b']);
+      expect(
+        directories.directories.single.tagIds,
+        ['a'],
+      );
+    });
+
+    test('successful batches delete definitions exactly once', () async {
+      final log = <String>[];
+      final directories = _FakeDirectories(
+        [directory('d1', ['a'])],
+        log,
+      );
+      final mediaItems = _FakeMedia([media('m1', ['a'])], log);
+      final tags = _FakeTags([tagDef('a')], log);
+      final useCase = ClearTagsUseCase(
+        tagRepository: tags,
+        clearTagAssignmentsUseCase: ClearTagAssignmentsUseCase(
+          directoryRepository: directories,
+          mediaRepository: mediaItems,
+        ),
+      );
+
+      await useCase();
+
+      expect(log, ['directories:d1', 'media:m1', 'clearTags']);
+      expect(log.where((entry) => entry == 'clearTags').length, 1);
       expect(tags.tags, isEmpty);
     });
   });

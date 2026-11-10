@@ -7,16 +7,36 @@ import 'package:path/path.dart' as p;
 /// Space is O(K) for K known paths: each path is stored once in [allPaths]
 /// and appears as a child under at most one parent. Descendant sets are
 /// enumerated on demand and never stored per ancestor.
+///
+/// Each path is linked to its NEAREST KNOWN ANCESTOR: climb with `dirname`
+/// from the path's parent until a member of the known set is found (or the
+/// filesystem root is reached, i.e. parent == current, in which case the path
+/// is a top node with no parent link). This makes no ancestor-closed-input
+/// assumption: for ancestor-closed sets the nearest known ancestor is the
+/// direct parent (identical to direct-parent linking); for gapped sets a path
+/// with a missing intermediate ancestor still hangs under the nearest known
+/// one, so `subtreeOf` matches a transitive `isWithin` scan.
 class DirectorySelectionIndex {
   DirectorySelectionIndex._(this._childrenByParent, this._allPaths);
 
-  /// Links every known path to its parent when the parent is known too.
+  /// Links every known path to its nearest known ancestor, if any.
   factory DirectorySelectionIndex.build(Set<String> knownPaths) {
     final childrenByParent = <String, List<String>>{};
     for (final path in knownPaths) {
-      final parent = p.dirname(path);
-      if (parent != path && knownPaths.contains(parent)) {
-        (childrenByParent[parent] ??= <String>[]).add(path);
+      var candidate = p.dirname(path);
+      if (candidate == path) {
+        continue;
+      }
+      while (true) {
+        if (knownPaths.contains(candidate)) {
+          (childrenByParent[candidate] ??= <String>[]).add(path);
+          break;
+        }
+        final next = p.dirname(candidate);
+        if (next == candidate) {
+          break;
+        }
+        candidate = next;
       }
     }
     return DirectorySelectionIndex._(
