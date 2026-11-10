@@ -225,6 +225,11 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
        _historyLimit = historyLimit,
        _uuid = uuid,
        super(SimilarMediaViewState()) {
+    // Seed the dispose-time fallback while the injected closure's ref is
+    // healthy (provider build). A ref.read issued after a watched dependency
+    // changed asserts in debug, which is exactly when dispose persistence
+    // runs, so dispose must never depend on a fresh ref read succeeding.
+    _lastHistoryEnabled = _historyEnabledOrCached();
     _initialization = _loadHistory();
     unawaited(_initialization);
   }
@@ -234,6 +239,12 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
   final SimilarMediaRepository _repository;
   final MediaLookupFilePicker? _filePicker;
   final bool Function() _historyEnabled;
+
+  /// Last successfully observed history-enabled value. Dispose-time
+  /// persistence falls back to this when the injected closure cannot run
+  /// (a ref-backed closure asserts in debug once a watched dependency
+  /// changed — the profile-switch case dispose exists for).
+  bool _lastHistoryEnabled = true;
   final Future<SimilarMediaMode?> Function(String profileId) _loadLastMode;
   final Future<void> Function(String profileId, SimilarMediaMode mode)
   _saveLastMode;
@@ -697,14 +708,18 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
             isComplete: false,
             storageWarning: current.progress.storageWarning,
           ),
-          issues: List<SimilarMediaIssue>.unmodifiable(
-            <SimilarMediaIssue>[
-              ...current.issues,
-              SimilarMediaIssue(
-                kind: SimilarMediaIssueKind.nativeFailure,
-                message: 'Similar-media search failed: $error',
-              ),
-            ],
+          // Capped like every other issue list: a full backlog plus the
+          // fatal entry must stay at 100 + one recomputed summary.
+          issues: _capIssues(
+            List<SimilarMediaIssue>.unmodifiable(
+              <SimilarMediaIssue>[
+                ...current.issues,
+                SimilarMediaIssue(
+                  kind: SimilarMediaIssueKind.nativeFailure,
+                  message: 'Similar-media search failed: $error',
+                ),
+              ],
+            ),
           ),
           query: query,
           isHistorySnapshot: false,
@@ -858,11 +873,12 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
     List<SimilarMediaMatch> matches,
     List<SimilarMediaIssue> issues, {
     required SimilarMediaProgress progress,
+    bool? historyEnabledOverride,
   }) async {
     if (query == null) {
       return;
     }
-    if (!_historyEnabled()) {
+    if (!(historyEnabledOverride ?? _historyEnabledOrCached())) {
       return;
     }
     if (query.source.media.cachedAssetId != null) {
@@ -895,8 +911,22 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
     }
   }
 
-  void _publishHistorySnapshot(SimilarMediaHistorySnapshot snapshot) {
-    if (!mounted) {
+  /// Reads the injected history-enabled flag, caching the last successful
+  /// observation for dispose-time use. A ref-backed closure asserts in debug
+  /// once a watched dependency changed (verified: both before and after
+  /// super.dispose()), so dispose resolves through here and falls back to the
+  /// cached value instead of losing the partial save to a zone error.
+  bool _historyEnabledOrCached() {
+    try {
+      final enabled = _historyEnabled();
+      _lastHistoryEnabled = enabled;
+      return enabled;
+    } catch (_) {
+      return _lastHistoryEnabled;
+    }
+  }
+
+  void _publishHistorySnapshot(SimilarMediaHistorySnapshot snapshot) {    if (!mounted) {
       return;
     }
     state = state.copyWith(
@@ -1308,8 +1338,12 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
         phase: SimilarMediaModePhase.failed,
         progress: modeState.progress,
         matches: modeState.matches,
-        issues: List<SimilarMediaIssue>.unmodifiable(
-          <SimilarMediaIssue>[...modeState.issues, issue],
+        // Capped like every other issue list so repeated source-unavailable
+        // or pick errors cannot grow the resident state unboundedly.
+        issues: _capIssues(
+          List<SimilarMediaIssue>.unmodifiable(
+            <SimilarMediaIssue>[...modeState.issues, issue],
+          ),
         ),
         query: modeState.query,
         isHistorySnapshot: modeState.isHistorySnapshot,
@@ -1340,6 +1374,15 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
     // post-dispose _saveHistory persists without emitting (its state publish
     // is a no-op once unmounted). The existing _finalizedRunIds guard keeps
     // the save exactly-once against the stale in-flight completion.
+    //
+    // The history-enabled decision is resolved while still mounted and passed
+    // into the pending saves, so no ref-backed callback runs after disposal:
+    // on profile switch Riverpod has already marked the dependency changed,
+    // so a post-dispose ref.read asserts in debug and the partial run is lost
+    // to an unhandled zone error. The cached fallback additionally tolerates
+    // the same assert when the read itself runs during a dependency-change
+    // dispose (verified), keeping the save exactly-once with no zone error.
+    final historyEnabled = _historyEnabledOrCached();
     final pendingSaves = <_PendingDisposeSave>[];
     for (final mode in SimilarMediaMode.values) {
       final modeState = state.modes[mode];
@@ -1374,6 +1417,7 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
           save.matches,
           save.issues,
           progress: save.progress,
+          historyEnabledOverride: historyEnabled,
         ),
       );
     }

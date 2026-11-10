@@ -861,8 +861,56 @@ void main() {
     }
   });
 
-  test('clear and delete invalidate resident descriptions', () async {
-    final root = await Directory.systemTemp.createTemp('similar-clear-2-');
+  test('over-long failure strings are bounded in resident and disk copies',
+      () async {
+    final root = await Directory.systemTemp.createTemp(
+      'similar-failure-bounds-',
+    );
+    addTearDown(() => root.delete(recursive: true));
+    final store = SimilarMediaCacheStore(rootDirectory: root);
+    final longMessage = 'm' * 2500;
+    final longDomain = 'd' * 300;
+    final longDetails = 'x' * 9000;
+    await store.writeFailure(
+      profileId: 'travel',
+      failure: SimilarMediaCachedFailure(
+        path: '/video.mp4',
+        fingerprint: 'v1',
+        recipe: 'recipe1',
+        message: longMessage,
+        attemptedAt: DateTime.utc(2026, 10, 5),
+        nativeErrorDomain: longDomain,
+        nativeErrorCode: 1,
+        diagnosticDetails: longDetails,
+      ),
+    );
+    final resident = await store.readFailure(
+      profileId: 'travel',
+      path: '/video.mp4',
+      fingerprint: 'v1',
+      recipe: 'recipe1',
+    );
+    expect(resident, isNotNull);
+    expect(resident!.message, hasLength(2000));
+    expect(resident.message, longMessage.substring(0, 2000));
+    expect(resident.nativeErrorDomain, hasLength(200));
+    expect(resident.nativeErrorDomain, longDomain.substring(0, 200));
+    expect(resident.diagnosticDetails, hasLength(8000));
+    expect(resident.diagnosticDetails, longDetails.substring(0, 8000));
+    final reopened = SimilarMediaCacheStore(rootDirectory: root);
+    final fromDisk = await reopened.readFailure(
+      profileId: 'travel',
+      path: '/video.mp4',
+      fingerprint: 'v1',
+      recipe: 'recipe1',
+    );
+    expect(fromDisk, isNotNull);
+    expect(fromDisk!.message, hasLength(2000));
+    expect(fromDisk.nativeErrorDomain, hasLength(200));
+    expect(fromDisk.diagnosticDetails, hasLength(8000));
+  });
+
+  test('clear and delete invalidate resident descriptions', () async {    final root = await Directory.systemTemp.createTemp('similar-clear-2-');
     addTearDown(() => root.delete(recursive: true));
     final store = SimilarMediaCacheStore(rootDirectory: root);
     await store.writeDescription(

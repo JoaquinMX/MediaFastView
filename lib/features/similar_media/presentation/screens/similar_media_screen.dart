@@ -357,9 +357,22 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
         ? <SimilarMediaMatch>[...ordered]
         : ordered.where((match) => match.media.type == filter).toList();
     if (sortClosestFirst) {
-      visible.sort(
-        (first, second) => first.distance.compareTo(second.distance),
-      );
+      // Dart List.sort is not stable: pre-sort positions break equal-distance
+      // ties so displayed order keeps earlier-discovered matches first,
+      // matching the stable discovery order the ranking path preserves.
+      final positions = <String, int>{};
+      for (var index = 0; index < visible.length; index++) {
+        positions.putIfAbsent(visible[index].media.id, () => index);
+      }
+      visible.sort((first, second) {
+        final byDistance = first.distance.compareTo(second.distance);
+        if (byDistance != 0) {
+          return byDistance;
+        }
+        return positions[first.media.id]!.compareTo(
+          positions[second.media.id]!,
+        );
+      });
     }
     final result = List<SimilarMediaMatch>.unmodifiable(visible);
     _cachedMatches = matches;

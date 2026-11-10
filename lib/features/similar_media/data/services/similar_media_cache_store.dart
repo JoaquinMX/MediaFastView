@@ -434,12 +434,18 @@ SimilarMediaCachedFailure _cloneFailure(SimilarMediaCachedFailure value) {
     fingerprint: value.fingerprint,
     recipe: value.recipe,
     timestampMs: value.timestampMs,
-    message: value.message,
+    // Bounded like the persisted form so resident failures cannot retain
+    // arbitrarily long native strings for the session.
+    message: _bounded(value.message, 2000),
     attemptedAt: value.attemptedAt,
     stage: value.stage,
-    nativeErrorDomain: value.nativeErrorDomain,
+    nativeErrorDomain: value.nativeErrorDomain == null
+        ? null
+        : _bounded(value.nativeErrorDomain!, 200),
     nativeErrorCode: value.nativeErrorCode,
-    diagnosticDetails: value.diagnosticDetails,
+    diagnosticDetails: value.diagnosticDetails == null
+        ? null
+        : _bounded(value.diagnosticDetails!, 8000),
   );
 }
 

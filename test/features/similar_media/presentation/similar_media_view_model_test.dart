@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/duplicate_scan_progress.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/image_lookup_source.dart';
@@ -1256,6 +1257,132 @@ void main() {
   });
 
   test(
+    'provider dependency change disposes a busy run into exactly one save without zone error',
+    () async {
+      final repository = _DisposeCaptureRepository();
+      final historyFlag = StateProvider<bool>((ref) => true);
+      final trigger = StateProvider<int>((ref) => 0);
+      final viewModelProvider =
+          StateNotifierProvider<
+            SimilarMediaViewModel,
+            SimilarMediaViewState
+          >((ref) {
+            ref.watch(trigger);
+            return SimilarMediaViewModel(
+              profileId: 'profile-a',
+              findSimilarMedia: FindSimilarMediaUseCase(repository),
+              repository: repository,
+              // Production-equivalent wiring: the flag is read through the
+              // provider ref, which asserts in debug once a watched
+              // dependency changed — exactly the profile-switch dispose case.
+              isHistoryEnabled: () => ref.read(historyFlag),
+            );
+          });
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final zoneErrors = <Object>[];
+      await runZonedGuarded(() async {
+        final search = container
+            .read(viewModelProvider.notifier)
+            .start(
+              SimilarMediaSource(media: _source('/tmp/dispose-switch.jpg')),
+              mode: SimilarMediaMode.visual,
+            );
+        await repository.started('/tmp/dispose-switch.jpg');
+        // Profile-switch equivalent: a watched dependency changes, which
+        // disposes the busy notifier mid-search.
+        container.read(trigger.notifier).state++;
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
+        repository.release('/tmp/dispose-switch.jpg');
+        await search;
+        await Future<void>.delayed(Duration.zero);
+        await Future<void>.delayed(Duration.zero);
+      }, (Object error, StackTrace stack) {
+        zoneErrors.add(error);
+      });
+
+      expect(zoneErrors, isEmpty);
+      expect(repository.saveCount, 1);
+      expect(repository.savedSnapshots, hasLength(1));
+      final snapshot = repository.savedSnapshots.single;
+      expect(snapshot.matches.single.media.path, '/tmp/candidate.jpg');
+      expect(snapshot.isComplete, isFalse);
+      expect(snapshot.isCancelled, isTrue);
+    },
+  );
+
+  test(
+    'fatal use-case throw on a capped backlog recomputes the summary',
+    () async {
+      final repository = _CappedThrowingRepository();
+      final viewModel = SimilarMediaViewModel(
+        profileId: 'profile-a',
+        findSimilarMedia: FindSimilarMediaUseCase(repository),
+        repository: repository,
+        historyEnabled: false,
+      );
+      addTearDown(viewModel.dispose);
+      final source = SimilarMediaSource(
+        media: _source('/tmp/fatal-capped.jpg'),
+      );
+
+      await viewModel.start(source, mode: SimilarMediaMode.visual);
+
+      final modeState = viewModel.state.modeState(SimilarMediaMode.visual);
+      expect(modeState.phase, SimilarMediaModePhase.failed);
+      expect(modeState.issues, hasLength(101));
+      expect(modeState.issues.first.mediaId, 'issue-0');
+      final summary = modeState.issues.last;
+      expect(summary.mediaId, 'omitted-issues-summary');
+      expect(
+        summary.message,
+        '2 additional candidate issues omitted '
+        '(showing first 100 of 102 total failures).',
+      );
+    },
+  );
+
+  test(
+    'repeated source-unavailable issues stay bounded with an accurate summary',
+    () async {
+      final repository = _FakeRepository();
+      final viewModel = SimilarMediaViewModel(
+        profileId: 'profile-a',
+        findSimilarMedia: FindSimilarMediaUseCase(repository),
+        repository: repository,
+        historyEnabled: false,
+      );
+      addTearDown(viewModel.dispose);
+      final source = SimilarMediaSource(
+        media: ImageLookupSource(
+          path: '/tmp/linked.jpg',
+          name: 'linked.jpg',
+          size: 1,
+          lastModified: DateTime(2026),
+          mediaType: MediaType.image,
+          cachedAssetId: 'asset-1',
+        ),
+      );
+
+      for (var index = 0; index < 150; index++) {
+        await viewModel.start(source, mode: SimilarMediaMode.visual);
+      }
+
+      final modeState = viewModel.state.modeState(SimilarMediaMode.visual);
+      expect(modeState.phase, SimilarMediaModePhase.failed);
+      expect(modeState.issues, hasLength(101));
+      final summary = modeState.issues.last;
+      expect(summary.mediaId, 'omitted-issues-summary');
+      expect(
+        summary.message,
+        '2 additional candidate issues omitted '
+        '(showing first 100 of 102 total failures).',
+      );
+    },
+  );
+
+  test(
     'incomplete terminal progress without issues fails instead of completing',
     () async {
       final repository = _IncompleteNoIssueRepository();
@@ -1805,6 +1932,34 @@ class _ThrowingRepository extends _FakeRepository {
         progress: const SimilarMediaProgress(processed: 2, total: 5),
         matches: <SimilarMediaMatch>[match],
         issues: <SimilarMediaIssue>[issue],
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    throw StateError('boom');
+  }
+}
+
+class _CappedThrowingRepository extends _FakeRepository {
+  @override
+  Future<SimilarMediaSearchResult> search(
+    SimilarMediaQuery query, {
+    List<MediaEntity>? candidates,
+    bool retryFailed = false,
+    DuplicateScanCancellation? cancellation,
+    void Function(SimilarMediaUpdate update)? onUpdate,
+  }) async {
+    onUpdate?.call(
+      SimilarMediaUpdate(
+        progress: const SimilarMediaProgress(processed: 2, total: 5),
+        matches: const <SimilarMediaMatch>[],
+        issues: <SimilarMediaIssue>[
+          for (var index = 0; index < 101; index++)
+            SimilarMediaIssue(
+              kind: SimilarMediaIssueKind.nativeFailure,
+              message: 'Candidate $index failed.',
+              mediaId: 'issue-$index',
+            ),
+        ],
       ),
     );
     await Future<void>.delayed(Duration.zero);

@@ -718,6 +718,73 @@ void main() {
     },
   );
 
+  testWidgets(
+    'equal-distance matches keep discovery order under closest-first sort',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1000, 6000));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      // Past the VM sort's insertion-sort threshold so an unstable distance-
+      // only sort would observably shuffle these ties (verified against the
+      // pre-fix implementation).
+      const count = 40;
+      final matches = <SimilarMediaMatch>[
+        for (var index = 0; index < count; index++)
+          SimilarMediaMatch(media: _media('tie-$index'), distance: 0.5),
+      ];
+      final repository = _ImmediateSimilarMediaRepository(
+        resultSets: <List<SimilarMediaMatch>>[matches],
+      );
+      final viewModel = SimilarMediaViewModel(
+        profileId: 'profile-1',
+        findSimilarMedia: FindSimilarMediaUseCase(repository),
+        repository: repository,
+        historyEnabled: false,
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            similarMediaViewModelProvider.overrideWith((ref) => viewModel),
+          ],
+          child: MaterialApp(
+            home: SimilarMediaScreen(
+              initialSource: SimilarMediaSource(
+                media: _source('/tmp/source.jpg'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await _pumpUntilText(tester, 'tie-39.jpg');
+      await tester.pump();
+      expect(
+        viewModel.state.modeState(SimilarMediaMode.visual).phase,
+        SimilarMediaModePhase.complete,
+      );
+
+      await tester.tap(find.text('Sort closest first'));
+      await tester.pump();
+
+      final positions = <String, Offset>{};
+      for (var index = 0; index < count; index++) {
+        final name = 'tie-$index.jpg';
+        expect(find.text(name), findsOneWidget);
+        positions[name] = tester.getTopLeft(find.text(name));
+      }
+      final rowMajor = positions.keys.toList()..sort((first, second) {
+        final byRow = positions[first]!.dy.compareTo(positions[second]!.dy);
+        if (byRow != 0) {
+          return byRow;
+        }
+        return positions[first]!.dx.compareTo(positions[second]!.dx);
+      });
+      expect(
+        rowMajor,
+        <String>[for (var index = 0; index < count; index++) 'tie-$index.jpg'],
+      );
+    },
+  );
+
   testWidgets('mode round trip retains display order and sort choice', (
     tester,
   ) async {
