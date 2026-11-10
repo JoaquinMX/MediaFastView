@@ -36,6 +36,9 @@ final thumbnailProvider = FutureProvider.autoDispose
     .family<ThumbnailResult, ThumbnailRequest>((ref, request) async {
       final cancellationToken = ThumbnailCancellationToken();
       ref.onDispose(cancellationToken.cancel);
+      // Watched (not read) so the invalidator outlives this load; the
+      // provider itself never changes value, so catalog revisions elsewhere
+      // cannot rebuild in-flight thumbnails.
       final catalogInvalidator = request.diskCacheEnabled
           ? ref.watch(directoryPreviewCatalogInvalidatorProvider)
           : null;
@@ -43,6 +46,8 @@ final thumbnailProvider = FutureProvider.autoDispose
           .watch(thumbnailCoordinatorProvider)
           .load(request, cancellationToken: cancellationToken);
       if (!result.isCacheHit && catalogInvalidator != null) {
+        // Target only the source's own directory: unrelated catalogs keep
+        // their resolved previews and the global revision never moves here.
         catalogInvalidator.invalidateDirectory(p.dirname(request.path));
       }
       return result;
