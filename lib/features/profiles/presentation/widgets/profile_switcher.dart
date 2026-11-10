@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../../shared/providers/active_profile_provider.dart';
 import '../../../../shared/providers/profile_providers.dart';
+import '../../domain/entities/profile_entity.dart';
 import 'profile_management_dialog.dart';
 
 /// The app-bar profile selector.
@@ -21,16 +22,26 @@ class ProfileSwitcher extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final profiles = ref.watch(profilesProvider);
+    // Narrow: the closed state renders ONLY the active name, so select that
+    // rendered scalar. A list refresh that leaves the active name untouched
+    // compares equal and skips this rebuild. Never select an entity here:
+    // ProfileEntity.== compares ids only, so an entity select would swallow
+    // renames and the closed button would go stale.
     final activeId = ref.watch(activeProfileIdProvider);
+    final activeName = ref.watch(
+      profilesProvider.select(
+        (profiles) => profiles.whenData(
+          (list) =>
+              list.firstWhereOrNull((profile) => profile.id == activeId)?.name,
+        ),
+      ),
+    );
 
-    return profiles.when(
+    return activeName.when(
       loading: () => Text(fallbackTitle),
       error: (_, __) => Text(fallbackTitle),
-      data: (list) {
-        final active =
-            list.firstWhereOrNull((profile) => profile.id == activeId);
-        if (active == null) {
+      data: (name) {
+        if (name == null) {
           return Text(fallbackTitle);
         }
 
@@ -38,27 +49,34 @@ class ProfileSwitcher extends ConsumerWidget {
           tooltip: 'Switch profile',
           position: PopupMenuPosition.under,
           onSelected: (action) => _onSelected(context, ref, action),
-          itemBuilder: (context) => <PopupMenuEntry<_SwitcherAction>>[
-            for (final profile in list)
-              CheckedPopupMenuItem<_SwitcherAction>(
-                value: _Switch(profile.id),
-                checked: profile.id == activeId,
-                child: Text(profile.name),
+          // Runs when the menu OPENS: PopupMenuButton.showButtonMenu invokes
+          // itemBuilder at tap time, not at build time. Read the ordered list
+          // and the active id lazily so the menu always shows fresh
+          // names/order/checkmarks instead of the values captured above.
+          itemBuilder: (context) {
+            final list =
+                ref.read(profilesProvider).valueOrNull ??
+                const <ProfileEntity>[];
+            final currentActiveId = ref.read(activeProfileIdProvider);
+            return <PopupMenuEntry<_SwitcherAction>>[
+              for (final profile in list)
+                CheckedPopupMenuItem<_SwitcherAction>(
+                  value: _Switch(profile.id),
+                  checked: profile.id == currentActiveId,
+                  child: Text(profile.name),
+                ),
+              const PopupMenuDivider(),
+              const PopupMenuItem<_SwitcherAction>(
+                value: _Manage(),
+                child: Text('Manage profiles…'),
               ),
-            const PopupMenuDivider(),
-            const PopupMenuItem<_SwitcherAction>(
-              value: _Manage(),
-              child: Text('Manage profiles…'),
-            ),
-          ],
+            ];
+          },
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
               Flexible(
-                child: Text(
-                  active.name,
-                  overflow: TextOverflow.ellipsis,
-                ),
+                child: Text(name, overflow: TextOverflow.ellipsis),
               ),
               const Icon(Icons.arrow_drop_down),
             ],

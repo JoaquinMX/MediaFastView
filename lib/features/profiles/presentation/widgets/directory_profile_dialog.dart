@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../../core/error/app_error.dart';
 import '../../../../shared/providers/profile_providers.dart';
 import '../../../../shared/providers/repository_providers.dart';
 import '../../../media_library/domain/entities/directory_entity.dart';
@@ -30,7 +31,12 @@ class DirectoryProfileDialog extends ConsumerStatefulWidget {
 
 class _DirectoryProfileDialogState
     extends ConsumerState<DirectoryProfileDialog> {
-  late Set<String> _selected = widget.directory.profileIds.toSet();
+  late final Set<String> _selected = widget.directory.profileIds.toSet();
+
+  /// A save is in flight. While true the Save button stays disabled, repeat
+  /// taps are ignored, and selection edits are dropped: the pending save works
+  /// from a snapshot, so later edits must not leak into it.
+  bool _saving = false;
 
   @override
   Widget build(BuildContext context) {
@@ -50,13 +56,11 @@ class _DirectoryProfileDialogState
                 CheckboxListTile(
                   value: _selected.contains(profile.id),
                   title: Text(profile.name),
-                  onChanged: (checked) => setState(() {
-                    if (checked ?? false) {
-                      _selected.add(profile.id);
-                    } else {
-                      _selected.remove(profile.id);
-                    }
-                  }),
+                  // Disabled while saving so taps are visibly inert instead of
+                  // silently dropped by the _saving guard in _toggle.
+                  onChanged: _saving
+                      ? null
+                      : (checked) => _toggle(profile.id, checked ?? false),
                 ),
               if (_selected.isEmpty)
                 Padding(
@@ -78,31 +82,78 @@ class _DirectoryProfileDialogState
           child: const Text('Cancel'),
         ),
         FilledButton(
-          onPressed: _selected.isEmpty ? null : _save,
+          onPressed: (_selected.isEmpty || _saving) ? null : _save,
           child: const Text('Save'),
         ),
       ],
     );
   }
 
+  void _toggle(String profileId, bool checked) {
+    if (_saving) {
+      return;
+    }
+    setState(() {
+      if (checked) {
+        _selected.add(profileId);
+      } else {
+        _selected.remove(profileId);
+      }
+    });
+  }
+
   Future<void> _save() async {
+    // Snapshot the submitted set: _selected is mutable UI state and selection
+    // edits (or a second tap) can land across the awaits below. The membership
+    // write must agree with what the user saved.
+    final submitted = Set<String>.of(_selected);
+    if (submitted.isEmpty || _saving) {
+      return;
+    }
+    // Capture the container before the first await. Dismissing the dialog
+    // mid-save disposes ref, so `ref.invalidate` afterwards would throw;
+    // the container outlives the dialog and stays safe to invalidate through.
+    // Dismissal itself stays allowed: the write lands from its snapshot and
+    // the library underneath still refreshes via the invalidation below.
+    final container = ProviderScope.containerOf(context, listen: false);
+    setState(() => _saving = true);
     try {
       await ref.read(setDirectoryProfilesUseCaseProvider)(
         widget.directory.path,
-        _selected,
+        submitted,
       );
     } on ProfileValidationException catch (error) {
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text(error.message)));
+      // The dialog may have been dismissed mid-save, which disposes ref:
+      // never touch ref (or setState) once unmounted.
+      if (!mounted) {
+        return;
       }
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(error.message)));
+      return;
+    } on PersistenceError {
+      if (!mounted) {
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Could not save changes. Please try again.'),
+        ),
+      );
+      return;
+    } finally {
+      if (mounted) {
+        setState(() => _saving = false);
+      }
+    }
+    // The active profile may have just lost — or gained — this folder.
+    // Invalidating through the captured container is safe even when the
+    // dialog was dismissed mid-save; only the pop needs a mounted widget.
+    container.invalidate(trackedDirectoriesProvider);
+    if (!mounted) {
       return;
     }
-
-    // The active profile may have just lost — or gained — this folder.
-    ref.invalidate(trackedDirectoriesProvider);
-    if (mounted) {
-      Navigator.of(context).pop();
-    }
+    Navigator.of(context).pop();
   }
 }

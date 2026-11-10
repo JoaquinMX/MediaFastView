@@ -30,9 +30,10 @@ const String _doomed = 'profile-doomed';
 const String _survivor = 'profile-survivor';
 
 class _FakeProfileRepository implements ProfileRepository {
-  _FakeProfileRepository(this._profiles);
+  _FakeProfileRepository(this._profiles, {this.events});
 
   final List<ProfileEntity> _profiles;
+  final List<String>? events;
   final removed = <String>[];
 
   @override
@@ -44,6 +45,7 @@ class _FakeProfileRepository implements ProfileRepository {
   @override
   Future<void> removeProfile(String id) async {
     removed.add(id);
+    events?.add('profile-removed:$id');
     _profiles.removeWhere((profile) => profile.id == id);
   }
 }
@@ -54,6 +56,143 @@ ProfileEntity _profile(String id) => ProfileEntity(
   sortOrder: 0,
   createdAt: DateTime(2024, 1, 1),
 );
+
+/// Production data sources that record each phase of the deletion so tests
+/// can pin the ordering barriers without depending on exact concurrency.
+class _RecordingMediaDataSource extends IsarMediaDataSource {
+  _RecordingMediaDataSource(
+    super.database, {
+    required super.profileId,
+    required super.mediaStoreBuilder,
+    required super.directoryStoreBuilder,
+    required super.tagStoreBuilder,
+    required this.events,
+  });
+
+  final List<String> events;
+
+  @override
+  Future<void> removeMediaForDirectory(String directoryId) async {
+    events.add('media:$directoryId');
+    await super.removeMediaForDirectory(directoryId);
+  }
+}
+
+class _RecordingDirectoryDataSource extends IsarDirectoryDataSource {
+  _RecordingDirectoryDataSource(
+    super.database, {
+    required super.profileId,
+    required super.directoryStoreBuilder,
+    required super.tagStoreBuilder,
+    required this.events,
+  });
+
+  final List<String> events;
+
+  @override
+  Future<void> clearDirectories() async {
+    events.add('directories');
+    await super.clearDirectories();
+  }
+}
+
+class _RecordingFilterDataSource extends IsarSavedFilterDataSource {
+  _RecordingFilterDataSource(
+    super.database, {
+    required super.profileId,
+    required super.storeBuilder,
+    required this.events,
+  });
+
+  final List<String> events;
+
+  @override
+  Future<void> clearFilters() async {
+    events.add('filters');
+    await super.clearFilters();
+  }
+}
+
+class _RecordingFavoriteDataSource extends IsarFavoritesDataSource {
+  _RecordingFavoriteDataSource(
+    super.database, {
+    required super.profileId,
+    required super.favoriteStoreBuilder,
+    required super.mediaStoreBuilder,
+    required super.directoryStoreBuilder,
+    required this.events,
+  });
+
+  final List<String> events;
+
+  @override
+  Future<void> clearFavorites() async {
+    events.add('favorites');
+    await super.clearFavorites();
+  }
+}
+
+class _RecordingTagDataSource extends IsarTagDataSource {
+  _RecordingTagDataSource(
+    super.database, {
+    required super.profileId,
+    required super.tagStoreBuilder,
+    required super.directoryStoreBuilder,
+    required super.mediaStoreBuilder,
+    required this.events,
+  });
+
+  final List<String> events;
+
+  @override
+  Future<void> clearTags() async {
+    events.add('tags');
+    await super.clearTags();
+  }
+}
+
+class _RecordingCoverDataSource extends IsarDirectoryCoverDataSource {
+  _RecordingCoverDataSource(
+    super.database, {
+    required super.profileId,
+    required super.storeBuilder,
+    required this.events,
+  });
+
+  final List<String> events;
+
+  @override
+  Future<void> clearCovers() async {
+    events.add('covers');
+    await super.clearCovers();
+  }
+}
+
+/// A media source that throws for one directory, modelling a mid-deletion
+/// failure after earlier orphans were already cleaned.
+class _FailingMediaDataSource extends IsarMediaDataSource {
+  _FailingMediaDataSource(
+    super.database, {
+    required super.profileId,
+    required super.mediaStoreBuilder,
+    required super.directoryStoreBuilder,
+    required super.tagStoreBuilder,
+    required this.failOn,
+    required this.events,
+  });
+
+  final String failOn;
+  final List<String> events;
+
+  @override
+  Future<void> removeMediaForDirectory(String directoryId) async {
+    events.add('media:$directoryId');
+    if (directoryId == failOn) {
+      throw StateError('simulated media cleanup failure for $directoryId');
+    }
+    await super.removeMediaForDirectory(directoryId);
+  }
+}
 
 void main() {
   late FakeIsarDatabase database;
@@ -326,6 +465,297 @@ void main() {
 
       expect(cleaned, equals(<String>[_doomed]));
       expect(profiles.removed, contains(_doomed));
+    },
+  );
+
+  test(
+    'drops several orphans while the shared directory keeps survivor state',
+    () async {
+      await seedTag('tag-mine', _doomed);
+      await seedTag('tag-theirs', _survivor);
+      for (final id in <String>['orphan-a', 'orphan-b', 'orphan-c']) {
+        await seedDirectory(id, profileIds: <String>[_doomed]);
+        await seedMedia('media-$id-1', id);
+        await seedMedia('media-$id-2', id);
+      }
+      await seedDirectory(
+        'shared',
+        profileIds: <String>[_doomed, _survivor],
+        tagIds: <String>['tag-mine', 'tag-theirs'],
+      );
+      await seedMedia('media-shared-1', 'shared');
+      await seedMedia('media-shared-2', 'shared');
+      await favoriteStore.put(
+        FavoriteModel(
+          itemId: 'media-shared-1',
+          profileId: _survivor,
+          itemType: FavoriteItemType.media,
+          addedAt: DateTime(2024, 1, 1),
+        ).toCollection(),
+      );
+      await filterStore.put(
+        SavedFilterModel(
+          id: 'filter-theirs',
+          profileId: _survivor,
+          name: 'theirs',
+          createdAt: DateTime(2024, 1, 1),
+          updatedAt: DateTime(2024, 1, 1),
+        ).toCollection(),
+      );
+
+      final report = await deleteProfile(_doomed);
+
+      expect(report.directoriesDropped, 3);
+      expect(report.directoriesKept, 1);
+
+      for (final id in <String>['orphan-a', 'orphan-b', 'orphan-c']) {
+        expect(
+          await directoryStore.getByDirectoryId(id),
+          isNull,
+          reason: '$id was owned only by the deleted profile',
+        );
+        expect(
+          await mediaStore.getByDirectoryId(id),
+          isEmpty,
+          reason: 'orphan media must go with its directory',
+        );
+      }
+
+      final survivor = await directoryStore.getByDirectoryId('shared');
+      expect(survivor, isNotNull);
+      expect(survivor!.profileIds, equals(<String>[_survivor]));
+      expect(survivor.bookmarkData, 'bookmark-shared');
+      expect(
+        survivor.lastScanAt,
+        DateTime(2024, 2, 1),
+        reason: 'the surviving profile should not have to rescan',
+      );
+      expect(
+        survivor.tagIds,
+        equals(<String>['tag-theirs']),
+        reason: "the deleted profile's tags go; the survivor's stay",
+      );
+      expect(
+        await mediaStore.getByDirectoryId('shared'),
+        hasLength(2),
+        reason: 'the scan cache is shared, so it survives with the directory',
+      );
+
+      expect(await tagStore.getByProfileId(_doomed), isEmpty);
+      expect(await tagStore.getByProfileId(_survivor), hasLength(1));
+      expect(await favoriteStore.getByProfileId(_survivor), hasLength(1));
+      expect(await filterStore.getByProfileId(_survivor), hasLength(1));
+      expect(profiles.removed, equals(<String>[_doomed]));
+    },
+  );
+
+  test('keeps every deletion phase behind its dependency barrier', () async {
+    final events = <String>[];
+    final recordingProfiles = _FakeProfileRepository(
+      <ProfileEntity>[_profile(_doomed), _profile(_survivor)],
+      events: events,
+    );
+
+    ProfileScopedSources recordingSources(String profileId) {
+      return ProfileScopedSources(
+        directories: _RecordingDirectoryDataSource(
+          database,
+          profileId: profileId,
+          directoryStoreBuilder: (_) => directoryStore,
+          tagStoreBuilder: (_) => tagStore,
+          events: events,
+        ),
+        media: _RecordingMediaDataSource(
+          database,
+          profileId: profileId,
+          mediaStoreBuilder: (_) => mediaStore,
+          directoryStoreBuilder: (_) => directoryStore,
+          tagStoreBuilder: (_) => tagStore,
+          events: events,
+        ),
+        tags: _RecordingTagDataSource(
+          database,
+          profileId: profileId,
+          tagStoreBuilder: (_) => tagStore,
+          directoryStoreBuilder: (_) => directoryStore,
+          mediaStoreBuilder: (_) => mediaStore,
+          events: events,
+        ),
+        favorites: _RecordingFavoriteDataSource(
+          database,
+          profileId: profileId,
+          favoriteStoreBuilder: (_) => favoriteStore,
+          mediaStoreBuilder: (_) => mediaStore,
+          directoryStoreBuilder: (_) => directoryStore,
+          events: events,
+        ),
+        filters: _RecordingFilterDataSource(
+          database,
+          profileId: profileId,
+          storeBuilder: (_) => filterStore,
+          events: events,
+        ),
+        covers: _RecordingCoverDataSource(
+          database,
+          profileId: profileId,
+          storeBuilder: (_) => coverStore,
+          events: events,
+        ),
+      );
+    }
+
+    for (final id in <String>['orphan-a', 'orphan-b']) {
+      await seedDirectory(id, profileIds: <String>[_doomed]);
+      await seedMedia('media-$id', id);
+    }
+    await seedDirectory(
+      'shared',
+      profileIds: <String>[_doomed, _survivor],
+    );
+    await seedMedia('media-shared', 'shared');
+
+    final useCase = DeleteProfileUseCase(
+      recordingProfiles,
+      recordingSources,
+      cleanupCollections: (id) async => events.add('collections:$id'),
+      cleanupLookup: (id) async => events.add('lookup:$id'),
+      cleanupPreparationFailures: (id) async => events.add('prep:$id'),
+    );
+
+    await useCase(_doomed);
+
+    // Collections cancel first, before any scoped data moves.
+    expect(events.first, 'collections:$_doomed');
+
+    // Every orphan's media goes before the directories move; the shared
+    // directory's scan cache is never a removal target.
+    final mediaIndexes = events
+        .asMap()
+        .entries
+        .where((entry) => entry.value.startsWith('media:'))
+        .map((entry) => entry.key)
+        .toList(growable: false);
+    expect(mediaIndexes, hasLength(2));
+    final directoriesIndex = events.indexOf('directories');
+    expect(directoriesIndex, isNot(-1));
+    expect(
+      mediaIndexes.every((index) => index < directoriesIndex),
+      isTrue,
+      reason: 'media rows hang off the directory and must go first',
+    );
+    expect(
+      events.any((event) => event == 'media:shared'),
+      isFalse,
+      reason: 'shared scan cache survives with its directory',
+    );
+
+    // Directories move before filters and favorites; both of those join
+    // before tags, which reference tag ids.
+    final filtersIndex = events.indexOf('filters');
+    final favoritesIndex = events.indexOf('favorites');
+    final tagsIndex = events.indexOf('tags');
+    expect(filtersIndex, greaterThan(directoriesIndex));
+    expect(favoritesIndex, greaterThan(directoriesIndex));
+    expect(tagsIndex, greaterThan(filtersIndex));
+    expect(tagsIndex, greaterThan(favoritesIndex));
+
+    // Covers, lookup history, preparation diagnostics, then the row last.
+    expect(events.indexOf('covers'), greaterThan(tagsIndex));
+    expect(
+      events.indexOf('lookup:$_doomed'),
+      greaterThan(events.indexOf('covers')),
+    );
+    expect(
+      events.indexOf('prep:$_doomed'),
+      greaterThan(events.indexOf('lookup:$_doomed')),
+    );
+    expect(
+      events.indexOf('profile-removed:$_doomed'),
+      greaterThan(events.indexOf('prep:$_doomed')),
+    );
+    expect(events.last, 'profile-removed:$_doomed');
+  });
+
+  test(
+    'mid-deletion failure stops later work, keeps the row, and retry heals',
+    () async {
+      for (final id in <String>['orphan-a', 'orphan-b', 'orphan-c']) {
+        await seedDirectory(id, profileIds: <String>[_doomed]);
+        await seedMedia('media-$id', id);
+      }
+      await seedDirectory(
+        'shared',
+        profileIds: <String>[_doomed, _survivor],
+      );
+      await seedTag('tag-mine', _doomed);
+      await filterStore.put(
+        SavedFilterModel(
+          id: 'filter-mine',
+          profileId: _doomed,
+          name: 'mine',
+          createdAt: DateTime(2024, 1, 1),
+          updatedAt: DateTime(2024, 1, 1),
+        ).toCollection(),
+      );
+
+      final events = <String>[];
+      ProfileScopedSources failingSources(String profileId) {
+        final intact = sourcesFor(profileId);
+        return ProfileScopedSources(
+          directories: intact.directories,
+          media: _FailingMediaDataSource(
+            database,
+            profileId: profileId,
+            mediaStoreBuilder: (_) => mediaStore,
+            directoryStoreBuilder: (_) => directoryStore,
+            tagStoreBuilder: (_) => tagStore,
+            failOn: 'orphan-b',
+            events: events,
+          ),
+          tags: intact.tags,
+          favorites: intact.favorites,
+          filters: intact.filters,
+          covers: intact.covers,
+        );
+      }
+
+      await expectLater(
+        DeleteProfileUseCase(profiles, failingSources)(_doomed),
+        throwsA(isA<StateError>()),
+      );
+
+      // Serial execution joins each step, so the failure trivially drains the
+      // started work and stops every later batch and phase.
+      expect(events, equals(<String>['media:orphan-a', 'media:orphan-b']));
+      expect(await mediaStore.getByDirectoryId('orphan-a'), isEmpty);
+      expect(
+        await mediaStore.getByDirectoryId('orphan-b'),
+        hasLength(1),
+        reason: 'the failed write leaves its own rows in place',
+      );
+      expect(
+        await mediaStore.getByDirectoryId('orphan-c'),
+        hasLength(1),
+        reason: 'later orphans are never attempted after a failure',
+      );
+      expect(
+        await directoryStore.getByDirectoryId('orphan-a'),
+        isNotNull,
+        reason: 'directories only move after all orphan media is gone',
+      );
+      expect(await tagStore.getByProfileId(_doomed), hasLength(1));
+      expect(await filterStore.getByProfileId(_doomed), hasLength(1));
+      expect(profiles.removed, isEmpty);
+
+      final report = await deleteProfile(_doomed);
+
+      expect(report.directoriesDropped, 3);
+      expect(report.directoriesKept, 1);
+      expect(await mediaStore.getAll(), hasLength(0));
+      expect(await directoryStore.getByDirectoryId('shared'), isNotNull);
+      expect(await tagStore.getByProfileId(_doomed), isEmpty);
+      expect(await filterStore.getByProfileId(_doomed), isEmpty);
+      expect(profiles.removed, equals(<String>[_doomed]));
     },
   );
 }
