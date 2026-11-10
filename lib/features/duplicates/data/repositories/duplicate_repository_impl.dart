@@ -39,6 +39,7 @@ import '../data_sources/video_frame_hash_data_source.dart';
 import '../data_sources/video_maximum_frame_index_data_source.dart';
 import '../isar/maximum_video_frame_descriptor_codec.dart';
 import '../services/duplicate_clusterer.dart';
+import '../services/hamming_hash_index.dart';
 import '../services/perceptual_hasher.dart';
 import '../services/video_thumbnail_hasher.dart';
 import '../services/video_frame_hasher.dart';
@@ -112,6 +113,22 @@ class DuplicateRepositoryImpl
   /// therefore cannot reuse scores from a different index generation.
   final Map<String, _MaximumQueryCache> _maximumQueryCache =
       <String, _MaximumQueryCache>{};
+
+  /// Last exact-search lookup index over one ordered candidate snapshot.
+  ///
+  /// The index is a pure function of the ordered (id, path, type, hash,
+  /// dimensions) snapshot, so retuning sensitivity re-queries without
+  /// rebuilding; any library, hash, or ordering change misses and rebuilds.
+  _LookupIndexEntry? _lookupIndexCache;
+
+  /// Last raw cluster result for the default clusterer.
+  ///
+  /// Reused ONLY for an identical ordered candidate/hash snapshot plus
+  /// threshold: the cached value holds index positions, never candidates, so
+  /// a hit still remaps onto the fresh candidate objects and reapplies the
+  /// current keeper strategy and dismissal decisions. Custom clusterers
+  /// bypass this entirely and keep their exact call-through behavior.
+  _GroupClusterCache? _groupClusterCache;
 
   static const int _maximumCandidatePolicyVersion = 1;
   static const int _maximumVerificationBatchSize = 8;
@@ -2689,70 +2706,144 @@ class DuplicateRepositoryImpl
     }
     final mediaTypes = queries.map((query) => query.source.mediaType).toSet();
     final candidates = await _loadLookupCandidates(mediaTypes);
-    final results = <ImageLookupResult>[];
+    return _matchImageCandidates(
+      queries: queries,
+      candidates: candidates,
+      threshold: sensitivity.threshold,
+      cancellation: cancellation,
+      onProgress: onProgress,
+      onUpdate: onUpdate,
+    );
+  }
+
+  /// Exact indexed search of [candidates] for [queries].
+  ///
+  /// One [HammingHashIndex] per media type answers every query with exactly
+  /// the rows a brute-force scan finds (ascending input order, then
+  /// re-sorted by distance and path), partitioned so an image query never
+  /// sees video miniatures and vice versa. The index is rebuilt only when the
+  /// ordered candidate snapshot changes, so retuning sensitivity re-queries
+  /// without rebuilding. Each per-query slice is a bounded millisecond-scale
+  /// probe followed by a yield, keeping large multi-query matching off the
+  /// event loop in chunks instead of one blocking scan.
+  ///
+  /// Image-only progress overhead is terminal-only: one opening event, then
+  /// one closing progress/update pair. A cancelled match stops early, emits
+  /// nothing further, and returns only the queries completed before the
+  /// cancel, so later results are never published after cancellation.
+  Future<ImageLookupBatch> _matchImageCandidates({
+    required List<ImageLookupQuery> queries,
+    required List<DuplicateCandidate> candidates,
+    required int threshold,
+    DuplicateScanCancellation? cancellation,
+    void Function(ImageLookupProgress progress)? onProgress,
+    void Function(ImageLookupUpdate update)? onUpdate,
+  }) async {
+    final total = queries.length;
     onProgress?.call(
       ImageLookupProgress(
         stage: ImageLookupProgressStage.searchingIndexedMedia,
         processed: 0,
-        total: queries.length,
+        total: total,
       ),
     );
-    for (var index = 0; index < queries.length; index++) {
+    final index = _lookupIndexFor(candidates);
+    final results = <ImageLookupResult>[];
+    for (var queryIndex = 0; queryIndex < queries.length; queryIndex++) {
       if (cancellation?.isCancelled ?? false) {
         break;
       }
-      final query = queries[index];
-      final matches = <ImageLookupMatch>[];
-      for (final candidate in candidates) {
-        if (candidate.media.type != query.source.mediaType) {
-          continue;
-        }
-        final distance = hammingDistance(query.hash, candidate.hash);
-        if (distance <= sensitivity.threshold) {
-          matches.add(
-            ImageLookupMatch(candidate: candidate, distance: distance),
-          );
-        }
-      }
-      matches.sort((first, second) {
-        final byDistance = first.distance.compareTo(second.distance);
-        if (byDistance != 0) {
-          return byDistance;
-        }
-        return first.candidate.media.path.compareTo(
-          second.candidate.media.path,
-        );
-      });
+      final query = queries[queryIndex];
       results.add(
         ImageLookupResult(
           source: query.source,
           query: query,
-          matches: List<ImageLookupMatch>.unmodifiable(matches),
+          matches: index.matchesFor(query, threshold),
         ),
       );
-      onProgress?.call(
-        ImageLookupProgress(
-          stage: ImageLookupProgressStage.searchingIndexedMedia,
-          processed: index + 1,
-          total: queries.length,
-        ),
+      // Hand the frame back between queries so a large multi-query rematch
+      // never holds the event loop; each per-query slice is bounded.
+      await Future<void>.delayed(Duration.zero);
+    }
+    if (!(cancellation?.isCancelled ?? false)) {
+      final progress = ImageLookupProgress(
+        stage: ImageLookupProgressStage.searchingIndexedMedia,
+        processed: results.length,
+        total: total,
       );
+      onProgress?.call(progress);
       onUpdate?.call(
         ImageLookupUpdate(
-          progress: ImageLookupProgress(
-            stage: ImageLookupProgressStage.searchingIndexedMedia,
-            processed: index + 1,
-            total: queries.length,
-          ),
+          progress: progress,
           results: List<ImageLookupResult>.unmodifiable(results),
           verificationSummary: const ImageLookupVerificationSummary(),
         ),
       );
-      await Future<void>.delayed(Duration.zero);
     }
     return ImageLookupBatch(
       results: List<ImageLookupResult>.unmodifiable(results),
       searchedLibraryImages: candidates.length,
+    );
+  }
+
+  /// Returns the cached per-type lookup index for this exact ordered
+  /// candidate snapshot, rebuilding it when anything changed.
+  _CandidateLookupIndex _lookupIndexFor(List<DuplicateCandidate> candidates) {
+    final key = _candidateSnapshotKey(candidates);
+    final cached = _lookupIndexCache;
+    if (cached != null && cached.key == key) {
+      return cached.index.remapped(candidates);
+    }
+    final hashesByType = <String, List<int>>{};
+    final positionsByType = <String, List<int>>{};
+    for (var i = 0; i < candidates.length; i++) {
+      final typeName = candidates[i].media.type.name;
+      (hashesByType[typeName] ??= <int>[]).add(candidates[i].hash);
+      (positionsByType[typeName] ??= <int>[]).add(i);
+    }
+    final index = _CandidateLookupIndex(
+      candidates,
+      <String, _TypeLookupIndex>{
+        for (final typeName in hashesByType.keys)
+          typeName: _TypeLookupIndex(
+            HammingHashIndex(hashesByType[typeName]!),
+            List<int>.unmodifiable(positionsByType[typeName]!),
+          ),
+      },
+    );
+    _lookupIndexCache = _LookupIndexEntry(key, index);
+    return index;
+  }
+
+  /// Snapshot identity for one ordered candidate list.
+  ///
+  /// Covers everything matching and grouping observe: order, identity, path
+  /// (tie-break order), media type (partitioning), hash, and keeper-visible
+  /// dimensions. The content [hash] is lossy on its own, so it is pinned by
+  /// the list [length] and its boundary ids: a bare hash collision can no
+  /// longer silently reuse a stale lookup index or cluster result. Any real
+  /// change still misses the lookup and cluster caches, and a hit remaps
+  /// onto the fresh candidate objects exactly as before.
+  static _CandidateSnapshot _candidateSnapshotKey(
+    List<DuplicateCandidate> candidates,
+  ) {
+    var hash = candidates.length;
+    for (final candidate in candidates) {
+      hash = Object.hash(
+        hash,
+        candidate.id,
+        candidate.media.path,
+        candidate.media.type.name,
+        candidate.hash,
+        candidate.width,
+        candidate.height,
+      );
+    }
+    return (
+      hash: hash,
+      length: candidates.length,
+      firstId: candidates.isEmpty ? null : candidates.first.id,
+      lastId: candidates.isEmpty ? null : candidates.last.id,
     );
   }
 
@@ -4644,23 +4735,55 @@ class DuplicateRepositoryImpl
       return const [];
     }
 
-    final dismissed = await _dismissedDataSource.getSignatures();
-    final groups = <DuplicateGroup>[];
-    for (final cluster in clusters) {
-      final group = DuplicateGroup.fromCandidates(cluster, keeperStrategy);
-      if (dismissed.contains(group.signature)) {
-        continue;
-      }
-      groups.add(group);
-    }
+    final groups = <DuplicateGroup>[
+      for (final cluster in clusters)
+        DuplicateGroup.fromCandidates(cluster, keeperStrategy),
+    ];
+    // Resolve only the signatures that actually clustered: scoped
+    // primary-key reads instead of hydrating the whole dismissal table.
+    // Data sources without the lookup capability keep the legacy full read.
+    final dismissed = await _matchingDismissals(
+      <String>{for (final group in groups) group.signature},
+    );
+    final visible = <DuplicateGroup>[
+      for (final group in groups)
+        if (!dismissed.contains(group.signature)) group,
+    ];
 
-    groups.sort((a, b) => b.reclaimableBytes.compareTo(a.reclaimableBytes));
-    return groups;
+    visible.sort((a, b) => b.reclaimableBytes.compareTo(a.reclaimableBytes));
+    return visible;
+  }
+
+  /// Scoped dismissal read with a legacy fallback.
+  ///
+  /// [IsarDismissedGroupDataSource] answers bounded primary-key lookups for
+  /// exactly [signatures]; any other [DismissedGroupDataSource]
+  /// implementation (including test fakes) keeps the historical full-table
+  /// read so its existing behavior is unchanged.
+  Future<Set<String>> _matchingDismissals(Set<String> signatures) {
+    // The lookup capability is an unrelated interface by design (not a
+    // subtype of the data-source contract), so `is` cannot promote a local.
+    // The switch type pattern binds it without an explicit cast instead.
+    switch (_dismissedDataSource) {
+      case DismissedGroupLookupDataSource lookup:
+        if (signatures.isEmpty) {
+          return Future<Set<String>>.value(<String>{});
+        }
+        return lookup.getMatchingSignatures(signatures);
+      default:
+        return _dismissedDataSource.getSignatures();
+    }
   }
 
   /// Runs the stateless default clusterer away from the UI isolate. Custom
   /// clusterers remain synchronous so test and extension implementations keep
   /// their exact behavior and dependency injection contract.
+  ///
+  /// The default path additionally reuses the last raw cluster result when
+  /// the ordered candidate/hash snapshot and threshold are identical: the
+  /// cache holds index positions only, so a hit still remaps onto the fresh
+  /// candidate objects and the caller reapplies the current keeper strategy
+  /// and dismissal decisions on top.
   Future<List<List<DuplicateCandidate>>> _clusterCandidates(
     List<DuplicateCandidate> candidates,
     int threshold,
@@ -4669,11 +4792,27 @@ class DuplicateRepositoryImpl
       return _clusterer.cluster(candidates, threshold);
     }
 
+    final key = _candidateSnapshotKey(candidates);
+    final cached = _groupClusterCache;
+    if (cached != null &&
+        cached.key == key &&
+        cached.threshold == threshold) {
+      return <List<DuplicateCandidate>>[
+        for (final group in cached.clusters)
+          <DuplicateCandidate>[for (final index in group) candidates[index]],
+      ];
+    }
+
     final hashes = candidates
         .map((candidate) => candidate.hash)
         .toList(growable: false);
     final indexes = await Isolate.run(
       () => clusterHashIndexes(hashes, threshold),
+    );
+    _groupClusterCache = _GroupClusterCache(
+      key: key,
+      threshold: threshold,
+      clusters: indexes,
     );
     return [
       for (final group in indexes)
@@ -5094,4 +5233,100 @@ final class _MaximumSessionVerificationBatch {
   final List<Map<String, ImageLookupMatch>> matchesByQuery;
   final Set<String> failedVideoIds;
   final Set<String> verifiedVideoIds;
+}
+
+/// One media type's slice of a candidate snapshot: the exact-search index
+/// over that type's hashes plus the positions mapping index rows back onto
+/// the full ordered candidate list.
+final class _TypeLookupIndex {
+  const _TypeLookupIndex(this.index, this.positions);
+
+  final HammingHashIndex index;
+  final List<int> positions;
+}
+
+/// Exact per-type search over one ordered candidate snapshot.
+///
+/// The index answers with exactly the rows a brute-force scan finds; matches
+/// are re-sorted by (distance, path) so ordering is identical to the legacy
+/// scan. [remapped] rebinds a cached index onto fresh candidate objects for
+/// the same snapshot without rebuilding.
+final class _CandidateLookupIndex {
+  const _CandidateLookupIndex(this._candidates, this._byType);
+
+  final List<DuplicateCandidate> _candidates;
+  final Map<String, _TypeLookupIndex> _byType;
+
+  _CandidateLookupIndex remapped(List<DuplicateCandidate> candidates) {
+    return _CandidateLookupIndex(candidates, _byType);
+  }
+
+  List<ImageLookupMatch> matchesFor(
+    ImageLookupQuery query,
+    int threshold,
+  ) {
+    final typeIndex = _byType[query.source.mediaType.name];
+    if (typeIndex == null) {
+      return const <ImageLookupMatch>[];
+    }
+    final rows = typeIndex.index.within(query.hash, threshold);
+    if (rows.isEmpty) {
+      return const <ImageLookupMatch>[];
+    }
+    final matches = <ImageLookupMatch>[
+      for (final row in rows)
+        ImageLookupMatch(
+          candidate: _candidates[typeIndex.positions[row]],
+          distance: hammingDistance(
+            query.hash,
+            _candidates[typeIndex.positions[row]].hash,
+          ),
+        ),
+    ];
+    matches.sort((first, second) {
+      final byDistance = first.distance.compareTo(second.distance);
+      if (byDistance != 0) {
+        return byDistance;
+      }
+      return first.candidate.media.path.compareTo(
+        second.candidate.media.path,
+      );
+    });
+    return List<ImageLookupMatch>.unmodifiable(matches);
+  }
+}
+
+/// Ordered candidate/hash snapshot identity: a lossy content hash pinned by
+/// the list length and its boundary ids, so a bare hash collision cannot
+/// silently reuse a stale lookup index or cluster result. Compared by value.
+typedef _CandidateSnapshot = ({
+  int hash,
+  int length,
+  String? firstId,
+  String? lastId,
+});
+
+final class _LookupIndexEntry {
+  const _LookupIndexEntry(this.key, this.index);
+
+  final _CandidateSnapshot key;
+  final _CandidateLookupIndex index;
+}
+
+final class _GroupClusterCache {
+  const _GroupClusterCache({
+    required this.key,
+    required this.threshold,
+    required this.clusters,
+  });
+
+  /// Ordered candidate/hash snapshot identity (see `_candidateSnapshotKey`):
+  /// content hash pinned by length and boundary ids.
+  final _CandidateSnapshot key;
+
+  /// Sensitivity threshold the cached [clusters] were computed with.
+  final int threshold;
+
+  /// Raw index-position groups; remapped onto fresh candidates on every hit.
+  final List<List<int>> clusters;
 }

@@ -12,16 +12,17 @@ import '../../../../shared/widgets/finder_media_actions.dart';
 import '../../../media_library/domain/entities/media_entity.dart';
 import '../../../similar_media/presentation/similar_media_navigation.dart';
 import '../../domain/entities/duplicate_candidate.dart';
-import '../../domain/entities/duplicate_group.dart';
+import '../providers/duplicate_review_providers.dart';
 import '../view_models/duplicate_scan_view_model.dart';
 import '../widgets/duplicate_thumbnail.dart';
 
 /// Side-by-side review of one duplicate group.
 ///
-/// Reads its group live from [duplicateScanViewModelProvider] by [signature], so
-/// changing the keeper, checking copies, or deleting from here stays in sync
-/// with the results list underneath — and the screen pops itself once the group
-/// no longer exists (dismissed, or shrunk below two by deletions).
+/// Reads its group live from selective providers by [signature], so changing
+/// the keeper, checking copies, or deleting from here stays in sync with the
+/// results list underneath — and the screen pops itself once the group no
+/// longer exists (dismissed, or shrunk below two by deletions). Other groups'
+/// updates never rebuild this screen.
 class DuplicateComparisonScreen extends ConsumerWidget {
   const DuplicateComparisonScreen({super.key, required this.signature});
 
@@ -29,12 +30,9 @@ class DuplicateComparisonScreen extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final state = ref.watch(duplicateScanViewModelProvider);
+    final group = ref.watch(duplicateGroupProvider(signature));
+    final selection = ref.watch(duplicateGroupSelectionProvider(signature));
     final viewModel = ref.read(duplicateScanViewModelProvider.notifier);
-
-    final group = state is DuplicateResults
-        ? state.groups.where((g) => g.signature == signature).firstOrNull
-        : null;
 
     if (group == null) {
       // The group is gone. Leave once the current frame settles.
@@ -47,8 +45,6 @@ class DuplicateComparisonScreen extends ConsumerWidget {
       );
     }
 
-    final selection =
-        (state as DuplicateResults).selection[signature] ?? const <String>{};
     final maxPixels = group.candidates
         .map((candidate) => candidate.pixelCount)
         .fold<int>(0, (max, value) => value > max ? value : max);
@@ -71,7 +67,7 @@ class DuplicateComparisonScreen extends ConsumerWidget {
       ),
       body: Column(
         children: [
-          _Header(group: group),
+          _Header(signature: signature),
           Expanded(
             child: LayoutBuilder(
               builder: (context, constraints) {
@@ -90,20 +86,13 @@ class DuplicateComparisonScreen extends ConsumerWidget {
                   itemCount: group.candidates.length,
                   itemBuilder: (context, index) {
                     final candidate = group.candidates[index];
-                    final isKeeper = candidate.id == group.keeperId;
-                    return _CandidateCard(
-                      candidate: candidate,
-                      isKeeper: isKeeper,
-                      isHighestResolution: candidate.pixelCount == maxPixels,
-                      isMarkedForDeletion: selection.contains(candidate.id),
-                      distanceToKeeper: group.hashDistanceToKeeper(candidate),
-                      onMakeKeeper: () =>
-                          viewModel.setKeeper(signature, candidate.id),
-                      onToggleDeletion: (value) => viewModel.toggleDeletion(
-                        signature,
-                        candidate.id,
-                        value,
+                    return _CandidateRow(
+                      key: ValueKey(
+                        'candidate-${group.signature}-${candidate.id}',
                       ),
+                      signature: signature,
+                      candidateId: candidate.id,
+                      maxPixels: maxPixels,
                     );
                   },
                 );
@@ -120,25 +109,68 @@ class DuplicateComparisonScreen extends ConsumerWidget {
   }
 }
 
-class _Header extends StatelessWidget {
-  const _Header({required this.group});
+/// Header watches only its own group, so other groups' edits stay quiet.
+class _Header extends ConsumerWidget {
+  const _Header({required this.signature});
 
-  final DuplicateGroup group;
+  final String signature;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    final group = ref.watch(duplicateGroupProvider(signature));
     final theme = Theme.of(context);
+    final reclaimable = group?.reclaimableBytes ?? 0;
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
       color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.4),
       child: Text(
         'Keep the ★ copy and trash the rest — or pick a different keeper. '
-        'Reclaims up to ${formatFileSize(group.reclaimableBytes)}.',
+        'Reclaims up to ${formatFileSize(reclaimable)}.',
         style: theme.textTheme.bodyMedium?.copyWith(
           color: theme.colorScheme.onSurfaceVariant,
         ),
       ),
+    );
+  }
+}
+
+/// One candidate cell: watches only its own group + selection slice, keyed by
+/// candidate id so keeper/selection edits rebuild just the affected cells'
+/// badges without re-resolving other groups.
+class _CandidateRow extends ConsumerWidget {
+  const _CandidateRow({
+    super.key,
+    required this.signature,
+    required this.candidateId,
+    required this.maxPixels,
+  });
+
+  final String signature;
+  final String candidateId;
+  final int maxPixels;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final group = ref.watch(duplicateGroupProvider(signature));
+    final candidate = group?.candidates
+        .where((c) => c.id == candidateId)
+        .firstOrNull;
+    if (group == null || candidate == null) {
+      return const SizedBox.shrink();
+    }
+    final selection = ref.watch(duplicateGroupSelectionProvider(signature));
+    final viewModel = ref.read(duplicateScanViewModelProvider.notifier);
+    final isKeeper = candidate.id == group.keeperId;
+    return _CandidateCard(
+      candidate: candidate,
+      isKeeper: isKeeper,
+      isHighestResolution: candidate.pixelCount == maxPixels,
+      isMarkedForDeletion: selection.contains(candidate.id),
+      distanceToKeeper: group.hashDistanceToKeeper(candidate),
+      onMakeKeeper: () => viewModel.setKeeper(signature, candidate.id),
+      onToggleDeletion: (value) =>
+          viewModel.toggleDeletion(signature, candidate.id, value),
     );
   }
 }

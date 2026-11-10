@@ -8,6 +8,10 @@ import '../../domain/entities/perceptual_hash.dart';
 /// logarithmic time, and a union-find stitches every match into connected
 /// components — so A~B and B~C land A, B and C in one group even when A and C
 /// are just outside the threshold.
+///
+/// The tree traversal here is representative-only on purpose (one index per
+/// exact hash) so repeated exports never expand quadratically; exhaustive
+/// per-row lookup lives in the separate reusable HammingHashIndex.
 class DuplicateClusterer {
   const DuplicateClusterer();
 

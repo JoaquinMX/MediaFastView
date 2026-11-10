@@ -94,5 +94,99 @@ void main() {
       expect(groups, hasLength(1));
       expect(groups.single, hasLength(hashes.length));
     });
+
+    test('clustering matches exhaustive connected components', () {
+      // Independent oracle: exhaustive pairwise union-find driven by a
+      // BigInt string bit-count, not by hammingDistance or the BK-tree.
+      List<List<int>> exhaustiveComponents(List<int> hashes, int threshold) {
+        int referenceHamming(int a, int b) {
+          final x =
+              (BigInt.from(a) ^ BigInt.from(b)) &
+              BigInt.parse('FFFFFFFFFFFFFFFF', radix: 16);
+          return x
+              .toRadixString(2)
+              .split('')
+              .where((char) => char == '1')
+              .length;
+        }
+
+        final parent = List<int>.generate(hashes.length, (i) => i);
+        int find(int x) {
+          while (parent[x] != x) {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+          }
+          return x;
+        }
+
+        void unite(int a, int b) {
+          parent[find(a)] = find(b);
+        }
+
+        for (var i = 0; i < hashes.length; i++) {
+          for (var j = i + 1; j < hashes.length; j++) {
+            if (referenceHamming(hashes[i], hashes[j]) <= threshold) {
+              unite(i, j);
+            }
+          }
+        }
+        final byRoot = <int, List<int>>{};
+        for (var i = 0; i < hashes.length; i++) {
+          byRoot.putIfAbsent(find(i), () => []).add(i);
+        }
+        return byRoot.values.where((group) => group.length >= 2).toList();
+      }
+
+      List<List<int>> normalize(List<List<int>> groups) {
+        final sorted = groups
+            .map((group) => List<int>.from(group)..sort())
+            .toList();
+        sorted.sort((a, b) => a.first.compareTo(b.first));
+        return sorted;
+      }
+
+      var state = 0x2545F4914F6CDD1D;
+      int nextHash() {
+        state = (state * 0x5851F42D4C957F2D + 0x14057B7EF767814F) &
+            0x7FFFFFFFFFFFFFFF;
+        state = (state * 0x5851F42D4C957F2D + 0x14057B7EF767814F) &
+            0x7FFFFFFFFFFFFFFF;
+        return state - (1 << 62);
+      }
+
+      final populations = <String, List<int>>{
+        'edge values': <int>[
+          0,
+          0,
+          1,
+          -1,
+          -1,
+          1 << 63,
+          0x7FFFFFFFFFFFFFFF,
+          0x1234,
+          0x1235,
+        ],
+        'transitive chain': <int>[0, 3, 27, 27 ^ 48, 27 ^ 48 ^ 384],
+        // a~b (2), b~c (2)... each link 2 bits, ends far apart.
+        'repeated with neighbours': <int>[
+          ...List<int>.filled(50, 0x1234),
+          ...List<int>.filled(50, 0x1235),
+          0xFFFF,
+          -1,
+        ],
+        'sparse random': List<int>.generate(120, (_) => nextHash()),
+        'dense ball': List<int>.generate(120, (_) => nextHash() & 0xFF),
+      };
+
+      for (final entry in populations.entries) {
+        for (final threshold in [0, 1, 3, 4, 8, 12]) {
+          expect(
+            normalize(clusterHashIndexes(entry.value, threshold)),
+            normalize(exhaustiveComponents(entry.value, threshold)),
+            reason: 'population=${entry.key} threshold=$threshold',
+          );
+        }
+      }
+    });
   });
 }

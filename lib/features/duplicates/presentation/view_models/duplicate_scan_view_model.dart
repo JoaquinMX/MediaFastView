@@ -333,16 +333,16 @@ class DuplicateScanViewModel extends StateNotifier<DuplicateScanState> {
   void setKeeper(String signature, String mediaId) {
     final results = state;
     if (results is! DuplicateResults) return;
-    final groups = results.groups
-        .map(
-          (group) =>
-              group.signature == signature ? group.withKeeper(mediaId) : group,
-        )
-        .toList(growable: false);
-    final updated = groups.firstWhere((group) {
-      // The signature is membership-based, so it is unchanged by a keeper swap.
-      return group.signature == signature;
-    });
+    final target = results.groups
+        .where((group) => group.signature == signature)
+        .firstOrNull;
+    if (target == null || target.keeperId == mediaId) return;
+    final updated = target.withKeeper(mediaId);
+    if (identical(updated, target)) return;
+    final groups = <DuplicateGroup>[
+      for (final group in results.groups)
+        group.signature == signature ? updated : group,
+    ];
     final selection = Map<String, Set<String>>.from(results.selection);
     selection[signature] = updated.removable
         .map((candidate) => candidate.id)
@@ -358,9 +358,11 @@ class DuplicateScanViewModel extends StateNotifier<DuplicateScanState> {
         .where((group) => group.signature == signature)
         .firstOrNull;
     if (group == null || group.keeperId == mediaId) return;
+    final current = results.selection[signature] ?? const <String>{};
+    if (selected == current.contains(mediaId)) return;
 
     final selection = Map<String, Set<String>>.from(results.selection);
-    final ids = Set<String>.from(selection[signature] ?? const <String>{});
+    final ids = Set<String>.from(current);
     if (selected) {
       ids.add(mediaId);
     } else {
@@ -376,10 +378,12 @@ class DuplicateScanViewModel extends StateNotifier<DuplicateScanState> {
     applyRemovedSignature(group.signature);
   }
 
-  /// Removes a group by signature (after a dismissal).
+  /// Removes a group by signature (after a dismissal). Dismissing an
+  /// already-absent signature is a no-op: nothing is allocated or emitted.
   void applyRemovedSignature(String signature) {
     final results = state;
     if (results is! DuplicateResults) return;
+    if (!results.groups.any((group) => group.signature == signature)) return;
     final groups = results.groups
         .where((group) => group.signature != signature)
         .toList(growable: false);
@@ -388,14 +392,40 @@ class DuplicateScanViewModel extends StateNotifier<DuplicateScanState> {
 
   /// Prunes [removedIds] from every group after a delete/move — whether it
   /// happened here or on another screen (via the mutation bus). Groups that fall
-  /// below two survivors disappear.
+  /// below two survivors disappear. Groups without any removed member keep
+  /// their object and selection-set identity so selective subscribers stay
+  /// quiet; a no-op removal emits nothing at all.
   void applyRemovedIds(Set<String> removedIds) {
     final results = state;
     if (results is! DuplicateResults || removedIds.isEmpty) return;
 
+    var touched = false;
+    for (final group in results.groups) {
+      if (group.candidates.any(
+        (candidate) => removedIds.contains(candidate.id),
+      )) {
+        touched = true;
+        break;
+      }
+    }
+    if (!touched) return;
+
     final groups = <DuplicateGroup>[];
     final selection = <String, Set<String>>{};
     for (final group in results.groups) {
+      if (!group.candidates.any(
+        (candidate) => removedIds.contains(candidate.id),
+      )) {
+        groups.add(group);
+        // Carry over the existing entry only: when the selection has no
+        // entry for this signature, absence stays absent (never synthesize
+        // one from the group's removables here).
+        final previous = results.selection[group.signature];
+        if (previous != null) {
+          selection[group.signature] = previous;
+        }
+        continue;
+      }
       final updated = group.withoutIds(removedIds, results.keeperStrategy);
       if (updated == null) continue;
       groups.add(updated);
