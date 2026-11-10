@@ -31,9 +31,27 @@ class SimilarMediaModeState {
     this.runId = 0,
     List<String> stableMatchIds = const <String>[],
     this.sortClosestFirst = false,
-  }) : matches = List<SimilarMediaMatch>.unmodifiable(matches),
-       issues = List<SimilarMediaIssue>.unmodifiable(issues),
-       stableMatchIds = List<String>.unmodifiable(stableMatchIds);
+  }) : matches = List<SimilarMediaMatch>.unmodifiable(
+         List<SimilarMediaMatch>.of(matches),
+       ),
+       issues = List<SimilarMediaIssue>.unmodifiable(
+         List<SimilarMediaIssue>.of(issues),
+       ),
+       stableMatchIds = List<String>.unmodifiable(
+         List<String>.of(stableMatchIds),
+       );
+
+  SimilarMediaModeState._sharing({
+    required this.phase,
+    required this.progress,
+    required this.matches,
+    required this.issues,
+    required this.query,
+    required this.isHistorySnapshot,
+    required this.runId,
+    required this.stableMatchIds,
+    required this.sortClosestFirst,
+  });
 
   final SimilarMediaModePhase phase;
   final SimilarMediaProgress progress;
@@ -59,15 +77,39 @@ class SimilarMediaModeState {
     List<String>? stableMatchIds,
     bool? sortClosestFirst,
   }) {
-    return SimilarMediaModeState(
+    List<SimilarMediaMatch> nextMatches;
+    if (matches == null || identical(matches, this.matches)) {
+      nextMatches = this.matches;
+    } else {
+      nextMatches = List<SimilarMediaMatch>.unmodifiable(
+        List<SimilarMediaMatch>.of(matches),
+      );
+    }
+    List<SimilarMediaIssue> nextIssues;
+    if (issues == null || identical(issues, this.issues)) {
+      nextIssues = this.issues;
+    } else {
+      nextIssues = List<SimilarMediaIssue>.unmodifiable(
+        List<SimilarMediaIssue>.of(issues),
+      );
+    }
+    List<String> nextStableIds;
+    if (stableMatchIds == null || identical(stableMatchIds, this.stableMatchIds)) {
+      nextStableIds = this.stableMatchIds;
+    } else {
+      nextStableIds = List<String>.unmodifiable(
+        List<String>.of(stableMatchIds),
+      );
+    }
+    return SimilarMediaModeState._sharing(
       phase: phase ?? this.phase,
       progress: progress ?? this.progress,
-      matches: matches ?? this.matches,
-      issues: issues ?? this.issues,
+      matches: nextMatches,
+      issues: nextIssues,
       query: clearQuery ? null : query ?? this.query,
       isHistorySnapshot: isHistorySnapshot ?? this.isHistorySnapshot,
       runId: runId ?? this.runId,
-      stableMatchIds: stableMatchIds ?? this.stableMatchIds,
+      stableMatchIds: nextStableIds,
       sortClosestFirst: sortClosestFirst ?? this.sortClosestFirst,
     );
   }
@@ -85,13 +127,27 @@ class SimilarMediaViewState {
     this.isHistoryLoading = true,
     this.isShowingHistory = false,
   }) : modes = Map<SimilarMediaMode, SimilarMediaModeState>.unmodifiable(
-         modes ??
-             <SimilarMediaMode, SimilarMediaModeState>{
-               for (final mode in SimilarMediaMode.values)
-                 mode: SimilarMediaModeState(),
-             },
+         Map<SimilarMediaMode, SimilarMediaModeState>.of(
+           modes ??
+               <SimilarMediaMode, SimilarMediaModeState>{
+                 for (final mode in SimilarMediaMode.values)
+                   mode: SimilarMediaModeState(),
+               },
+         ),
        ),
-       history = List<SimilarMediaHistorySnapshot>.unmodifiable(history);
+       history = List<SimilarMediaHistorySnapshot>.unmodifiable(
+         List<SimilarMediaHistorySnapshot>.of(history),
+       );
+
+  SimilarMediaViewState._sharing({
+    required this.source,
+    required this.selectedMode,
+    required this.displayFilter,
+    required this.modes,
+    required this.history,
+    required this.isHistoryLoading,
+    required this.isShowingHistory,
+  });
 
   final SimilarMediaSource? source;
   final SimilarMediaMode selectedMode;
@@ -115,14 +171,30 @@ class SimilarMediaViewState {
     bool? isHistoryLoading,
     bool? isShowingHistory,
   }) {
-    return SimilarMediaViewState(
+    Map<SimilarMediaMode, SimilarMediaModeState> nextModes;
+    if (modes == null || identical(modes, this.modes)) {
+      nextModes = this.modes;
+    } else {
+      nextModes = Map<SimilarMediaMode, SimilarMediaModeState>.unmodifiable(
+        Map<SimilarMediaMode, SimilarMediaModeState>.of(modes),
+      );
+    }
+    List<SimilarMediaHistorySnapshot> nextHistory;
+    if (history == null || identical(history, this.history)) {
+      nextHistory = this.history;
+    } else {
+      nextHistory = List<SimilarMediaHistorySnapshot>.unmodifiable(
+        List<SimilarMediaHistorySnapshot>.of(history),
+      );
+    }
+    return SimilarMediaViewState._sharing(
       source: clearSource ? null : source ?? this.source,
       selectedMode: selectedMode ?? this.selectedMode,
       displayFilter: clearDisplayFilter
           ? null
           : displayFilter ?? this.displayFilter,
-      modes: modes ?? this.modes,
-      history: history ?? this.history,
+      modes: nextModes,
+      history: nextHistory,
       isHistoryLoading: isHistoryLoading ?? this.isHistoryLoading,
       isShowingHistory: isShowingHistory ?? this.isShowingHistory,
     );
@@ -520,22 +592,38 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
           if (!mounted || operation != _operation || cancellation.isCancelled) {
             return;
           }
-          final previous = state.modeState(query.mode);
+          final current = state.modeState(query.mode);
+          if (current.runId != runId) {
+            return;
+          }
+          final matches = _reuseMatches(current.matches, update.matches);
+          final issues = _reuseIssues(current.issues, update.issues);
+          final stableIds = _stableIdsForUpdate(
+            current.stableMatchIds,
+            current.matches,
+            update.matches,
+          );
+          final progress = _sameProgress(current.progress, update.progress)
+              ? current.progress
+              : update.progress;
+          if (identical(matches, current.matches) &&
+              identical(issues, current.issues) &&
+              identical(stableIds, current.stableMatchIds) &&
+              identical(progress, current.progress)) {
+            return;
+          }
           _replaceMode(
             query.mode,
-            SimilarMediaModeState(
+            SimilarMediaModeState._sharing(
               phase: SimilarMediaModePhase.running,
-              progress: update.progress,
-              matches: update.matches,
-              issues: update.issues,
+              progress: progress,
+              matches: matches,
+              issues: issues,
               query: query,
               isHistorySnapshot: false,
               runId: runId,
-              stableMatchIds: _mergeStableMatchIds(
-                previous.stableMatchIds,
-                update.matches,
-              ),
-              sortClosestFirst: previous.sortClosestFirst,
+              stableMatchIds: stableIds,
+              sortClosestFirst: current.sortClosestFirst,
             ),
           );
         },
@@ -548,25 +636,26 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
           : result.hasOperationError
           ? SimilarMediaModePhase.failed
           : SimilarMediaModePhase.complete;
-      final previous = state.modeState(query.mode);
-      _replaceMode(
-        query.mode,
-        SimilarMediaModeState(
-          phase: phase,
-          progress: result.progress,
-          matches: result.matches,
-          issues: result.issues,
-          query: result.query,
-          isHistorySnapshot: false,
-          runId: runId,
-          stableMatchIds: _mergeStableMatchIds(
-            previous.stableMatchIds,
-            result.matches,
-          ),
-          sortClosestFirst: previous.sortClosestFirst,
-        ),
+      final current = state.modeState(query.mode);
+      final matches = _reuseMatches(current.matches, result.matches);
+      final issues = _reuseIssues(current.issues, result.issues);
+      final stableIds = _stableIdsForUpdate(
+        current.stableMatchIds,
+        current.matches,
+        result.matches,
       );
-      state = state.copyWith(source: result.query.source);
+      final nextMode = SimilarMediaModeState._sharing(
+        phase: phase,
+        progress: result.progress,
+        matches: matches,
+        issues: issues,
+        query: result.query,
+        isHistorySnapshot: false,
+        runId: runId,
+        stableMatchIds: stableIds,
+        sortClosestFirst: current.sortClosestFirst,
+      );
+      _replaceModeAndSource(query.mode, nextMode, result.query.source);
       if (phase == SimilarMediaModePhase.complete ||
           phase == SimilarMediaModePhase.stopped) {
         _finalizedRunIds.add(runId);
@@ -574,8 +663,8 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
           unawaited(
             _saveHistory(
               result.query,
-              result.matches,
-              result.issues,
+              matches,
+              issues,
               progress: result.progress,
             ),
           );
@@ -585,26 +674,31 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
       if (!mounted || operation != _operation || cancellation.isCancelled) {
         return;
       }
-      final previous = state.modeState(query.mode);
+      final current = state.modeState(query.mode);
       _replaceMode(
         query.mode,
-        SimilarMediaModeState(
+        SimilarMediaModeState._sharing(
           phase: SimilarMediaModePhase.failed,
           progress: const SimilarMediaProgress(
             processed: 0,
             total: 0,
             isComplete: true,
           ),
-          issues: <SimilarMediaIssue>[
-            SimilarMediaIssue(
-              kind: SimilarMediaIssueKind.nativeFailure,
-              message: 'Similar-media search failed: $error',
-            ),
-          ],
+          issues: List<SimilarMediaIssue>.unmodifiable(
+            <SimilarMediaIssue>[
+              ...current.issues,
+              SimilarMediaIssue(
+                kind: SimilarMediaIssueKind.nativeFailure,
+                message: 'Similar-media search failed: $error',
+              ),
+            ],
+          ),
           query: query,
+          isHistorySnapshot: false,
           runId: runId,
-          stableMatchIds: previous.stableMatchIds,
-          sortClosestFirst: previous.sortClosestFirst,
+          stableMatchIds: current.stableMatchIds,
+          sortClosestFirst: current.sortClosestFirst,
+          matches: current.matches,
         ),
       );
     } finally {
@@ -699,14 +793,43 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
       final history = await _repository.loadHistory(_profileId);
       final lastMode = await _loadLastMode(_profileId);
       if (mounted) {
-        state = state.copyWith(
-          history: _mergeHistory(history, state.history),
-          selectedMode: _selectionWasTouched
-              ? state.selectedMode
-              : lastMode ?? state.selectedMode,
-          isHistoryLoading: false,
-        );
-        _setStorageWarning(_repository.storageWarning);
+        final mergedHistory = _mergeHistory(history, state.history);
+        final nextMode = _selectionWasTouched
+            ? state.selectedMode
+            : lastMode ?? state.selectedMode;
+        final warning = _repository.storageWarning;
+        if (warning == null || _hasStorageWarning(warning)) {
+          state = state.copyWith(
+            history: mergedHistory,
+            selectedMode: nextMode,
+            isHistoryLoading: false,
+          );
+        } else {
+          final modes =
+              <SimilarMediaMode, SimilarMediaModeState>{...state.modes};
+          for (final entry in state.modes.entries) {
+            modes[entry.key] = entry.value.copyWith(
+              progress: entry.value.progress.copyWith(
+                storageWarning: warning,
+              ),
+            );
+          }
+          state = SimilarMediaViewState._sharing(
+            source: state.source,
+            selectedMode: nextMode,
+            displayFilter: state.displayFilter,
+            modes: Map<SimilarMediaMode, SimilarMediaModeState>.unmodifiable(
+              modes,
+            ),
+            history: identical(mergedHistory, state.history)
+                ? state.history
+                : List<SimilarMediaHistorySnapshot>.unmodifiable(
+                    List<SimilarMediaHistorySnapshot>.of(mergedHistory),
+                  ),
+            isHistoryLoading: false,
+            isShowingHistory: state.isShowingHistory,
+          );
+        }
       }
     } catch (_) {
       if (mounted) {
@@ -773,16 +896,180 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
     if (!mounted) {
       return;
     }
+    if (identical(state.modes[mode], value)) {
+      return;
+    }
     final modes = <SimilarMediaMode, SimilarMediaModeState>{...state.modes};
     modes[mode] = value;
     state = state.copyWith(modes: modes);
+  }
+
+  void _replaceModeAndSource(
+    SimilarMediaMode mode,
+    SimilarMediaModeState value,
+    SimilarMediaSource source,
+  ) {
+    if (!mounted) {
+      return;
+    }
+    final modes = <SimilarMediaMode, SimilarMediaModeState>{...state.modes};
+    modes[mode] = value;
+    Map<SimilarMediaMode, SimilarMediaModeState> nextModes;
+    if (_sameModes(modes, state.modes)) {
+      nextModes = state.modes;
+    } else {
+      nextModes = Map<SimilarMediaMode, SimilarMediaModeState>.unmodifiable(
+        modes,
+      );
+    }
+    state = SimilarMediaViewState._sharing(
+      source: source,
+      selectedMode: state.selectedMode,
+      displayFilter: state.displayFilter,
+      modes: nextModes,
+      history: state.history,
+      isHistoryLoading: state.isHistoryLoading,
+      isShowingHistory: state.isShowingHistory,
+    );
+  }
+
+  bool _sameModes(
+    Map<SimilarMediaMode, SimilarMediaModeState> first,
+    Map<SimilarMediaMode, SimilarMediaModeState> second,
+  ) {
+    if (identical(first, second)) {
+      return true;
+    }
+    if (first.length != second.length) {
+      return false;
+    }
+    for (final entry in first.entries) {
+      if (!identical(entry.value, second[entry.key])) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  List<SimilarMediaMatch> _reuseMatches(
+    List<SimilarMediaMatch> previous,
+    List<SimilarMediaMatch> next,
+  ) {
+    if (_sameMatchList(previous, next)) {
+      return previous;
+    }
+    return List<SimilarMediaMatch>.unmodifiable(
+      List<SimilarMediaMatch>.of(next),
+    );
+  }
+
+  List<SimilarMediaIssue> _reuseIssues(
+    List<SimilarMediaIssue> previous,
+    List<SimilarMediaIssue> next,
+  ) {
+    if (_sameIssueList(previous, next)) {
+      return previous;
+    }
+    return List<SimilarMediaIssue>.unmodifiable(
+      List<SimilarMediaIssue>.of(next),
+    );
+  }
+
+  bool _sameMatchList(
+    List<SimilarMediaMatch> first,
+    List<SimilarMediaMatch> second,
+  ) {
+    if (identical(first, second)) {
+      return true;
+    }
+    if (first.length != second.length) {
+      return false;
+    }
+    for (var index = 0; index < first.length; index++) {
+      final a = first[index];
+      final b = second[index];
+      if (identical(a, b)) {
+        continue;
+      }
+      if (a.media.id != b.media.id || a.distance != b.distance) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool _sameIssueList(
+    List<SimilarMediaIssue> first,
+    List<SimilarMediaIssue> second,
+  ) {
+    if (identical(first, second)) {
+      return true;
+    }
+    if (first.length != second.length) {
+      return false;
+    }
+    for (var index = 0; index < first.length; index++) {
+      final a = first[index];
+      final b = second[index];
+      if (identical(a, b)) {
+        continue;
+      }
+      if (a.kind != b.kind ||
+          a.message != b.message ||
+          a.mediaId != b.mediaId ||
+          a.mediaPath != b.mediaPath) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool _sameProgress(SimilarMediaProgress first, SimilarMediaProgress second) {
+    return first.processed == second.processed &&
+        first.total == second.total &&
+        first.currentMediaId == second.currentMediaId &&
+        first.currentMediaName == second.currentMediaName &&
+        first.currentMediaPath == second.currentMediaPath &&
+        first.isComplete == second.isComplete &&
+        first.isCancelled == second.isCancelled &&
+        first.storageWarning == second.storageWarning;
+  }
+
+  List<String> _stableIdsForUpdate(
+    List<String> previousIds,
+    List<SimilarMediaMatch> previousMatches,
+    List<SimilarMediaMatch> nextMatches,
+  ) {
+    if (_sameMatchList(previousMatches, nextMatches)) {
+      return previousIds;
+    }
+    return _mergeStableMatchIds(previousIds, nextMatches);
   }
 
   List<String> _mergeStableMatchIds(
     List<String> previousIds,
     List<SimilarMediaMatch> matches,
   ) {
+    if (matches.isEmpty) {
+      return previousIds.isEmpty ? previousIds : const <String>[];
+    }
+    if (previousIds.length == matches.length) {
+      var sameOrder = true;
+      for (var index = 0; index < matches.length; index++) {
+        if (previousIds[index] != matches[index].media.id) {
+          sameOrder = false;
+          break;
+        }
+      }
+      if (sameOrder) {
+        return previousIds;
+      }
+    }
     final currentIds = <String>{for (final match in matches) match.media.id};
+    if (currentIds.length == previousIds.length &&
+        previousIds.every(currentIds.contains)) {
+      return previousIds;
+    }
     final seen = <String>{};
     final ordered = <String>[];
     for (final id in previousIds) {
@@ -795,20 +1082,45 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
         ordered.add(match.media.id);
       }
     }
+    if (ordered.length == previousIds.length) {
+      var equal = true;
+      for (var index = 0; index < ordered.length; index++) {
+        if (ordered[index] != previousIds[index]) {
+          equal = false;
+          break;
+        }
+      }
+      if (equal) {
+        return previousIds;
+      }
+    }
     return List<String>.unmodifiable(ordered);
   }
 
   void _setStorageWarning(String? warning) {
-    if (!mounted || warning == null) {
+    if (!mounted || warning == null || _hasStorageWarning(warning)) {
       return;
     }
-    final modes = <SimilarMediaMode, SimilarMediaModeState>{
-      for (final entry in state.modes.entries)
-        entry.key: entry.value.copyWith(
+    final modes = <SimilarMediaMode, SimilarMediaModeState>{};
+    for (final entry in state.modes.entries) {
+      if (entry.value.progress.storageWarning == warning) {
+        modes[entry.key] = entry.value;
+      } else {
+        modes[entry.key] = entry.value.copyWith(
           progress: entry.value.progress.copyWith(storageWarning: warning),
-        ),
-    };
+        );
+      }
+    }
     state = state.copyWith(modes: modes);
+  }
+
+  bool _hasStorageWarning(String warning) {
+    for (final modeState in state.modes.values) {
+      if (modeState.progress.storageWarning != warning) {
+        return false;
+      }
+    }
+    return true;
   }
 
   void _rememberMode(SimilarMediaMode mode) {
@@ -844,12 +1156,54 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
     List<SimilarMediaHistorySnapshot> first,
     List<SimilarMediaHistorySnapshot> second,
   ) {
+    if (first.isEmpty) {
+      return second;
+    }
+    if (second.isEmpty && first.length <= _historyLimit) {
+      var sorted = true;
+      for (var index = 1; index < first.length; index++) {
+        if (first[index - 1].createdAt.isBefore(first[index].createdAt)) {
+          sorted = false;
+          break;
+        }
+      }
+      if (sorted) {
+        return List<SimilarMediaHistorySnapshot>.unmodifiable(
+          List<SimilarMediaHistorySnapshot>.of(first),
+        );
+      }
+    }
     final merged = <String, SimilarMediaHistorySnapshot>{
       for (final snapshot in first) snapshot.id: snapshot,
       for (final snapshot in second) snapshot.id: snapshot,
     }.values.toList(growable: false);
     merged.sort((first, second) => second.createdAt.compareTo(first.createdAt));
-    return merged.take(_historyLimit).toList(growable: false);
+    final limited = merged.take(_historyLimit).toList(growable: false);
+    if (_sameHistoryIds(limited, second)) {
+      return second;
+    }
+    if (_sameHistoryIds(limited, first)) {
+      return List<SimilarMediaHistorySnapshot>.unmodifiable(limited);
+    }
+    return List<SimilarMediaHistorySnapshot>.unmodifiable(limited);
+  }
+
+  bool _sameHistoryIds(
+    List<SimilarMediaHistorySnapshot> first,
+    List<SimilarMediaHistorySnapshot> second,
+  ) {
+    if (identical(first, second)) {
+      return true;
+    }
+    if (first.length != second.length) {
+      return false;
+    }
+    for (var index = 0; index < first.length; index++) {
+      if (first[index].id != second[index].id) {
+        return false;
+      }
+    }
+    return true;
   }
 
   List<SimilarMediaHistorySnapshot> _mergedHistory(
@@ -869,12 +1223,16 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
     final modeState = state.modeState(mode);
     _replaceMode(
       mode,
-      SimilarMediaModeState(
+      SimilarMediaModeState._sharing(
         phase: SimilarMediaModePhase.failed,
         progress: modeState.progress,
         matches: modeState.matches,
-        issues: <SimilarMediaIssue>[...modeState.issues, issue],
+        issues: List<SimilarMediaIssue>.unmodifiable(
+          <SimilarMediaIssue>[...modeState.issues, issue],
+        ),
         query: modeState.query,
+        isHistorySnapshot: modeState.isHistorySnapshot,
+        runId: modeState.runId,
         stableMatchIds: modeState.stableMatchIds,
         sortClosestFirst: modeState.sortClosestFirst,
       ),
