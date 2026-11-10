@@ -103,7 +103,11 @@ class IsarTagDataSource {
       await _tagStore.writeTxn(() async {
         final key = tagCollectionIdFromTagId(id);
         final existing = await _tagStore.getById(key);
-        if (existing == null || existing.profileId != profileId) {
+        // The Isar id is a hash of the tag id, so confirm the row is really
+        // this tag — and that it belongs to this profile — before deleting.
+        if (existing == null ||
+            existing.tagId != id ||
+            existing.profileId != profileId) {
           return;
         }
         await _tagStore.deleteById(key);
@@ -129,8 +133,8 @@ class IsarTagDataSource {
 
   /// Resolves the tags assigned to the media entry identified by [mediaId].
   Future<List<TagModel>> getTagsForMedia(String mediaId) async {
-    await _ensureReady();
     try {
+      await _ensureReady();
       final media = await _mediaStore.getByMediaId(mediaId);
       if (media == null || media.tagIds.isEmpty) {
         return const <TagModel>[];
@@ -146,8 +150,8 @@ class IsarTagDataSource {
 
   /// Resolves the tags assigned to the directory identified by [directoryId].
   Future<List<TagModel>> getTagsForDirectory(String directoryId) async {
-    await _ensureReady();
     try {
+      await _ensureReady();
       final directory = await _directoryStore.getByDirectoryId(directoryId);
       if (directory == null || directory.tagIds.isEmpty) {
         return const <TagModel>[];

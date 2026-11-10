@@ -52,14 +52,22 @@ class _StubFavoritesViewModel extends FavoritesViewModel {
 
 /// Every delete attempt fails, like a persistence layer that is down.
 class _ThrowingSavedFilterRepository implements SavedFilterRepository {
+  _ThrowingSavedFilterRepository(this.filters);
+
+  final List<SavedFilterEntity> filters;
+
+  int getFiltersCalls = 0;
+
   @override
   Future<void> deleteFilter(String id) async {
     throw Exception('disk gone');
   }
 
   @override
-  Future<List<SavedFilterEntity>> getFilters() async =>
-      const <SavedFilterEntity>[];
+  Future<List<SavedFilterEntity>> getFilters() async {
+    getFiltersCalls++;
+    return filters;
+  }
 
   @override
   Future<SavedFilterEntity?> getFilterById(String id) async => null;
@@ -126,6 +134,7 @@ void main() {
         final mediaRepository = MockMediaRepository();
         final favoritesRepository = MockFavoritesRepository();
         final mediaDataSource = MockIsarMediaDataSource();
+        final throwingRepository = _ThrowingSavedFilterRepository([doomed]);
         when(tagRepository.getTags()).thenAnswer((_) async => const []);
         when(
           favoritesRepository.getFavoriteMediaIds(),
@@ -173,15 +182,21 @@ void main() {
                 ),
               ),
             ),
-            savedFiltersProvider.overrideWith((ref) async => [doomed]),
+            savedFiltersProvider.overrideWith(
+              (ref) => throwingRepository.getFilters(),
+            ),
             deleteSavedFilterUseCaseProvider.overrideWithValue(
-              DeleteSavedFilterUseCase(_ThrowingSavedFilterRepository()),
+              DeleteSavedFilterUseCase(throwingRepository),
             ),
           ],
         );
         addTearDown(container.dispose);
 
         await pumpDeleteFailure(tester, container);
+        // The provider served the strip, so the observation below is live:
+        // a refresh on the failure path would add another read.
+        expect(throwingRepository.getFiltersCalls, greaterThanOrEqualTo(1));
+        final readsBeforeDelete = throwingRepository.getFiltersCalls;
         expect(
           find.byKey(const ValueKey<String>('saved_filter_doomed')),
           findsOneWidget,
@@ -204,15 +219,18 @@ void main() {
           findsOneWidget,
         );
 
-        // ... and nothing else happened: the chip is still there, the provider
-        // was never invalidated, and the filter is still the applied one.
+        // ... and nothing else happened: the chip is still there, the failed
+        // delete triggered zero refresh reads (the success path invalidates
+        // savedFiltersProvider; this path must not), and the filter is still
+        // the applied one.
         expect(
           find.byKey(const ValueKey<String>('saved_filter_doomed')),
           findsOneWidget,
         );
         expect(
-          container.read(savedFiltersProvider).valueOrNull,
-          hasLength(1),
+          throwingRepository.getFiltersCalls,
+          equals(readsBeforeDelete),
+          reason: 'a failed delete must not refresh the saved-filter list',
         );
         expect(
           (container.read(tagsViewModelProvider) as TagsLoaded).appliedFilterId,

@@ -47,7 +47,10 @@ class ClearTagAssignmentsUseCase {
   /// Clears all tag assignments while leaving tag definitions intact.
   ///
   /// Attempts both the directory batch and the media batch (subject to the
-  /// empty-payload zero-call gates). When either batch reports failures,
+  /// empty-payload zero-call gates): when the earlier batch returns per-item
+  /// failures instead of throwing, the later batch still runs and every
+  /// failure is reported together. A batch that throws aborts the sequence
+  /// before the later batch runs. When either batch reports failures,
   /// throws [ClearTagAssignmentsException] carrying the failed IDs and
   /// reasons, so callers such as [ClearTagsUseCase] abort before deleting
   /// tag definitions that failed rows still reference.

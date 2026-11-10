@@ -123,6 +123,23 @@ void main() {
       expect(tags, equals(<TagModel>[tagB]));
     });
 
+    test('removeTag refuses a row whose tagId differs from the derived key',
+        () async {
+      final key = tagCollectionIdFromTagId('tag-1');
+      tagStore.seedAt(key, _buildTag('other-tag').toCollection());
+      expect((await tagStore.getById(key))?.tagId, 'other-tag');
+
+      await dataSource.removeTag('tag-1');
+
+      expect((await tagStore.getById(key))?.tagId, 'other-tag');
+      expect(
+        (await tagStore.getByProfileId('profile-1'))
+            .map((tag) => tag.tagId)
+            .toList(),
+        <String>['other-tag'],
+      );
+    });
+
     test('getTagsForMedia resolves tag models in stored order', () async {
       final tagA = _buildTag('tag-a');
       final tagB = _buildTag('tag-b');
