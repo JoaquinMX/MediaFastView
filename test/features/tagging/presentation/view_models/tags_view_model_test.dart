@@ -707,6 +707,532 @@ void main() {
       });
     });
     });
+
+    group('section construction', () {
+      TagEntity namedTag(String id, String name) {
+        return TagEntity(
+          id: id,
+          name: name,
+          color: 0xFF2196F3,
+          createdAt: DateTime(2024),
+        );
+      }
+
+      Future<TagsState> loadCustom({
+        required List<DirectoryEntity> roots,
+        required List<MediaModel> media,
+        List<TagEntity> tags = const [],
+        List<String> favorites = const [],
+      }) async {
+        when(directoryRepository.refreshChangedLibraryRoots())
+            .thenAnswer((_) async {});
+        when(directoryRepository.getDirectories())
+            .thenAnswer((_) async => roots);
+        when(tagRepository.getTags()).thenAnswer((_) async => tags.toList());
+        when(favoritesRepository.getFavoriteMediaIds())
+            .thenAnswer((_) async => favorites);
+        when(isarMediaDataSource.getMedia()).thenAnswer((_) async => media);
+
+        await viewModel.loadTags();
+        return viewModel.state;
+      }
+
+      TagsLoaded loaded() => viewModel.state as TagsLoaded;
+
+      test(
+          'assembles favorites, untagged and tag buckets in source order under '
+          'nested roots', () async {
+        await loadCustom(
+          roots: [
+            _directory('/Photos', 'Photos'),
+            // Nested: folds into /Photos instead of doubling the buckets.
+            _directory('/Photos/2024', '2024'),
+          ],
+          media: [
+            _mediaModel('/Photos/b.jpg', tagIds: const ['family']),
+            _mediaModel(
+              '/Photos/2024/a.jpg',
+              tagIds: const ['beach', 'family'],
+            ),
+            _mediaModel('/Elsewhere/x.jpg', tagIds: const ['beach']),
+            _mediaModel('/Photos/c.jpg'),
+          ],
+          tags: [namedTag('family', 'Family'), namedTag('beach', 'Beach')],
+          favorites: ['media-/Elsewhere/x.jpg'],
+        );
+        final state = loaded();
+
+        expect(
+          state.libraryDirectories.map((directory) => directory.path),
+          ['/Photos'],
+        );
+        expect(
+          state.sections.map((section) => section.id),
+          ['favorites', 'untagged', 'beach', 'family'],
+        );
+
+        final favorites = state.sections[0];
+        expect(favorites.isFavorites, isTrue);
+        expect(favorites.mediaIds, ['media-/Elsewhere/x.jpg']);
+        expect(favorites.itemCount, 1);
+
+        final untagged = state.sections[1];
+        expect(untagged.directories.single.directory.path, '/Photos');
+        expect(
+          untagged.directories.single.mediaIds,
+          ['media-/Photos/c.jpg'],
+        );
+        expect(untagged.mediaIds, isEmpty);
+        expect(untagged.itemCount, 1);
+
+        final beach = state.sections[2];
+        expect(beach.directories.single.directory.path, '/Photos');
+        expect(
+          beach.directories.single.mediaIds,
+          ['media-/Photos/2024/a.jpg'],
+        );
+        // Outside every root, so standalone — still in source order.
+        expect(beach.mediaIds, ['media-/Elsewhere/x.jpg']);
+        expect(beach.itemCount, 2);
+
+        // Source order (b.jpg fed before a.jpg), not name order.
+        final family = state.sections[3];
+        expect(
+          family.directories.single.mediaIds,
+          ['media-/Photos/b.jpg', 'media-/Photos/2024/a.jpg'],
+        );
+        expect(family.itemCount, 2);
+      });
+
+      test(
+          'duplicate roots keep the first while prefix collisions stay '
+          'separate', () async {
+        final first = DirectoryEntity(
+          id: 'photos-1',
+          path: '/Photos',
+          name: 'Photos',
+          thumbnailPath: null,
+          tagIds: const [],
+          lastModified: DateTime(2024),
+        );
+        final dupe = DirectoryEntity(
+          id: 'photos-2',
+          path: '/Photos/',
+          name: 'Photos dupe',
+          thumbnailPath: null,
+          tagIds: const [],
+          lastModified: DateTime(2024),
+        );
+        final state = await loadCustom(
+          roots: [
+            first,
+            dupe,
+            _directory('/Photos2', 'Photos2'),
+            _directory('/Photos/2024', '2024'),
+          ],
+          media: [
+            _mediaModel('/Photos/a.jpg', tagIds: const ['beach']),
+            _mediaModel('/Photos2/b.jpg', tagIds: const ['beach']),
+          ],
+          tags: [namedTag('beach', 'Beach'), namedTag('lonely', 'Lonely')],
+        ) as TagsLoaded;
+
+        expect(
+          state.libraryDirectories.map((directory) => directory.path),
+          ['/Photos', '/Photos2'],
+        );
+        expect(
+          state.libraryDirectories.map((directory) => directory.id),
+          ['photos-1', state.libraryDirectories[1].id],
+        );
+
+        final beach = state.sections[0];
+        expect(
+          beach.directories.map((content) => content.directory.path),
+          ['/Photos', '/Photos2'],
+        );
+        expect(
+          beach.directories[0].mediaIds,
+          ['media-/Photos/a.jpg'],
+        );
+        // No leak across the prefix collision.
+        expect(
+          beach.directories[1].mediaIds,
+          ['media-/Photos2/b.jpg'],
+        );
+        expect(beach.itemCount, 2);
+
+        // A tag with no media still gets its (empty) section.
+        final lonely = state.sections[1];
+        expect(lonely.id, 'lonely');
+        expect(lonely.itemCount, 0);
+        expect(lonely.directories, isEmpty);
+        expect(lonely.mediaIds, isEmpty);
+        expect(lonely.isFavorites, isFalse);
+      });
+
+      test('duplicate tag assignments on one row count once', () async {
+        await loadCustom(
+          roots: [_directory('/Photos', 'Photos')],
+          media: [
+            _mediaModel('/Photos/a.jpg', tagIds: const ['beach', 'beach']),
+          ],
+          tags: [namedTag('beach', 'Beach')],
+        );
+        final state = loaded();
+
+        final beach = state.sections.single;
+        expect(beach.itemCount, 1);
+        expect(
+          beach.directories.single.mediaIds,
+          ['media-/Photos/a.jpg'],
+        );
+        expect(beach.mediaIds, isEmpty);
+      });
+
+      test('an empty library with no tags carries no sections', () async {
+        await loadCustom(roots: const [], media: const []);
+
+        expect(viewModel.state, isA<TagsEmpty>());
+      });
+
+      test(
+          'tag order snapshots survive selection-only updates and sort '
+          'unknown ids last', () async {
+        await loadCustom(
+          roots: [_directory('/Photos', 'Photos')],
+          media: [
+            _mediaModel('/Photos/a.jpg', tagIds: const ['beach']),
+          ],
+          tags: [namedTag('family', 'Family'), namedTag('beach', 'Beach')],
+        );
+        final before = loaded();
+        expect(before.tagOrder, ['beach', 'family']);
+
+        // Selected family-first; the order still reads in section order.
+        viewModel.setTagSelected('family', true);
+        viewModel.setTagSelected('beach', true);
+        var current = loaded();
+        expect(current.orderedSelectedTagIds, ['beach', 'family']);
+
+        final orderSnapshot = current.tagOrder;
+        expect(orderSnapshot, ['beach', 'family']);
+        viewModel.selectMediaRange(current.mediaById.keys.take(1));
+        current = loaded();
+        expect(identical(current.tagOrder, orderSnapshot), isTrue);
+
+        viewModel.setTagSelected('zzz-ghost', true);
+        current = loaded();
+        expect(
+          current.orderedSelectedTagIds,
+          ['beach', 'family', 'zzz-ghost'],
+        );
+      });
+
+      test('a reload rebuilds tag order but reuses unchanged buckets',
+          () async {
+        await loadCustom(
+          roots: [_directory('/Photos', 'Photos')],
+          media: [
+            _mediaModel('/Photos/a.jpg', tagIds: const ['beach']),
+          ],
+          tags: [namedTag('beach', 'Beach')],
+        );
+        viewModel.setTagSelected('beach', true);
+        final before = loaded();
+
+        await viewModel.loadTags();
+        final after = loaded();
+
+        expect(after.selectedTagIds, {'beach'});
+        // Same content, new generation: the snapshot is rebuilt ...
+        expect(after.tagOrder, before.tagOrder);
+        expect(identical(after.tagOrder, before.tagOrder), isFalse);
+        // ... while an unchanged bucket keeps its published instance.
+        expect(identical(after.selectedTagIds, before.selectedTagIds), isTrue);
+      });
+    });
+
+    group('selection emissions', () {
+      int emissions = 0;
+      late void Function() stopListening;
+
+      setUp(() {
+        emissions = 0;
+        stopListening = viewModel.addListener(
+          (_) => emissions += 1,
+          fireImmediately: false,
+        );
+      });
+
+      tearDown(() => stopListening());
+
+      Future<TagsLoaded> loadEmissionsLibrary() async {
+        when(directoryRepository.refreshChangedLibraryRoots())
+            .thenAnswer((_) async {});
+        when(directoryRepository.getDirectories()).thenAnswer(
+          (_) async => [_directory('/Photos', 'Photos')],
+        );
+        when(tagRepository.getTags()).thenAnswer(
+          (_) async => [
+            TagEntity(
+              id: 'beach',
+              name: 'Beach',
+              color: 0xFF2196F3,
+              createdAt: DateTime(2024),
+            ),
+            TagEntity(
+              id: 'family',
+              name: 'Family',
+              color: 0xFF2196F3,
+              createdAt: DateTime(2024),
+            ),
+            TagEntity(
+              id: 'blurry',
+              name: 'Blurry',
+              color: 0xFF2196F3,
+              createdAt: DateTime(2024),
+            ),
+          ],
+        );
+        when(isarMediaDataSource.getMedia()).thenAnswer(
+          (_) async => [
+            _mediaModel('/Photos/loose.jpg'),
+            _mediaModel('/Photos/a.jpg'),
+          ],
+        );
+
+        await viewModel.loadTags();
+        emissions = 0;
+        return viewModel.state as TagsLoaded;
+      }
+
+      TagsLoaded loaded() => viewModel.state as TagsLoaded;
+
+      test('clearSelection with nothing set emits nothing', () async {
+        await loadEmissionsLibrary();
+
+        viewModel.clearSelection();
+
+        expect(emissions, 0);
+        expect(loaded().selectedTagIds, isEmpty);
+        expect(loaded().optionalTagIds, isEmpty);
+        expect(loaded().excludedTagIds, isEmpty);
+      });
+
+      test('clearSelection with a full query emits exactly once', () async {
+        await loadEmissionsLibrary();
+        viewModel.setFilterMode(TagFilterMode.hybrid);
+        viewModel.setSelectionMode(TagSelectionMode.optional);
+        viewModel.setTagSelected('family', true);
+        viewModel.setSelectionMode(TagSelectionMode.required);
+        viewModel.setTagSelected('beach', true);
+        viewModel.setTagExcluded('blurry', true);
+        expect(loaded().selectedTagIds, {'beach'});
+        expect(loaded().optionalTagIds, {'family'});
+        expect(loaded().excludedTagIds, {'blurry'});
+        emissions = 0;
+
+        viewModel.clearSelection();
+
+        expect(emissions, 1);
+        final state = loaded();
+        expect(state.selectedTagIds, isEmpty);
+        expect(state.optionalTagIds, isEmpty);
+        expect(state.excludedTagIds, isEmpty);
+        // Only the buckets clear; the rest of the query stays put.
+        expect(state.filterMode, TagFilterMode.hybrid);
+      });
+
+      test('repeating an identical media selection emits nothing', () async {
+        final before = await loadEmissionsLibrary();
+        final ids = before.mediaById.keys.toList();
+
+        viewModel.selectMediaRange(ids);
+        expect(emissions, 1);
+        expect(loaded().selectedMediaIds, ids.toSet());
+        expect(loaded().isSelectionMode, isTrue);
+
+        viewModel.selectMediaRange(ids);
+        viewModel.enableMediaSelectionMode();
+        expect(emissions, 1);
+        expect(loaded().selectedMediaIds, ids.toSet());
+
+        viewModel.clearMediaSelection();
+        expect(emissions, 2);
+        expect(loaded().selectedMediaIds, isEmpty);
+        expect(loaded().isSelectionMode, isFalse);
+
+        viewModel.clearMediaSelection();
+        expect(emissions, 2);
+      });
+
+      test('toggling an unknown directory emits nothing', () async {
+        await loadEmissionsLibrary();
+        final before = loaded();
+
+        viewModel.toggleDirectorySelection('/Elsewhere');
+
+        expect(emissions, 0);
+        expect(identical(viewModel.state, before), isTrue);
+      });
+
+      test('each directory toggle emits once with the resulting subtree',
+          () async {
+        const year = '/Photos/2024';
+        when(directoryRepository.refreshChangedLibraryRoots())
+            .thenAnswer((_) async {});
+        when(directoryRepository.getDirectories()).thenAnswer(
+          (_) async => [_directory('/Photos', 'Photos')],
+        );
+        when(tagRepository.getTags()).thenAnswer((_) async => <TagEntity>[]);
+        when(isarMediaDataSource.getMedia()).thenAnswer(
+          (_) async => [
+            _mediaModel('/Photos/loose.jpg'),
+            _mediaModel('$year/a.jpg'),
+            _mediaModel('$year/Trips/b.jpg'),
+          ],
+        );
+        await viewModel.loadTags();
+        emissions = 0;
+
+        viewModel.toggleDirectorySelection(year);
+        expect(emissions, 1);
+        expect(
+          loaded().selectedDirectoryPaths,
+          {year, '$year/Trips'},
+        );
+
+        viewModel.toggleDirectorySelection(year);
+        expect(emissions, 2);
+        expect(loaded().selectedDirectoryPaths, isEmpty);
+      });
+
+      test('applying a filter emits once and starts clean', () async {
+        await loadEmissionsLibrary();
+
+        final result = viewModel.applySavedFilter(
+          SavedFilterEntity(
+            id: 'filter-1',
+            name: 'Trips',
+            definition: const SavedFilterDefinition(
+              requiredTagIds: {'beach'},
+            ),
+            createdAt: DateTime(2024),
+            updatedAt: DateTime(2024),
+          ),
+        );
+
+        expect(emissions, 1);
+        expect(result.isIntact, isTrue);
+        expect(loaded().selectedTagIds, {'beach'});
+        expect(viewModel.isAppliedFilterModified, isFalse);
+
+        viewModel.selectMediaRange(loaded().mediaById.keys.take(1));
+        expect(viewModel.isAppliedFilterModified, isFalse);
+      });
+    });
+
+    group('directory index behavior via view model', () {
+      TagsLoaded loaded() => viewModel.state as TagsLoaded;
+
+      Future<void> loadDeepLibrary() async {
+        when(directoryRepository.refreshChangedLibraryRoots())
+            .thenAnswer((_) async {});
+        when(directoryRepository.getDirectories()).thenAnswer(
+          (_) async => [_directory('/Photos', 'Photos')],
+        );
+        when(tagRepository.getTags()).thenAnswer((_) async => <TagEntity>[]);
+        when(favoritesRepository.getFavoriteMediaIds())
+            .thenAnswer((_) async => const <String>[]);
+        when(isarMediaDataSource.getMedia()).thenAnswer(
+          (_) async => [
+            // No direct media in the intermediate folders: they are only
+            // reachable through the ancestor chain of this file.
+            _mediaModel('/Photos/2024/Trips/b.jpg'),
+          ],
+        );
+
+        await viewModel.loadTags();
+      }
+
+      test('a deep file makes every ancestor known to the toggle', () async {
+        await loadDeepLibrary();
+
+        viewModel.toggleDirectorySelection('/Photos');
+
+        // The intermediates carry no direct media yet still cascade.
+        expect(
+          loaded().selectedDirectoryPaths,
+          {'/Photos', '/Photos/2024', '/Photos/2024/Trips'},
+        );
+      });
+
+      test('a reload that drops a subtree prunes it from the selection',
+          () async {
+        await loadDeepLibrary();
+        viewModel.toggleDirectorySelection('/Photos');
+        expect(loaded().selectedDirectoryPaths, hasLength(3));
+
+        var emissions = 0;
+        final stopListening = viewModel.addListener(
+          (_) => emissions += 1,
+          fireImmediately: false,
+        );
+        addTearDown(stopListening);
+
+        // Trips has gone away: its media is no longer cached.
+        when(isarMediaDataSource.getMedia()).thenAnswer((_) async => const []);
+        await viewModel.loadTags();
+
+        // Loading + loaded: the reload reports through the same two states.
+        expect(emissions, 2);
+        expect(viewModel.state, isA<TagsEmpty>());
+      });
+
+      test('refreshTags emits once and keeps the tag buckets', () async {
+        when(directoryRepository.refreshChangedLibraryRoots())
+            .thenAnswer((_) async {});
+        when(directoryRepository.getDirectories()).thenAnswer(
+          (_) async => [_directory('/Photos', 'Photos')],
+        );
+        when(tagRepository.getTags()).thenAnswer(
+          (_) async => [
+            TagEntity(
+              id: 'beach',
+              name: 'Beach',
+              color: 0xFF2196F3,
+              createdAt: DateTime(2024),
+            ),
+          ],
+        );
+        when(favoritesRepository.getFavoriteMediaIds())
+            .thenAnswer((_) async => const <String>[]);
+        when(isarMediaDataSource.getMedia()).thenAnswer(
+          (_) async => [
+            _mediaModel('/Photos/a.jpg', tagIds: const ['beach']),
+          ],
+        );
+        await viewModel.loadTags();
+        viewModel.setTagSelected('beach', true);
+        final before = loaded();
+
+        var emissions = 0;
+        final stopListening = viewModel.addListener(
+          (_) => emissions += 1,
+          fireImmediately: false,
+        );
+        addTearDown(stopListening);
+
+        await viewModel.refreshTags();
+
+        final after = loaded();
+        expect(emissions, 1);
+        expect(after.selectedTagIds, {'beach'});
+        expect(identical(after.selectedTagIds, before.selectedTagIds), isTrue);
+        expect(after.sections.map((section) => section.id), ['beach']);
+      });
+    });
   });
 }
 

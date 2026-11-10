@@ -22,6 +22,8 @@ import '../../../tagging/domain/use_cases/filter_by_tags_use_case.dart';
 import '../../../tagging/domain/use_cases/get_tags_use_case.dart';
 import '../../../../shared/providers/repository_providers.dart';
 import '../../../../shared/utils/directory_tree_builder.dart';
+import 'directory_selection_index.dart';
+import 'tag_section_builder.dart';
 
 @immutable
 class TagDirectoryContent {
@@ -130,6 +132,7 @@ class TagsLoaded extends TagsState {
     this.selectedMediaIds = const <String>{},
     this.isSelectionMode = false,
     this.appliedFilterId,
+    this.tagOrder,
   });
 
   final List<TagSection> sections;
@@ -164,6 +167,14 @@ class TagsLoaded extends TagsState {
   /// The saved filter currently applied, if any — which chip reads as selected.
   final String? appliedFilterId;
 
+  /// The section ids in section order, cached per section generation.
+  ///
+  /// Built once by the view model when it assembles [sections] and reused by
+  /// the ordered-tag getters instead of re-scanning the sections every time.
+  /// Null means "derive from [sections]"; a snapshot whose length no longer
+  /// matches [sections] is ignored the same way.
+  final List<String>? tagOrder;
+
   List<String> get orderedSelectedTagIds {
     return _orderedTagIds(selectedTagIds);
   }
@@ -177,6 +188,28 @@ class TagsLoaded extends TagsState {
   }
 
   List<String> _orderedTagIds(Set<String> ids) {
+    final cachedOrder = tagOrder;
+    if (cachedOrder != null && cachedOrder.length == sections.length) {
+      var matchesSections = true;
+      for (var index = 0; index < sections.length; index += 1) {
+        if (sections[index].id != cachedOrder[index]) {
+          matchesSections = false;
+          break;
+        }
+      }
+      if (matchesSections) {
+        final ordered = <String>[
+          for (final id in cachedOrder)
+            if (ids.contains(id)) id,
+        ];
+        if (ordered.length == ids.length) {
+          return ordered;
+        }
+        // Unknown ids sort after the known ones, as without the snapshot.
+        final missing = ids.difference(ordered.toSet()).toList()..sort();
+        return <String>[...ordered, ...missing];
+      }
+    }
     final orderedBySection = sections
         .where((section) => ids.contains(section.id))
         .map((section) => section.id)
@@ -206,9 +239,11 @@ class TagsLoaded extends TagsState {
     // `?? this.x` cannot express "set this back to null", and un-applying a
     // filter is exactly that.
     bool clearAppliedFilter = false,
+    List<String>? tagOrder,
   }) {
+    final resolvedSections = sections ?? this.sections;
     return TagsLoaded(
-      sections: sections ?? this.sections,
+      sections: resolvedSections,
       selectedTagIds: selectedTagIds ?? this.selectedTagIds,
       optionalTagIds: optionalTagIds ?? this.optionalTagIds,
       excludedTagIds: excludedTagIds ?? this.excludedTagIds,
@@ -224,6 +259,11 @@ class TagsLoaded extends TagsState {
       appliedFilterId: clearAppliedFilter
           ? null
           : (appliedFilterId ?? this.appliedFilterId),
+      // A new sections list invalidates the cached order; a selection-only
+      // update keeps passing the same list through, so it keeps the snapshot.
+      tagOrder:
+          tagOrder ??
+          (identical(resolvedSections, this.sections) ? this.tagOrder : null),
     );
   }
 }
@@ -276,6 +316,32 @@ class TagsViewModel extends StateNotifier<TagsState> {
   /// its whole subtree even where the current tag filter hides part of it.
   Set<String> _knownDirectoryPaths = const <String>{};
 
+  /// Parent/child adjacency over [_knownDirectoryPaths], rebuilt per reload.
+  ///
+  /// Toggle enumeration walks only the toggled subtree; the published
+  /// selection sets still cost O(selected + subtree) to freeze.
+  DirectorySelectionIndex _directoryIndex = DirectorySelectionIndex.empty();
+
+  /// The last published [TagsLoaded], for reusing unchanged snapshots.
+  ///
+  /// Kept across the [TagsLoading] reset of [loadTags] so a reload can hand
+  /// back the same immutable bucket instances when nothing changed; cleared
+  /// on [TagsEmpty]/[TagsError], whose buckets are gone.
+  TagsLoaded? _lastLoadedForReuse;
+
+  @override
+  set state(TagsState value) {
+    if (value is TagsLoaded) {
+      _lastLoadedForReuse = value;
+    } else if (value is! TagsLoading) {
+      _lastLoadedForReuse = null;
+    }
+    super.state = value;
+  }
+
+  /// Section-id order for the current sections generation (see [TagsLoaded.tagOrder]).
+  final TagOrderCache _tagOrderCache = TagOrderCache();
+
   Future<void> loadTags() async {
     state = const TagsLoading();
     await _reloadSections();
@@ -302,9 +368,18 @@ class TagsViewModel extends StateNotifier<TagsState> {
           final updatedSections = [favoritesSection, ...otherSections];
           state = TagsLoaded(
             sections: updatedSections,
-            selectedTagIds: _syncSelectionWithSections(updatedSections),
-            optionalTagIds: _syncOptionalWithSections(updatedSections),
-            excludedTagIds: _syncExclusionsWithSections(updatedSections),
+            selectedTagIds: _syncSelectionWithSections(
+              updatedSections,
+              currentState.selectedTagIds,
+            ),
+            optionalTagIds: _syncOptionalWithSections(
+              updatedSections,
+              currentState.optionalTagIds,
+            ),
+            excludedTagIds: _syncExclusionsWithSections(
+              updatedSections,
+              currentState.excludedTagIds,
+            ),
             filterMode: _filterMode,
             mediaTypeFilter: _mediaTypeFilter,
             selectionMode: _selectionMode,
@@ -315,18 +390,29 @@ class TagsViewModel extends StateNotifier<TagsState> {
             mediaById: currentState.mediaById,
             selectedMediaIds: Set<String>.unmodifiable(_selectedMediaIds),
             isSelectionMode: _isMediaSelectionMode,
+            tagOrder: _tagOrderCache.orderFor(updatedSections),
           );
         } else if (otherSections.isEmpty) {
           _selectedTagIds = <String>{};
           _optionalTagIds = <String>{};
           _excludedTagIds = <String>{};
+          _tagOrderCache.invalidate();
           state = const TagsEmpty();
         } else {
           state = TagsLoaded(
             sections: otherSections,
-            selectedTagIds: _syncSelectionWithSections(otherSections),
-            optionalTagIds: _syncOptionalWithSections(otherSections),
-            excludedTagIds: _syncExclusionsWithSections(otherSections),
+            selectedTagIds: _syncSelectionWithSections(
+              otherSections,
+              currentState.selectedTagIds,
+            ),
+            optionalTagIds: _syncOptionalWithSections(
+              otherSections,
+              currentState.optionalTagIds,
+            ),
+            excludedTagIds: _syncExclusionsWithSections(
+              otherSections,
+              currentState.excludedTagIds,
+            ),
             filterMode: _filterMode,
             mediaTypeFilter: _mediaTypeFilter,
             selectionMode: _selectionMode,
@@ -337,6 +423,7 @@ class TagsViewModel extends StateNotifier<TagsState> {
             mediaById: currentState.mediaById,
             selectedMediaIds: Set<String>.unmodifiable(_selectedMediaIds),
             isSelectionMode: _isMediaSelectionMode,
+            tagOrder: _tagOrderCache.orderFor(otherSections),
           );
         }
       } else {
@@ -355,46 +442,40 @@ class TagsViewModel extends StateNotifier<TagsState> {
 
       final allDirectories =
           await _filterByTagsUseCase.filterDirectories(const []);
-      _libraryDirectories = _extractTopLevelDirectories(allDirectories);
+      _libraryDirectories = extractTopLevelDirectories(allDirectories);
       _rootIdByNormalizedPath = <String, String>{
         for (final directory in _libraryDirectories)
           p.normalize(directory.path): directory.id,
       };
 
       final cachedMediaModels = await _mediaDataSource.getMedia();
-      final mediaCount = cachedMediaModels.length;
       final cachedMediaEntities = List<MediaEntity>.generate(
-        mediaCount,
+        cachedMediaModels.length,
         (index) => _toEntity(cachedMediaModels[index]),
         growable: false,
       );
 
+      // One pass over the cached rows: index by id for the grid and feed the
+      // section grouping in source order, so every bucket arrives ordered and
+      // no per-tag intersection scan or bucket re-sort is needed.
       final cachedMediaById = <String, MediaEntity>{};
-      final mediaOrderById = <String, int>{};
-      final mediaIdsByTagId = <String, Set<String>>{};
-      final mediaIdsByTopDirectoryId = <String, Set<String>>{};
-
-      for (var index = 0; index < mediaCount; index += 1) {
-        final media = cachedMediaEntities[index];
+      final grouping = TagSectionGrouping(
+        rootsInDisplayOrder: _libraryDirectories,
+      );
+      for (final media in cachedMediaEntities) {
         cachedMediaById[media.id] = media;
-        mediaOrderById[media.id] = index;
-
-        for (final tagId in media.tagIds) {
-          mediaIdsByTagId.putIfAbsent(tagId, () => <String>{}).add(media.id);
-        }
-
-        final topDirectoryId = _findTopDirectoryIdForPath(media.path);
-        if (topDirectoryId != null) {
-          mediaIdsByTopDirectoryId
-              .putIfAbsent(topDirectoryId, () => <String>{})
-              .add(media.id);
-        }
+        grouping.add(
+          media.id,
+          media.tagIds,
+          _findTopDirectoryIdForPath(media.path),
+        );
       }
 
       _knownDirectoryPaths = collectDirectoryPaths(
         roots: _libraryDirectories,
         media: cachedMediaEntities,
       );
+      _directoryIndex = DirectorySelectionIndex.build(_knownDirectoryPaths);
 
       final favoritesSection = await _buildFavoritesSection(
         cachedMediaById: cachedMediaById,
@@ -403,30 +484,20 @@ class TagsViewModel extends StateNotifier<TagsState> {
         sections.add(favoritesSection);
       }
 
-      final untaggedSection = await _buildUntaggedSection(
-        cachedMediaEntities,
-        mediaIdsByTopDirectoryId,
-        mediaOrderById,
-      );
+      final untaggedSection = grouping.buildUntaggedSection();
       if (untaggedSection != null) {
         sections.add(untaggedSection);
       }
 
-      final tags = await _getTagsUseCase()
+      final List<TagEntity> tags = await _getTagsUseCase()
         ..sort((a, b) => a.name.compareTo(b.name));
-      for (final tag in tags) {
-        final section = _buildSectionForTag(
-          tag,
-          mediaOrderById,
-          mediaIdsByTagId,
-          mediaIdsByTopDirectoryId,
-        );
-        sections.add(section);
-      }
+      sections.addAll(grouping.buildSections(tags));
 
       if (!mounted) {
         return;
       }
+
+      final previousLoaded = _lastLoadedForReuse;
 
       _selectedDirectoryPaths = _selectedDirectoryPaths.intersection(
         _knownDirectoryPaths,
@@ -437,23 +508,38 @@ class TagsViewModel extends StateNotifier<TagsState> {
         _selectedTagIds = <String>{};
         _optionalTagIds = <String>{};
         _excludedTagIds = <String>{};
+        _tagOrderCache.invalidate();
         state = const TagsEmpty();
       } else {
         state = TagsLoaded(
           sections: sections,
-          selectedTagIds: _syncSelectionWithSections(sections),
-          optionalTagIds: _syncOptionalWithSections(sections),
-          excludedTagIds: _syncExclusionsWithSections(sections),
+          selectedTagIds: _syncSelectionWithSections(
+            sections,
+            previousLoaded?.selectedTagIds,
+          ),
+          optionalTagIds: _syncOptionalWithSections(
+            sections,
+            previousLoaded?.optionalTagIds,
+          ),
+          excludedTagIds: _syncExclusionsWithSections(
+            sections,
+            previousLoaded?.excludedTagIds,
+          ),
           filterMode: _filterMode,
           mediaTypeFilter: _mediaTypeFilter,
           selectionMode: _selectionMode,
           libraryDirectories: _libraryDirectories,
-          selectedDirectoryPaths: Set<String>.unmodifiable(
+          selectedDirectoryPaths: _freezeUnchanged(
             _selectedDirectoryPaths,
+            previousLoaded?.selectedDirectoryPaths,
           ),
           mediaById: cachedMediaById,
-          selectedMediaIds: Set<String>.unmodifiable(_selectedMediaIds),
+          selectedMediaIds: _freezeUnchanged(
+            _selectedMediaIds,
+            previousLoaded?.selectedMediaIds,
+          ),
           isSelectionMode: _isMediaSelectionMode,
+          tagOrder: _tagOrderCache.orderFor(sections),
         );
       }
     } catch (e) {
@@ -528,77 +614,108 @@ class TagsViewModel extends StateNotifier<TagsState> {
   }
 
   void clearSelection() {
-    _updateSelection(<String>{});
-    _updateOptionalSelection(<String>{});
-    _updateExclusions(<String>{});
+    if (_selectedTagIds.isEmpty &&
+        _optionalTagIds.isEmpty &&
+        _excludedTagIds.isEmpty) {
+      return;
+    }
+    _selectedTagIds = <String>{};
+    _optionalTagIds = <String>{};
+    _excludedTagIds = <String>{};
+    _publishTagBuckets();
   }
 
-  Set<String> _syncSelectionWithSections(List<TagSection> sections) {
+  Set<String> _syncSelectionWithSections(
+    List<TagSection> sections, [
+    Set<String>? previousPublished,
+  ]) {
     final availableIds = sections.map((section) => section.id).toSet();
     _selectedTagIds = _selectedTagIds.intersection(availableIds);
-    return Set<String>.unmodifiable(_selectedTagIds);
+    return _freezeUnchanged(_selectedTagIds, previousPublished);
   }
 
-  Set<String> _syncOptionalWithSections(List<TagSection> sections) {
+  Set<String> _syncOptionalWithSections(
+    List<TagSection> sections, [
+    Set<String>? previousPublished,
+  ]) {
     final availableIds = sections.map((section) => section.id).toSet();
     _optionalTagIds = _optionalTagIds
         .intersection(availableIds)
         .difference(_selectedTagIds);
-    return Set<String>.unmodifiable(_optionalTagIds);
+    return _freezeUnchanged(_optionalTagIds, previousPublished);
   }
 
-  Set<String> _syncExclusionsWithSections(List<TagSection> sections) {
+  Set<String> _syncExclusionsWithSections(
+    List<TagSection> sections, [
+    Set<String>? previousPublished,
+  ]) {
     final availableIds = sections.map((section) => section.id).toSet();
     _excludedTagIds = _excludedTagIds
         .intersection(availableIds)
         .difference(_selectedTagIds)
         .difference(_optionalTagIds);
-    return Set<String>.unmodifiable(_excludedTagIds);
+    return _freezeUnchanged(_excludedTagIds, previousPublished);
+  }
+
+  /// Returns the previously published snapshot when it already equals
+  /// [current], so reloads and selection edits reuse the immutable instance
+  /// instead of allocating (and emitting) a new one for an unchanged bucket.
+  Set<String> _freezeUnchanged(
+    Set<String> current,
+    Set<String>? previousPublished,
+  ) {
+    if (previousPublished != null && setEquals(current, previousPublished)) {
+      return previousPublished;
+    }
+    return Set<String>.unmodifiable(current);
+  }
+
+  /// Publishes the tag buckets in at most one emission.
+  ///
+  /// Buckets that did not change keep their published snapshot; when every
+  /// bucket already matches, nothing is emitted at all.
+  void _publishTagBuckets() {
+    final currentState = state;
+    if (currentState is! TagsLoaded || !mounted) {
+      return;
+    }
+    final selected = _freezeUnchanged(
+      _selectedTagIds,
+      currentState.selectedTagIds,
+    );
+    final optional = _freezeUnchanged(
+      _optionalTagIds,
+      currentState.optionalTagIds,
+    );
+    final excluded = _freezeUnchanged(
+      _excludedTagIds,
+      currentState.excludedTagIds,
+    );
+    if (identical(selected, currentState.selectedTagIds) &&
+        identical(optional, currentState.optionalTagIds) &&
+        identical(excluded, currentState.excludedTagIds)) {
+      return;
+    }
+    state = currentState.copyWith(
+      selectedTagIds: selected,
+      optionalTagIds: optional,
+      excludedTagIds: excluded,
+    );
   }
 
   void _updateSelection(Set<String> newSelection) {
-    if (setEquals(_selectedTagIds, newSelection)) {
-      return;
-    }
     _selectedTagIds = newSelection;
-    final currentState = state;
-    if (currentState is TagsLoaded && mounted) {
-      state = currentState.copyWith(
-        selectedTagIds: Set<String>.unmodifiable(_selectedTagIds),
-        excludedTagIds: Set<String>.unmodifiable(_excludedTagIds),
-        optionalTagIds: Set<String>.unmodifiable(_optionalTagIds),
-      );
-    }
+    _publishTagBuckets();
   }
 
   void _updateOptionalSelection(Set<String> newOptional) {
-    if (setEquals(_optionalTagIds, newOptional)) {
-      return;
-    }
     _optionalTagIds = newOptional;
-    final currentState = state;
-    if (currentState is TagsLoaded && mounted) {
-      state = currentState.copyWith(
-        optionalTagIds: Set<String>.unmodifiable(_optionalTagIds),
-        selectedTagIds: Set<String>.unmodifiable(_selectedTagIds),
-        excludedTagIds: Set<String>.unmodifiable(_excludedTagIds),
-      );
-    }
+    _publishTagBuckets();
   }
 
   void _updateExclusions(Set<String> newExclusions) {
-    if (setEquals(_excludedTagIds, newExclusions)) {
-      return;
-    }
     _excludedTagIds = newExclusions;
-    final currentState = state;
-    if (currentState is TagsLoaded && mounted) {
-      state = currentState.copyWith(
-        excludedTagIds: Set<String>.unmodifiable(_excludedTagIds),
-        selectedTagIds: Set<String>.unmodifiable(_selectedTagIds),
-        optionalTagIds: Set<String>.unmodifiable(_optionalTagIds),
-      );
-    }
+    _publishTagBuckets();
   }
 
   void setFilterMode(TagFilterMode mode) {
@@ -644,12 +761,7 @@ class TagsViewModel extends StateNotifier<TagsState> {
   /// afterwards is what leaves its parent partially selected.
   void toggleDirectorySelection(String directoryPath) {
     final normalized = p.normalize(directoryPath);
-    final subtree = _knownDirectoryPaths
-        .where(
-          (candidate) =>
-              candidate == normalized || p.isWithin(normalized, candidate),
-        )
-        .toSet();
+    final subtree = _directoryIndex.subtreeOf(normalized);
     if (subtree.isEmpty) {
       return;
     }
@@ -662,8 +774,9 @@ class TagsViewModel extends StateNotifier<TagsState> {
     final currentState = state;
     if (currentState is TagsLoaded && mounted) {
       state = currentState.copyWith(
-        selectedDirectoryPaths: Set<String>.unmodifiable(
+        selectedDirectoryPaths: _freezeUnchanged(
           _selectedDirectoryPaths,
+          currentState.selectedDirectoryPaths,
         ),
       );
     }
@@ -724,13 +837,20 @@ class TagsViewModel extends StateNotifier<TagsState> {
     Set<String> mediaIds, {
     required bool isSelectionMode,
   }) {
+    if (setEquals(_selectedMediaIds, mediaIds) &&
+        _isMediaSelectionMode == isSelectionMode) {
+      return;
+    }
     _selectedMediaIds = mediaIds;
     _isMediaSelectionMode = isSelectionMode;
 
     final currentState = state;
     if (currentState is TagsLoaded && mounted) {
       state = currentState.copyWith(
-        selectedMediaIds: Set<String>.unmodifiable(_selectedMediaIds),
+        selectedMediaIds: _freezeUnchanged(
+          _selectedMediaIds,
+          currentState.selectedMediaIds,
+        ),
         isSelectionMode: _isMediaSelectionMode,
       );
     }
@@ -969,149 +1089,6 @@ class TagsViewModel extends StateNotifier<TagsState> {
       mediaIds: favoritesMedia.map((media) => media.id).toList(),
       itemCount: favoritesMedia.length,
     );
-  }
-
-  Future<TagSection?> _buildUntaggedSection(
-    List<MediaEntity> cachedMedia,
-    Map<String, Set<String>> mediaIdsByTopDirectoryId,
-    Map<String, int> mediaOrderById,
-  ) async {
-    final untaggedMedia = cachedMedia
-        .where((media) => media.tagIds.isEmpty)
-        .toList();
-    if (untaggedMedia.isEmpty) {
-      return null;
-    }
-
-    final untaggedIds = untaggedMedia.map((media) => media.id).toSet();
-    final directoryContents = <TagDirectoryContent>[];
-    final collectedMediaIds = <String>{};
-    for (final directory in _libraryDirectories) {
-      final directoryMediaIds =
-          mediaIdsByTopDirectoryId[directory.id] ?? const <String>{};
-      final idsForDirectory =
-          directoryMediaIds.where(untaggedIds.contains).toList()..sort(
-            (a, b) => (mediaOrderById[a] ?? 1 << 30).compareTo(
-              mediaOrderById[b] ?? 1 << 30,
-            ),
-          );
-
-      if (idsForDirectory.isEmpty) {
-        continue;
-      }
-
-      collectedMediaIds.addAll(idsForDirectory);
-      directoryContents.add(
-        TagDirectoryContent(directory: directory, mediaIds: idsForDirectory),
-      );
-    }
-
-    final standaloneMedia = untaggedMedia
-        .where((media) => !collectedMediaIds.contains(media.id))
-        .map((media) => media.id)
-        .toList(growable: false);
-
-    final itemCount = standaloneMedia.length + collectedMediaIds.length;
-
-    return TagSection(
-      id: 'untagged',
-      name: 'Untagged',
-      isFavorites: false,
-      directories: directoryContents,
-      mediaIds: standaloneMedia,
-      itemCount: itemCount,
-    );
-  }
-
-  TagSection _buildSectionForTag(
-    TagEntity tag,
-    Map<String, int> mediaOrderById,
-    Map<String, Set<String>> mediaIdsByTagId,
-    Map<String, Set<String>> mediaIdsByTopDirectoryId,
-  ) {
-    final tagMediaIds = mediaIdsByTagId[tag.id] ?? const <String>{};
-    final collectedMediaIds = <String>{};
-    final directorySections = <TagDirectoryContent>[];
-
-    for (final directory in _libraryDirectories) {
-      final directoryMediaIds =
-          mediaIdsByTopDirectoryId[directory.id] ?? const <String>{};
-      final mediaIdsForDirectory = directoryMediaIds
-          .where(tagMediaIds.contains)
-          .toList();
-
-      if (mediaIdsForDirectory.isEmpty) {
-        continue;
-      }
-
-      mediaIdsForDirectory.sort(
-        (a, b) => (mediaOrderById[a] ?? 1 << 30).compareTo(
-          mediaOrderById[b] ?? 1 << 30,
-        ),
-      );
-
-      collectedMediaIds.addAll(mediaIdsForDirectory);
-      directorySections.add(
-        TagDirectoryContent(
-          directory: directory,
-          mediaIds: mediaIdsForDirectory,
-        ),
-      );
-    }
-
-    final standaloneMediaIds =
-        tagMediaIds
-            .where((mediaId) => !collectedMediaIds.contains(mediaId))
-            .toList()
-          ..sort(
-            (a, b) => (mediaOrderById[a] ?? 1 << 30).compareTo(
-              mediaOrderById[b] ?? 1 << 30,
-            ),
-          );
-
-    final itemCount = collectedMediaIds.length + standaloneMediaIds.length;
-
-    return TagSection(
-      id: tag.id,
-      name: tag.name,
-      isFavorites: false,
-      directories: directorySections,
-      mediaIds: standaloneMediaIds,
-      itemCount: itemCount,
-      color: Color(tag.color),
-    );
-  }
-
-  List<DirectoryEntity> _extractTopLevelDirectories(
-    List<DirectoryEntity> directories,
-  ) {
-    if (directories.isEmpty) {
-      return const [];
-    }
-
-    final normalized =
-        directories
-            .map(
-              (directory) =>
-                  directory.copyWith(path: p.normalize(directory.path)),
-            )
-            .toList()
-          ..sort((a, b) => a.path.length.compareTo(b.path.length));
-
-    final topDirectories = <DirectoryEntity>[];
-    for (final directory in normalized) {
-      final isNested = topDirectories.any(
-        (top) =>
-            directory.path == top.path ||
-            p.isWithin(top.path, directory.path),
-      );
-      if (!isNested) {
-        topDirectories.add(directory);
-      }
-    }
-
-    topDirectories.sort((a, b) => a.name.compareTo(b.name));
-    return topDirectories;
   }
 
   String? _findTopDirectoryIdForPath(String path) {
