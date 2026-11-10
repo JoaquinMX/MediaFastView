@@ -131,6 +131,15 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
     return settings;
   }
 
+  /// Reloads settings from the repository behind any in-flight writes.
+  ///
+  /// The reload is serialized on the write queue, so it never runs
+  /// concurrently with a persist. May be a no-op when writes are pending:
+  /// if a mutation is enqueued ahead of (or while) the reload, the disk
+  /// snapshot cannot include it, so the reload refuses to adopt anything and
+  /// leaves the optimistic UI as-is; the pending write advances the confirmed
+  /// baseline when it persists. The returned future still completes normally
+  /// in that case.
   Future<void> refreshSettings() {
     // Enqueue the reload on the real chain so it stays serialized behind any
     // in-flight write and can never run concurrently with one. The timeout
@@ -160,7 +169,7 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
       // write advances the baseline when it persists.
       return;
     }
-    state = const AsyncValue.loading();
+    state = const AsyncLoading<AppSettings>().copyWithPrevious(state);
     state = await AsyncValue.guard(_getAppSettingsUseCase.call);
     final loaded = state.valueOrNull;
     if (loaded == null) {
@@ -247,7 +256,7 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
     );
   }
 
-  @Deprecated('Use maximumPrecisionCacheSizeProvider instead.')
+  /// Points at [maximumPrecisionCacheSizeProvider] for the cache size.
   Future<int> maximumPrecisionIndexCacheSize() {
     return ref.read(videoMaximumFrameIndexDataSourceProvider).getCacheSize();
   }
@@ -483,7 +492,11 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
   Future<void> _updatePlayback(
     PlaybackSettings Function(PlaybackSettings) builder,
   ) {
-    final current = state.valueOrNull;
+    // Fall back to the last confirmed snapshot so a mutation issued while a
+    // reload is in flight (state is loading-with-previous) is still enqueued
+    // against confirmed instead of being silently dropped; the post-load
+    // rebase guard restores the optimistic UI.
+    final current = state.valueOrNull ?? _confirmedSettings;
     if (current == null) {
       LoggingService.instance.debug(
         'Skipping playback update: settings not yet loaded.',
@@ -515,7 +528,9 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
     required Object? Function(AppSettings settings) readValue,
     required Future<void> Function(AppSettings confirmed) repair,
   }) {
-    final current = state.valueOrNull;
+    // Same confirmed-fallback as [_updatePlayback]: never drop a mutation
+    // just because a reload flattened the published snapshot in flight.
+    final current = state.valueOrNull ?? _confirmedSettings;
     if (current == null) {
       return Future.value();
     }
@@ -569,13 +584,25 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
       if (repair != null) {
         try {
           await repair(persistBase);
-        } catch (repairError, repairStack) {
-          LoggingService.instance.error(
-            'Failed to repair settings after failed write '
-            '(${mutation.keys}); disk/cache may still hold the rejected '
-            'value: $repairError',
+        } catch (firstRepairError, firstRepairStack) {
+          LoggingService.instance.debug(
+            'Settings repair attempt failed (${mutation.keys}): '
+            '$firstRepairError',
           );
-          LoggingService.instance.debug('$repairStack');
+          LoggingService.instance.debug('$firstRepairStack');
+          // ONE bounded retry of the repair, still inside this queued persist
+          // task so it stays serialized behind other writes and never adopts
+          // torn state. Log-and-continue if the retry also fails.
+          try {
+            await repair(persistBase);
+          } catch (repairError, repairStack) {
+            LoggingService.instance.error(
+              'Failed to repair settings after failed write '
+              '(${mutation.keys}); disk/cache may still hold the rejected '
+              'value: $repairError',
+            );
+            LoggingService.instance.debug('$repairStack');
+          }
         }
       }
       _pendingMutations.remove(mutation);

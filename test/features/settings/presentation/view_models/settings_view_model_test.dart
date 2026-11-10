@@ -33,6 +33,10 @@ class _FakeSettingsRepository implements SettingsRepository {
   /// Remaining load failures for [loadSettings].
   int loadFailures = 0;
 
+  /// Optional gate awaited at the start of [loadSettings] so tests can issue
+  /// a mutation mid-reload.
+  Completer<void>? loadGate;
+
   /// Optional gates awaited at the start of the matching save.
   final Map<String, Completer<void>> saveGates = <String, Completer<void>>{};
 
@@ -67,6 +71,10 @@ class _FakeSettingsRepository implements SettingsRepository {
   Future<AppSettings> loadSettings() async {
     loadCalls += 1;
     events.add('load:start');
+    final gate = loadGate;
+    if (gate != null) {
+      await gate.future;
+    }
     if (loadFailures > 0) {
       loadFailures -= 1;
       events.add('load:error');
@@ -583,24 +591,86 @@ void main() {
     },
   );
 
-  test('repair failure is retried once and still reverts the UI', () async {
+  test('repair failure is retried once and converges to confirmed', () async {
     final fake = _FakeSettingsRepository();
-    fake.partialSingleKeyFailure = true;
-    fake.failures['saveThemeMode'] = 2;
     final container = _makeContainer(fake);
     final notifier = await _readyNotifier(container);
+    // The write lands the rejected value then throws (false-ack); the first
+    // repair attempt fails on its verification load, so without the bounded
+    // retry the store would keep the rejected value.
+    fake.partialSingleKeyFailure = true;
+    fake.failures['saveThemeMode'] = 1;
+    fake.loadFailures = 1;
 
     await notifier.updateThemeMode(ThemeMode.dark);
 
-    // The write failed and the repair write failed too; the divergence is
-    // logged as an error with the affected keys. The repair was still
-    // attempted (retry of the confirmed value) and the UI reverted.
+    // Persist attempt + the retry's repair write; the first repair attempt
+    // never reached its write (load failed), the retry re-verified and
+    // re-persisted confirmed so the store converges.
     expect(fake.themeStarted, [ThemeMode.dark, ThemeMode.system]);
+    expect(_published(container).themeMode, ThemeMode.system);
+    expect(fake.persisted.themeMode, ThemeMode.system);
+
+    // The queue stays usable for the mutation behind the failure.
+    await notifier.updateThemeMode(ThemeMode.light);
+    expect(_published(container).themeMode, ThemeMode.light);
+    expect(fake.persisted.themeMode, ThemeMode.light);
+  });
+
+  test('double repair failure still reverts the UI and keeps the queue usable',
+      () async {
+    final fake = _FakeSettingsRepository();
+    final container = _makeContainer(fake);
+    final notifier = await _readyNotifier(container);
+    fake.partialSingleKeyFailure = true;
+    fake.failures['saveThemeMode'] = 1;
+    // Both the repair and its single bounded retry fail on the verification
+    // load, so the divergence is logged as an error naming the affected keys
+    // while the UI still reverts to confirmed.
+    fake.loadFailures = 2;
+
+    await notifier.updateThemeMode(ThemeMode.dark);
+
+    expect(fake.themeStarted, [ThemeMode.dark]);
     expect(_published(container).themeMode, ThemeMode.system);
 
     // The queue stays usable for the mutation behind the failure.
     await notifier.updateThemeMode(ThemeMode.light);
     expect(_published(container).themeMode, ThemeMode.light);
     expect(fake.persisted.themeMode, ThemeMode.light);
+  });
+
+  test('toggle issued during reload still persists once and survives',
+      () async {
+    final fake = _FakeSettingsRepository();
+    final container = _makeContainer(fake);
+    final notifier = await _readyNotifier(container);
+    // Gate only the reload's load, not the initial build's.
+    fake.loadGate = Completer<void>();
+    final loadsBeforeRefresh = fake.loadCalls;
+
+    final refresh = notifier.refreshSettings();
+    // Wait until the reload has actually started its load.
+    for (var i = 0; i < 100 && fake.loadCalls == loadsBeforeRefresh; i++) {
+      await Future<void>.delayed(Duration.zero);
+    }
+    expect(fake.loadCalls, loadsBeforeRefresh + 1);
+
+    // Issued mid-load: must not be dropped even though the published state
+    // is a loading-with-previous snapshot.
+    final toggle = notifier.updateThemeMode(ThemeMode.dark);
+    expect(_published(container).themeMode, ThemeMode.dark);
+
+    // The gated load completes with the old snapshot; releasing it lets the
+    // reload finish, then the queued persist runs.
+    fake.loadGate!.complete();
+    await Future.wait([refresh, toggle]);
+
+    // Persisted exactly once with the toggled payload and survived the reload:
+    // the post-load rebase guard restored the optimistic UI instead of the
+    // stale snapshot winning.
+    expect(fake.themeStarted, [ThemeMode.dark]);
+    expect(fake.persisted.themeMode, ThemeMode.dark);
+    expect(_published(container).themeMode, ThemeMode.dark);
   });
 }
