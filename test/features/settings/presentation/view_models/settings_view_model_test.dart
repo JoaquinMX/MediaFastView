@@ -24,6 +24,12 @@ class _FakeSettingsRepository implements SettingsRepository {
   /// disk while the save reports failure.
   bool partialPlaybackFailure = false;
 
+  /// When true, a failing single-key save first applies the attempted value
+  /// to [persisted] before throwing, simulating a platform store whose
+  /// in-memory cache holds the rejected value (false-ack) while the save
+  /// reports failure.
+  bool partialSingleKeyFailure = false;
+
   /// Remaining load failures for [loadSettings].
   int loadFailures = 0;
 
@@ -45,6 +51,11 @@ class _FakeSettingsRepository implements SettingsRepository {
     final remaining = failures[method] ?? 0;
     if (remaining > 0) {
       failures[method] = remaining - 1;
+      if (partialSingleKeyFailure) {
+        // The rejected value still lands in the store before the failure
+        // surfaces, like a false-acked platform write.
+        apply();
+      }
       events.add('$method:error');
       throw StateError('fake $method failure');
     }
@@ -409,6 +420,7 @@ void main() {
     fake.saveGates['savePlaybackSettings'] = Completer<void>();
     final container = _makeContainer(fake);
     final notifier = await _readyNotifier(container);
+    notifier.refreshSettleTimeout = const Duration(milliseconds: 50);
     final loadsBeforeRefresh = fake.loadCalls;
 
     final update = notifier.updateAutoplayVideos(true);
@@ -424,8 +436,9 @@ void main() {
       ),
     );
 
-    // The 5s settle bound elapses with the write still gated; the reload is
-    // skipped so the torn snapshot is never adopted as confirmed.
+    // The settle bound elapses with the write still gated; the caller returns
+    // after a warning while the reload stays queued behind the slow write,
+    // so no reload has started and the torn snapshot is never adopted.
     await notifier.refreshSettings();
 
     expect(fake.loadCalls, loadsBeforeRefresh);
@@ -435,6 +448,8 @@ void main() {
 
     fake.saveGates['savePlaybackSettings']!.complete();
     await update;
+    // Let the still-queued deferred reload run.
+    await notifier.refreshSettings();
 
     // The hung write persisted from the original confirmed baseline, so the
     // never-chosen torn values did not leak into disk or the UI.
@@ -444,5 +459,148 @@ void main() {
     expect(fake.persisted.playbackSettings.autoplayVideos, isTrue);
     expect(fake.persisted.playbackSettings.loopVideos, isFalse);
     expect(fake.persisted.playbackSettings.startMuted, isFalse);
+  });
+
+  test(
+    'mutation enqueued after a refresh timeout persists in order behind the '
+    'slow write',
+    () async {
+      final fake = _FakeSettingsRepository();
+      fake.saveGates['saveThemeMode'] = Completer<void>();
+      final container = _makeContainer(fake);
+      final notifier = await _readyNotifier(container);
+      notifier.refreshSettleTimeout = const Duration(milliseconds: 50);
+
+      final slow = notifier.updateThemeMode(ThemeMode.dark);
+      // Times out while the write is gated; the queue itself is untouched.
+      await notifier.refreshSettings();
+
+      // Enqueued after the timeout: must serialize behind the slow write
+      // instead of running concurrently with it.
+      final later = notifier.updateThumbnailDiskCache(false);
+      expect(_published(container).themeMode, ThemeMode.dark);
+      expect(_published(container).thumbnailDiskCacheEnabled, isFalse);
+
+      fake.saveGates['saveThemeMode']!.complete();
+      await Future.wait([slow, later]);
+      // Let the still-queued deferred reload run without adopting mid-write
+      // state.
+      await notifier.refreshSettings();
+
+      // No lost update: both mutations persisted, in call order.
+      expect(fake.persisted.themeMode, ThemeMode.dark);
+      expect(fake.persisted.thumbnailDiskCacheEnabled, isFalse);
+      expect(_published(container).themeMode, ThemeMode.dark);
+      expect(_published(container).thumbnailDiskCacheEnabled, isFalse);
+      expect(
+        fake.events.indexOf('saveThemeMode:finish'),
+        lessThan(
+          fake.events.indexOf('saveThumbnailDiskCacheEnabled:finish'),
+        ),
+      );
+    },
+  );
+
+  test('a second refresh after a timeout does not reload mid-write',
+      () async {
+    final fake = _FakeSettingsRepository();
+    fake.saveGates['savePlaybackSettings'] = Completer<void>();
+    final container = _makeContainer(fake);
+    final notifier = await _readyNotifier(container);
+    notifier.refreshSettleTimeout = const Duration(milliseconds: 50);
+    final loadsBeforeRefresh = fake.loadCalls;
+
+    final update = notifier.updateAutoplayVideos(true);
+    fake.persisted = fake.persisted.copyWith(
+      playbackSettings: const PlaybackSettings(
+        autoplayVideos: true,
+        loopVideos: true,
+        startMuted: true,
+      ),
+    );
+
+    await notifier.refreshSettings();
+    await notifier.refreshSettings();
+
+    // Both refreshes timed out while the write was gated; neither started a
+    // reload concurrently with the write.
+    expect(fake.loadCalls, loadsBeforeRefresh);
+    expect(_published(container).playbackSettings.loopVideos, isFalse);
+    expect(_published(container).playbackSettings.startMuted, isFalse);
+
+    fake.saveGates['savePlaybackSettings']!.complete();
+    await update;
+    // Drain the queued deferred reloads.
+    await notifier.refreshSettings();
+
+    expect(fake.persisted.playbackSettings.autoplayVideos, isTrue);
+    expect(fake.persisted.playbackSettings.loopVideos, isFalse);
+    expect(fake.persisted.playbackSettings.startMuted, isFalse);
+    expect(_published(container).playbackSettings.autoplayVideos, isTrue);
+    expect(_published(container).playbackSettings.loopVideos, isFalse);
+    expect(_published(container).playbackSettings.startMuted, isFalse);
+  });
+
+  test('a failed write is never adopted or persisted', () async {
+    final fake = _FakeSettingsRepository();
+    fake.failures['saveThemeMode'] = 1;
+    final container = _makeContainer(fake);
+    final notifier = await _readyNotifier(container);
+
+    await notifier.updateThemeMode(ThemeMode.dark);
+
+    expect(_published(container).themeMode, ThemeMode.system);
+    expect(fake.persisted.themeMode, ThemeMode.system);
+
+    await notifier.refreshSettings();
+
+    expect(_published(container).themeMode, ThemeMode.system);
+    expect(fake.persisted.themeMode, ThemeMode.system);
+    expect((await fake.loadSettings()).themeMode, ThemeMode.system);
+  });
+
+  test(
+    'false-acked single-key save is repaired so loadSettings never returns '
+    'the rejected value',
+    () async {
+      final fake = _FakeSettingsRepository();
+      fake.partialSingleKeyFailure = true;
+      fake.failures['saveDeleteFromSourceEnabled'] = 1;
+      final container = _makeContainer(fake);
+      final notifier = await _readyNotifier(container);
+
+      await notifier.updateDeleteFromSource(true);
+
+      // The rejected value briefly polluted the store, but the repair
+      // re-persisted the confirmed value.
+      expect(_published(container).deleteFromSourceEnabled, isFalse);
+      expect(fake.persisted.deleteFromSourceEnabled, isFalse);
+
+      // A later same-process load (refresh, new view-model, other consumer)
+      // observes the confirmed value, never the rejected one.
+      final reloaded = await fake.loadSettings();
+      expect(reloaded.deleteFromSourceEnabled, isFalse);
+    },
+  );
+
+  test('repair failure is retried once and still reverts the UI', () async {
+    final fake = _FakeSettingsRepository();
+    fake.partialSingleKeyFailure = true;
+    fake.failures['saveThemeMode'] = 2;
+    final container = _makeContainer(fake);
+    final notifier = await _readyNotifier(container);
+
+    await notifier.updateThemeMode(ThemeMode.dark);
+
+    // The write failed and the repair write failed too; the divergence is
+    // logged as an error with the affected keys. The repair was still
+    // attempted (retry of the confirmed value) and the UI reverted.
+    expect(fake.themeStarted, [ThemeMode.dark, ThemeMode.system]);
+    expect(_published(container).themeMode, ThemeMode.system);
+
+    // The queue stays usable for the mutation behind the failure.
+    await notifier.updateThemeMode(ThemeMode.light);
+    expect(_published(container).themeMode, ThemeMode.light);
+    expect(fake.persisted.themeMode, ThemeMode.light);
   });
 }

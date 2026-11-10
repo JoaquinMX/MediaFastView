@@ -55,6 +55,11 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
   /// The last settings snapshot known to be persisted (or freshly loaded).
   AppSettings? _confirmedSettings;
 
+  /// Bound for a caller waiting on [refreshSettings]. The timeout only bounds
+  /// what the caller waits for; the reload itself stays chained on the real
+  /// write queue. Test-visible so tests do not wait real seconds.
+  Duration refreshSettleTimeout = const Duration(seconds: 5);
+
   late final GetAppSettingsUseCase _getAppSettingsUseCase = ref.read(
     getAppSettingsUseCaseProvider,
   );
@@ -127,48 +132,58 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
   }
 
   Future<void> refreshSettings() {
-    // Settle in-flight mutations first so the reload observes them, but bound
-    // the wait so a never-settling write cannot make Retry inert.
-    // When the bound elapses with mutations still pending, the loaded
-    // snapshot may be a torn mid-write triple, so it is not adopted as the
-    // confirmed baseline; the user retries after the queue settles.
-    var writesSettled = true;
-    Future<void> settledWrites() =>
-        _writeQueue.then<void>((_) {}, onError: (_) {}).timeout(
-          const Duration(seconds: 5),
-          onTimeout: () {
-            writesSettled = false;
-            LoggingService.instance.error(
-              'Refresh proceeding with unsettled writes.',
-            );
-          },
+    // Enqueue the reload on the real chain so it stays serialized behind any
+    // in-flight write and can never run concurrently with one. The timeout
+    // below only bounds what the caller waits for: on timeout a warning is
+    // logged and the caller returns, while the already-queued reload still
+    // runs (deferred) once the writes settle. The queue itself is never
+    // replaced by the timed-out wait, so later mutations still persist in
+    // order behind the slow write.
+    final reload = _writeQueue.then((_) => _reloadSettings());
+    _writeQueue = reload.then<void>((_) {}, onError: (_) {});
+    return reload.timeout(
+      refreshSettleTimeout,
+      onTimeout: () {
+        LoggingService.instance.warning(
+          'Refresh timed out waiting for pending writes; '
+          'the reload stays queued and will run once they settle.',
         );
-    final task = settledWrites().then((_) async {
-      if (!writesSettled && _pendingMutations.isNotEmpty) {
-        return;
-      }
-      await _reloadSettings();
-    });
-    _writeQueue = task.then<void>((_) {}, onError: (_) {});
-    return task;
+      },
+    );
   }
 
   Future<void> _reloadSettings() async {
+    if (_pendingMutations.isNotEmpty) {
+      // A mutation was enqueued behind this reload, so the disk snapshot
+      // cannot include it. Refuse to adopt anything: the confirmed baseline
+      // stays untouched and the optimistic UI is left as-is. The pending
+      // write advances the baseline when it persists.
+      return;
+    }
     state = const AsyncValue.loading();
     state = await AsyncValue.guard(_getAppSettingsUseCase.call);
     final loaded = state.valueOrNull;
-    if (loaded != null) {
-      _confirmedSettings = loaded;
-      if (_pendingMutations.isNotEmpty) {
-        _rebasePublished();
-      }
+    if (loaded == null) {
+      return;
     }
+    if (_pendingMutations.isNotEmpty) {
+      // Enqueued while the load was in flight: the snapshot predates it, so
+      // it must not become the confirmed baseline. Re-publish over the
+      // still-current baseline to restore any optimistic UI the load
+      // clobbered.
+      _rebasePublished();
+      return;
+    }
+    _confirmedSettings = loaded;
   }
 
   Future<void> updateThemeMode(ThemeMode themeMode) async {
     await _updateSetting(
       () => _updateThemeModeUseCase(themeMode),
       (settings) => settings.copyWith(themeMode: themeMode),
+      keys: 'themeMode',
+      readValue: (s) => s.themeMode,
+      repair: (confirmed) => _updateThemeModeUseCase(confirmed.themeMode),
     );
   }
 
@@ -176,6 +191,11 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
     await _updateSetting(
       () => _updateThumbnailDiskCacheUseCase(enabled),
       (settings) => settings.copyWith(thumbnailDiskCacheEnabled: enabled),
+      keys: 'thumbnailDiskCacheEnabled',
+      readValue: (s) => s.thumbnailDiskCacheEnabled,
+      repair: (confirmed) => _updateThumbnailDiskCacheUseCase(
+        confirmed.thumbnailDiskCacheEnabled,
+      ),
     );
   }
 
@@ -183,6 +203,10 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
     await _updateSetting(
       () => _updateDeleteFromSourceUseCase(enabled),
       (settings) => settings.copyWith(deleteFromSourceEnabled: enabled),
+      keys: 'deleteFromSourceEnabled',
+      readValue: (s) => s.deleteFromSourceEnabled,
+      repair: (confirmed) =>
+          _updateDeleteFromSourceUseCase(confirmed.deleteFromSourceEnabled),
     );
   }
 
@@ -190,6 +214,11 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
     await _updateSetting(
       () => _updateImageLookupHistoryUseCase(enabled),
       (settings) => settings.copyWith(imageLookupHistoryEnabled: enabled),
+      keys: 'imageLookupHistoryEnabled',
+      readValue: (s) => s.imageLookupHistoryEnabled,
+      repair: (confirmed) => _updateImageLookupHistoryUseCase(
+        confirmed.imageLookupHistoryEnabled,
+      ),
     );
   }
 
@@ -197,6 +226,10 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
     await _updateSetting(
       () => _updateMediaLookupModeUseCase(mode),
       (settings) => settings.copyWith(mediaLookupMode: mode),
+      keys: 'mediaLookupMode',
+      readValue: (s) => s.mediaLookupMode,
+      repair: (confirmed) =>
+          _updateMediaLookupModeUseCase(confirmed.mediaLookupMode),
     );
   }
 
@@ -206,7 +239,17 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
     await _updateSetting(
       () => _updateVideoFrameLookupPrecisionUseCase(precision),
       (settings) => settings.copyWith(videoFrameLookupPrecision: precision),
+      keys: 'videoFrameLookupPrecision',
+      readValue: (s) => s.videoFrameLookupPrecision,
+      repair: (confirmed) => _updateVideoFrameLookupPrecisionUseCase(
+        confirmed.videoFrameLookupPrecision,
+      ),
     );
+  }
+
+  @Deprecated('Use maximumPrecisionCacheSizeProvider instead.')
+  Future<int> maximumPrecisionIndexCacheSize() {
+    return ref.read(videoMaximumFrameIndexDataSourceProvider).getCacheSize();
   }
 
   Future<void> clearMaximumPrecisionIndex() async {
@@ -237,6 +280,11 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
     await _updateSetting(
       () => _updateAutoNavigateSiblingDirectoriesUseCase(enabled),
       (settings) => settings.copyWith(autoNavigateSiblingDirectories: enabled),
+      keys: 'autoNavigateSiblingDirectories',
+      readValue: (s) => s.autoNavigateSiblingDirectories,
+      repair: (confirmed) => _updateAutoNavigateSiblingDirectoriesUseCase(
+        confirmed.autoNavigateSiblingDirectories,
+      ),
     );
   }
 
@@ -245,6 +293,11 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
       () => _updateNavigateToSiblingAfterDirectoryDeleteUseCase(enabled),
       (settings) =>
           settings.copyWith(navigateToSiblingAfterDirectoryDelete: enabled),
+      keys: 'navigateToSiblingAfterDirectoryDelete',
+      readValue: (s) => s.navigateToSiblingAfterDirectoryDelete,
+      repair: (confirmed) => _updateNavigateToSiblingAfterDirectoryDeleteUseCase(
+        confirmed.navigateToSiblingAfterDirectoryDelete,
+      ),
     );
   }
 
@@ -252,6 +305,11 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
     await _updateSetting(
       () => _updateShowDirectoryTaggedMediaCountsUseCase(enabled),
       (settings) => settings.copyWith(showDirectoryTaggedMediaCounts: enabled),
+      keys: 'showDirectoryTaggedMediaCounts',
+      readValue: (s) => s.showDirectoryTaggedMediaCounts,
+      repair: (confirmed) => _updateShowDirectoryTaggedMediaCountsUseCase(
+        confirmed.showDirectoryTaggedMediaCounts,
+      ),
     );
   }
 
@@ -267,6 +325,11 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
     await _updateSetting(
       () => _updateSlideshowControlsHideDelayUseCase(clampedDelay),
       (settings) => settings.copyWith(slideshowControlsHideDelay: clampedDelay),
+      keys: 'slideshowControlsHideDelay',
+      readValue: (s) => s.slideshowControlsHideDelay,
+      repair: (confirmed) => _updateSlideshowControlsHideDelayUseCase(
+        confirmed.slideshowControlsHideDelay,
+      ),
     );
   }
 
@@ -434,6 +497,7 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
     // from the mutable published state, so a concurrent failure cannot leak
     // a rolled-back value into this write.
     final mutation = _PendingSettingsMutation(
+      keys: 'playbackSettings',
       mapper: mapper,
       persist: (persistBase) =>
           _updatePlaybackSettingsUseCase(builder(persistBase.playbackSettings)),
@@ -446,15 +510,29 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
 
   Future<void> _updateSetting(
     Future<void> Function() persist,
-    AppSettings Function(AppSettings) mapper,
-  ) {
+    AppSettings Function(AppSettings) mapper, {
+    required String keys,
+    required Object? Function(AppSettings settings) readValue,
+    required Future<void> Function(AppSettings confirmed) repair,
+  }) {
     final current = state.valueOrNull;
     if (current == null) {
       return Future.value();
     }
     final mutation = _PendingSettingsMutation(
+      keys: keys,
       mapper: mapper,
       persist: (_) => persist(),
+      repair: (confirmed) async {
+        // Restore agreement only when the store actually diverges from
+        // confirmed (e.g. a false-acked write left the rejected value in the
+        // platform cache). A clean failure needs no extra write.
+        final stored = await _getAppSettingsUseCase();
+        if (readValue(stored) == readValue(confirmed)) {
+          return;
+        }
+        await repair(confirmed);
+      },
       candidate: mapper(current),
     );
     return _enqueueMutation(mutation);
@@ -478,20 +556,24 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
       await mutation.persist(persistBase);
     } catch (error, stackTrace) {
       LoggingService.instance.error(
-        'Failed to persist settings change: $error',
+        'Failed to persist settings change (${mutation.keys}): $error',
       );
       LoggingService.instance.debug('$stackTrace');
       // A partial multi-key write (playback uses Future.wait with
       // eagerError: false) can leave surviving keys on disk while the save
-      // throws. Best-effort re-persist the confirmed snapshot so disk
-      // matches the reverted UI instead of resurfacing the mix on restart.
+      // throws, and a false-acked single-key write leaves the platform
+      // cache holding the rejected value. Best-effort re-persist the
+      // confirmed snapshot so disk/cache matches the reverted UI instead of
+      // resurfacing the mix on restart or on the next same-process load.
       final repair = mutation.repair;
       if (repair != null) {
         try {
           await repair(persistBase);
         } catch (repairError, repairStack) {
           LoggingService.instance.error(
-            'Failed to repair settings after failed write: $repairError',
+            'Failed to repair settings after failed write '
+            '(${mutation.keys}); disk/cache may still hold the rejected '
+            'value: $repairError',
           );
           LoggingService.instance.debug('$repairStack');
         }
@@ -527,11 +609,16 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
 
 class _PendingSettingsMutation {
   _PendingSettingsMutation({
+    required this.keys,
     required this.mapper,
     required this.persist,
     required this.candidate,
     this.repair,
   });
+
+  /// Affected keys, used in persist/repair failure logs so a divergence
+  /// between disk/cache and the reverted UI names what to inspect.
+  final String keys;
 
   /// Re-applied over the confirmed settings when an older write fails.
   final AppSettings Function(AppSettings) mapper;
