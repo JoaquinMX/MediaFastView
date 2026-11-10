@@ -604,7 +604,9 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
             return;
           }
           final matches = _reuseMatches(current.matches, update.matches);
-          final issues = _reuseIssues(current.issues, update.issues);
+          final issues = _capIssues(
+            _reuseIssues(current.issues, update.issues),
+          );
           final stableIds = _stableIdsForUpdate(
             current.stableMatchIds,
             current.matches,
@@ -640,12 +642,15 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
       }
       final phase = result.progress.isCancelled || cancellation.isCancelled
           ? SimilarMediaModePhase.stopped
-          : result.hasOperationError
+          // An incomplete terminal progress is a failure even without an
+          // explicit issue (e.g. a truncated native run): only a fully
+          // complete run without an operation error counts as complete.
+          : result.hasOperationError || !result.progress.isComplete
           ? SimilarMediaModePhase.failed
           : SimilarMediaModePhase.complete;
       final current = state.modeState(query.mode);
       final matches = _reuseMatches(current.matches, result.matches);
-      final issues = _reuseIssues(current.issues, result.issues);
+      final issues = _capIssues(_reuseIssues(current.issues, result.issues));
       final stableIds = _stableIdsForUpdate(
         current.stableMatchIds,
         current.matches,
@@ -984,6 +989,30 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
     );
   }
 
+  /// Defensive bound mirroring the repository cap for foreign/legacy result
+  /// lists: the first [maxRetainedViewModelIssues] plus one summary carrying
+  /// the exact omitted count (non-null mediaId so the note never reads as an
+  /// operation issue). No-op for already-bounded repository output.
+  static const int maxRetainedViewModelIssues = 100;
+
+  List<SimilarMediaIssue> _capIssues(List<SimilarMediaIssue> issues) {
+    if (issues.length <= maxRetainedViewModelIssues + 1) {
+      return issues;
+    }
+    final omitted = issues.length - maxRetainedViewModelIssues;
+    return List<SimilarMediaIssue>.unmodifiable(<SimilarMediaIssue>[
+      ...issues.take(maxRetainedViewModelIssues),
+      SimilarMediaIssue(
+        kind: SimilarMediaIssueKind.nativeFailure,
+        message:
+            '$omitted additional candidate issues omitted '
+            '(showing first $maxRetainedViewModelIssues of ${issues.length} total failures).',
+        mediaId: 'omitted-issues-summary',
+        retryable: false,
+      ),
+    ]);
+  }
+
   // Equality covers the fields the search pipeline can mutate or the
   // results display consumes (identity, ranking, path/name, size/mtime, type,
   // timestamps, shared subjects). media.tagIds, media.directoryId and
@@ -1304,10 +1333,63 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
 
   @override
   void dispose() {
+    // A profile switch disposes this VM mid-search; persist each busy run's
+    // latest published matches/issues once through the app-scoped history
+    // store (which outlives the VM) instead of dropping them. State emission
+    // is intentionally skipped: super.dispose() follows immediately, and the
+    // post-dispose _saveHistory persists without emitting (its state publish
+    // is a no-op once unmounted). The existing _finalizedRunIds guard keeps
+    // the save exactly-once against the stale in-flight completion.
+    final pendingSaves = <_PendingDisposeSave>[];
+    for (final mode in SimilarMediaMode.values) {
+      final modeState = state.modes[mode];
+      if (modeState == null || !modeState.isBusy || modeState.query == null) {
+        continue;
+      }
+      if (!_finalizedRunIds.add(modeState.runId)) {
+        continue;
+      }
+      pendingSaves.add(
+        _PendingDisposeSave(
+          query: modeState.query!,
+          matches: modeState.matches,
+          issues: modeState.issues,
+          progress: modeState.progress.copyWith(
+            isComplete: false,
+            isCancelled: true,
+            clearCurrentMedia: true,
+          ),
+        ),
+      );
+    }
     _startGeneration++;
     _operation++;
     _cancellation?.cancel();
     _cancellation = null;
     super.dispose();
+    for (final save in pendingSaves) {
+      unawaited(
+        _saveHistory(
+          save.query,
+          save.matches,
+          save.issues,
+          progress: save.progress,
+        ),
+      );
+    }
   }
+}
+
+class _PendingDisposeSave {
+  const _PendingDisposeSave({
+    required this.query,
+    required this.matches,
+    required this.issues,
+    required this.progress,
+  });
+
+  final SimilarMediaQuery query;
+  final List<SimilarMediaMatch> matches;
+  final List<SimilarMediaIssue> issues;
+  final SimilarMediaProgress progress;
 }

@@ -1224,6 +1224,62 @@ void main() {
     expect(modeState.issues, hasLength(2));
     expect(modeState.issues.last.kind, SimilarMediaIssueKind.nativeFailure);
   });
+
+  test('dispose persists a busy partial run exactly once', () async {
+    final repository = _DisposeCaptureRepository();
+    final viewModel = SimilarMediaViewModel(
+      profileId: 'profile-a',
+      findSimilarMedia: FindSimilarMediaUseCase(repository),
+      repository: repository,
+    );
+    final source = SimilarMediaSource(
+      media: _source('/tmp/dispose-partial.jpg'),
+    );
+
+    final search = viewModel.start(source, mode: SimilarMediaMode.visual);
+    await repository.started(source.path);
+    viewModel.dispose();
+    repository.release(source.path);
+    await search;
+    await Future<void>.delayed(Duration.zero);
+    await Future<void>.delayed(Duration.zero);
+
+    expect(repository.saveCount, 1);
+    expect(repository.savedSnapshots, hasLength(1));
+    final snapshot = repository.savedSnapshots.single;
+    expect(snapshot.matches, hasLength(1));
+    expect(snapshot.matches.single.media.path, '/tmp/candidate.jpg');
+    expect(snapshot.issues, hasLength(1));
+    expect(snapshot.issues.single.mediaPath, source.path);
+    expect(snapshot.isComplete, isFalse);
+    expect(snapshot.isCancelled, isTrue);
+  });
+
+  test(
+    'incomplete terminal progress without issues fails instead of completing',
+    () async {
+      final repository = _IncompleteNoIssueRepository();
+      final viewModel = SimilarMediaViewModel(
+        profileId: 'profile-a',
+        findSimilarMedia: FindSimilarMediaUseCase(repository),
+        repository: repository,
+      );
+      addTearDown(viewModel.dispose);
+      final source = SimilarMediaSource(
+        media: _source('/tmp/incomplete.jpg'),
+      );
+
+      await viewModel.start(source, mode: SimilarMediaMode.visual);
+
+      final modeState = viewModel.state.modeState(SimilarMediaMode.visual);
+      expect(modeState.phase, SimilarMediaModePhase.failed);
+      expect(modeState.progress.isComplete, isFalse);
+      expect(modeState.progress.isCancelled, isFalse);
+      expect(modeState.issues, isEmpty);
+      expect(repository.saveCount, 0);
+      expect(viewModel.state.history, isEmpty);
+    },
+  );
 }
 
 ImageLookupSource _source(String path) => ImageLookupSource(
@@ -1753,5 +1809,47 @@ class _ThrowingRepository extends _FakeRepository {
     );
     await Future<void>.delayed(Duration.zero);
     throw StateError('boom');
+  }
+}
+
+class _DisposeCaptureRepository extends _RunGateRepository {
+  final List<SimilarMediaHistorySnapshot> savedSnapshots =
+      <SimilarMediaHistorySnapshot>[];
+
+  @override
+  Future<void> saveHistory(
+    SimilarMediaHistorySnapshot snapshot, {
+    int limit = 20,
+  }) async {
+    savedSnapshots.add(snapshot);
+    await super.saveHistory(snapshot, limit: limit);
+  }
+}
+
+class _IncompleteNoIssueRepository extends _FakeRepository {
+  int saveCount = 0;
+
+  @override
+  Future<void> saveHistory(
+    SimilarMediaHistorySnapshot snapshot, {
+    int limit = 20,
+  }) async {
+    saveCount++;
+  }
+
+  @override
+  Future<SimilarMediaSearchResult> search(
+    SimilarMediaQuery query, {
+    List<MediaEntity>? candidates,
+    bool retryFailed = false,
+    DuplicateScanCancellation? cancellation,
+    void Function(SimilarMediaUpdate update)? onUpdate,
+  }) async {
+    return SimilarMediaSearchResult(
+      query: query,
+      matches: const <SimilarMediaMatch>[],
+      issues: const <SimilarMediaIssue>[],
+      progress: const SimilarMediaProgress(processed: 2, total: 5),
+    );
   }
 }

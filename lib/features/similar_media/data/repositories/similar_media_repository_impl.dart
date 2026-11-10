@@ -170,6 +170,7 @@ class SimilarMediaRepositoryImpl implements SimilarMediaRepository {
     }
     final matches = <SimilarMediaMatch>[];
     final issues = <SimilarMediaIssue>[];
+    var droppedIssueCount = 0;
     final generation = _cacheStore.generationFor(profileId);
     var processed = 0;
     var cancelled = false;
@@ -384,8 +385,12 @@ class SimilarMediaRepositoryImpl implements SimilarMediaRepository {
           }
         }
         if (issue != null) {
-          issues.add(issue);
-          issuesSnapshot = List<SimilarMediaIssue>.unmodifiable(issues);
+          if (issues.length < maxRetainedIssues) {
+            issues.add(issue);
+          } else {
+            droppedIssueCount++;
+          }
+          issuesSnapshot = _withIssueSummary(issues, droppedIssueCount);
         }
         final bool isFatal = operationFailed;
         final MediaEntity? upcoming = isFatal
@@ -428,7 +433,7 @@ class SimilarMediaRepositoryImpl implements SimilarMediaRepository {
     return SimilarMediaSearchResult(
       query: query,
       matches: matches,
-      issues: issues,
+      issues: _withIssueSummary(issues, droppedIssueCount),
       progress: progress,
     );
   }
@@ -641,6 +646,42 @@ class SimilarMediaRepositoryImpl implements SimilarMediaRepository {
     } catch (_) {
       // Cancellation is best effort and must not replace the original result.
     }
+  }
+
+  /// Maximum retained per-candidate issues; one summary issue counts the rest.
+  ///
+  /// The summary carries the exact omitted/total failure counts in its
+  /// message because downstream consumers outside this file (the issue report
+  /// shows `issues.length`, history persists the retained list) only ever see
+  /// the bounded list — the full count survives only in that message.
+  static const int maxRetainedIssues = 100;
+
+  /// Bounded accumulated-issue snapshot: the first [maxRetainedIssues] plus
+  /// one counted summary when more candidates failed. Keeps incremental
+  /// publication O(1)-sized per candidate instead of O(N) copies of an
+  /// ever-growing list, and bounds retained/persisted diagnostics.
+  List<SimilarMediaIssue> _withIssueSummary(
+    List<SimilarMediaIssue> retained,
+    int omitted,
+  ) {
+    if (omitted <= 0) {
+      return List<SimilarMediaIssue>.unmodifiable(retained);
+    }
+    final total = retained.length + omitted;
+    return List<SimilarMediaIssue>.unmodifiable(<SimilarMediaIssue>[
+      ...retained,
+      // Non-null mediaId: this is a retention note, not an operation failure,
+      // so it must not flip `SimilarMediaSearchResult.hasOperationError`.
+      SimilarMediaIssue(
+        kind: SimilarMediaIssueKind.nativeFailure,
+        message:
+            '$omitted additional candidate issues omitted '
+            '(showing first $maxRetainedIssues of $total total failures).',
+        mediaId: 'omitted-issues-summary',
+        retryable: false,
+        createdAt: DateTime.now(),
+      ),
+    ]);
   }
 
   SimilarMediaIssue _nativeIssue(

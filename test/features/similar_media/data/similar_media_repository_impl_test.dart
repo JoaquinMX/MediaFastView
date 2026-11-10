@@ -696,6 +696,50 @@ void main() {
     expect(enumFailed.progress.total, 0);
     expect(enumFailed.progress.isComplete, isFalse);
   });
+
+  test(
+    'failure-heavy libraries retain first 100 issues plus a counted summary',
+    () async {
+      final root = await Directory.systemTemp.createTemp('similar-issue-cap-');
+      addTearDown(() => root.delete(recursive: true));
+      final source = _source('/tmp/similar-library/source.jpg');
+      final candidates = <MediaEntity>[
+        for (var index = 0; index < 150; index++)
+          _media('c$index', '/tmp/similar-library/candidate-$index.jpg'),
+      ];
+      final repository = _repository(
+        root,
+        _AlwaysFailCandidateBridge(),
+        <MediaEntity>[_media('source', source.path), ...candidates],
+      );
+      final updates = <SimilarMediaUpdate>[];
+
+      final result = await repository.search(
+        SimilarMediaQuery(
+          source: SimilarMediaSource(media: source),
+          mode: SimilarMediaMode.visual,
+        ),
+        onUpdate: updates.add,
+      );
+
+      expect(result.matches, isEmpty);
+      expect(result.issues, hasLength(101));
+      expect(
+        result.issues.take(100).map((issue) => issue.mediaId).toList(),
+        <String>[for (var index = 0; index < 100; index++) 'c$index'],
+      );
+      final summary = result.issues.last;
+      expect(summary.mediaId, isNotNull);
+      expect(summary.message, contains('50'));
+      expect(summary.message, contains('150'));
+      // The retention note is not an operation failure: per-candidate
+      // failures alone must not flip the run into hasOperationError.
+      expect(result.hasOperationError, isFalse);
+      expect(updates, hasLength(151));
+      expect(updates.last.issues, hasLength(101));
+      expect(updates.last.issue, isNotNull);
+    },
+  );
 }
 
 SimilarMediaRepositoryImpl _repository(
@@ -978,4 +1022,35 @@ class _FakeNativeBridge implements SimilarMediaNativeBridge {
 
   @override
   Future<void> cancel(String requestId) async {}
+}
+
+class _AlwaysFailCandidateBridge extends _FakeNativeBridge {
+  @override
+  Future<SimilarMediaDescriptor> describeMedia({
+    required String requestId,
+    required String path,
+    required MediaType mediaType,
+    String? bookmarkData,
+    int? timestampMs,
+  }) async {
+    if (path.endsWith('source.jpg')) {
+      return super.describeMedia(
+        requestId: requestId,
+        path: path,
+        mediaType: mediaType,
+        bookmarkData: bookmarkData,
+        timestampMs: timestampMs,
+      );
+    }
+    throw const SimilarMediaNativeException(
+      code: 'SIMILAR_MEDIA_FAILED',
+      message: 'Vision failed',
+      details: <String, Object>{
+        'stage': 'describe',
+        'nativeErrorDomain': 'Vision',
+        'nativeErrorCode': 42,
+        'underlyingError': 'decode failed',
+      },
+    );
+  }
 }
