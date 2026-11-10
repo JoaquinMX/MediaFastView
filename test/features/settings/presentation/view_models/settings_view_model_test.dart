@@ -673,4 +673,44 @@ void main() {
     expect(fake.persisted.themeMode, ThemeMode.dark);
     expect(_published(container).themeMode, ThemeMode.dark);
   });
+
+  test('toggle issued during a failing reload leaves a data state, not error',
+      () async {
+    final fake = _FakeSettingsRepository();
+    final container = _makeContainer(fake);
+    final notifier = await _readyNotifier(container);
+    // The reload's load fails while the mid-reload toggle is still pending.
+    fake.loadFailures = 1;
+    fake.loadGate = Completer<void>();
+    final loadsBeforeRefresh = fake.loadCalls;
+
+    final refresh = notifier.refreshSettings();
+    // Wait until the reload has actually started its load.
+    for (var i = 0; i < 100 && fake.loadCalls == loadsBeforeRefresh; i++) {
+      await Future<void>.delayed(Duration.zero);
+    }
+    expect(fake.loadCalls, loadsBeforeRefresh + 1);
+
+    // Issued mid-load: must not be dropped even though the published state
+    // is a loading-with-previous snapshot.
+    final toggle = notifier.updateThemeMode(ThemeMode.dark);
+    expect(_published(container).themeMode, ThemeMode.dark);
+
+    // The gated load completes with a failure; releasing it lets the reload
+    // finish in error, then the queued persist runs.
+    fake.loadGate!.complete();
+    await Future.wait([refresh, toggle]);
+
+    // The successful persist republishes over the failed load, so the screen
+    // shows the user's change instead of sticking on a load error.
+    expect(
+      container.read(settingsViewModelProvider).hasError,
+      isFalse,
+      reason: 'successful pending persist must clear the failed-load error',
+    );
+    expect(container.read(settingsViewModelProvider).hasValue, isTrue);
+    expect(fake.themeStarted, [ThemeMode.dark]);
+    expect(fake.persisted.themeMode, ThemeMode.dark);
+    expect(_published(container).themeMode, ThemeMode.dark);
+  });
 }

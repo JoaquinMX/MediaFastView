@@ -532,6 +532,9 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
     // just because a reload flattened the published snapshot in flight.
     final current = state.valueOrNull ?? _confirmedSettings;
     if (current == null) {
+      LoggingService.instance.debug(
+        'Skipping settings update: settings not yet loaded.',
+      );
       return Future.value();
     }
     final mutation = _PendingSettingsMutation(
@@ -611,6 +614,10 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
     }
     _confirmedSettings = mutation.candidate;
     _pendingMutations.remove(mutation);
+    if (state.hasError ||
+        (state.valueOrNull == null && _confirmedSettings != null)) {
+      _rebasePublished();
+    }
   }
 
   /// Re-publishes the confirmed settings with every still-pending mutation

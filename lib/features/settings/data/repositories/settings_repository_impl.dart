@@ -242,9 +242,15 @@ class SettingsRepositoryImpl implements SettingsRepository {
   @override
   Future<void> saveSlideshowControlsHideDelay(Duration delay) async {
     final prefs = await SharedPreferences.getInstance();
+    final clampedSeconds = delay.inSeconds
+        .clamp(
+          slideshowControlsHideDelayMinSeconds,
+          slideshowControlsHideDelayMaxSeconds,
+        )
+        .toInt();
     final acknowledged = await prefs.setInt(
       _slideshowControlsHideDelayKey,
-      delay.inSeconds,
+      clampedSeconds,
     );
     if (!acknowledged) {
       throw StateError('Failed to persist slideshow controls hide delay.');

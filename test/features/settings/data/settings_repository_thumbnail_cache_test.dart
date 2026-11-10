@@ -10,12 +10,20 @@ import 'package:shared_preferences_platform_interface/shared_preferences_platfor
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  SharedPreferencesStorePlatform? previousStore;
+
   setUp(() {
+    previousStore = SharedPreferencesStorePlatform.instance;
     SharedPreferences.resetStatic();
   });
 
   tearDown(() {
+    final previous = previousStore;
+    if (previous != null) {
+      SharedPreferencesStorePlatform.instance = previous;
+    }
     SharedPreferences.resetStatic();
+    previousStore = null;
   });
 
   test(
@@ -194,6 +202,28 @@ void main() {
     final settings = await const SettingsRepositoryImpl().loadSettings();
 
     expect(settings.slideshowControlsHideDelay, const Duration(seconds: 30));
+  });
+
+  test('saving an out-of-range hide delay stores the clamped value', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    const repository = SettingsRepositoryImpl();
+
+    await repository.saveSlideshowControlsHideDelay(
+      const Duration(seconds: 999),
+    );
+    final preferences = await SharedPreferences.getInstance();
+    expect(preferences.getInt('slideshowControlsHideDelay'), 30);
+    expect(
+      (await repository.loadSettings()).slideshowControlsHideDelay,
+      const Duration(seconds: 30),
+    );
+
+    await repository.saveSlideshowControlsHideDelay(Duration.zero);
+    expect(preferences.getInt('slideshowControlsHideDelay'), 1);
+    expect(
+      (await repository.loadSettings()).slideshowControlsHideDelay,
+      const Duration(seconds: 1),
+    );
   });
 
   test('legacy and v2 thumbnail keys coexist with v2 winning', () async {
