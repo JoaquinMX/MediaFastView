@@ -15,6 +15,11 @@ class SidecarRepositoryImpl implements SidecarRepository {
 
   final SidecarFileService fileService;
 
+  /// Maximum concurrent [SidecarFileService.statFile] calls within one folder.
+  /// Folders stay sequential so failure isolation and report ordering match
+  /// manifest iteration order.
+  static const int maxConcurrentStatsPerFolder = 8;
+
   @override
   Future<SidecarReadReport> resolveBackupRoot(
     SidecarBackupRoot backupRoot,
@@ -23,42 +28,75 @@ class SidecarRepositoryImpl implements SidecarRepository {
   }) async {
     final folders = <SidecarFolderData>[];
     final failures = <String>[];
+    final normalizedRoot = p.normalize(currentRoot.path);
     await fileService.withAccess(currentRoot.bookmarkData, () async {
       for (final entry in backupRoot.manifestsByRelativeFolder.entries) {
         final relativeFolder = entry.key;
         final folderPath = relativeFolder == '.'
-            ? p.normalize(currentRoot.path)
+            ? normalizedRoot
             : p.normalize(
                 p.joinAll(<String>[
-                  currentRoot.path,
+                  normalizedRoot,
                   ...relativeFolder.split('/'),
                 ]),
               );
         try {
           final staysInsideRoot =
-              p.equals(currentRoot.path, folderPath) ||
-              p.isWithin(currentRoot.path, folderPath);
+              p.equals(normalizedRoot, folderPath) ||
+              p.isWithin(normalizedRoot, folderPath);
           if (!SidecarBackupRoot.isSafeRelativeFolder(relativeFolder) ||
               !staysInsideRoot) {
             failures.add(folderPath);
             continue;
           }
 
-          final liveStats = <String, SidecarFileStat>{};
-          final missing = <String>{};
-          for (final fileName in entry.value.files.keys) {
+          // Validate every file name before issuing any stat so an unsafe
+          // name never causes a stat request outside the mapped root.
+          final fileNames = entry.value.files.keys.toList(growable: false);
+          for (final fileName in fileNames) {
             if (!SidecarBackupRoot.isSafeFileName(fileName)) {
               throw const FormatException(
                 'A backup file name contains an unsafe path.',
               );
             }
-            final stat = await fileService.statFile(
-              p.join(folderPath, fileName),
+          }
+
+          final liveStats = <String, SidecarFileStat>{};
+          final missing = <String>{};
+          // Bounded concurrency: at most eight stats in flight per folder,
+          // issued in ceil(n/8) waves. eagerError:false drains the in-flight
+          // wave before the folder-level catch records the failure, so no
+          // stat outlives the bookmark scope held by withAccess.
+          for (
+            var offset = 0;
+            offset < fileNames.length;
+            offset += maxConcurrentStatsPerFolder
+          ) {
+            final end =
+                offset + maxConcurrentStatsPerFolder > fileNames.length
+                    ? fileNames.length
+                    : offset + maxConcurrentStatsPerFolder;
+            final wave = fileNames.sublist(offset, end);
+            final results = await Future.wait(
+              <Future<MapEntry<String, SidecarFileStat?>>>[
+                for (final fileName in wave)
+                  fileService
+                      .statFile(p.join(folderPath, fileName))
+                      .then<MapEntry<String, SidecarFileStat?>>(
+                        (stat) => MapEntry<String, SidecarFileStat?>(
+                          fileName,
+                          stat,
+                        ),
+                      ),
+              ],
+              eagerError: false,
             );
-            if (stat == null) {
-              missing.add(fileName);
-            } else {
-              liveStats[fileName] = stat;
+            for (final result in results) {
+              if (result.value == null) {
+                missing.add(result.key);
+              } else {
+                liveStats[result.key] = result.value!;
+              }
             }
           }
 

@@ -32,6 +32,98 @@ SidecarImportPreparation _preparation() {
   );
 }
 
+DirectoryEntity _trackedRoot(String id, String path, String name) =>
+    DirectoryEntity(
+      id: id,
+      path: path,
+      name: name,
+      thumbnailPath: null,
+      tagIds: const <String>[],
+      lastModified: DateTime(2026),
+    );
+
+SidecarBackupRoot _savedRoot(String originalPath, String name) =>
+    SidecarBackupRoot(
+      originalPath: originalPath,
+      name: name,
+      manifestsByRelativeFolder: const <String, SidecarManifest>{},
+    );
+
+SidecarImportPreparation _multiPreparation({
+  required List<SidecarBackupRoot> unmatched,
+  required List<DirectoryEntity> currents,
+  Map<String, String> automatic = const <String, String>{},
+}) {
+  return SidecarImportPreparation(
+    backup: SidecarBackup(
+      generatedAt: DateTime(2026),
+      roots: <SidecarBackupRoot>[...unmatched],
+    ),
+    currentRoots: currents,
+    automaticRootMappings: automatic,
+    unmatchedRoots: unmatched,
+  );
+}
+
+String _label(DirectoryEntity root) => '${root.name} — ${root.path}';
+
+Key _fieldKey(String savedPath) =>
+    ValueKey<String>('sidecar-root-mapping-$savedPath');
+
+DropdownButton<String> _mappingField(
+  WidgetTester tester,
+  String savedPath,
+) {
+  // DropdownButtonFormField does not expose its items; the inner
+  // DropdownButton built by the form field carries the actual production
+  // item list, so inspect that descendant.
+  return tester.widget<DropdownButton<String>>(
+    find.descendant(
+      of: find.byKey(_fieldKey(savedPath)),
+      matching: find.byType(DropdownButton<String>),
+    ),
+  );
+}
+
+List<String?> _optionValues(WidgetTester tester, String savedPath) {
+  return _mappingField(tester, savedPath).items!.map((item) => item.value).toList();
+}
+
+Future<void> _selectMappingOption(
+  WidgetTester tester,
+  String savedPath,
+  String optionLabel,
+) async {
+  await tester.ensureVisible(find.byKey(_fieldKey(savedPath)));
+  await tester.pumpAndSettle();
+  await tester.tap(find.byKey(_fieldKey(savedPath)));
+  await tester.pumpAndSettle();
+  await tester.tap(find.text(optionLabel).last);
+  await tester.pumpAndSettle();
+}
+
+Future<Map<String, String?>?> _pumpDialog(
+  WidgetTester tester,
+  SidecarImportPreparation preparation,
+  void Function(Map<String, String?>? result) onResult,
+) async {
+  await tester.pumpWidget(
+    MaterialApp(
+      home: Builder(
+        builder: (context) => ElevatedButton(
+          onPressed: () async {
+            onResult(await showSidecarRootMappingDialog(context, preparation));
+          },
+          child: const Text('Open'),
+        ),
+      ),
+    ),
+  );
+  await tester.tap(find.text('Open'));
+  await tester.pumpAndSettle();
+  return null;
+}
+
 void main() {
   testWidgets('maps a moved saved root to a current tracked root', (
     tester,
@@ -85,5 +177,277 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(result, <String, String?>{'/old/photos': null});
+  });
+
+  testWidgets('prevents the same current root from mapping twice', (
+    tester,
+  ) async {
+    final photoRoot = _trackedRoot('c-photos', '/cur/photos', 'Photos');
+    final videoRoot = _trackedRoot('c-videos', '/cur/videos', 'Videos');
+    final preparation = _multiPreparation(
+      unmatched: [_savedRoot('/old/a', 'A'), _savedRoot('/old/b', 'B')],
+      currents: [photoRoot, videoRoot],
+    );
+    Map<String, String?>? result;
+    await _pumpDialog(tester, preparation, (value) => result = value);
+
+    await _selectMappingOption(tester, '/old/a', _label(photoRoot));
+
+    // The taken root disappears from the other row but is retained in its own.
+    expect(_optionValues(tester, '/old/b'), contains('c-videos'));
+    expect(_optionValues(tester, '/old/b'), isNot(contains('c-photos')));
+    expect(_optionValues(tester, '/old/a'), contains('c-photos'));
+
+    await tester.tap(find.widgetWithText(FilledButton, 'Load'));
+    await tester.pumpAndSettle();
+
+    expect(result, <String, String?>{
+      '/old/a': 'c-photos',
+      '/old/b': null,
+    });
+  });
+
+  testWidgets('retains the selected option in its own dropdown menu', (
+    tester,
+  ) async {
+    final photoRoot = _trackedRoot('c-photos', '/cur/photos', 'Photos');
+    final videoRoot = _trackedRoot('c-videos', '/cur/videos', 'Videos');
+    final preparation = _multiPreparation(
+      unmatched: [_savedRoot('/old/a', 'A'), _savedRoot('/old/b', 'B')],
+      currents: [photoRoot, videoRoot],
+    );
+    Map<String, String?>? result;
+    await _pumpDialog(tester, preparation, (value) => result = value);
+
+    await _selectMappingOption(tester, '/old/a', _label(photoRoot));
+
+    // Reopen the same row: its own selection must still be offered in the
+    // popup menu (closed display + menu entry), not filtered away.
+    await tester.tap(find.byKey(_fieldKey('/old/a')));
+    await tester.pumpAndSettle();
+    expect(
+      find.text(_label(photoRoot)).evaluate().length,
+      greaterThanOrEqualTo(2),
+    );
+    // Re-select the same option through the real menu interaction.
+    await tester.tap(find.text(_label(photoRoot)).last);
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.widgetWithText(FilledButton, 'Load'));
+    await tester.pumpAndSettle();
+    expect(result?['/old/a'], 'c-photos');
+  });
+
+  testWidgets('releases a root after changing or skipping the selection', (
+    tester,
+  ) async {
+    final photoRoot = _trackedRoot('c-photos', '/cur/photos', 'Photos');
+    final videoRoot = _trackedRoot('c-videos', '/cur/videos', 'Videos');
+    final preparation = _multiPreparation(
+      unmatched: [_savedRoot('/old/a', 'A'), _savedRoot('/old/b', 'B')],
+      currents: [photoRoot, videoRoot],
+    );
+    Map<String, String?>? result;
+    await _pumpDialog(tester, preparation, (value) => result = value);
+
+    await _selectMappingOption(tester, '/old/a', _label(photoRoot));
+    expect(_optionValues(tester, '/old/b'), isNot(contains('c-photos')));
+
+    // Changing A to Videos releases Photos back to B.
+    await _selectMappingOption(tester, '/old/a', _label(videoRoot));
+    expect(_optionValues(tester, '/old/b'), contains('c-photos'));
+    expect(_optionValues(tester, '/old/b'), isNot(contains('c-videos')));
+
+    // Skipping A releases Videos as well.
+    await _selectMappingOption(tester, '/old/a', 'Skip this folder');
+    expect(_optionValues(tester, '/old/b'), contains('c-photos'));
+    expect(_optionValues(tester, '/old/b'), contains('c-videos'));
+
+    // Take the released root from the other row to prove it is usable.
+    await _selectMappingOption(tester, '/old/b', _label(photoRoot));
+    await tester.tap(find.widgetWithText(FilledButton, 'Load'));
+    await tester.pumpAndSettle();
+
+    expect(result, <String, String?>{
+      '/old/a': null,
+      '/old/b': 'c-photos',
+    });
+  });
+
+  testWidgets('hides automatically mapped roots and merges them on Load', (
+    tester,
+  ) async {
+    final autoRoot = _trackedRoot('c-auto', '/cur/auto', 'Auto');
+    final photoRoot = _trackedRoot('c-photos', '/cur/photos', 'Photos');
+    final videoRoot = _trackedRoot('c-videos', '/cur/videos', 'Videos');
+    final preparation = _multiPreparation(
+      unmatched: [_savedRoot('/old/x', 'X'), _savedRoot('/old/y', 'Y')],
+      currents: [autoRoot, photoRoot, videoRoot],
+      automatic: const <String, String>{'/auto/matched': 'c-auto'},
+    );
+    Map<String, String?>? result;
+    await _pumpDialog(tester, preparation, (value) => result = value);
+
+    // The automatically reserved root is not offered in any manual row.
+    expect(_optionValues(tester, '/old/x'), isNot(contains('c-auto')));
+    expect(_optionValues(tester, '/old/y'), isNot(contains('c-auto')));
+    expect(_optionValues(tester, '/old/x'), contains('c-photos'));
+
+    await _selectMappingOption(tester, '/old/x', _label(photoRoot));
+    await tester.tap(find.widgetWithText(FilledButton, 'Load'));
+    await tester.pumpAndSettle();
+
+    expect(result, <String, String?>{
+      '/auto/matched': 'c-auto',
+      '/old/x': 'c-photos',
+      '/old/y': null,
+    });
+  });
+
+  testWidgets('returns null when cancelled', (tester) async {
+    final preparation = _multiPreparation(
+      unmatched: [_savedRoot('/old/a', 'A')],
+      currents: [_trackedRoot('c-photos', '/cur/photos', 'Photos')],
+    );
+    Map<String, String?>? result = <String, String?>{'sentinel': 'x'};
+    var completed = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => ElevatedButton(
+            onPressed: () async {
+              result = await showSidecarRootMappingDialog(
+                context,
+                preparation,
+              );
+              completed = true;
+            },
+            child: const Text('Open'),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Open'));
+    await tester.pumpAndSettle();
+    expect(find.text('Map Library Folders'), findsOneWidget);
+
+    await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+    await tester.pumpAndSettle();
+
+    expect(completed, isTrue);
+    expect(result, isNull);
+    expect(find.text('Map Library Folders'), findsNothing);
+  });
+
+  testWidgets('returns automatic mappings without a dialog when unmatched', (
+    tester,
+  ) async {
+    final preparation = SidecarImportPreparation(
+      backup: SidecarBackup(
+        generatedAt: DateTime(2026),
+        roots: const <SidecarBackupRoot>[],
+      ),
+      currentRoots: <DirectoryEntity>[
+        _trackedRoot('c-photos', '/cur/photos', 'Photos'),
+      ],
+      automaticRootMappings: const <String, String>{'/old/a': 'c-photos'},
+      unmatchedRoots: const <SidecarBackupRoot>[],
+    );
+    Map<String, String?>? result;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => ElevatedButton(
+            onPressed: () async {
+              result = await showSidecarRootMappingDialog(
+                context,
+                preparation,
+              );
+            },
+            child: const Text('Open'),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Open'));
+    await tester.pump();
+
+    expect(result, <String, String?>{'/old/a': 'c-photos'});
+    expect(find.text('Map Library Folders'), findsNothing);
+  });
+
+  testWidgets('scrolls many unmatched roots without layout exceptions', (
+    tester,
+  ) async {
+    final unmatched = <SidecarBackupRoot>[
+      for (var i = 0; i < 20; i++) _savedRoot('/old/$i', 'Folder $i'),
+    ];
+    final currents = <DirectoryEntity>[
+      _trackedRoot('c-0', '/cur/0', 'Zero'),
+      _trackedRoot('c-1', '/cur/1', 'One'),
+      _trackedRoot('c-2', '/cur/2', 'Two'),
+    ];
+    final preparation = _multiPreparation(
+      unmatched: unmatched,
+      currents: currents,
+    );
+    Map<String, String?>? result;
+    await _pumpDialog(tester, preparation, (value) => result = value);
+
+    expect(tester.takeException(), isNull);
+    // First row is visible immediately.
+    expect(find.byKey(_fieldKey('/old/0')), findsOneWidget);
+    // Scroll the last row into view; this must not throw or overflow.
+    await tester.scrollUntilVisible(
+      find.byKey(_fieldKey('/old/19')),
+      400,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.byKey(_fieldKey('/old/19')), findsOneWidget);
+
+    await _selectMappingOption(tester, '/old/19', _label(currents[2]));
+    await tester.tap(find.widgetWithText(FilledButton, 'Load'));
+    await tester.pumpAndSettle();
+
+    expect(result?.length, 20);
+    expect(result?['/old/19'], 'c-2');
+    expect(result?['/old/0'], isNull);
+  });
+
+  testWidgets('reuses cached menu item widgets across rows and rebuilds', (
+    tester,
+  ) async {
+    final photoRoot = _trackedRoot('c-photos', '/cur/photos', 'Photos');
+    final videoRoot = _trackedRoot('c-videos', '/cur/videos', 'Videos');
+    final musicRoot = _trackedRoot('c-music', '/cur/music', 'Music');
+    final preparation = _multiPreparation(
+      unmatched: [_savedRoot('/old/a', 'A'), _savedRoot('/old/b', 'B')],
+      currents: [photoRoot, videoRoot, musicRoot],
+    );
+    await _pumpDialog(tester, preparation, (_) {});
+
+    DropdownMenuItem<String> itemFor(String savedPath, String value) {
+      return _mappingField(
+        tester,
+        savedPath,
+      ).items!.firstWhere((item) => item.value == value);
+    }
+
+    // Same current root offered in two rows reuses one cached widget.
+    final musicInA = itemFor('/old/a', 'c-music');
+    final musicInB = itemFor('/old/b', 'c-music');
+    expect(identical(musicInA, musicInB), isTrue);
+    final photosBefore = itemFor('/old/a', 'c-photos');
+
+    // Trigger a selection rebuild via a real dropdown interaction.
+    await _selectMappingOption(tester, '/old/a', _label(photoRoot));
+
+    // The cache survives rebuilds: unaffected rows keep identical instances,
+    // and the selected row retains its own cached instance.
+    expect(identical(itemFor('/old/b', 'c-music'), musicInB), isTrue);
+    expect(identical(itemFor('/old/a', 'c-music'), musicInA), isTrue);
+    expect(identical(itemFor('/old/a', 'c-photos'), photosBefore), isTrue);
   });
 }

@@ -65,14 +65,33 @@ class BookmarkSidecarFileService implements SidecarFileService {
 
   @override
   Future<SidecarFileStat?> statFile(String filePath) async {
-    final file = File(filePath);
-    if (!await file.exists()) {
-      return null;
+    // Single metadata call: FileStat.stat follows links and reports a
+    // notFound type instead of throwing when the target is absent, so one
+    // call covers missing paths, directories, and symlinks.
+    // Classification note: dart:io maps every non-success OS stat response
+    // (absent targets, permission-denied parents, ELOOP) to
+    // FileSystemEntityType.notFound, so statFile() returns null and the
+    // caller counts the file in `missing` (filesNotFound). No folder-level
+    // failure entry is recorded. This matches the old exists()+stat()
+    // outcome; only the earlier claim of a thrown FileSystemException
+    // fail-safe signal was wrong.
+    final stat = await FileStat.stat(filePath);
+    switch (stat.type) {
+      case FileSystemEntityType.file:
+        return SidecarFileStat(
+          size: stat.size,
+          mtimeMs: stat.modified.millisecondsSinceEpoch,
+        );
+      case FileSystemEntityType.notFound:
+      case FileSystemEntityType.directory:
+      case FileSystemEntityType.link:
+      case FileSystemEntityType.pipe:
+      case FileSystemEntityType.unixDomainSock:
+        return null;
+      // Unreachable with the current SDK constants; keeps the nullable
+      // return total if the platform ever reports a new entity type.
+      default:
+        return null;
     }
-    final stat = await file.stat();
-    return SidecarFileStat(
-      size: stat.size,
-      mtimeMs: stat.modified.millisecondsSinceEpoch,
-    );
   }
 }

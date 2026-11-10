@@ -139,11 +139,21 @@ class SidecarBackup {
     }
 
     return SidecarBackup(
-      generatedAt:
-          DateTime.tryParse(json['generatedAt'] as String? ?? '') ??
-          DateTime.fromMillisecondsSinceEpoch(0, isUtc: true),
+      generatedAt: _parseGeneratedAt(json['generatedAt']),
       roots: roots,
     );
+  }
+
+  /// Parses an optional ISO-8601 timestamp, falling back to the epoch for
+  /// missing, non-string, or malformed values.
+  static DateTime _parseGeneratedAt(dynamic value) {
+    if (value is String) {
+      final parsed = DateTime.tryParse(value);
+      if (parsed != null) {
+        return parsed;
+      }
+    }
+    return DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
   }
 }
 
