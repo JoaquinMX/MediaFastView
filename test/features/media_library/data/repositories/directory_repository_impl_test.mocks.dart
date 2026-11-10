@@ -3,28 +3,30 @@
 // Do not manually edit this file.
 
 // ignore_for_file: no_leading_underscores_for_library_prefixes
-import 'dart:async' as _i8;
+import 'dart:async' as _i9;
 
 import 'package:media_fast_view/core/services/bookmark_service.dart' as _i2;
-import 'package:media_fast_view/core/services/file_transfer_result.dart' as _i6;
-import 'package:media_fast_view/core/services/permission_service.dart' as _i7;
+import 'package:media_fast_view/core/services/file_transfer_result.dart' as _i7;
+import 'package:media_fast_view/core/services/permission_service.dart' as _i8;
 import 'package:media_fast_view/core/utils/batch_update_result.dart' as _i5;
 import 'package:media_fast_view/features/media_library/data/data_sources/filesystem_media_data_source.dart'
     as _i4;
 import 'package:media_fast_view/features/media_library/data/data_sources/local_directory_data_source.dart'
     as _i3;
 import 'package:media_fast_view/features/media_library/data/isar/isar_directory_data_source.dart'
-    as _i12;
+    as _i13;
 import 'package:media_fast_view/features/media_library/data/isar/isar_media_data_source.dart'
-    as _i11;
+    as _i12;
 import 'package:media_fast_view/features/media_library/data/models/directory_model.dart'
-    as _i14;
+    as _i15;
 import 'package:media_fast_view/features/media_library/data/models/media_model.dart'
-    as _i10;
+    as _i11;
 import 'package:media_fast_view/features/media_library/domain/entities/directory_entity.dart'
-    as _i9;
+    as _i10;
+import 'package:media_fast_view/features/media_library/domain/entities/media_query.dart'
+    as _i6;
 import 'package:mockito/mockito.dart' as _i1;
-import 'package:mockito/src/dummies.dart' as _i13;
+import 'package:mockito/src/dummies.dart' as _i14;
 
 // ignore_for_file: type=lint
 // ignore_for_file: avoid_redundant_argument_values
@@ -83,9 +85,19 @@ class _FakeBatchUpdateResult_3 extends _i1.SmartFake
         );
 }
 
-class _FakeBookmarkInspection_4 extends _i1.SmartFake
+class _FakeMediaPage_4 extends _i1.SmartFake implements _i6.MediaPage {
+  _FakeMediaPage_4(
+    Object parent,
+    Invocation parentInvocation,
+  ) : super(
+          parent,
+          parentInvocation,
+        );
+}
+
+class _FakeBookmarkInspection_5 extends _i1.SmartFake
     implements _i2.BookmarkInspection {
-  _FakeBookmarkInspection_4(
+  _FakeBookmarkInspection_5(
     Object parent,
     Invocation parentInvocation,
   ) : super(
@@ -94,9 +106,9 @@ class _FakeBookmarkInspection_4 extends _i1.SmartFake
         );
 }
 
-class _FakeFileTransferResult_5 extends _i1.SmartFake
-    implements _i6.FileTransferResult {
-  _FakeFileTransferResult_5(
+class _FakeFileTransferResult_6 extends _i1.SmartFake
+    implements _i7.FileTransferResult {
+  _FakeFileTransferResult_6(
     Object parent,
     Invocation parentInvocation,
   ) : super(
@@ -105,9 +117,9 @@ class _FakeFileTransferResult_5 extends _i1.SmartFake
         );
 }
 
-class _FakeBookmarkValidationResult_6 extends _i1.SmartFake
-    implements _i7.BookmarkValidationResult {
-  _FakeBookmarkValidationResult_6(
+class _FakeBookmarkValidationResult_7 extends _i1.SmartFake
+    implements _i8.BookmarkValidationResult {
+  _FakeBookmarkValidationResult_7(
     Object parent,
     Invocation parentInvocation,
   ) : super(
@@ -116,9 +128,9 @@ class _FakeBookmarkValidationResult_6 extends _i1.SmartFake
         );
 }
 
-class _FakePermissionMonitorResult_7 extends _i1.SmartFake
-    implements _i7.PermissionMonitorResult {
-  _FakePermissionMonitorResult_7(
+class _FakePermissionMonitorResult_8 extends _i1.SmartFake
+    implements _i8.PermissionMonitorResult {
+  _FakePermissionMonitorResult_8(
     Object parent,
     Invocation parentInvocation,
   ) : super(
@@ -146,28 +158,28 @@ class MockLocalDirectoryDataSource extends _i1.Mock
       ) as _i2.BookmarkService);
 
   @override
-  _i8.Future<bool> validateDirectory(_i9.DirectoryEntity? directory) =>
+  _i9.Future<bool> validateDirectory(_i10.DirectoryEntity? directory) =>
       (super.noSuchMethod(
         Invocation.method(
           #validateDirectory,
           [directory],
         ),
-        returnValue: _i8.Future<bool>.value(false),
-      ) as _i8.Future<bool>);
+        returnValue: _i9.Future<bool>.value(false),
+      ) as _i9.Future<bool>);
 
   @override
-  _i8.Future<_i9.DirectoryEntity?> getDirectoryInfo(String? directoryPath) =>
+  _i9.Future<_i10.DirectoryEntity?> getDirectoryInfo(String? directoryPath) =>
       (super.noSuchMethod(
         Invocation.method(
           #getDirectoryInfo,
           [directoryPath],
         ),
-        returnValue: _i8.Future<_i9.DirectoryEntity?>.value(),
-      ) as _i8.Future<_i9.DirectoryEntity?>);
+        returnValue: _i9.Future<_i10.DirectoryEntity?>.value(),
+      ) as _i9.Future<_i10.DirectoryEntity?>);
 
   @override
-  _i8.Future<List<_i9.DirectoryEntity>> scanDirectoriesWithMedia(
-    _i9.DirectoryEntity? rootDirectory, {
+  _i9.Future<List<_i10.DirectoryEntity>> scanDirectoriesWithMedia(
+    _i10.DirectoryEntity? rootDirectory, {
     _i3.DirectoryScanProgressCallback? onProgress,
     _i3.DirectoryScanCancellationToken? cancellationToken,
   }) =>
@@ -180,19 +192,19 @@ class MockLocalDirectoryDataSource extends _i1.Mock
             #cancellationToken: cancellationToken,
           },
         ),
-        returnValue: _i8.Future<List<_i9.DirectoryEntity>>.value(
-            <_i9.DirectoryEntity>[]),
-      ) as _i8.Future<List<_i9.DirectoryEntity>>);
+        returnValue: _i9.Future<List<_i10.DirectoryEntity>>.value(
+            <_i10.DirectoryEntity>[]),
+      ) as _i9.Future<List<_i10.DirectoryEntity>>);
 
   @override
-  _i8.Future<_i3.DirectoryTreeFingerprint> fingerprintDirectoryTree(
-          _i9.DirectoryEntity? rootDirectory) =>
+  _i9.Future<_i3.DirectoryTreeFingerprint> fingerprintDirectoryTree(
+          _i10.DirectoryEntity? rootDirectory) =>
       (super.noSuchMethod(
         Invocation.method(
           #fingerprintDirectoryTree,
           [rootDirectory],
         ),
-        returnValue: _i8.Future<_i3.DirectoryTreeFingerprint>.value(
+        returnValue: _i9.Future<_i3.DirectoryTreeFingerprint>.value(
             _FakeDirectoryTreeFingerprint_1(
           this,
           Invocation.method(
@@ -200,17 +212,17 @@ class MockLocalDirectoryDataSource extends _i1.Mock
             [rootDirectory],
           ),
         )),
-      ) as _i8.Future<_i3.DirectoryTreeFingerprint>);
+      ) as _i9.Future<_i3.DirectoryTreeFingerprint>);
 
   @override
-  _i8.Future<List<String>> scanSubdirectories(String? directoryPath) =>
+  _i9.Future<List<String>> scanSubdirectories(String? directoryPath) =>
       (super.noSuchMethod(
         Invocation.method(
           #scanSubdirectories,
           [directoryPath],
         ),
-        returnValue: _i8.Future<List<String>>.value(<String>[]),
-      ) as _i8.Future<List<String>>);
+        returnValue: _i9.Future<List<String>>.value(<String>[]),
+      ) as _i9.Future<List<String>>);
 }
 
 /// A class which mocks [FilesystemMediaDataSource].
@@ -223,7 +235,7 @@ class MockFilesystemMediaDataSource extends _i1.Mock
   }
 
   @override
-  _i8.Future<_i4.PermissionValidationResult> validateDirectoryAccess(
+  _i9.Future<_i4.PermissionValidationResult> validateDirectoryAccess(
     String? directoryPath, {
     String? bookmarkData,
   }) =>
@@ -233,7 +245,7 @@ class MockFilesystemMediaDataSource extends _i1.Mock
           [directoryPath],
           {#bookmarkData: bookmarkData},
         ),
-        returnValue: _i8.Future<_i4.PermissionValidationResult>.value(
+        returnValue: _i9.Future<_i4.PermissionValidationResult>.value(
             _FakePermissionValidationResult_2(
           this,
           Invocation.method(
@@ -242,10 +254,10 @@ class MockFilesystemMediaDataSource extends _i1.Mock
             {#bookmarkData: bookmarkData},
           ),
         )),
-      ) as _i8.Future<_i4.PermissionValidationResult>);
+      ) as _i9.Future<_i4.PermissionValidationResult>);
 
   @override
-  _i8.Future<List<_i10.MediaModel>> scanMediaForDirectory(
+  _i9.Future<List<_i11.MediaModel>> scanMediaForDirectory(
     String? directoryPath,
     String? directoryId, {
     String? bookmarkData,
@@ -260,21 +272,39 @@ class MockFilesystemMediaDataSource extends _i1.Mock
           {#bookmarkData: bookmarkData},
         ),
         returnValue:
-            _i8.Future<List<_i10.MediaModel>>.value(<_i10.MediaModel>[]),
-      ) as _i8.Future<List<_i10.MediaModel>>);
+            _i9.Future<List<_i11.MediaModel>>.value(<_i11.MediaModel>[]),
+      ) as _i9.Future<List<_i11.MediaModel>>);
 
   @override
-  _i8.Future<List<String>> scanSubdirectories(String? directoryPath) =>
+  _i9.Stream<List<_i11.MediaModel>> streamMediaForDirectory(
+    String? directoryPath,
+    String? directoryId, {
+    String? bookmarkData,
+  }) =>
+      (super.noSuchMethod(
+        Invocation.method(
+          #streamMediaForDirectory,
+          [
+            directoryPath,
+            directoryId,
+          ],
+          {#bookmarkData: bookmarkData},
+        ),
+        returnValue: _i9.Stream<List<_i11.MediaModel>>.empty(),
+      ) as _i9.Stream<List<_i11.MediaModel>>);
+
+  @override
+  _i9.Future<List<String>> scanSubdirectories(String? directoryPath) =>
       (super.noSuchMethod(
         Invocation.method(
           #scanSubdirectories,
           [directoryPath],
         ),
-        returnValue: _i8.Future<List<String>>.value(<String>[]),
-      ) as _i8.Future<List<String>>);
+        returnValue: _i9.Future<List<String>>.value(<String>[]),
+      ) as _i9.Future<List<String>>);
 
   @override
-  _i8.Future<_i10.MediaModel?> getMediaById(
+  _i9.Future<_i11.MediaModel?> getMediaById(
     String? mediaId,
     String? directoryPath,
     String? directoryId, {
@@ -290,16 +320,16 @@ class MockFilesystemMediaDataSource extends _i1.Mock
           ],
           {#bookmarkData: bookmarkData},
         ),
-        returnValue: _i8.Future<_i10.MediaModel?>.value(),
-      ) as _i8.Future<_i10.MediaModel?>);
+        returnValue: _i9.Future<_i11.MediaModel?>.value(),
+      ) as _i9.Future<_i11.MediaModel?>);
 
   @override
-  _i8.Future<List<_i10.MediaModel>> filterMediaByTags(
+  _i9.Future<List<_i11.MediaModel>> filterMediaByTags(
     String? directoryPath,
     String? directoryId,
     List<String>? tagIds, {
     String? bookmarkData,
-    _i11.IsarMediaDataSource? mediaPersistence,
+    _i12.IsarMediaDataSource? mediaPersistence,
   }) =>
       (super.noSuchMethod(
         Invocation.method(
@@ -315,15 +345,15 @@ class MockFilesystemMediaDataSource extends _i1.Mock
           },
         ),
         returnValue:
-            _i8.Future<List<_i10.MediaModel>>.value(<_i10.MediaModel>[]),
-      ) as _i8.Future<List<_i10.MediaModel>>);
+            _i9.Future<List<_i11.MediaModel>>.value(<_i11.MediaModel>[]),
+      ) as _i9.Future<List<_i11.MediaModel>>);
 }
 
 /// A class which mocks [IsarDirectoryDataSource].
 ///
 /// See the documentation for Mockito's code generation for more information.
 class MockIsarDirectoryDataSource extends _i1.Mock
-    implements _i12.IsarDirectoryDataSource {
+    implements _i13.IsarDirectoryDataSource {
   MockIsarDirectoryDataSource() {
     _i1.throwOnMissingStub(this);
   }
@@ -331,87 +361,87 @@ class MockIsarDirectoryDataSource extends _i1.Mock
   @override
   String get profileId => (super.noSuchMethod(
         Invocation.getter(#profileId),
-        returnValue: _i13.dummyValue<String>(
+        returnValue: _i14.dummyValue<String>(
           this,
           Invocation.getter(#profileId),
         ),
       ) as String);
 
   @override
-  _i8.Future<List<_i14.DirectoryModel>> getDirectories() => (super.noSuchMethod(
+  _i9.Future<List<_i15.DirectoryModel>> getDirectories() => (super.noSuchMethod(
         Invocation.method(
           #getDirectories,
           [],
         ),
-        returnValue: _i8.Future<List<_i14.DirectoryModel>>.value(
-            <_i14.DirectoryModel>[]),
-      ) as _i8.Future<List<_i14.DirectoryModel>>);
+        returnValue: _i9.Future<List<_i15.DirectoryModel>>.value(
+            <_i15.DirectoryModel>[]),
+      ) as _i9.Future<List<_i15.DirectoryModel>>);
 
   @override
-  _i8.Future<_i14.DirectoryModel?> getDirectoryById(String? directoryId) =>
+  _i9.Future<_i15.DirectoryModel?> getDirectoryById(String? directoryId) =>
       (super.noSuchMethod(
         Invocation.method(
           #getDirectoryById,
           [directoryId],
         ),
-        returnValue: _i8.Future<_i14.DirectoryModel?>.value(),
-      ) as _i8.Future<_i14.DirectoryModel?>);
+        returnValue: _i9.Future<_i15.DirectoryModel?>.value(),
+      ) as _i9.Future<_i15.DirectoryModel?>);
 
   @override
-  _i8.Future<_i14.DirectoryModel?> getDirectoryByPathUnscoped(String? path) =>
+  _i9.Future<_i15.DirectoryModel?> getDirectoryByPathUnscoped(String? path) =>
       (super.noSuchMethod(
         Invocation.method(
           #getDirectoryByPathUnscoped,
           [path],
         ),
-        returnValue: _i8.Future<_i14.DirectoryModel?>.value(),
-      ) as _i8.Future<_i14.DirectoryModel?>);
+        returnValue: _i9.Future<_i15.DirectoryModel?>.value(),
+      ) as _i9.Future<_i15.DirectoryModel?>);
 
   @override
-  _i8.Future<void> saveDirectories(List<_i14.DirectoryModel>? directories) =>
+  _i9.Future<void> saveDirectories(List<_i15.DirectoryModel>? directories) =>
       (super.noSuchMethod(
         Invocation.method(
           #saveDirectories,
           [directories],
         ),
-        returnValue: _i8.Future<void>.value(),
-        returnValueForMissingStub: _i8.Future<void>.value(),
-      ) as _i8.Future<void>);
+        returnValue: _i9.Future<void>.value(),
+        returnValueForMissingStub: _i9.Future<void>.value(),
+      ) as _i9.Future<void>);
 
   @override
-  _i8.Future<void> addDirectory(_i14.DirectoryModel? directory) =>
+  _i9.Future<void> addDirectory(_i15.DirectoryModel? directory) =>
       (super.noSuchMethod(
         Invocation.method(
           #addDirectory,
           [directory],
         ),
-        returnValue: _i8.Future<void>.value(),
-        returnValueForMissingStub: _i8.Future<void>.value(),
-      ) as _i8.Future<void>);
+        returnValue: _i9.Future<void>.value(),
+        returnValueForMissingStub: _i9.Future<void>.value(),
+      ) as _i9.Future<void>);
 
   @override
-  _i8.Future<void> removeDirectory(String? id) => (super.noSuchMethod(
+  _i9.Future<void> removeDirectory(String? id) => (super.noSuchMethod(
         Invocation.method(
           #removeDirectory,
           [id],
         ),
-        returnValue: _i8.Future<void>.value(),
-        returnValueForMissingStub: _i8.Future<void>.value(),
-      ) as _i8.Future<void>);
+        returnValue: _i9.Future<void>.value(),
+        returnValueForMissingStub: _i9.Future<void>.value(),
+      ) as _i9.Future<void>);
 
   @override
-  _i8.Future<void> updateDirectory(_i14.DirectoryModel? updatedDirectory) =>
+  _i9.Future<void> updateDirectory(_i15.DirectoryModel? updatedDirectory) =>
       (super.noSuchMethod(
         Invocation.method(
           #updateDirectory,
           [updatedDirectory],
         ),
-        returnValue: _i8.Future<void>.value(),
-        returnValueForMissingStub: _i8.Future<void>.value(),
-      ) as _i8.Future<void>);
+        returnValue: _i9.Future<void>.value(),
+        returnValueForMissingStub: _i9.Future<void>.value(),
+      ) as _i9.Future<void>);
 
   @override
-  _i8.Future<_i5.BatchUpdateResult> updateDirectoryTagsBatch(
+  _i9.Future<_i5.BatchUpdateResult> updateDirectoryTagsBatch(
           Map<String, List<String>>? directoryTags) =>
       (super.noSuchMethod(
         Invocation.method(
@@ -419,31 +449,31 @@ class MockIsarDirectoryDataSource extends _i1.Mock
           [directoryTags],
         ),
         returnValue:
-            _i8.Future<_i5.BatchUpdateResult>.value(_FakeBatchUpdateResult_3(
+            _i9.Future<_i5.BatchUpdateResult>.value(_FakeBatchUpdateResult_3(
           this,
           Invocation.method(
             #updateDirectoryTagsBatch,
             [directoryTags],
           ),
         )),
-      ) as _i8.Future<_i5.BatchUpdateResult>);
+      ) as _i9.Future<_i5.BatchUpdateResult>);
 
   @override
-  _i8.Future<void> clearDirectories() => (super.noSuchMethod(
+  _i9.Future<void> clearDirectories() => (super.noSuchMethod(
         Invocation.method(
           #clearDirectories,
           [],
         ),
-        returnValue: _i8.Future<void>.value(),
-        returnValueForMissingStub: _i8.Future<void>.value(),
-      ) as _i8.Future<void>);
+        returnValue: _i9.Future<void>.value(),
+        returnValueForMissingStub: _i9.Future<void>.value(),
+      ) as _i9.Future<void>);
 }
 
 /// A class which mocks [IsarMediaDataSource].
 ///
 /// See the documentation for Mockito's code generation for more information.
 class MockIsarMediaDataSource extends _i1.Mock
-    implements _i11.IsarMediaDataSource {
+    implements _i12.IsarMediaDataSource {
   MockIsarMediaDataSource() {
     _i1.throwOnMissingStub(this);
   }
@@ -451,68 +481,132 @@ class MockIsarMediaDataSource extends _i1.Mock
   @override
   String get profileId => (super.noSuchMethod(
         Invocation.getter(#profileId),
-        returnValue: _i13.dummyValue<String>(
+        returnValue: _i14.dummyValue<String>(
           this,
           Invocation.getter(#profileId),
         ),
       ) as String);
 
   @override
-  _i8.Future<List<_i10.MediaModel>> getMedia() => (super.noSuchMethod(
+  int get generation => (super.noSuchMethod(
+        Invocation.getter(#generation),
+        returnValue: 0,
+      ) as int);
+
+  @override
+  _i9.Future<List<_i11.MediaModel>> getMedia() => (super.noSuchMethod(
         Invocation.method(
           #getMedia,
           [],
         ),
         returnValue:
-            _i8.Future<List<_i10.MediaModel>>.value(<_i10.MediaModel>[]),
-      ) as _i8.Future<List<_i10.MediaModel>>);
+            _i9.Future<List<_i11.MediaModel>>.value(<_i11.MediaModel>[]),
+      ) as _i9.Future<List<_i11.MediaModel>>);
 
   @override
-  _i8.Future<void> saveMedia(List<_i10.MediaModel>? media) =>
+  _i9.Future<void> saveMedia(List<_i11.MediaModel>? media) =>
       (super.noSuchMethod(
         Invocation.method(
           #saveMedia,
           [media],
         ),
-        returnValue: _i8.Future<void>.value(),
-        returnValueForMissingStub: _i8.Future<void>.value(),
-      ) as _i8.Future<void>);
+        returnValue: _i9.Future<void>.value(),
+        returnValueForMissingStub: _i9.Future<void>.value(),
+      ) as _i9.Future<void>);
 
   @override
-  _i8.Future<void> upsertMedia(List<_i10.MediaModel>? media) =>
+  _i9.Future<void> upsertMedia(List<_i11.MediaModel>? media) =>
       (super.noSuchMethod(
         Invocation.method(
           #upsertMedia,
           [media],
         ),
-        returnValue: _i8.Future<void>.value(),
-        returnValueForMissingStub: _i8.Future<void>.value(),
-      ) as _i8.Future<void>);
+        returnValue: _i9.Future<void>.value(),
+        returnValueForMissingStub: _i9.Future<void>.value(),
+      ) as _i9.Future<void>);
 
   @override
-  _i8.Future<List<_i10.MediaModel>> getMediaForDirectory(String? directoryId) =>
+  _i9.Future<List<_i11.MediaModel>> getMediaForDirectory(String? directoryId) =>
       (super.noSuchMethod(
         Invocation.method(
           #getMediaForDirectory,
           [directoryId],
         ),
         returnValue:
-            _i8.Future<List<_i10.MediaModel>>.value(<_i10.MediaModel>[]),
-      ) as _i8.Future<List<_i10.MediaModel>>);
+            _i9.Future<List<_i11.MediaModel>>.value(<_i11.MediaModel>[]),
+      ) as _i9.Future<List<_i11.MediaModel>>);
 
   @override
-  _i8.Future<void> addMedia(List<_i10.MediaModel>? mediaItems) =>
+  _i9.Future<_i11.MediaModel?> getMediaById(String? mediaId) =>
+      (super.noSuchMethod(
+        Invocation.method(
+          #getMediaById,
+          [mediaId],
+        ),
+        returnValue: _i9.Future<_i11.MediaModel?>.value(),
+      ) as _i9.Future<_i11.MediaModel?>);
+
+  @override
+  _i9.Future<List<_i11.MediaModel>> resolveMediaByIds(List<String>? mediaIds) =>
+      (super.noSuchMethod(
+        Invocation.method(
+          #resolveMediaByIds,
+          [mediaIds],
+        ),
+        returnValue:
+            _i9.Future<List<_i11.MediaModel>>.value(<_i11.MediaModel>[]),
+      ) as _i9.Future<List<_i11.MediaModel>>);
+
+  @override
+  _i9.Future<_i6.MediaPage> queryMediaPage(_i6.MediaQuery? query) =>
+      (super.noSuchMethod(
+        Invocation.method(
+          #queryMediaPage,
+          [query],
+        ),
+        returnValue: _i9.Future<_i6.MediaPage>.value(_FakeMediaPage_4(
+          this,
+          Invocation.method(
+            #queryMediaPage,
+            [query],
+          ),
+        )),
+      ) as _i9.Future<_i6.MediaPage>);
+
+  @override
+  _i9.Future<int> countMedia(_i6.MediaQuery? query) => (super.noSuchMethod(
+        Invocation.method(
+          #countMedia,
+          [query],
+        ),
+        returnValue: _i9.Future<int>.value(0),
+      ) as _i9.Future<int>);
+
+  @override
+  _i9.Stream<List<_i11.MediaModel>> streamMediaBatches(
+          {int? batchSize = 256}) =>
+      (super.noSuchMethod(
+        Invocation.method(
+          #streamMediaBatches,
+          [],
+          {#batchSize: batchSize},
+        ),
+        returnValue: _i9.Stream<List<_i11.MediaModel>>.empty(),
+      ) as _i9.Stream<List<_i11.MediaModel>>);
+
+  @override
+  _i9.Future<void> addMedia(List<_i11.MediaModel>? mediaItems) =>
       (super.noSuchMethod(
         Invocation.method(
           #addMedia,
           [mediaItems],
         ),
-        returnValue: _i8.Future<void>.value(),
-        returnValueForMissingStub: _i8.Future<void>.value(),
-      ) as _i8.Future<void>);
+        returnValue: _i9.Future<void>.value(),
+        returnValueForMissingStub: _i9.Future<void>.value(),
+      ) as _i9.Future<void>);
 
   @override
-  _i8.Future<void> updateMediaTags(
+  _i9.Future<void> updateMediaTags(
     String? mediaId,
     List<String>? tagIds,
   ) =>
@@ -524,12 +618,12 @@ class MockIsarMediaDataSource extends _i1.Mock
             tagIds,
           ],
         ),
-        returnValue: _i8.Future<void>.value(),
-        returnValueForMissingStub: _i8.Future<void>.value(),
-      ) as _i8.Future<void>);
+        returnValue: _i9.Future<void>.value(),
+        returnValueForMissingStub: _i9.Future<void>.value(),
+      ) as _i9.Future<void>);
 
   @override
-  _i8.Future<_i5.BatchUpdateResult> updateMediaTagsBatch(
+  _i9.Future<_i5.BatchUpdateResult> updateMediaTagsBatch(
           Map<String, List<String>>? mediaTags) =>
       (super.noSuchMethod(
         Invocation.method(
@@ -537,39 +631,56 @@ class MockIsarMediaDataSource extends _i1.Mock
           [mediaTags],
         ),
         returnValue:
-            _i8.Future<_i5.BatchUpdateResult>.value(_FakeBatchUpdateResult_3(
+            _i9.Future<_i5.BatchUpdateResult>.value(_FakeBatchUpdateResult_3(
           this,
           Invocation.method(
             #updateMediaTagsBatch,
             [mediaTags],
           ),
         )),
-      ) as _i8.Future<_i5.BatchUpdateResult>);
+      ) as _i9.Future<_i5.BatchUpdateResult>);
 
   @override
-  _i8.Future<void> removeMediaByIds(List<String>? mediaIds) =>
+  _i9.Future<void> removeMediaByIds(List<String>? mediaIds) =>
       (super.noSuchMethod(
         Invocation.method(
           #removeMediaByIds,
           [mediaIds],
         ),
-        returnValue: _i8.Future<void>.value(),
-        returnValueForMissingStub: _i8.Future<void>.value(),
-      ) as _i8.Future<void>);
+        returnValue: _i9.Future<void>.value(),
+        returnValueForMissingStub: _i9.Future<void>.value(),
+      ) as _i9.Future<void>);
 
   @override
-  _i8.Future<void> removeMediaForDirectory(String? directoryId) =>
+  _i9.Future<void> replaceDirectoryCache(
+    String? directoryId,
+    List<_i11.MediaModel>? mergedModels,
+  ) =>
+      (super.noSuchMethod(
+        Invocation.method(
+          #replaceDirectoryCache,
+          [
+            directoryId,
+            mergedModels,
+          ],
+        ),
+        returnValue: _i9.Future<void>.value(),
+        returnValueForMissingStub: _i9.Future<void>.value(),
+      ) as _i9.Future<void>);
+
+  @override
+  _i9.Future<void> removeMediaForDirectory(String? directoryId) =>
       (super.noSuchMethod(
         Invocation.method(
           #removeMediaForDirectory,
           [directoryId],
         ),
-        returnValue: _i8.Future<void>.value(),
-        returnValueForMissingStub: _i8.Future<void>.value(),
-      ) as _i8.Future<void>);
+        returnValue: _i9.Future<void>.value(),
+        returnValueForMissingStub: _i9.Future<void>.value(),
+      ) as _i9.Future<void>);
 
   @override
-  _i8.Future<void> migrateDirectoryId(
+  _i9.Future<void> migrateDirectoryId(
     String? legacyDirectoryId,
     String? stableDirectoryId,
   ) =>
@@ -581,12 +692,12 @@ class MockIsarMediaDataSource extends _i1.Mock
             stableDirectoryId,
           ],
         ),
-        returnValue: _i8.Future<void>.value(),
-        returnValueForMissingStub: _i8.Future<void>.value(),
-      ) as _i8.Future<void>);
+        returnValue: _i9.Future<void>.value(),
+        returnValueForMissingStub: _i9.Future<void>.value(),
+      ) as _i9.Future<void>);
 
   @override
-  _i8.Future<void> relocateMedia({
+  _i9.Future<void> relocateMedia({
     required String? mediaId,
     required String? newPath,
     required String? newName,
@@ -607,14 +718,14 @@ class MockIsarMediaDataSource extends _i1.Mock
             #newLastModified: newLastModified,
           },
         ),
-        returnValue: _i8.Future<void>.value(),
-        returnValueForMissingStub: _i8.Future<void>.value(),
-      ) as _i8.Future<void>);
+        returnValue: _i9.Future<void>.value(),
+        returnValueForMissingStub: _i9.Future<void>.value(),
+      ) as _i9.Future<void>);
 
   @override
-  _i8.Future<void> replaceMedia({
+  _i9.Future<void> replaceMedia({
     required String? oldMediaId,
-    required _i10.MediaModel? newMedia,
+    required _i11.MediaModel? newMedia,
   }) =>
       (super.noSuchMethod(
         Invocation.method(
@@ -625,46 +736,46 @@ class MockIsarMediaDataSource extends _i1.Mock
             #newMedia: newMedia,
           },
         ),
-        returnValue: _i8.Future<void>.value(),
-        returnValueForMissingStub: _i8.Future<void>.value(),
-      ) as _i8.Future<void>);
+        returnValue: _i9.Future<void>.value(),
+        returnValueForMissingStub: _i9.Future<void>.value(),
+      ) as _i9.Future<void>);
 
   @override
-  _i8.Future<void> replaceMediaBatch(
-          List<({_i10.MediaModel newMedia, String oldMediaId})>? entries) =>
+  _i9.Future<void> replaceMediaBatch(
+          List<({_i11.MediaModel newMedia, String oldMediaId})>? entries) =>
       (super.noSuchMethod(
         Invocation.method(
           #replaceMediaBatch,
           [entries],
         ),
-        returnValue: _i8.Future<void>.value(),
-        returnValueForMissingStub: _i8.Future<void>.value(),
-      ) as _i8.Future<void>);
+        returnValue: _i9.Future<void>.value(),
+        returnValueForMissingStub: _i9.Future<void>.value(),
+      ) as _i9.Future<void>);
 
   @override
-  _i8.Future<List<_i10.MediaModel>> getMediaUnderPath(String? directoryPath) =>
+  _i9.Future<List<_i11.MediaModel>> getMediaUnderPath(String? directoryPath) =>
       (super.noSuchMethod(
         Invocation.method(
           #getMediaUnderPath,
           [directoryPath],
         ),
         returnValue:
-            _i8.Future<List<_i10.MediaModel>>.value(<_i10.MediaModel>[]),
-      ) as _i8.Future<List<_i10.MediaModel>>);
+            _i9.Future<List<_i11.MediaModel>>.value(<_i11.MediaModel>[]),
+      ) as _i9.Future<List<_i11.MediaModel>>);
 
   @override
-  _i8.Stream<List<_i10.MediaModel>> streamMediaUnderPath(
+  _i9.Stream<List<_i11.MediaModel>> streamMediaUnderPath(
           String? directoryPath) =>
       (super.noSuchMethod(
         Invocation.method(
           #streamMediaUnderPath,
           [directoryPath],
         ),
-        returnValue: _i8.Stream<List<_i10.MediaModel>>.empty(),
-      ) as _i8.Stream<List<_i10.MediaModel>>);
+        returnValue: _i9.Stream<List<_i11.MediaModel>>.empty(),
+      ) as _i9.Stream<List<_i11.MediaModel>>);
 
   @override
-  _i8.Future<Map<String, String>> movedDirectoryIds(
+  _i9.Future<Map<String, String>> movedDirectoryIds(
     Iterable<String>? directoryIds, {
     required String? oldRoot,
     required String? newRoot,
@@ -678,29 +789,29 @@ class MockIsarMediaDataSource extends _i1.Mock
             #newRoot: newRoot,
           },
         ),
-        returnValue: _i8.Future<Map<String, String>>.value(<String, String>{}),
-      ) as _i8.Future<Map<String, String>>);
+        returnValue: _i9.Future<Map<String, String>>.value(<String, String>{}),
+      ) as _i9.Future<Map<String, String>>);
 
   @override
-  _i8.Future<void> clearMedia() => (super.noSuchMethod(
+  _i9.Future<void> clearMedia() => (super.noSuchMethod(
         Invocation.method(
           #clearMedia,
           [],
         ),
-        returnValue: _i8.Future<void>.value(),
-        returnValueForMissingStub: _i8.Future<void>.value(),
-      ) as _i8.Future<void>);
+        returnValue: _i9.Future<void>.value(),
+        returnValueForMissingStub: _i9.Future<void>.value(),
+      ) as _i9.Future<void>);
 
   @override
-  _i8.Future<void> removeMediaNotInDirectories(List<String>? directoryIds) =>
+  _i9.Future<void> removeMediaNotInDirectories(List<String>? directoryIds) =>
       (super.noSuchMethod(
         Invocation.method(
           #removeMediaNotInDirectories,
           [directoryIds],
         ),
-        returnValue: _i8.Future<void>.value(),
-        returnValueForMissingStub: _i8.Future<void>.value(),
-      ) as _i8.Future<void>);
+        returnValue: _i9.Future<void>.value(),
+        returnValueForMissingStub: _i9.Future<void>.value(),
+      ) as _i9.Future<void>);
 }
 
 /// A class which mocks [BookmarkService].
@@ -712,7 +823,7 @@ class MockBookmarkService extends _i1.Mock implements _i2.BookmarkService {
   }
 
   @override
-  _i8.Future<bool> verifyFileSystemIdentity({
+  _i9.Future<bool> verifyFileSystemIdentity({
     required String? path,
     required int? device,
     required int? inode,
@@ -729,43 +840,43 @@ class MockBookmarkService extends _i1.Mock implements _i2.BookmarkService {
             #bookmarkData: bookmarkData,
           },
         ),
-        returnValue: _i8.Future<bool>.value(false),
-      ) as _i8.Future<bool>);
+        returnValue: _i9.Future<bool>.value(false),
+      ) as _i9.Future<bool>);
 
   @override
-  _i8.Future<String> createBookmark(String? directoryPath) =>
+  _i9.Future<String> createBookmark(String? directoryPath) =>
       (super.noSuchMethod(
         Invocation.method(
           #createBookmark,
           [directoryPath],
         ),
-        returnValue: _i8.Future<String>.value(_i13.dummyValue<String>(
+        returnValue: _i9.Future<String>.value(_i14.dummyValue<String>(
           this,
           Invocation.method(
             #createBookmark,
             [directoryPath],
           ),
         )),
-      ) as _i8.Future<String>);
+      ) as _i9.Future<String>);
 
   @override
-  _i8.Future<String> createFileBookmark(String? filePath) =>
+  _i9.Future<String> createFileBookmark(String? filePath) =>
       (super.noSuchMethod(
         Invocation.method(
           #createFileBookmark,
           [filePath],
         ),
-        returnValue: _i8.Future<String>.value(_i13.dummyValue<String>(
+        returnValue: _i9.Future<String>.value(_i14.dummyValue<String>(
           this,
           Invocation.method(
             #createFileBookmark,
             [filePath],
           ),
         )),
-      ) as _i8.Future<String>);
+      ) as _i9.Future<String>);
 
   @override
-  _i8.Future<Map<String, dynamic>> selectDirectoryAndCreateBookmark(
+  _i9.Future<Map<String, dynamic>> selectDirectoryAndCreateBookmark(
           {String? initialDirectoryPath}) =>
       (super.noSuchMethod(
         Invocation.method(
@@ -774,80 +885,80 @@ class MockBookmarkService extends _i1.Mock implements _i2.BookmarkService {
           {#initialDirectoryPath: initialDirectoryPath},
         ),
         returnValue:
-            _i8.Future<Map<String, dynamic>>.value(<String, dynamic>{}),
-      ) as _i8.Future<Map<String, dynamic>>);
+            _i9.Future<Map<String, dynamic>>.value(<String, dynamic>{}),
+      ) as _i9.Future<Map<String, dynamic>>);
 
   @override
-  _i8.Future<String> resolveBookmark(String? bookmarkData) =>
+  _i9.Future<String> resolveBookmark(String? bookmarkData) =>
       (super.noSuchMethod(
         Invocation.method(
           #resolveBookmark,
           [bookmarkData],
         ),
-        returnValue: _i8.Future<String>.value(_i13.dummyValue<String>(
+        returnValue: _i9.Future<String>.value(_i14.dummyValue<String>(
           this,
           Invocation.method(
             #resolveBookmark,
             [bookmarkData],
           ),
         )),
-      ) as _i8.Future<String>);
+      ) as _i9.Future<String>);
 
   @override
-  _i8.Future<_i2.BookmarkInspection> inspectBookmark(String? bookmarkData) =>
+  _i9.Future<_i2.BookmarkInspection> inspectBookmark(String? bookmarkData) =>
       (super.noSuchMethod(
         Invocation.method(
           #inspectBookmark,
           [bookmarkData],
         ),
         returnValue:
-            _i8.Future<_i2.BookmarkInspection>.value(_FakeBookmarkInspection_4(
+            _i9.Future<_i2.BookmarkInspection>.value(_FakeBookmarkInspection_5(
           this,
           Invocation.method(
             #inspectBookmark,
             [bookmarkData],
           ),
         )),
-      ) as _i8.Future<_i2.BookmarkInspection>);
+      ) as _i9.Future<_i2.BookmarkInspection>);
 
   @override
-  _i8.Future<void> stopAccessingBookmark(String? bookmarkData) =>
+  _i9.Future<void> stopAccessingBookmark(String? bookmarkData) =>
       (super.noSuchMethod(
         Invocation.method(
           #stopAccessingBookmark,
           [bookmarkData],
         ),
-        returnValue: _i8.Future<void>.value(),
-        returnValueForMissingStub: _i8.Future<void>.value(),
-      ) as _i8.Future<void>);
+        returnValue: _i9.Future<void>.value(),
+        returnValueForMissingStub: _i9.Future<void>.value(),
+      ) as _i9.Future<void>);
 
   @override
-  _i8.Future<bool> isBookmarkValid(String? bookmarkData) => (super.noSuchMethod(
+  _i9.Future<bool> isBookmarkValid(String? bookmarkData) => (super.noSuchMethod(
         Invocation.method(
           #isBookmarkValid,
           [bookmarkData],
         ),
-        returnValue: _i8.Future<bool>.value(false),
-      ) as _i8.Future<bool>);
+        returnValue: _i9.Future<bool>.value(false),
+      ) as _i9.Future<bool>);
 
   @override
-  _i8.Future<String> startAccessingBookmark(String? bookmarkData) =>
+  _i9.Future<String> startAccessingBookmark(String? bookmarkData) =>
       (super.noSuchMethod(
         Invocation.method(
           #startAccessingBookmark,
           [bookmarkData],
         ),
-        returnValue: _i8.Future<String>.value(_i13.dummyValue<String>(
+        returnValue: _i9.Future<String>.value(_i14.dummyValue<String>(
           this,
           Invocation.method(
             #startAccessingBookmark,
             [bookmarkData],
           ),
         )),
-      ) as _i8.Future<String>);
+      ) as _i9.Future<String>);
 
   @override
-  _i8.Future<String?> moveToTrash(
+  _i9.Future<String?> moveToTrash(
     String? path, {
     String? bookmarkData,
   }) =>
@@ -857,11 +968,11 @@ class MockBookmarkService extends _i1.Mock implements _i2.BookmarkService {
           [path],
           {#bookmarkData: bookmarkData},
         ),
-        returnValue: _i8.Future<String?>.value(),
-      ) as _i8.Future<String?>);
+        returnValue: _i9.Future<String?>.value(),
+      ) as _i9.Future<String?>);
 
   @override
-  _i8.Future<void> revealInFinder(
+  _i9.Future<void> revealInFinder(
     String? path, {
     String? bookmarkData,
   }) =>
@@ -871,17 +982,17 @@ class MockBookmarkService extends _i1.Mock implements _i2.BookmarkService {
           [path],
           {#bookmarkData: bookmarkData},
         ),
-        returnValue: _i8.Future<void>.value(),
-        returnValueForMissingStub: _i8.Future<void>.value(),
-      ) as _i8.Future<void>);
+        returnValue: _i9.Future<void>.value(),
+        returnValueForMissingStub: _i9.Future<void>.value(),
+      ) as _i9.Future<void>);
 
   @override
-  _i8.Future<_i6.FileTransferResult> moveItem({
+  _i9.Future<_i7.FileTransferResult> moveItem({
     required String? sourcePath,
     required String? destinationPath,
     String? sourceBookmarkData,
     String? destinationBookmarkData,
-    _i6.ConflictStrategy? conflictStrategy = _i6.ConflictStrategy.fail,
+    _i7.ConflictStrategy? conflictStrategy = _i7.ConflictStrategy.fail,
   }) =>
       (super.noSuchMethod(
         Invocation.method(
@@ -896,7 +1007,7 @@ class MockBookmarkService extends _i1.Mock implements _i2.BookmarkService {
           },
         ),
         returnValue:
-            _i8.Future<_i6.FileTransferResult>.value(_FakeFileTransferResult_5(
+            _i9.Future<_i7.FileTransferResult>.value(_FakeFileTransferResult_6(
           this,
           Invocation.method(
             #moveItem,
@@ -910,15 +1021,15 @@ class MockBookmarkService extends _i1.Mock implements _i2.BookmarkService {
             },
           ),
         )),
-      ) as _i8.Future<_i6.FileTransferResult>);
+      ) as _i9.Future<_i7.FileTransferResult>);
 
   @override
-  _i8.Future<_i6.FileTransferResult> copyItem({
+  _i9.Future<_i7.FileTransferResult> copyItem({
     required String? sourcePath,
     required String? destinationPath,
     String? sourceBookmarkData,
     String? destinationBookmarkData,
-    _i6.ConflictStrategy? conflictStrategy = _i6.ConflictStrategy.fail,
+    _i7.ConflictStrategy? conflictStrategy = _i7.ConflictStrategy.fail,
   }) =>
       (super.noSuchMethod(
         Invocation.method(
@@ -933,7 +1044,7 @@ class MockBookmarkService extends _i1.Mock implements _i2.BookmarkService {
           },
         ),
         returnValue:
-            _i8.Future<_i6.FileTransferResult>.value(_FakeFileTransferResult_5(
+            _i9.Future<_i7.FileTransferResult>.value(_FakeFileTransferResult_6(
           this,
           Invocation.method(
             #copyItem,
@@ -947,37 +1058,37 @@ class MockBookmarkService extends _i1.Mock implements _i2.BookmarkService {
             },
           ),
         )),
-      ) as _i8.Future<_i6.FileTransferResult>);
+      ) as _i9.Future<_i7.FileTransferResult>);
 }
 
 /// A class which mocks [PermissionService].
 ///
 /// See the documentation for Mockito's code generation for more information.
-class MockPermissionService extends _i1.Mock implements _i7.PermissionService {
+class MockPermissionService extends _i1.Mock implements _i8.PermissionService {
   MockPermissionService() {
     _i1.throwOnMissingStub(this);
   }
 
   @override
-  _i8.Future<bool> hasStoragePermission() => (super.noSuchMethod(
+  _i9.Future<bool> hasStoragePermission() => (super.noSuchMethod(
         Invocation.method(
           #hasStoragePermission,
           [],
         ),
-        returnValue: _i8.Future<bool>.value(false),
-      ) as _i8.Future<bool>);
+        returnValue: _i9.Future<bool>.value(false),
+      ) as _i9.Future<bool>);
 
   @override
-  _i8.Future<bool> requestStoragePermission() => (super.noSuchMethod(
+  _i9.Future<bool> requestStoragePermission() => (super.noSuchMethod(
         Invocation.method(
           #requestStoragePermission,
           [],
         ),
-        returnValue: _i8.Future<bool>.value(false),
-      ) as _i8.Future<bool>);
+        returnValue: _i9.Future<bool>.value(false),
+      ) as _i9.Future<bool>);
 
   @override
-  _i8.Future<_i7.PermissionStatus> checkDirectoryAccess(
+  _i9.Future<_i8.PermissionStatus> checkDirectoryAccess(
     String? directoryPath, {
     String? bookmarkData,
   }) =>
@@ -987,41 +1098,41 @@ class MockPermissionService extends _i1.Mock implements _i7.PermissionService {
           [directoryPath],
           {#bookmarkData: bookmarkData},
         ),
-        returnValue: _i8.Future<_i7.PermissionStatus>.value(
-            _i7.PermissionStatus.granted),
-      ) as _i8.Future<_i7.PermissionStatus>);
+        returnValue: _i9.Future<_i8.PermissionStatus>.value(
+            _i8.PermissionStatus.granted),
+      ) as _i9.Future<_i8.PermissionStatus>);
 
   @override
-  _i8.Future<_i7.BookmarkValidationResult> validateBookmark(
+  _i9.Future<_i8.BookmarkValidationResult> validateBookmark(
           String? bookmarkData) =>
       (super.noSuchMethod(
         Invocation.method(
           #validateBookmark,
           [bookmarkData],
         ),
-        returnValue: _i8.Future<_i7.BookmarkValidationResult>.value(
-            _FakeBookmarkValidationResult_6(
+        returnValue: _i9.Future<_i8.BookmarkValidationResult>.value(
+            _FakeBookmarkValidationResult_7(
           this,
           Invocation.method(
             #validateBookmark,
             [bookmarkData],
           ),
         )),
-      ) as _i8.Future<_i7.BookmarkValidationResult>);
+      ) as _i9.Future<_i8.BookmarkValidationResult>);
 
   @override
-  _i8.Future<_i7.DirectoryRecoveryResult?> recoverDirectoryAccess(
+  _i9.Future<_i8.DirectoryRecoveryResult?> recoverDirectoryAccess(
           String? directoryPath) =>
       (super.noSuchMethod(
         Invocation.method(
           #recoverDirectoryAccess,
           [directoryPath],
         ),
-        returnValue: _i8.Future<_i7.DirectoryRecoveryResult?>.value(),
-      ) as _i8.Future<_i7.DirectoryRecoveryResult?>);
+        returnValue: _i9.Future<_i8.DirectoryRecoveryResult?>.value(),
+      ) as _i9.Future<_i8.DirectoryRecoveryResult?>);
 
   @override
-  _i8.Future<String?> renewBookmark(
+  _i9.Future<String?> renewBookmark(
     String? expiredBookmarkData,
     String? directoryPath,
   ) =>
@@ -1033,11 +1144,11 @@ class MockPermissionService extends _i1.Mock implements _i7.PermissionService {
             directoryPath,
           ],
         ),
-        returnValue: _i8.Future<String?>.value(),
-      ) as _i8.Future<String?>);
+        returnValue: _i9.Future<String?>.value(),
+      ) as _i9.Future<String?>);
 
   @override
-  _i8.Future<_i7.BookmarkValidationResult> validateAndRenewBookmark(
+  _i9.Future<_i8.BookmarkValidationResult> validateAndRenewBookmark(
     String? bookmarkData,
     String? directoryPath,
   ) =>
@@ -1049,8 +1160,8 @@ class MockPermissionService extends _i1.Mock implements _i7.PermissionService {
             directoryPath,
           ],
         ),
-        returnValue: _i8.Future<_i7.BookmarkValidationResult>.value(
-            _FakeBookmarkValidationResult_6(
+        returnValue: _i9.Future<_i8.BookmarkValidationResult>.value(
+            _FakeBookmarkValidationResult_7(
           this,
           Invocation.method(
             #validateAndRenewBookmark,
@@ -1060,7 +1171,7 @@ class MockPermissionService extends _i1.Mock implements _i7.PermissionService {
             ],
           ),
         )),
-      ) as _i8.Future<_i7.BookmarkValidationResult>);
+      ) as _i9.Future<_i8.BookmarkValidationResult>);
 
   @override
   void logPermissionEvent(
@@ -1083,55 +1194,55 @@ class MockPermissionService extends _i1.Mock implements _i7.PermissionService {
       );
 
   @override
-  _i8.Future<bool> canAccessPath(String? path) => (super.noSuchMethod(
+  _i9.Future<bool> canAccessPath(String? path) => (super.noSuchMethod(
         Invocation.method(
           #canAccessPath,
           [path],
         ),
-        returnValue: _i8.Future<bool>.value(false),
-      ) as _i8.Future<bool>);
+        returnValue: _i9.Future<bool>.value(false),
+      ) as _i9.Future<bool>);
 
   @override
-  _i8.Future<bool> canWriteToPath(String? path) => (super.noSuchMethod(
+  _i9.Future<bool> canWriteToPath(String? path) => (super.noSuchMethod(
         Invocation.method(
           #canWriteToPath,
           [path],
         ),
-        returnValue: _i8.Future<bool>.value(false),
-      ) as _i8.Future<bool>);
+        returnValue: _i9.Future<bool>.value(false),
+      ) as _i9.Future<bool>);
 
   @override
-  _i8.Future<void> ensureStoragePermission() => (super.noSuchMethod(
+  _i9.Future<void> ensureStoragePermission() => (super.noSuchMethod(
         Invocation.method(
           #ensureStoragePermission,
           [],
         ),
-        returnValue: _i8.Future<void>.value(),
-        returnValueForMissingStub: _i8.Future<void>.value(),
-      ) as _i8.Future<void>);
+        returnValue: _i9.Future<void>.value(),
+        returnValueForMissingStub: _i9.Future<void>.value(),
+      ) as _i9.Future<void>);
 
   @override
-  _i8.Future<void> ensurePathAccessible(String? path) => (super.noSuchMethod(
+  _i9.Future<void> ensurePathAccessible(String? path) => (super.noSuchMethod(
         Invocation.method(
           #ensurePathAccessible,
           [path],
         ),
-        returnValue: _i8.Future<void>.value(),
-        returnValueForMissingStub: _i8.Future<void>.value(),
-      ) as _i8.Future<void>);
+        returnValue: _i9.Future<void>.value(),
+        returnValueForMissingStub: _i9.Future<void>.value(),
+      ) as _i9.Future<void>);
 
   @override
-  _i8.Future<void> ensurePathWritable(String? path) => (super.noSuchMethod(
+  _i9.Future<void> ensurePathWritable(String? path) => (super.noSuchMethod(
         Invocation.method(
           #ensurePathWritable,
           [path],
         ),
-        returnValue: _i8.Future<void>.value(),
-        returnValueForMissingStub: _i8.Future<void>.value(),
-      ) as _i8.Future<void>);
+        returnValue: _i9.Future<void>.value(),
+        returnValueForMissingStub: _i9.Future<void>.value(),
+      ) as _i9.Future<void>);
 
   @override
-  _i8.Future<_i7.PermissionMonitorResult> monitorDirectoryPermissions(
+  _i9.Future<_i8.PermissionMonitorResult> monitorDirectoryPermissions(
     String? directoryPath, {
     String? bookmarkData,
     Duration? checkInterval = const Duration(minutes: 5),
@@ -1145,8 +1256,8 @@ class MockPermissionService extends _i1.Mock implements _i7.PermissionService {
             #checkInterval: checkInterval,
           },
         ),
-        returnValue: _i8.Future<_i7.PermissionMonitorResult>.value(
-            _FakePermissionMonitorResult_7(
+        returnValue: _i9.Future<_i8.PermissionMonitorResult>.value(
+            _FakePermissionMonitorResult_8(
           this,
           Invocation.method(
             #monitorDirectoryPermissions,
@@ -1157,10 +1268,10 @@ class MockPermissionService extends _i1.Mock implements _i7.PermissionService {
             },
           ),
         )),
-      ) as _i8.Future<_i7.PermissionMonitorResult>);
+      ) as _i9.Future<_i8.PermissionMonitorResult>);
 
   @override
-  _i8.Future<List<_i7.DirectoryPermissionStatus>> validateMultipleDirectories(
+  _i9.Future<List<_i8.DirectoryPermissionStatus>> validateMultipleDirectories(
     List<String>? directoryPaths, {
     Map<String, String?>? bookmarkDataMap,
   }) =>
@@ -1170,7 +1281,7 @@ class MockPermissionService extends _i1.Mock implements _i7.PermissionService {
           [directoryPaths],
           {#bookmarkDataMap: bookmarkDataMap},
         ),
-        returnValue: _i8.Future<List<_i7.DirectoryPermissionStatus>>.value(
-            <_i7.DirectoryPermissionStatus>[]),
-      ) as _i8.Future<List<_i7.DirectoryPermissionStatus>>);
+        returnValue: _i9.Future<List<_i8.DirectoryPermissionStatus>>.value(
+            <_i8.DirectoryPermissionStatus>[]),
+      ) as _i9.Future<List<_i8.DirectoryPermissionStatus>>);
 }

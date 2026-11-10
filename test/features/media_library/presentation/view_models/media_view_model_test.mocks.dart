@@ -3,19 +3,21 @@
 // Do not manually edit this file.
 
 // ignore_for_file: no_leading_underscores_for_library_prefixes
-import 'dart:async' as _i5;
+import 'dart:async' as _i6;
 
-import 'package:media_fast_view/core/utils/batch_update_result.dart' as _i2;
+import 'package:media_fast_view/core/utils/batch_update_result.dart' as _i3;
 import 'package:media_fast_view/features/media_library/data/isar/isar_media_data_source.dart'
-    as _i3;
+    as _i4;
 import 'package:media_fast_view/features/media_library/data/models/media_model.dart'
-    as _i6;
-import 'package:media_fast_view/features/media_library/domain/entities/directory_entity.dart'
-    as _i8;
-import 'package:media_fast_view/features/media_library/domain/repositories/directory_repository.dart'
     as _i7;
+import 'package:media_fast_view/features/media_library/domain/entities/directory_entity.dart'
+    as _i9;
+import 'package:media_fast_view/features/media_library/domain/entities/media_query.dart'
+    as _i2;
+import 'package:media_fast_view/features/media_library/domain/repositories/directory_repository.dart'
+    as _i8;
 import 'package:mockito/mockito.dart' as _i1;
-import 'package:mockito/src/dummies.dart' as _i4;
+import 'package:mockito/src/dummies.dart' as _i5;
 
 // ignore_for_file: type=lint
 // ignore_for_file: avoid_redundant_argument_values
@@ -30,9 +32,19 @@ import 'package:mockito/src/dummies.dart' as _i4;
 // ignore_for_file: camel_case_types
 // ignore_for_file: subtype_of_sealed_class
 
-class _FakeBatchUpdateResult_0 extends _i1.SmartFake
-    implements _i2.BatchUpdateResult {
-  _FakeBatchUpdateResult_0(
+class _FakeMediaPage_0 extends _i1.SmartFake implements _i2.MediaPage {
+  _FakeMediaPage_0(
+    Object parent,
+    Invocation parentInvocation,
+  ) : super(
+          parent,
+          parentInvocation,
+        );
+}
+
+class _FakeBatchUpdateResult_1 extends _i1.SmartFake
+    implements _i3.BatchUpdateResult {
+  _FakeBatchUpdateResult_1(
     Object parent,
     Invocation parentInvocation,
   ) : super(
@@ -45,7 +57,7 @@ class _FakeBatchUpdateResult_0 extends _i1.SmartFake
 ///
 /// See the documentation for Mockito's code generation for more information.
 class MockIsarMediaDataSource extends _i1.Mock
-    implements _i3.IsarMediaDataSource {
+    implements _i4.IsarMediaDataSource {
   MockIsarMediaDataSource() {
     _i1.throwOnMissingStub(this);
   }
@@ -53,66 +65,128 @@ class MockIsarMediaDataSource extends _i1.Mock
   @override
   String get profileId => (super.noSuchMethod(
         Invocation.getter(#profileId),
-        returnValue: _i4.dummyValue<String>(
+        returnValue: _i5.dummyValue<String>(
           this,
           Invocation.getter(#profileId),
         ),
       ) as String);
 
   @override
-  _i5.Future<List<_i6.MediaModel>> getMedia() => (super.noSuchMethod(
+  int get generation => (super.noSuchMethod(
+        Invocation.getter(#generation),
+        returnValue: 0,
+      ) as int);
+
+  @override
+  _i6.Future<List<_i7.MediaModel>> getMedia() => (super.noSuchMethod(
         Invocation.method(
           #getMedia,
           [],
         ),
-        returnValue: _i5.Future<List<_i6.MediaModel>>.value(<_i6.MediaModel>[]),
-      ) as _i5.Future<List<_i6.MediaModel>>);
+        returnValue: _i6.Future<List<_i7.MediaModel>>.value(<_i7.MediaModel>[]),
+      ) as _i6.Future<List<_i7.MediaModel>>);
 
   @override
-  _i5.Future<void> saveMedia(List<_i6.MediaModel>? media) =>
+  _i6.Future<void> saveMedia(List<_i7.MediaModel>? media) =>
       (super.noSuchMethod(
         Invocation.method(
           #saveMedia,
           [media],
         ),
-        returnValue: _i5.Future<void>.value(),
-        returnValueForMissingStub: _i5.Future<void>.value(),
-      ) as _i5.Future<void>);
+        returnValue: _i6.Future<void>.value(),
+        returnValueForMissingStub: _i6.Future<void>.value(),
+      ) as _i6.Future<void>);
 
   @override
-  _i5.Future<void> upsertMedia(List<_i6.MediaModel>? media) =>
+  _i6.Future<void> upsertMedia(List<_i7.MediaModel>? media) =>
       (super.noSuchMethod(
         Invocation.method(
           #upsertMedia,
           [media],
         ),
-        returnValue: _i5.Future<void>.value(),
-        returnValueForMissingStub: _i5.Future<void>.value(),
-      ) as _i5.Future<void>);
+        returnValue: _i6.Future<void>.value(),
+        returnValueForMissingStub: _i6.Future<void>.value(),
+      ) as _i6.Future<void>);
 
   @override
-  _i5.Future<List<_i6.MediaModel>> getMediaForDirectory(String? directoryId) =>
+  _i6.Future<List<_i7.MediaModel>> getMediaForDirectory(String? directoryId) =>
       (super.noSuchMethod(
         Invocation.method(
           #getMediaForDirectory,
           [directoryId],
         ),
-        returnValue: _i5.Future<List<_i6.MediaModel>>.value(<_i6.MediaModel>[]),
-      ) as _i5.Future<List<_i6.MediaModel>>);
+        returnValue: _i6.Future<List<_i7.MediaModel>>.value(<_i7.MediaModel>[]),
+      ) as _i6.Future<List<_i7.MediaModel>>);
 
   @override
-  _i5.Future<void> addMedia(List<_i6.MediaModel>? mediaItems) =>
+  _i6.Future<_i7.MediaModel?> getMediaById(String? mediaId) =>
+      (super.noSuchMethod(
+        Invocation.method(
+          #getMediaById,
+          [mediaId],
+        ),
+        returnValue: _i6.Future<_i7.MediaModel?>.value(),
+      ) as _i6.Future<_i7.MediaModel?>);
+
+  @override
+  _i6.Future<List<_i7.MediaModel>> resolveMediaByIds(List<String>? mediaIds) =>
+      (super.noSuchMethod(
+        Invocation.method(
+          #resolveMediaByIds,
+          [mediaIds],
+        ),
+        returnValue: _i6.Future<List<_i7.MediaModel>>.value(<_i7.MediaModel>[]),
+      ) as _i6.Future<List<_i7.MediaModel>>);
+
+  @override
+  _i6.Future<_i2.MediaPage> queryMediaPage(_i2.MediaQuery? query) =>
+      (super.noSuchMethod(
+        Invocation.method(
+          #queryMediaPage,
+          [query],
+        ),
+        returnValue: _i6.Future<_i2.MediaPage>.value(_FakeMediaPage_0(
+          this,
+          Invocation.method(
+            #queryMediaPage,
+            [query],
+          ),
+        )),
+      ) as _i6.Future<_i2.MediaPage>);
+
+  @override
+  _i6.Future<int> countMedia(_i2.MediaQuery? query) => (super.noSuchMethod(
+        Invocation.method(
+          #countMedia,
+          [query],
+        ),
+        returnValue: _i6.Future<int>.value(0),
+      ) as _i6.Future<int>);
+
+  @override
+  _i6.Stream<List<_i7.MediaModel>> streamMediaBatches({int? batchSize = 256}) =>
+      (super.noSuchMethod(
+        Invocation.method(
+          #streamMediaBatches,
+          [],
+          {#batchSize: batchSize},
+        ),
+        returnValue: _i6.Stream<List<_i7.MediaModel>>.empty(),
+      ) as _i6.Stream<List<_i7.MediaModel>>);
+
+  @override
+  _i6.Future<void> addMedia(List<_i7.MediaModel>? mediaItems) =>
       (super.noSuchMethod(
         Invocation.method(
           #addMedia,
           [mediaItems],
         ),
-        returnValue: _i5.Future<void>.value(),
-        returnValueForMissingStub: _i5.Future<void>.value(),
-      ) as _i5.Future<void>);
+        returnValue: _i6.Future<void>.value(),
+        returnValueForMissingStub: _i6.Future<void>.value(),
+      ) as _i6.Future<void>);
 
   @override
-  _i5.Future<void> updateMediaTags(
+  _i6.Future<void> updateMediaTags(
     String? mediaId,
     List<String>? tagIds,
   ) =>
@@ -124,12 +198,12 @@ class MockIsarMediaDataSource extends _i1.Mock
             tagIds,
           ],
         ),
-        returnValue: _i5.Future<void>.value(),
-        returnValueForMissingStub: _i5.Future<void>.value(),
-      ) as _i5.Future<void>);
+        returnValue: _i6.Future<void>.value(),
+        returnValueForMissingStub: _i6.Future<void>.value(),
+      ) as _i6.Future<void>);
 
   @override
-  _i5.Future<_i2.BatchUpdateResult> updateMediaTagsBatch(
+  _i6.Future<_i3.BatchUpdateResult> updateMediaTagsBatch(
           Map<String, List<String>>? mediaTags) =>
       (super.noSuchMethod(
         Invocation.method(
@@ -137,39 +211,56 @@ class MockIsarMediaDataSource extends _i1.Mock
           [mediaTags],
         ),
         returnValue:
-            _i5.Future<_i2.BatchUpdateResult>.value(_FakeBatchUpdateResult_0(
+            _i6.Future<_i3.BatchUpdateResult>.value(_FakeBatchUpdateResult_1(
           this,
           Invocation.method(
             #updateMediaTagsBatch,
             [mediaTags],
           ),
         )),
-      ) as _i5.Future<_i2.BatchUpdateResult>);
+      ) as _i6.Future<_i3.BatchUpdateResult>);
 
   @override
-  _i5.Future<void> removeMediaByIds(List<String>? mediaIds) =>
+  _i6.Future<void> removeMediaByIds(List<String>? mediaIds) =>
       (super.noSuchMethod(
         Invocation.method(
           #removeMediaByIds,
           [mediaIds],
         ),
-        returnValue: _i5.Future<void>.value(),
-        returnValueForMissingStub: _i5.Future<void>.value(),
-      ) as _i5.Future<void>);
+        returnValue: _i6.Future<void>.value(),
+        returnValueForMissingStub: _i6.Future<void>.value(),
+      ) as _i6.Future<void>);
 
   @override
-  _i5.Future<void> removeMediaForDirectory(String? directoryId) =>
+  _i6.Future<void> replaceDirectoryCache(
+    String? directoryId,
+    List<_i7.MediaModel>? mergedModels,
+  ) =>
+      (super.noSuchMethod(
+        Invocation.method(
+          #replaceDirectoryCache,
+          [
+            directoryId,
+            mergedModels,
+          ],
+        ),
+        returnValue: _i6.Future<void>.value(),
+        returnValueForMissingStub: _i6.Future<void>.value(),
+      ) as _i6.Future<void>);
+
+  @override
+  _i6.Future<void> removeMediaForDirectory(String? directoryId) =>
       (super.noSuchMethod(
         Invocation.method(
           #removeMediaForDirectory,
           [directoryId],
         ),
-        returnValue: _i5.Future<void>.value(),
-        returnValueForMissingStub: _i5.Future<void>.value(),
-      ) as _i5.Future<void>);
+        returnValue: _i6.Future<void>.value(),
+        returnValueForMissingStub: _i6.Future<void>.value(),
+      ) as _i6.Future<void>);
 
   @override
-  _i5.Future<void> migrateDirectoryId(
+  _i6.Future<void> migrateDirectoryId(
     String? legacyDirectoryId,
     String? stableDirectoryId,
   ) =>
@@ -181,12 +272,12 @@ class MockIsarMediaDataSource extends _i1.Mock
             stableDirectoryId,
           ],
         ),
-        returnValue: _i5.Future<void>.value(),
-        returnValueForMissingStub: _i5.Future<void>.value(),
-      ) as _i5.Future<void>);
+        returnValue: _i6.Future<void>.value(),
+        returnValueForMissingStub: _i6.Future<void>.value(),
+      ) as _i6.Future<void>);
 
   @override
-  _i5.Future<void> relocateMedia({
+  _i6.Future<void> relocateMedia({
     required String? mediaId,
     required String? newPath,
     required String? newName,
@@ -207,14 +298,14 @@ class MockIsarMediaDataSource extends _i1.Mock
             #newLastModified: newLastModified,
           },
         ),
-        returnValue: _i5.Future<void>.value(),
-        returnValueForMissingStub: _i5.Future<void>.value(),
-      ) as _i5.Future<void>);
+        returnValue: _i6.Future<void>.value(),
+        returnValueForMissingStub: _i6.Future<void>.value(),
+      ) as _i6.Future<void>);
 
   @override
-  _i5.Future<void> replaceMedia({
+  _i6.Future<void> replaceMedia({
     required String? oldMediaId,
-    required _i6.MediaModel? newMedia,
+    required _i7.MediaModel? newMedia,
   }) =>
       (super.noSuchMethod(
         Invocation.method(
@@ -225,45 +316,45 @@ class MockIsarMediaDataSource extends _i1.Mock
             #newMedia: newMedia,
           },
         ),
-        returnValue: _i5.Future<void>.value(),
-        returnValueForMissingStub: _i5.Future<void>.value(),
-      ) as _i5.Future<void>);
+        returnValue: _i6.Future<void>.value(),
+        returnValueForMissingStub: _i6.Future<void>.value(),
+      ) as _i6.Future<void>);
 
   @override
-  _i5.Future<void> replaceMediaBatch(
-          List<({_i6.MediaModel newMedia, String oldMediaId})>? entries) =>
+  _i6.Future<void> replaceMediaBatch(
+          List<({_i7.MediaModel newMedia, String oldMediaId})>? entries) =>
       (super.noSuchMethod(
         Invocation.method(
           #replaceMediaBatch,
           [entries],
         ),
-        returnValue: _i5.Future<void>.value(),
-        returnValueForMissingStub: _i5.Future<void>.value(),
-      ) as _i5.Future<void>);
+        returnValue: _i6.Future<void>.value(),
+        returnValueForMissingStub: _i6.Future<void>.value(),
+      ) as _i6.Future<void>);
 
   @override
-  _i5.Future<List<_i6.MediaModel>> getMediaUnderPath(String? directoryPath) =>
+  _i6.Future<List<_i7.MediaModel>> getMediaUnderPath(String? directoryPath) =>
       (super.noSuchMethod(
         Invocation.method(
           #getMediaUnderPath,
           [directoryPath],
         ),
-        returnValue: _i5.Future<List<_i6.MediaModel>>.value(<_i6.MediaModel>[]),
-      ) as _i5.Future<List<_i6.MediaModel>>);
+        returnValue: _i6.Future<List<_i7.MediaModel>>.value(<_i7.MediaModel>[]),
+      ) as _i6.Future<List<_i7.MediaModel>>);
 
   @override
-  _i5.Stream<List<_i6.MediaModel>> streamMediaUnderPath(
+  _i6.Stream<List<_i7.MediaModel>> streamMediaUnderPath(
           String? directoryPath) =>
       (super.noSuchMethod(
         Invocation.method(
           #streamMediaUnderPath,
           [directoryPath],
         ),
-        returnValue: _i5.Stream<List<_i6.MediaModel>>.empty(),
-      ) as _i5.Stream<List<_i6.MediaModel>>);
+        returnValue: _i6.Stream<List<_i7.MediaModel>>.empty(),
+      ) as _i6.Stream<List<_i7.MediaModel>>);
 
   @override
-  _i5.Future<Map<String, String>> movedDirectoryIds(
+  _i6.Future<Map<String, String>> movedDirectoryIds(
     Iterable<String>? directoryIds, {
     required String? oldRoot,
     required String? newRoot,
@@ -277,63 +368,63 @@ class MockIsarMediaDataSource extends _i1.Mock
             #newRoot: newRoot,
           },
         ),
-        returnValue: _i5.Future<Map<String, String>>.value(<String, String>{}),
-      ) as _i5.Future<Map<String, String>>);
+        returnValue: _i6.Future<Map<String, String>>.value(<String, String>{}),
+      ) as _i6.Future<Map<String, String>>);
 
   @override
-  _i5.Future<void> clearMedia() => (super.noSuchMethod(
+  _i6.Future<void> clearMedia() => (super.noSuchMethod(
         Invocation.method(
           #clearMedia,
           [],
         ),
-        returnValue: _i5.Future<void>.value(),
-        returnValueForMissingStub: _i5.Future<void>.value(),
-      ) as _i5.Future<void>);
+        returnValue: _i6.Future<void>.value(),
+        returnValueForMissingStub: _i6.Future<void>.value(),
+      ) as _i6.Future<void>);
 
   @override
-  _i5.Future<void> removeMediaNotInDirectories(List<String>? directoryIds) =>
+  _i6.Future<void> removeMediaNotInDirectories(List<String>? directoryIds) =>
       (super.noSuchMethod(
         Invocation.method(
           #removeMediaNotInDirectories,
           [directoryIds],
         ),
-        returnValue: _i5.Future<void>.value(),
-        returnValueForMissingStub: _i5.Future<void>.value(),
-      ) as _i5.Future<void>);
+        returnValue: _i6.Future<void>.value(),
+        returnValueForMissingStub: _i6.Future<void>.value(),
+      ) as _i6.Future<void>);
 }
 
 /// A class which mocks [DirectoryRepository].
 ///
 /// See the documentation for Mockito's code generation for more information.
 class MockDirectoryRepository extends _i1.Mock
-    implements _i7.DirectoryRepository {
+    implements _i8.DirectoryRepository {
   MockDirectoryRepository() {
     _i1.throwOnMissingStub(this);
   }
 
   @override
-  _i5.Future<List<_i8.DirectoryEntity>> getDirectories() => (super.noSuchMethod(
+  _i6.Future<List<_i9.DirectoryEntity>> getDirectories() => (super.noSuchMethod(
         Invocation.method(
           #getDirectories,
           [],
         ),
-        returnValue: _i5.Future<List<_i8.DirectoryEntity>>.value(
-            <_i8.DirectoryEntity>[]),
-      ) as _i5.Future<List<_i8.DirectoryEntity>>);
+        returnValue: _i6.Future<List<_i9.DirectoryEntity>>.value(
+            <_i9.DirectoryEntity>[]),
+      ) as _i6.Future<List<_i9.DirectoryEntity>>);
 
   @override
-  _i5.Future<_i8.DirectoryEntity?> getDirectoryById(String? id) =>
+  _i6.Future<_i9.DirectoryEntity?> getDirectoryById(String? id) =>
       (super.noSuchMethod(
         Invocation.method(
           #getDirectoryById,
           [id],
         ),
-        returnValue: _i5.Future<_i8.DirectoryEntity?>.value(),
-      ) as _i5.Future<_i8.DirectoryEntity?>);
+        returnValue: _i6.Future<_i9.DirectoryEntity?>.value(),
+      ) as _i6.Future<_i9.DirectoryEntity?>);
 
   @override
-  _i5.Future<void> addDirectory(
-    _i8.DirectoryEntity? directory, {
+  _i6.Future<void> addDirectory(
+    _i9.DirectoryEntity? directory, {
     bool? silent = false,
   }) =>
       (super.noSuchMethod(
@@ -342,45 +433,45 @@ class MockDirectoryRepository extends _i1.Mock
           [directory],
           {#silent: silent},
         ),
-        returnValue: _i5.Future<void>.value(),
-        returnValueForMissingStub: _i5.Future<void>.value(),
-      ) as _i5.Future<void>);
+        returnValue: _i6.Future<void>.value(),
+        returnValueForMissingStub: _i6.Future<void>.value(),
+      ) as _i6.Future<void>);
 
   @override
-  _i5.Future<void> removeDirectory(String? id) => (super.noSuchMethod(
+  _i6.Future<void> removeDirectory(String? id) => (super.noSuchMethod(
         Invocation.method(
           #removeDirectory,
           [id],
         ),
-        returnValue: _i5.Future<void>.value(),
-        returnValueForMissingStub: _i5.Future<void>.value(),
-      ) as _i5.Future<void>);
+        returnValue: _i6.Future<void>.value(),
+        returnValueForMissingStub: _i6.Future<void>.value(),
+      ) as _i6.Future<void>);
 
   @override
-  _i5.Future<List<_i8.DirectoryEntity>> searchDirectories(String? query) =>
+  _i6.Future<List<_i9.DirectoryEntity>> searchDirectories(String? query) =>
       (super.noSuchMethod(
         Invocation.method(
           #searchDirectories,
           [query],
         ),
-        returnValue: _i5.Future<List<_i8.DirectoryEntity>>.value(
-            <_i8.DirectoryEntity>[]),
-      ) as _i5.Future<List<_i8.DirectoryEntity>>);
+        returnValue: _i6.Future<List<_i9.DirectoryEntity>>.value(
+            <_i9.DirectoryEntity>[]),
+      ) as _i6.Future<List<_i9.DirectoryEntity>>);
 
   @override
-  _i5.Future<List<_i8.DirectoryEntity>> filterDirectoriesByTags(
+  _i6.Future<List<_i9.DirectoryEntity>> filterDirectoriesByTags(
           List<String>? tagIds) =>
       (super.noSuchMethod(
         Invocation.method(
           #filterDirectoriesByTags,
           [tagIds],
         ),
-        returnValue: _i5.Future<List<_i8.DirectoryEntity>>.value(
-            <_i8.DirectoryEntity>[]),
-      ) as _i5.Future<List<_i8.DirectoryEntity>>);
+        returnValue: _i6.Future<List<_i9.DirectoryEntity>>.value(
+            <_i9.DirectoryEntity>[]),
+      ) as _i6.Future<List<_i9.DirectoryEntity>>);
 
   @override
-  _i5.Future<void> updateDirectoryTags(
+  _i6.Future<void> updateDirectoryTags(
     String? directoryId,
     List<String>? tagIds,
   ) =>
@@ -392,12 +483,12 @@ class MockDirectoryRepository extends _i1.Mock
             tagIds,
           ],
         ),
-        returnValue: _i5.Future<void>.value(),
-        returnValueForMissingStub: _i5.Future<void>.value(),
-      ) as _i5.Future<void>);
+        returnValue: _i6.Future<void>.value(),
+        returnValueForMissingStub: _i6.Future<void>.value(),
+      ) as _i6.Future<void>);
 
   @override
-  _i5.Future<_i2.BatchUpdateResult> updateDirectoryTagsBatch(
+  _i6.Future<_i3.BatchUpdateResult> updateDirectoryTagsBatch(
           Map<String, List<String>>? directoryTags) =>
       (super.noSuchMethod(
         Invocation.method(
@@ -405,17 +496,17 @@ class MockDirectoryRepository extends _i1.Mock
           [directoryTags],
         ),
         returnValue:
-            _i5.Future<_i2.BatchUpdateResult>.value(_FakeBatchUpdateResult_0(
+            _i6.Future<_i3.BatchUpdateResult>.value(_FakeBatchUpdateResult_1(
           this,
           Invocation.method(
             #updateDirectoryTagsBatch,
             [directoryTags],
           ),
         )),
-      ) as _i5.Future<_i2.BatchUpdateResult>);
+      ) as _i6.Future<_i3.BatchUpdateResult>);
 
   @override
-  _i5.Future<void> updateDirectoryBookmark(
+  _i6.Future<void> updateDirectoryBookmark(
     String? directoryId,
     String? bookmarkData,
   ) =>
@@ -427,12 +518,12 @@ class MockDirectoryRepository extends _i1.Mock
             bookmarkData,
           ],
         ),
-        returnValue: _i5.Future<void>.value(),
-        returnValueForMissingStub: _i5.Future<void>.value(),
-      ) as _i5.Future<void>);
+        returnValue: _i6.Future<void>.value(),
+        returnValueForMissingStub: _i6.Future<void>.value(),
+      ) as _i6.Future<void>);
 
   @override
-  _i5.Future<void> updateDirectoryMetadata(
+  _i6.Future<void> updateDirectoryMetadata(
     String? directoryId, {
     String? path,
     String? name,
@@ -448,27 +539,27 @@ class MockDirectoryRepository extends _i1.Mock
             #bookmarkData: bookmarkData,
           },
         ),
-        returnValue: _i5.Future<void>.value(),
-        returnValueForMissingStub: _i5.Future<void>.value(),
-      ) as _i5.Future<void>);
+        returnValue: _i6.Future<void>.value(),
+        returnValueForMissingStub: _i6.Future<void>.value(),
+      ) as _i6.Future<void>);
 
   @override
-  _i5.Future<void> refreshChangedLibraryRoots() => (super.noSuchMethod(
+  _i6.Future<void> refreshChangedLibraryRoots() => (super.noSuchMethod(
         Invocation.method(
           #refreshChangedLibraryRoots,
           [],
         ),
-        returnValue: _i5.Future<void>.value(),
-        returnValueForMissingStub: _i5.Future<void>.value(),
-      ) as _i5.Future<void>);
+        returnValue: _i6.Future<void>.value(),
+        returnValueForMissingStub: _i6.Future<void>.value(),
+      ) as _i6.Future<void>);
 
   @override
-  _i5.Future<void> clearAllDirectories() => (super.noSuchMethod(
+  _i6.Future<void> clearAllDirectories() => (super.noSuchMethod(
         Invocation.method(
           #clearAllDirectories,
           [],
         ),
-        returnValue: _i5.Future<void>.value(),
-        returnValueForMissingStub: _i5.Future<void>.value(),
-      ) as _i5.Future<void>);
+        returnValue: _i6.Future<void>.value(),
+        returnValueForMissingStub: _i6.Future<void>.value(),
+      ) as _i6.Future<void>);
 }
