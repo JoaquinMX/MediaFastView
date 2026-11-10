@@ -60,6 +60,18 @@ class _FailingWriteCache extends ThumbnailDiskCache {
   }
 }
 
+class _TrimCountingCache extends ThumbnailDiskCache {
+  _TrimCountingCache({required super.directoryResolver});
+
+  int trims = 0;
+
+  @override
+  Future<void> trim() {
+    trims += 1;
+    return super.trim();
+  }
+}
+
 
 class _CountingMediaRepositoryFake extends Fake implements MediaRepository {
   _CountingMediaRepositoryFake(this.media);
@@ -452,5 +464,131 @@ void main() {
       flakyGenerator.requests.map((request) => request.thumbnailSize).toSet(),
       <ThumbnailSize>{ThumbnailSize.medium},
     );
+  });
+
+  test('pre-cancelled batch skips trim and reports cancelled', () async {
+    final countingCache = _TrimCountingCache(
+      directoryResolver: () async => temporaryDirectory,
+    );
+    final countingCoordinator = ThumbnailCoordinator(
+      generator: generator,
+      cache: countingCache,
+    );
+    addTearDown(countingCoordinator.dispose);
+    final mediaRepository = _CountingMediaRepositoryFake(<MediaEntity>[
+      _media('/Photos/image.jpg', MediaType.image),
+    ]);
+    final directoryRepository = _CountingDirectoryRepositoryFake(
+      const <DirectoryEntity>[],
+    );
+    final useCase = GenerateThumbnailsUseCase(
+      mediaRepository: mediaRepository,
+      directoryRepository: directoryRepository,
+      coordinator: countingCoordinator,
+      cache: countingCache,
+    );
+    final token = ThumbnailCancellationToken()..cancel();
+
+    final result = await useCase(cancellationToken: token);
+
+    expect(result.status, ThumbnailBatchStatus.cancelled);
+    expect(result.total, 0);
+    expect(result.completed, 0);
+    expect(mediaRepository.calls, 0);
+    expect(directoryRepository.calls, 0);
+    expect(generator.requests, isEmpty);
+    expect(countingCache.trims, 0);
+  });
+
+  test('cancelled batch skips trim when nothing was attempted', () async {
+    final countingCache = _TrimCountingCache(
+      directoryResolver: () async => temporaryDirectory,
+    );
+    final countingCoordinator = ThumbnailCoordinator(
+      generator: generator,
+      cache: countingCache,
+    );
+    addTearDown(countingCoordinator.dispose);
+    final token = ThumbnailCancellationToken();
+    final mediaRepository = _CancellingMediaRepositoryFake(
+      <MediaEntity>[_media('/Photos/image.jpg', MediaType.image)],
+      token,
+    );
+    final useCase = GenerateThumbnailsUseCase(
+      mediaRepository: mediaRepository,
+      directoryRepository: _CountingDirectoryRepositoryFake(
+        const <DirectoryEntity>[],
+      ),
+      coordinator: countingCoordinator,
+      cache: countingCache,
+    );
+
+    final result = await useCase(cancellationToken: token);
+
+    expect(result.status, ThumbnailBatchStatus.cancelled);
+    expect(result.completed, 0);
+    expect(generator.requests, isEmpty);
+    expect(countingCache.trims, 0);
+  });
+
+  test('empty batch skips trim and reports completed', () async {
+    final countingCache = _TrimCountingCache(
+      directoryResolver: () async => temporaryDirectory,
+    );
+    final countingCoordinator = ThumbnailCoordinator(
+      generator: generator,
+      cache: countingCache,
+    );
+    addTearDown(countingCoordinator.dispose);
+    final progressEvents = <ThumbnailBatchProgress>[];
+    final useCase = GenerateThumbnailsUseCase(
+      mediaRepository: _MediaRepositoryFake(<MediaEntity>[
+        _media('/Photos/notes.txt', MediaType.text),
+      ]),
+      directoryRepository: _ThrowingDirectoryRepositoryFake(),
+      coordinator: countingCoordinator,
+      cache: countingCache,
+    );
+
+    final result = await useCase(
+      cancellationToken: ThumbnailCancellationToken(),
+      onProgress: progressEvents.add,
+    );
+
+    expect(result.status, ThumbnailBatchStatus.completed);
+    expect(result.total, 0);
+    expect(generator.requests, isEmpty);
+    expect(countingCache.trims, 0);
+    expect(progressEvents.first.status, ThumbnailBatchStatus.running);
+    expect(progressEvents.last.status, ThumbnailBatchStatus.completed);
+  });
+
+  test('batch that attempts work still trims once before reporting',
+      () async {
+    final countingCache = _TrimCountingCache(
+      directoryResolver: () async => temporaryDirectory,
+    );
+    final countingCoordinator = ThumbnailCoordinator(
+      generator: generator,
+      cache: countingCache,
+    );
+    addTearDown(countingCoordinator.dispose);
+    final useCase = GenerateThumbnailsUseCase(
+      mediaRepository: _MediaRepositoryFake(<MediaEntity>[
+        _media('/Photos/image.jpg', MediaType.image),
+      ]),
+      directoryRepository: _DirectoryRepositoryFake(const <DirectoryEntity>[]),
+      coordinator: countingCoordinator,
+      cache: countingCache,
+    );
+
+    final result = await useCase(
+      cancellationToken: ThumbnailCancellationToken(),
+    );
+
+    expect(result.status, ThumbnailBatchStatus.completed);
+    expect(result.total, 1);
+    expect(result.generated, 1);
+    expect(countingCache.trims, 1);
   });
 }

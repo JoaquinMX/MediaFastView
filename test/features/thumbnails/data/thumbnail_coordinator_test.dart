@@ -93,6 +93,23 @@ class _ProgressGenerator extends _ControlledGenerator
   }
 }
 
+class _GatedReadCache extends ThumbnailDiskCache {
+  _GatedReadCache({required super.directoryResolver, this.gateFirstRead = false});
+
+  final bool gateFirstRead;
+  final Completer<File?> gate = Completer<File?>();
+  int reads = 0;
+
+  @override
+  Future<File?> read(ThumbnailRequest request) {
+    reads += 1;
+    if (gateFirstRead && reads == 1) {
+      return gate.future;
+    }
+    return super.read(request);
+  }
+}
+
 class _CountingCache extends ThumbnailDiskCache {
   _CountingCache({required super.directoryResolver});
 
@@ -423,4 +440,82 @@ void main() {
       expect(result.isCacheHit, isFalse);
     },
   );
+
+  test(
+    'a timed-out disk lookup releases its key so later loads retry',
+    () async {
+      const lookupTimeout = Duration(milliseconds: 50);
+      final gatedCache = _GatedReadCache(
+        directoryResolver: () async => temporaryDirectory,
+        gateFirstRead: true,
+      );
+      final retryCoordinator = ThumbnailCoordinator(
+        generator: generator,
+        cache: gatedCache,
+        diskLookupTimeout: lookupTimeout,
+      );
+      addTearDown(retryCoordinator.dispose);
+
+      final request = _diskRequest('/library/wedged-lookup.jpg');
+      final stopwatch = Stopwatch()..start();
+      final wedged = retryCoordinator.load(request);
+      await expectLater(wedged, throwsA(isA<TimeoutException>()));
+      // The lookup was bounded instead of hanging forever.
+      expect(stopwatch.elapsed, greaterThanOrEqualTo(lookupTimeout));
+      expect(gatedCache.reads, 1);
+
+      // The key was dropped on timeout: unblock the cache and retry. The
+      // second load re-resolves (instead of reusing the wedged future) and
+      // proceeds to generation.
+      gatedCache.gate.complete(null);
+      final retried = retryCoordinator.load(request);
+      for (
+        var i = 0;
+        i < 100 && generator.generations.isEmpty;
+        i++
+      ) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(gatedCache.reads, 2);
+      expect(generator.generations, hasLength(1));
+      generator.complete(0);
+
+      final result = await retried;
+      expect(result.isCacheHit, isFalse);
+      expect(result.payload, isA<FileThumbnailPayload>());
+    },
+  );
+
+  test('dispose drops in-flight disk lookups', () async {
+    final gatedCache = _GatedReadCache(
+      directoryResolver: () async => temporaryDirectory,
+      gateFirstRead: true,
+    );
+    final disposingCoordinator = ThumbnailCoordinator(
+      generator: generator,
+      cache: gatedCache,
+      diskLookupTimeout: const Duration(milliseconds: 50),
+    );
+
+    final request = _diskRequest('/library/dispose-during-lookup.jpg');
+    final pending = disposingCoordinator.load(request);
+    final pendingExpectation = expectLater(
+      pending,
+      throwsA(isA<TimeoutException>()),
+    );
+
+    // Dispose must return promptly even with a lookup in flight, and must
+    // not leave the key wedged behind.
+    await disposingCoordinator.dispose().timeout(
+      const Duration(seconds: 5),
+    );
+    await pendingExpectation;
+    expect(gatedCache.reads, 1);
+
+    // The coordinator is shut down: new loads are rejected immediately.
+    await expectLater(
+      disposingCoordinator.load(request),
+      throwsA(isA<ThumbnailCancelledException>()),
+    );
+  });
 }

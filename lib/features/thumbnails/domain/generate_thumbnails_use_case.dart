@@ -72,6 +72,7 @@ class GenerateThumbnailsUseCase {
     }
 
     var sawCancellationException = false;
+    var attemptedAny = false;
     var progress = ThumbnailBatchProgress(
       status: ThumbnailBatchStatus.running,
       total: media.length,
@@ -92,6 +93,7 @@ class GenerateThumbnailsUseCase {
       try {
         final bookmark =
             item.bookmarkData ?? resolveBookmarkForPath(item.path, directories);
+        attemptedAny = true;
         final result = await _coordinator.load(
           ThumbnailRequest.fromMedia(
             item,
@@ -128,7 +130,12 @@ class GenerateThumbnailsUseCase {
       onProgress?.call(progress);
     }
 
-    await _trimBestEffort();
+    // Only trim when this batch actually attempted work: pre-attempt
+    // cancellation must report the cancelled summary immediately instead of
+    // paying for unmetered filesystem work first.
+    if (attemptedAny) {
+      await _trimBestEffort();
+    }
     final cancelled =
         cancellationToken.isCancelled || sawCancellationException;
     progress = progress.copyWith(
@@ -141,7 +148,8 @@ class GenerateThumbnailsUseCase {
     return progress;
   }
 
-  /// Emits a zero-work batch without touching the directory repository.
+  /// Emits a zero-work batch without touching the directory repository or
+  /// the disk cache: nothing was attempted, so there is no work to trim.
   Future<ThumbnailBatchProgress> _finishEmpty({
     required ThumbnailCancellationToken cancellationToken,
     ThumbnailBatchProgressCallback? onProgress,
@@ -155,7 +163,6 @@ class GenerateThumbnailsUseCase {
       failed: 0,
     );
     onProgress?.call(progress);
-    await _trimBestEffort();
     progress = progress.copyWith(
       status: cancellationToken.isCancelled
           ? ThumbnailBatchStatus.cancelled
@@ -166,11 +173,13 @@ class GenerateThumbnailsUseCase {
     return progress;
   }
 
+  /// Reports a batch cancelled before any item was attempted. Skips the
+  /// trim so the terminal state is reported without unmetered filesystem
+  /// work delaying it.
   Future<ThumbnailBatchProgress> _finishCancelled({
     required int total,
     ThumbnailBatchProgressCallback? onProgress,
   }) async {
-    await _trimBestEffort();
     final progress = ThumbnailBatchProgress(
       status: ThumbnailBatchStatus.cancelled,
       total: total,

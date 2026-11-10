@@ -21,11 +21,30 @@ class ThumbnailDiskCache {
   static const int _algorithmVersion = 1;
   static const int _trimWriteInterval = 100;
 
+  /// Candidate temporary names tried per write before giving up. Indexed so
+  /// a collision (or a pre-planted path) moves on to the next name instead
+  /// of ever following the existing file.
+  static const int _tempCreateAttempts = 4;
+
   final CacheDirectoryResolver _directoryResolver;
   final int maximumBytes;
   int _writesSinceTrim = 0;
   Future<void>? _trimFuture;
+
+  /// Set while a trim cycle is running and at least one joiner (or writer)
+  /// asked for another pass. The runner performs a single follow-up scan
+  /// covering every joiner instead of one full scan per caller.
+  bool _trimFollowUpRequested = false;
   Directory? _cachedDirectory;
+
+  /// Diagnostics only (no user-visible behavior): how many trim scans ran
+  /// and how many trim deletions/scans failed. Lets tests assert coalescing
+  /// and best-effort enforcement without changing runtime behavior.
+  int _trimScanCount = 0;
+  int _trimFailures = 0;
+
+  int get trimScanCount => _trimScanCount;
+  int get trimFailures => _trimFailures;
 
   /// Temporary files with in-flight writes. Trim must never delete these;
   /// entries are added before the first await that can expose them.
@@ -72,47 +91,96 @@ class ThumbnailDiskCache {
 
     final key = keyFor(request);
     final target = await _fileForKey(key);
-    final temporary = File(
-      p.join(
-        target.parent.path,
-        '.$key.${DateTime.now().microsecondsSinceEpoch}.tmp',
-      ),
-    );
-    // Protect the temporary file before the first await that can let a
-    // concurrent trim observe it; always released in the finally below.
-    _activeTemporaryPaths.add(temporary.path);
+    await target.parent.create(recursive: true);
 
+    // Stage the bytes in an exclusively-created temporary file and write
+    // through the handle from that same creation, so a pre-planted file or
+    // symlink at a candidate path fails instead of being followed.
+    // Candidate names carry the process id and a retry index; on collision
+    // the next indexed name is tried.
+    File? temporary;
+    FileSystemException? collision;
+    for (var attempt = 0;
+        attempt < _tempCreateAttempts && temporary == null;
+        attempt++) {
+      final candidate = File(
+        p.join(target.parent.path, '.$key.$pid.$attempt.tmp'),
+      );
+      // Protect the temporary file before the first await that can let a
+      // concurrent trim observe it; always released in the finally below.
+      _activeTemporaryPaths.add(candidate.path);
+      RandomAccessFile handle;
+      try {
+        // Synchronous, back-to-back syscalls: no await may land between the
+        // exclusive creation and the open, so a racing replacement of the
+        // just-created path cannot slip in.
+        candidate.createSync(exclusive: true);
+        handle = candidate.openSync(mode: FileMode.write);
+      } on FileSystemException catch (error) {
+        // The candidate already exists (possibly a pre-planted symlink or
+        // a racing writer). Never follow it; retry under the next name.
+        _activeTemporaryPaths.remove(candidate.path);
+        collision = error;
+        continue;
+      }
+      try {
+        await handle.writeFrom(bytes);
+        await handle.flush();
+        temporary = candidate;
+      } catch (_) {
+        try {
+          await candidate.delete();
+        } on FileSystemException {
+          // Best-effort cleanup of the abandoned temporary file.
+        }
+        _activeTemporaryPaths.remove(candidate.path);
+        rethrow;
+      } finally {
+        try {
+          await handle.close();
+        } on FileSystemException {
+          // Best-effort close; the write outcome above stands.
+        }
+        if (temporary == null) {
+          _activeTemporaryPaths.remove(candidate.path);
+        }
+      }
+    }
+
+    final staged = temporary;
+    if (staged == null) {
+      throw collision ??
+          const FileSystemException('Cannot stage the thumbnail bytes');
+    }
     try {
-      await target.parent.create(recursive: true);
-      await temporary.writeAsBytes(bytes, flush: true);
       if (await target.exists()) {
-        await temporary.delete();
+        await staged.delete();
       } else {
         try {
-          await temporary.rename(target.path);
+          await staged.rename(target.path);
         } on FileSystemException {
           // A concurrent clear may have removed the storage directory
           // between creation and rename. Recreate it and retry once; if the
           // target appeared meanwhile, drop the temporary instead.
           await target.parent.create(recursive: true);
           if (await target.exists()) {
-            await temporary.delete();
+            await staged.delete();
           } else {
-            await temporary.rename(target.path);
+            await staged.rename(target.path);
           }
         }
       }
     } catch (_) {
-      if (await temporary.exists()) {
+      if (await staged.exists()) {
         try {
-          await temporary.delete();
+          await staged.delete();
         } on FileSystemException {
           // Best-effort cleanup of the abandoned temporary file.
         }
       }
       rethrow;
     } finally {
-      _activeTemporaryPaths.remove(temporary.path);
+      _activeTemporaryPaths.remove(staged.path);
     }
 
     _writesSinceTrim += 1;
@@ -149,6 +217,10 @@ class ThumbnailDiskCache {
 
   Future<void> clear() async {
     final directory = await _cacheDirectory();
+    // Drop the memo before deleting: the resolver may now point at a moved
+    // cache root, and later reads/writes/trims must re-resolve instead of
+    // stranding themselves on the deleted root.
+    _cachedDirectory = null;
     if (!await directory.exists()) {
       return;
     }
@@ -163,16 +235,16 @@ class ThumbnailDiskCache {
     }
   }
 
-  /// Trims the cache, joining an in-flight trim first so concurrent trims
-  /// never scan and delete simultaneously.
+  /// Trims the cache, joining an in-flight trim cycle first. Concurrent
+  /// callers share the running cycle, which performs a single follow-up
+  /// scan covering every joiner instead of one full scan per caller.
   Future<void> trim() {
     final ongoing = _trimFuture;
     if (ongoing != null) {
-      // Join the running trim, then re-trim to cover writes that landed
-      // while it was scanning.
-      return ongoing.then((_) => trim(), onError: (_) => trim());
+      _trimFollowUpRequested = true;
+      return ongoing;
     }
-    final future = _trimEntries();
+    final future = _runTrimCycle();
     _trimFuture = future;
     // Observe completion for slot bookkeeping without creating an unhandled
     // error: callers awaiting the returned future still see failures.
@@ -184,7 +256,26 @@ class ThumbnailDiskCache {
     return future;
   }
 
+  /// Runs one scan, then a single follow-up scan when joiners (or writers)
+  /// arrived mid-scan. A failed scan is retried only when a follow-up was
+  /// requested; otherwise the error propagates to the awaiting callers.
+  Future<void> _runTrimCycle() async {
+    do {
+      _trimFollowUpRequested = false;
+      try {
+        await _trimEntries();
+      } catch (_) {
+        if (!_trimFollowUpRequested) {
+          rethrow;
+        }
+        // A joiner arrived while the scan failed; fall through to the
+        // follow-up below, whose outcome decides what callers observe.
+      }
+    } while (_trimFollowUpRequested);
+  }
+
   Future<void> _trimEntries() async {
+    _trimScanCount += 1;
     final directory = await _cacheDirectory();
     if (!await directory.exists()) {
       return;
@@ -231,7 +322,11 @@ class ThumbnailDiskCache {
         await entry.file.delete();
         total -= entry.size;
       } on FileSystemException {
-        // Continue trimming other entries.
+        // Record the failure and continue trimming other entries. Quota
+        // enforcement past this point is best-effort: a persistently
+        // undeletable file keeps the cache over quota until deletion
+        // succeeds, which trimFailures surfaces for diagnostics.
+        _trimFailures += 1;
       }
     }
   }
@@ -274,7 +369,9 @@ class ThumbnailDiskCache {
       }
       // Writes that arrived while trimming were not in its scan; if they
       // already crossed the threshold, schedule a follow-up immediately so
-      // quota enforcement is only deferred, never lost.
+      // quota enforcement stays prompt. Enforcement remains best-effort:
+      // a failing scan or undeletable files (see trimFailures) only defer
+      // it until a later trim succeeds.
       _scheduleTrimIfNeeded();
     });
   }
@@ -290,7 +387,10 @@ class ThumbnailDiskCache {
       await _trimEntries();
     } catch (_) {
       // Cache eviction is best-effort; foreground generation must continue if
-      // the cache directory is temporarily unavailable.
+      // the cache directory is temporarily unavailable. Record the failure
+      // so a persistently failing scan is visible via trimFailures instead
+      // of being silently lost.
+      _trimFailures += 1;
     }
   }
 }
