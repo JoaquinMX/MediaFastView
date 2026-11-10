@@ -1,4 +1,10 @@
 /// Progress for a similar-media operation.
+///
+/// The `currentMedia*` fields identify upcoming/in-flight work: the candidate
+/// whose description or comparison is about to start (or is underway). They
+/// do not identify the candidate that just completed; the completed outcome
+/// is carried by the [SimilarMediaUpdate.match]/`issue` deltas instead. The
+/// terminal progress clears the `currentMedia*` fields.
 class SimilarMediaProgress {
   const SimilarMediaProgress({
     required this.processed,

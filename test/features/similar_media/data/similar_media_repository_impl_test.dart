@@ -19,6 +19,7 @@ import 'package:media_fast_view/features/similar_media/domain/entities/similar_m
 import 'package:media_fast_view/features/similar_media/domain/entities/similar_media_mode.dart';
 import 'package:media_fast_view/features/similar_media/domain/entities/similar_media_query.dart';
 import 'package:media_fast_view/features/similar_media/domain/entities/similar_media_source.dart';
+import 'package:media_fast_view/features/similar_media/domain/entities/similar_media_update.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -317,6 +318,326 @@ void main() {
       expect(stops, 2);
     },
   );
+
+  test('successful search emits exactly N+1 merged updates', () async {
+    final root = await Directory.systemTemp.createTemp('similar-merged-');
+    addTearDown(() => root.delete(recursive: true));
+    final source = _source('/tmp/similar-library/source.jpg');
+    final first = _media('c1', '/tmp/similar-library/one.jpg');
+    final second = _media('c2', '/tmp/similar-library/two.jpg');
+    final third = _media('c3', '/tmp/similar-library/three.jpg');
+    final native = _FakeNativeBridge();
+    final repository = _repository(root, native, <MediaEntity>[
+      _media('source', source.path),
+      first,
+      second,
+      third,
+    ]);
+    final updates = <SimilarMediaUpdate>[];
+
+    final result = await repository.search(
+      SimilarMediaQuery(
+        source: SimilarMediaSource(media: source),
+        mode: SimilarMediaMode.visual,
+      ),
+      onUpdate: updates.add,
+    );
+
+    expect(result.issues, isEmpty);
+    expect(result.matches, hasLength(3));
+    expect(updates, hasLength(4));
+    expect(updates[0].progress.processed, 0);
+    expect(updates[0].progress.total, 3);
+    expect(updates[0].progress.currentMediaPath, first.path);
+    expect(updates[0].match, isNull);
+    expect(updates[0].issue, isNull);
+    expect(updates[1].progress.processed, 1);
+    expect(updates[1].progress.currentMediaPath, second.path);
+    expect(updates[1].match, isNotNull);
+    expect(updates[1].match!.media.id, first.id);
+    expect(updates[2].progress.processed, 2);
+    expect(updates[2].progress.currentMediaPath, third.path);
+    expect(updates[2].match!.media.id, second.id);
+    expect(updates[3].progress.processed, 3);
+    expect(updates[3].progress.total, 3);
+    expect(updates[3].progress.currentMediaPath, isNull);
+    expect(updates[3].progress.currentMediaId, isNull);
+    expect(updates[3].match!.media.id, third.id);
+    expect(result.progress.processed, 3);
+    expect(result.progress.currentMediaPath, isNull);
+    expect(result.progress.isComplete, isTrue);
+  });
+
+  test('empty library and source failure emit zero callbacks', () async {
+    final emptyRoot = await Directory.systemTemp.createTemp('similar-empty-');
+    addTearDown(() => emptyRoot.delete(recursive: true));
+    final source = _source('/tmp/similar-library/source.jpg');
+    final repository = _repository(
+      emptyRoot,
+      _FakeNativeBridge(),
+      <MediaEntity>[_media('source', source.path)],
+    );
+    var calls = 0;
+    final empty = await repository.search(
+      SimilarMediaQuery(
+        source: SimilarMediaSource(media: source),
+        mode: SimilarMediaMode.visual,
+      ),
+      onUpdate: (_) => calls++,
+    );
+    expect(empty.matches, isEmpty);
+    expect(calls, 0);
+
+    final failingRoot = await Directory.systemTemp.createTemp(
+      'similar-sourcefail-',
+    );
+    addTearDown(() => failingRoot.delete(recursive: true));
+    final failingNative = _FakeNativeBridge()..failSource = true;
+    final failingRepository = _repository(
+      failingRoot,
+      failingNative,
+      <MediaEntity>[_media('c1', '/tmp/similar-library/one.jpg')],
+    );
+    calls = 0;
+    final failed = await failingRepository.search(
+      SimilarMediaQuery(
+        source: SimilarMediaSource(media: source),
+        mode: SimilarMediaMode.visual,
+      ),
+      onUpdate: (_) => calls++,
+    );
+    expect(failed.issues, hasLength(1));
+    expect(calls, 0);
+  });
+
+  test('bounded ranking keeps smallest with earlier cutoff wins', () async {
+    final root = await Directory.systemTemp.createTemp('similar-bounded-');
+    addTearDown(() => root.delete(recursive: true));
+    MediaEntity media(String id, String name) =>
+        _media(id, '/tmp/similar-library/$name.jpg');
+    Future<SimilarMediaRepositoryImpl> repoWith(
+      _FakeNativeBridge native,
+      List<MediaEntity> candidates,
+    ) async {
+      final source = _source('/tmp/similar-library/source.jpg');
+      return _repository(root, native, <MediaEntity>[
+        _media('source', source.path),
+        ...candidates,
+      ]);
+    }
+
+    // Heterogeneous ranking, limit 100 keeps all ascending.
+    final source = _source('/tmp/similar-library/source.jpg');
+    final a = media('a', 'a');
+    final b = media('b', 'b');
+    final c = media('c', 'c');
+    final nativeAll = _FakeNativeBridge()
+      ..nextDistances.addAll(<double>[0.5, 0.1, 0.3]);
+    final repoAll = await repoWith(nativeAll, <MediaEntity>[a, b, c]);
+    final all = await repoAll.search(
+      SimilarMediaQuery(
+        source: SimilarMediaSource(media: source),
+        mode: SimilarMediaMode.visual,
+        resultLimit: 100,
+      ),
+    );
+    expect(all.matches.map((m) => m.distance).toList(), [0.1, 0.3, 0.5]);
+    expect(all.matches.map((m) => m.media.id).toList(), ['b', 'c', 'a']);
+
+    // Limit 1 keeps only the smallest but deltas still report every match.
+    final nativeTop1 = _FakeNativeBridge()
+      ..nextDistances.addAll(<double>[0.5, 0.2, 0.3]);
+    final repoTop1 = await repoWith(nativeTop1, <MediaEntity>[a, b, c]);
+    final updates = <SimilarMediaUpdate>[];
+    final top1 = await repoTop1.search(
+      SimilarMediaQuery(
+        source: SimilarMediaSource(media: source),
+        mode: SimilarMediaMode.visual,
+        resultLimit: 1,
+      ),
+      onUpdate: updates.add,
+    );
+    expect(top1.matches, hasLength(1));
+    expect(top1.matches.single.media.id, 'b');
+    expect(top1.matches.single.distance, 0.2);
+    expect(updates, hasLength(4));
+    expect(updates[1].match!.distance, 0.5);
+    expect(updates[2].match!.distance, 0.2);
+    expect(updates[3].match!.distance, 0.3);
+
+    // Cutoff tie with limit 1 prefers the earlier-discovered candidate.
+    final nativeTie = _FakeNativeBridge()
+      ..nextDistances.addAll(<double>[0.2, 0.2]);
+    final repoTie = await repoWith(nativeTie, <MediaEntity>[a, b]);
+    final tied = await repoTie.search(
+      SimilarMediaQuery(
+        source: SimilarMediaSource(media: source),
+        mode: SimilarMediaMode.visual,
+        resultLimit: 1,
+      ),
+    );
+    expect(tied.matches, hasLength(1));
+    expect(tied.matches.single.media.id, 'a');
+  });
+
+  test('immutable snapshots are reused when contents do not change', () async {
+    final root = await Directory.systemTemp.createTemp('similar-snapshot-');
+    addTearDown(() => root.delete(recursive: true));
+    final source = _source('/tmp/similar-library/source.jpg');
+    final miss = _media('miss', '/tmp/similar-library/miss.jpg');
+    final hit = _media('hit', '/tmp/similar-library/hit.jpg');
+    final native = _FakeNativeBridge()
+      ..subjectByPath[source.path] = const {'cat': 0.9}
+      ..subjectByPath[miss.path] = const {'tree': 0.9}
+      ..subjectByPath[hit.path] = const {'cat': 0.9};
+    final repository = _repository(root, native, <MediaEntity>[
+      _media('source', source.path),
+      miss,
+      hit,
+    ]);
+    final updates = <SimilarMediaUpdate>[];
+
+    final result = await repository.search(
+      SimilarMediaQuery(
+        source: SimilarMediaSource(media: source),
+        mode: SimilarMediaMode.subject,
+      ),
+      onUpdate: updates.add,
+    );
+
+    expect(result.matches, hasLength(1));
+    expect(result.matches.single.media.id, 'hit');
+    expect(updates, hasLength(3));
+    // Miss produced neither match nor issue: snapshots reused by identity.
+    expect(identical(updates[0].matches, updates[1].matches), isTrue);
+    expect(identical(updates[0].issues, updates[1].issues), isTrue);
+    expect(updates[1].match, isNull);
+    expect(updates[1].issue, isNull);
+    // Hit changed matches but not issues.
+    expect(identical(updates[1].matches, updates[2].matches), isFalse);
+    expect(identical(updates[1].issues, updates[2].issues), isTrue);
+    expect(updates[2].match!.media.id, 'hit');
+  });
+
+  test('next item is visible while native work is blocked', () async {
+    final root = await Directory.systemTemp.createTemp('similar-blocked-');
+    addTearDown(() => root.delete(recursive: true));
+    final source = _source('/tmp/similar-library/source.jpg');
+    final first = _media('c1', '/tmp/similar-library/one.jpg');
+    final second = _media('c2', '/tmp/similar-library/two.jpg');
+    final gate = Completer<void>();
+    final native = _FakeNativeBridge()
+      ..describeGates[second.path] = gate;
+    final repository = _repository(root, native, <MediaEntity>[
+      _media('source', source.path),
+      first,
+      second,
+    ]);
+    final updates = <SimilarMediaUpdate>[];
+    final pending = repository.search(
+      SimilarMediaQuery(
+        source: SimilarMediaSource(media: source),
+        mode: SimilarMediaMode.visual,
+      ),
+      onUpdate: updates.add,
+    );
+    // Wait for the first completion, which must already advertise the next
+    // candidate even though its native work is still blocked.
+    for (var i = 0; i < 200 && updates.length < 2; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    expect(updates.length, greaterThanOrEqualTo(2));
+    expect(updates[0].progress.currentMediaPath, first.path);
+    expect(updates[1].progress.processed, 1);
+    expect(updates[1].progress.currentMediaPath, second.path);
+    expect(updates[1].match!.media.id, first.id);
+    gate.complete();
+    final result = await pending;
+    expect(result.matches, hasLength(2));
+    expect(updates, hasLength(3));
+    expect(updates[2].progress.processed, 2);
+    expect(updates[2].progress.currentMediaPath, isNull);
+  });
+
+  test('callback-triggered cancellation stops without fabrication', () async {
+    final root = await Directory.systemTemp.createTemp('similar-cancelcb-');
+    addTearDown(() => root.delete(recursive: true));
+    final source = _source('/tmp/similar-library/source.jpg');
+    final first = _media('c1', '/tmp/similar-library/one.jpg');
+    final second = _media('c2', '/tmp/similar-library/two.jpg');
+    final third = _media('c3', '/tmp/similar-library/three.jpg');
+    final native = _FakeNativeBridge();
+    final repository = _repository(root, native, <MediaEntity>[
+      _media('source', source.path),
+      first,
+      second,
+      third,
+    ]);
+    final cancellation = DuplicateScanCancellation();
+    final updates = <SimilarMediaUpdate>[];
+
+    final result = await repository.search(
+      SimilarMediaQuery(
+        source: SimilarMediaSource(media: source),
+        mode: SimilarMediaMode.visual,
+      ),
+      cancellation: cancellation,
+      onUpdate: (update) {
+        updates.add(update);
+        if (update.progress.processed == 1) {
+          cancellation.cancel();
+        }
+      },
+    );
+
+    expect(result.progress.isCancelled, isTrue);
+    expect(result.progress.processed, 1);
+    expect(result.progress.currentMediaPath, isNull);
+    // One initial plus one completion; cancellation fabricates no further
+    // completion for the unprocessed candidates.
+    expect(updates, hasLength(2));
+    expect(updates[0].progress.processed, 0);
+    expect(updates[1].progress.processed, 1);
+    expect(updates[1].match!.media.id, first.id);
+    expect(native.describedPaths, [source.path, first.path]);
+  });
+
+  test('fatal comparison failure retains the failed item', () async {
+    final root = await Directory.systemTemp.createTemp('similar-fatal-');
+    addTearDown(() => root.delete(recursive: true));
+    final source = _source('/tmp/similar-library/source.jpg');
+    final first = _media('c1', '/tmp/similar-library/one.jpg');
+    final second = _media('c2', '/tmp/similar-library/two.jpg');
+    final native = _FakeNativeBridge()..failComparison = true;
+    final repository = _repository(root, native, <MediaEntity>[
+      _media('source', source.path),
+      first,
+      second,
+    ]);
+    final updates = <SimilarMediaUpdate>[];
+
+    final result = await repository.search(
+      SimilarMediaQuery(
+        source: SimilarMediaSource(media: source),
+        mode: SimilarMediaMode.visual,
+      ),
+      onUpdate: updates.add,
+    );
+
+    expect(result.issues, hasLength(1));
+    expect(result.issues.single.isOperationIssue, isTrue);
+    expect(result.progress.processed, 1);
+    expect(result.progress.currentMediaPath, isNull);
+    expect(native.describedPaths, <String>[source.path, first.path]);
+    // Initial plus one fatal completion that retains the failed candidate
+    // instead of advancing to the next item.
+    expect(updates, hasLength(2));
+    expect(updates[0].progress.currentMediaPath, first.path);
+    expect(updates[1].progress.processed, 1);
+    expect(updates[1].progress.currentMediaPath, first.path);
+    expect(updates[1].match, isNull);
+    expect(updates[1].issue, isNotNull);
+  });
 }
 
 SimilarMediaRepositoryImpl _repository(
@@ -487,6 +808,13 @@ class _FakeNativeBridge implements SimilarMediaNativeBridge {
   final List<String> describedPaths = <String>[];
   bool failCandidate = false;
   bool failComparison = false;
+  bool failSource = false;
+  final Map<String, Map<String, double>> subjectByPath =
+      <String, Map<String, double>>{};
+  final List<double> nextDistances = <double>[];
+  final Map<String, Completer<void>> describeGates =
+      <String, Completer<void>>{};
+  int _compareCalls = 0;
 
   @override
   Future<SimilarMediaDescriptor> describeMedia({
@@ -496,7 +824,23 @@ class _FakeNativeBridge implements SimilarMediaNativeBridge {
     String? bookmarkData,
     int? timestampMs,
   }) async {
+    final gate = describeGates[path];
+    if (gate != null) {
+      await gate.future;
+    }
     describedPaths.add(path);
+    if (failSource && path.endsWith('source.jpg')) {
+      throw const SimilarMediaNativeException(
+        code: 'SIMILAR_MEDIA_FAILED',
+        message: 'Vision failed',
+        details: <String, Object>{
+          'stage': 'describe',
+          'nativeErrorDomain': 'Vision',
+          'nativeErrorCode': 42,
+          'underlyingError': 'decode failed',
+        },
+      );
+    }
     if (failCandidate && path.endsWith('candidate.jpg')) {
       throw const SimilarMediaNativeException(
         code: 'SIMILAR_MEDIA_FAILED',
@@ -507,6 +851,19 @@ class _FakeNativeBridge implements SimilarMediaNativeBridge {
           'nativeErrorCode': 42,
           'underlyingError': 'decode failed',
         },
+      );
+    }
+    final subjects = subjectByPath[path];
+    if (subjects != null) {
+      return SimilarMediaDescriptor(
+        recipe: similarMediaNativeRecipe,
+        visualDescriptors: <Uint8List>[
+          Uint8List.fromList(<int>[1, 2, 3]),
+        ],
+        subjects: subjects,
+        frameTimestampsMs: <int?>[timestampMs],
+        frameSubjects: <Map<String, double>>[subjects],
+        timestampMs: timestampMs,
       );
     }
     return SimilarMediaDescriptor(
@@ -538,8 +895,13 @@ class _FakeNativeBridge implements SimilarMediaNativeBridge {
         },
       );
     }
-    return const SimilarMediaDescriptorComparison(
-      bestDistance: 0.25,
+    double bestDistance = 0.25;
+    if (_compareCalls < nextDistances.length) {
+      bestDistance = nextDistances[_compareCalls];
+    }
+    _compareCalls++;
+    return SimilarMediaDescriptorComparison(
+      bestDistance: bestDistance,
       sourceIndex: 0,
       candidateIndex: 0,
     );
