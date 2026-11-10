@@ -1268,6 +1268,39 @@ void main() {
       }
     },
   );
+
+  test(
+    'batch fake does not report failures for unattempted directories',
+    () async {
+      final root = DirectoryEntity(
+        id: generateDirectoryId('/lib'),
+        path: '/lib',
+        name: 'lib',
+        thumbnailPath: null,
+        tagIds: const <String>[],
+        lastModified: DateTime(2020),
+      );
+      final directories = FakeDirectoryRepository(<DirectoryEntity>[root])
+        ..injectedBatchFailures[root.id] = 'locked'
+        ..injectedBatchFailures['out-of-batch-id'] = 'phantom';
+
+      final result = await directories.updateDirectoryTagsBatch(
+        <String, List<String>>{
+          root.id: const <String>['t-1'],
+        },
+      );
+
+      expect(result.failureReasons, contains(root.id));
+      expect(result.failureReasons[root.id], 'locked');
+      expect(
+        result.failureReasons,
+        isNot(contains('out-of-batch-id')),
+        reason: 'fake must not report failures for unattempted directories',
+      );
+      expect(result.failureReasons, hasLength(1));
+      expect(result.successfulIds, isEmpty);
+    },
+  );
 }
 
 /// Capturing [LogOutput] for asserting diagnostic log content.

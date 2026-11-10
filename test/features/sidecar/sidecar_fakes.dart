@@ -113,7 +113,6 @@ class FakeDirectoryRepository implements DirectoryRepository {
       updatedTags[entry.key] = sanitized;
       successes.add(entry.key);
     }
-    failures.addAll(injectedBatchFailures);
     return BatchUpdateResult(
       successfulIds: successes,
       failureReasons: failures,
