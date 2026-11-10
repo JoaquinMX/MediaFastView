@@ -1,3 +1,5 @@
+import 'dart:collection';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
@@ -49,6 +51,60 @@ DirectoryTreeNode _downloads() =>
     _node('/Downloads', 'Downloads', directMediaCount: 5);
 
 DirectoryTreeNode _music() => _node('/Music', 'Music', directMediaCount: 2);
+
+/// Counts how often a tree's child collections are iterated, so a test can
+/// tell a single linear derivation pass from repeated overlapping walks.
+class _VisitCounter {
+  int iterators = 0;
+  int elements = 0;
+}
+
+class _CountingIterator implements Iterator<DirectoryTreeNode> {
+  _CountingIterator(this._inner, this._counter);
+
+  final Iterator<DirectoryTreeNode> _inner;
+  final _VisitCounter _counter;
+
+  @override
+  DirectoryTreeNode get current => _inner.current;
+
+  @override
+  bool moveNext() {
+    final hasNext = _inner.moveNext();
+    if (hasNext) {
+      _counter.elements += 1;
+    }
+    return hasNext;
+  }
+}
+
+class _CountingChildren extends ListBase<DirectoryTreeNode> {
+  _CountingChildren(List<DirectoryTreeNode> inner, this.counter)
+    : _inner = inner;
+
+  final List<DirectoryTreeNode> _inner;
+  final _VisitCounter counter;
+
+  @override
+  int get length => _inner.length;
+
+  @override
+  set length(int value) => _inner.length = value;
+
+  @override
+  DirectoryTreeNode operator [](int index) => _inner[index];
+
+  @override
+  void operator []=(int index, DirectoryTreeNode value) {
+    _inner[index] = value;
+  }
+
+  @override
+  Iterator<DirectoryTreeNode> get iterator {
+    counter.iterators += 1;
+    return _CountingIterator(_inner.iterator, counter);
+  }
+}
 
 void main() {
   Future<List<String>> pumpTree(
@@ -423,6 +479,147 @@ void main() {
         expect(find.text('2024'), findsNothing);
         expect(find.text('Archive'), findsNothing);
         expect(find.text('Photos'), findsOneWidget);
+      },
+    );
+  });
+
+  group('DirectoryFilterTree selection derivation', () {
+    // Deep enough that overlapping per-row subtree walks would cost
+    // length * (length + 1) / 2 = 465 child visits per build. Shallow enough
+    // (with the wide frame below) that no row ever overflows its constraints,
+    // so layout stays error-free in every intermediate frame too.
+    const chainLength = 30;
+
+    DirectoryTreeNode buildChain(int length) {
+      var node = _node('/chain-${length - 1}', 'node-${length - 1}');
+      for (var i = length - 2; i >= 0; i -= 1) {
+        node = _node('/chain-$i', 'node-$i', children: [node]);
+      }
+      return node;
+    }
+
+    DirectoryTreeNode instrumented(
+      DirectoryTreeNode node,
+      _VisitCounter counter,
+    ) {
+      final kids = node.children
+          .map((child) => instrumented(child, counter))
+          .toList();
+      return DirectoryTreeNode(
+        path: node.path,
+        name: node.name,
+        children: _CountingChildren(kids, counter),
+        directMediaCount: node.directMediaCount,
+        totalMediaCount: node.totalMediaCount,
+      );
+    }
+
+    Future<void> pumpChain(
+      WidgetTester tester,
+      DirectoryTreeNode root,
+      Set<String> selection,
+    ) {
+      return tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              // Wide enough for the deepest header (depth * 20 indent plus row
+              // content) so the chain never overflows while expanding.
+              width: 1200,
+              child: DirectoryFilterTree(
+                nodes: [root],
+                selectedPaths: selection,
+                maxHeight: 10000,
+                onToggle: (_) {},
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    /// A lone root opens one level on its own; open the rest of the chain.
+    Future<void> expandChain(WidgetTester tester) async {
+      for (var i = 1; i < chainLength - 1; i += 1) {
+        await tester.ensureVisible(find.byTooltip('Expand node-$i'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byTooltip('Expand node-$i'));
+        await tester.pumpAndSettle();
+      }
+      expect(find.text('node-${chainLength - 1}'), findsOneWidget);
+    }
+
+    Set<String> allPaths() => {
+      for (var i = 0; i < chainLength; i += 1) '/chain-$i',
+    };
+
+    testWidgets('derives every tri-state in a single linear pass', (
+      tester,
+    ) async {
+      final counter = _VisitCounter();
+      final root = instrumented(buildChain(chainLength), counter);
+      await pumpChain(tester, root, const {});
+      await expandChain(tester);
+
+      counter
+        ..iterators = 0
+        ..elements = 0;
+      await pumpChain(tester, root, allPaths());
+      await tester.pumpAndSettle();
+
+      // One postorder pass touches each node's children once, plus one pass
+      // over the visible rows. Overlapping per-row subtree walks would visit
+      // ~465 children here; the linear budget below leaves room for a few
+      // framework rebuilds while still catching any quadratic regression.
+      expect(counter.elements, lessThanOrEqualTo(4 * chainLength));
+      expect(counter.iterators, lessThanOrEqualTo(4 * chainLength));
+
+      // The fast path still answers exactly: everything selected reads checked.
+      expect(checkboxFor(tester, 'node-0').value, isTrue);
+      expect(checkboxFor(tester, 'node-20').value, isTrue);
+      expect(checkboxFor(tester, 'node-${chainLength - 1}').value, isTrue);
+      // The whole chain stacks vertically, head to tail.
+      expect(isBelow(tester, 'node-${chainLength - 1}', 'node-0'), isTrue);
+    });
+
+    testWidgets(
+      'counts hidden descendants and preserves expansion across selection changes',
+      (tester) async {
+        final counter = _VisitCounter();
+        final root = instrumented(buildChain(chainLength), counter);
+        await pumpChain(tester, root, const {});
+        await expandChain(tester);
+
+        // Fully selected first: collapsing must keep the row checked, because
+        // the hidden subtree still counts.
+        await pumpChain(tester, root, allPaths());
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(find.byTooltip('Collapse node-5'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byTooltip('Collapse node-5'));
+        await tester.pumpAndSettle();
+
+        expect(find.text('node-6'), findsNothing);
+        expect(checkboxFor(tester, 'node-5').value, isTrue);
+
+        // Drop only the hidden leaf: every ancestor turns indeterminate, and
+        // the collapse survives the selection change.
+        final partial = allPaths()..remove('/chain-${chainLength - 1}');
+        await pumpChain(tester, root, partial);
+        await tester.pumpAndSettle();
+
+        expect(find.text('node-6'), findsNothing);
+        expect(checkboxFor(tester, 'node-0').value, isNull);
+        expect(checkboxFor(tester, 'node-5').value, isNull);
+
+        // Reopening shows the child directly under its parent, still partial.
+        await tester.ensureVisible(find.byTooltip('Expand node-5'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byTooltip('Expand node-5'));
+        await tester.pumpAndSettle();
+
+        expect(isBelow(tester, 'node-6', 'node-5'), isTrue);
+        expect(checkboxFor(tester, 'node-6').value, isNull);
       },
     );
   });

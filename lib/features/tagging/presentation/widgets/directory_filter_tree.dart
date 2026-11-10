@@ -59,9 +59,15 @@ class _DirectoryFilterTreeState extends State<DirectoryFilterTree> {
   void initState() {
     super.initState();
     // Reveal any pre-existing selection, and open a lone root since there is
-    // nothing to choose between at the top level.
+    // nothing to choose between at the top level. Tri-states come from a single
+    // postorder pass (see [_computeSelectionStates]), so this stays O(N).
+    final selectionStates = _computeSelectionStates(
+      widget.nodes,
+      widget.selectedPaths,
+    );
     for (final root in widget.nodes) {
-      if (widget.nodes.length == 1 || _selectionState(root) != false) {
+      if (widget.nodes.length == 1 ||
+          _selectionState(root, selectionStates) != false) {
         _expandedPaths.add(root.path);
       }
     }
@@ -74,6 +80,16 @@ class _DirectoryFilterTreeState extends State<DirectoryFilterTree> {
       child: SingleChildScrollView(
         child: LayoutBuilder(
           builder: (context, constraints) {
+            // One postorder pass over the whole forest answers every row's
+            // tri-state in O(1): worst-case overlapping O(N^2) selection walks
+            // become O(N) here plus O(V) for the V visible rows below.
+            // Hidden (collapsed) descendants are still counted, because
+            // selection lives in `TagsViewModel`, which knows about folders the
+            // current filters are hiding.
+            final selectionStates = _computeSelectionStates(
+              widget.nodes,
+              widget.selectedPaths,
+            );
             // A column can only ever hold whole subtrees. Flowing the flattened
             // rows instead would let a child head one column while its parent
             // ends another, and the indentation would stop meaning anything.
@@ -100,13 +116,15 @@ class _DirectoryFilterTreeState extends State<DirectoryFilterTree> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 for (var depth = 0; depth < headers.length; depth += 1)
-                  _buildRow(headers[depth], depth),
+                  _buildRow(headers[depth], depth, selectionStates),
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     for (var index = 0; index < columns.length; index += 1) ...[
                       if (index > 0) const SizedBox(width: _columnSpacing),
-                      Expanded(child: _buildColumn(columns[index])),
+                      Expanded(
+                        child: _buildColumn(columns[index], selectionStates),
+                      ),
                     ],
                   ],
                 ),
@@ -118,10 +136,13 @@ class _DirectoryFilterTreeState extends State<DirectoryFilterTree> {
     );
   }
 
-  Widget _buildColumn(List<DirectoryTreeNode> blocks) {
+  Widget _buildColumn(
+    List<DirectoryTreeNode> blocks,
+    Map<String, bool?> selectionStates,
+  ) {
     final rows = <Widget>[];
     for (final block in blocks) {
-      _appendRows(block, 0, rows);
+      _appendRows(block, 0, rows, selectionStates);
     }
 
     return Column(
@@ -203,20 +224,29 @@ class _DirectoryFilterTreeState extends State<DirectoryFilterTree> {
     );
   }
 
-  void _appendRows(DirectoryTreeNode node, int depth, List<Widget> rows) {
-    rows.add(_buildRow(node, depth));
+  void _appendRows(
+    DirectoryTreeNode node,
+    int depth,
+    List<Widget> rows,
+    Map<String, bool?> selectionStates,
+  ) {
+    rows.add(_buildRow(node, depth, selectionStates));
     if (!_expandedPaths.contains(node.path)) {
       return;
     }
     for (final child in node.children) {
-      _appendRows(child, depth + 1, rows);
+      _appendRows(child, depth + 1, rows, selectionStates);
     }
   }
 
-  Widget _buildRow(DirectoryTreeNode node, int depth) {
+  Widget _buildRow(
+    DirectoryTreeNode node,
+    int depth,
+    Map<String, bool?> selectionStates,
+  ) {
     final theme = Theme.of(context);
     final isExpanded = _expandedPaths.contains(node.path);
-    final selectionState = _selectionState(node);
+    final selectionState = _selectionState(node, selectionStates);
     final itemLabel = node.totalMediaCount == 1 ? 'item' : 'items';
 
     return DirectoryHoverPreview(
@@ -299,20 +329,49 @@ class _DirectoryFilterTreeState extends State<DirectoryFilterTree> {
   }
 
   /// `true` when the whole subtree is selected, `false` when none of it is, and
-  /// `null` (indeterminate) in between.
-  bool? _selectionState(DirectoryTreeNode node) {
-    var total = 0;
-    var selected = 0;
-    for (final descendant in node.subtree) {
-      total += 1;
-      if (widget.selectedPaths.contains(descendant.path)) {
-        selected += 1;
-      }
+  /// `null` (indeterminate) in between. Answered from [selectionStates], which
+  /// [_computeSelectionStates] fills in one postorder pass, so this is O(1).
+  /// Note the [containsKey] check: indeterminate subtrees are stored as null,
+  /// so `states[node.path] ?? false` would wrongly collapse them to unchecked.
+  bool? _selectionState(DirectoryTreeNode node, Map<String, bool?> states) {
+    if (states.containsKey(node.path)) {
+      return states[node.path];
     }
+    return false;
+  }
 
-    if (selected == 0) {
-      return false;
+  /// Walks every node once, bottom-up, recording each subtree's selected/total
+  /// counts as a tri-state. Collapsed children are counted exactly like visible
+  /// ones: hiding a folder does not unselect it.
+  static Map<String, bool?> _computeSelectionStates(
+    List<DirectoryTreeNode> nodes,
+    Set<String> selectedPaths,
+  ) {
+    final states = <String, bool?>{};
+    for (final node in nodes) {
+      _tallySubtree(node, selectedPaths, states);
     }
-    return selected == total ? true : null;
+    return states;
+  }
+
+  /// Returns (selected, total) for [node]'s subtree and records its tri-state.
+  static ({int selected, int total}) _tallySubtree(
+    DirectoryTreeNode node,
+    Set<String> selectedPaths,
+    Map<String, bool?> states,
+  ) {
+    var selected = selectedPaths.contains(node.path) ? 1 : 0;
+    var total = 1;
+    for (final child in node.children) {
+      final childTally = _tallySubtree(child, selectedPaths, states);
+      selected += childTally.selected;
+      total += childTally.total;
+    }
+    states[node.path] = selected == 0
+        ? false
+        : selected == total
+        ? true
+        : null;
+    return (selected: selected, total: total);
   }
 }

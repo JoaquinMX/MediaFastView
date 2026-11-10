@@ -6,6 +6,7 @@ import 'package:media_fast_view/features/media_library/domain/entities/tag_entit
 import 'package:media_fast_view/features/tagging/presentation/states/tag_state.dart';
 import 'package:media_fast_view/features/tagging/presentation/view_models/tag_management_view_model.dart';
 import 'package:media_fast_view/features/tagging/presentation/widgets/selectable_tag_chip_strip.dart';
+import 'package:media_fast_view/features/tagging/presentation/widgets/tag_chip.dart';
 import 'package:media_fast_view/features/tagging/presentation/widgets/tag_filter_chips.dart';
 
 import '../tag_view_model_fakes.dart';
@@ -13,6 +14,55 @@ import '../tag_view_model_fakes.dart';
 /// No-op selection callback for tests that don't care about selection events
 /// (e.g. loading-state assertions).
 void _ignoreSelection(List<String> _) {}
+
+/// Stateful host: TagFilterChips takes the selection as input, so the harness
+/// feeds each callback payload back in — exactly like production use.
+class _FilterHarness extends StatefulWidget {
+  const _FilterHarness({required this.tags});
+
+  final List<TagEntity> tags;
+
+  @override
+  State<_FilterHarness> createState() => _FilterHarnessState();
+}
+
+class _FilterHarnessState extends State<_FilterHarness> {
+  List<String> selection = const [];
+  final List<List<String>> events = [];
+
+  @override
+  Widget build(BuildContext context) {
+    return ProviderScope(
+      overrides: [
+        tagViewModelProvider.overrideWith(
+          (ref) => _FakeTagViewModel(TagLoaded(widget.tags)),
+        ),
+      ],
+      child: MaterialApp(
+        home: Scaffold(
+          body: TagFilterChips(
+            selectedTagIds: selection,
+            onSelectionChanged: (next) {
+              events.add(List<String>.of(next));
+              setState(() => selection = next);
+            },
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+bool _chipSelected(WidgetTester tester, String label) {
+  return tester
+      .widget<TagChip>(
+        find.ancestor(
+          of: find.text(label),
+          matching: find.byType(TagChip),
+        ),
+      )
+      .selected;
+}
 
 typedef _FakeTagViewModel = FakeTagViewModel;
 
@@ -90,5 +140,50 @@ void main() {
     // Should show loading indicator
     expect(find.byType(CircularProgressIndicator), findsOneWidget);
     expect(find.byType(SelectableTagChipStrip), findsNothing);
+  });
+
+  testWidgets('TagFilterChips selects and deselects with ordered callbacks',
+      (tester) async {
+    await tester.pumpWidget(_FilterHarness(tags: tags));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Tag One'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Tag Two'));
+    await tester.pumpAndSettle();
+    // Deselecting Tag One leaves Tag Two, in place.
+    await tester.tap(find.text('Tag One'));
+    await tester.pumpAndSettle();
+
+    final harness = tester.state<_FilterHarnessState>(
+      find.byType(_FilterHarness),
+    );
+    expect(harness.events, [
+      ['tag-1'],
+      ['tag-1', 'tag-2'],
+      ['tag-2'],
+    ]);
+    expect(_chipSelected(tester, 'Tag One'), isFalse);
+    expect(_chipSelected(tester, 'Tag Two'), isTrue);
+  });
+
+  testWidgets('TagFilterChips All chip clears the selection', (tester) async {
+    await tester.pumpWidget(_FilterHarness(tags: tags));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Tag One'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('All'));
+    await tester.pumpAndSettle();
+
+    final harness = tester.state<_FilterHarnessState>(
+      find.byType(_FilterHarness),
+    );
+    expect(harness.events, [
+      ['tag-1'],
+      <String>[],
+    ]);
+    expect(_chipSelected(tester, 'Tag One'), isFalse);
+    expect(_chipSelected(tester, 'All'), isTrue);
   });
 }

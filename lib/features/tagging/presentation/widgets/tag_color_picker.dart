@@ -2,7 +2,11 @@ import 'package:flutter/material.dart';
 
 /// A color picker widget for selecting tag colors.
 /// Displays a grid of predefined colors that users can select from.
-class TagColorPicker extends StatefulWidget {
+///
+/// Stateless on purpose: the palette ([colors]) is read on every build, so a
+/// parent that swaps palettes under the same key immediately re-renders —
+/// nothing is cached in a State object.
+class TagColorPicker extends StatelessWidget {
   const TagColorPicker({
     super.key,
     required this.selectedColor,
@@ -14,11 +18,6 @@ class TagColorPicker extends StatefulWidget {
   final ValueChanged<int> onColorSelected;
   final List<int>? colors;
 
-  @override
-  State<TagColorPicker> createState() => _TagColorPickerState();
-}
-
-class _TagColorPickerState extends State<TagColorPicker> {
   // Default color palette for tags
   static const List<int> _defaultColors = [
     0xFF2196F3, // Blue
@@ -39,16 +38,11 @@ class _TagColorPickerState extends State<TagColorPicker> {
     0xFF673AB7, // Deep Purple
   ];
 
-  late final List<int> _colors;
-
-  @override
-  void initState() {
-    super.initState();
-    _colors = widget.colors ?? _defaultColors;
-  }
-
   @override
   Widget build(BuildContext context) {
+    // Read the current palette every build: never cache it in State, so a
+    // changed [colors] list under the same key re-renders with the new swatches.
+    final palette = colors ?? _defaultColors;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -57,12 +51,12 @@ class _TagColorPickerState extends State<TagColorPicker> {
         Wrap(
           spacing: 12,
           runSpacing: 12,
-          children: _colors.map((color) {
-            final isSelected = color == widget.selectedColor;
+          children: palette.map((color) {
+            final isSelected = color == selectedColor;
             return _ColorOption(
               color: color,
               isSelected: isSelected,
-              onTap: () => widget.onColorSelected(color),
+              onTap: () => onColorSelected(color),
             );
           }).toList(),
         ),

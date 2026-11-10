@@ -55,6 +55,10 @@ class SelectableTagChipStrip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // One lookup structure per build: display membership checks below are O(1)
+    // each, so rendering C chips over S selected ids costs O(C+S) instead of
+    // O(C*S). The ordered [selectedTagIds] list still owns the callback order.
+    final selectedIds = Set<String>.of(selectedTagIds);
     final displayTags = _tagsToDisplay();
     final showOverflowChip =
         maxChipsToShow != null && tags.length > maxChipsToShow!;
@@ -67,21 +71,24 @@ class SelectableTagChipStrip extends StatelessWidget {
       child: Row(
         children: [
           if (showAllChip) ...[
-            _buildAllChip(),
+            _buildAllChip(selectedIds.isEmpty),
             const SizedBox(width: 8),
           ],
           ...displayTags.map(
-            (tag) => Padding(
-              padding: const EdgeInsets.only(right: 8),
-              child: TagChip(
-                tag: tag,
-                selected: selectedTagIds.contains(tag.id),
-                compact: true,
-                onTap: onTagTapped != null
-                    ? () => onTagTapped!(tag, selectedTagIds.contains(tag.id))
-                    : () => _toggleTagSelection(tag.id),
-              ),
-            ),
+            (tag) {
+              final isSelected = selectedIds.contains(tag.id);
+              return Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: TagChip(
+                  tag: tag,
+                  selected: isSelected,
+                  compact: true,
+                  onTap: onTagTapped != null
+                      ? () => onTagTapped!(tag, isSelected)
+                      : () => _toggleTagSelection(tag.id, selectedIds),
+                ),
+              );
+            },
           ),
           if (showOverflowChip && remainingCount > 0) ...[
             const SizedBox(width: 8),
@@ -107,13 +114,12 @@ class SelectableTagChipStrip extends StatelessWidget {
     return tags;
   }
 
-  Widget _buildAllChip() {
-    final isAllSelected = selectedTagIds.isEmpty;
+  Widget _buildAllChip(bool isAllSelected) {
     return TagChip(
       tag: TagEntity(
         id: '__all__',
         name: allChipLabel,
-        color: allChipColor.value,
+        color: allChipColor.toARGB32(),
         createdAt: DateTime.now(),
       ),
       selected: isAllSelected,
@@ -122,9 +128,9 @@ class SelectableTagChipStrip extends StatelessWidget {
     );
   }
 
-  void _toggleTagSelection(String tagId) {
+  void _toggleTagSelection(String tagId, Set<String> selectedIds) {
     final newSelection = List<String>.from(selectedTagIds);
-    if (newSelection.contains(tagId)) {
+    if (selectedIds.contains(tagId)) {
       newSelection.remove(tagId);
     } else {
       newSelection.add(tagId);
