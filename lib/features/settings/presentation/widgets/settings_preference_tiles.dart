@@ -227,8 +227,9 @@ class _SlideshowControlsHideDelayTileState
                 slideshowControlsHideDelayMinSeconds,
                 slideshowControlsHideDelayMaxSeconds,
               );
+              final committedSeconds = commit.toDouble();
               setState(() {
-                _previewSeconds = commit.toDouble();
+                _previewSeconds = committedSeconds;
               });
               await ref
                   .read(settingsViewModelProvider.notifier)
@@ -238,9 +239,13 @@ class _SlideshowControlsHideDelayTileState
               }
               // Reconcile with the store: a failed save rolls back to the
               // previous value and an external update wins over the preview.
-              setState(() {
-                _previewSeconds = null;
-              });
+              // Only clear when no newer drag has replaced the preview, so a
+              // second in-flight drag is not clobbered by this completion.
+              if (_previewSeconds == committedSeconds) {
+                setState(() {
+                  _previewSeconds = null;
+                });
+              }
             },
           ),
         ),

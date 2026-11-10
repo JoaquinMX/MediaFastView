@@ -34,7 +34,7 @@ class SettingsRepositoryImpl implements SettingsRepository {
   @override
   Future<AppSettings> loadSettings() async {
     final prefs = await SharedPreferences.getInstance();
-    final storedThemeIndex = prefs.getInt(_themeKey);
+    final storedThemeIndex = _typed<int>(prefs, _themeKey);
     final ThemeMode themeMode;
     if (storedThemeIndex == null ||
         storedThemeIndex < 0 ||
@@ -43,24 +43,25 @@ class SettingsRepositoryImpl implements SettingsRepository {
     } else {
       themeMode = ThemeMode.values[storedThemeIndex];
     }
-    final autoplay = prefs.getBool(_autoplayKey) ?? false;
-    final loop = prefs.getBool(_loopKey) ?? false;
-    final startMuted = prefs.getBool(_startMutedKey) ?? false;
+    final autoplay = _typed<bool>(prefs, _autoplayKey) ?? false;
+    final loop = _typed<bool>(prefs, _loopKey) ?? false;
+    final startMuted = _typed<bool>(prefs, _startMutedKey) ?? false;
     final thumbnailDiskCacheEnabled =
-        prefs.getBool(_thumbnailDiskCacheKey) ?? true;
+        _typed<bool>(prefs, _thumbnailDiskCacheKey) ?? true;
     if (prefs.containsKey(_legacyThumbnailCachingKey)) {
       await prefs.remove(_legacyThumbnailCachingKey);
     }
     final deleteFromSourceEnabled =
-        prefs.getBool(_deleteFromSourceKey) ?? false;
+        _typed<bool>(prefs, _deleteFromSourceKey) ?? false;
     final imageLookupHistoryEnabled =
-        prefs.getBool(_imageLookupHistoryKey) ?? false;
-    final storedMediaLookupMode = prefs.getString(_mediaLookupModeKey);
+        _typed<bool>(prefs, _imageLookupHistoryKey) ?? false;
+    final storedMediaLookupMode = _typed<String>(prefs, _mediaLookupModeKey);
     final mediaLookupMode = MediaLookupMode.values.firstWhere(
       (mode) => mode.name == storedMediaLookupMode,
       orElse: () => MediaLookupMode.mediaMatches,
     );
-    final storedVideoFrameLookupPrecision = prefs.getString(
+    final storedVideoFrameLookupPrecision = _typed<String>(
+      prefs,
       _videoFrameLookupPrecisionKey,
     );
     final videoFrameLookupPrecision = VideoFrameLookupPrecision.values
@@ -69,12 +70,13 @@ class SettingsRepositoryImpl implements SettingsRepository {
           orElse: () => VideoFrameLookupPrecision.standard,
         );
     final autoNavigateSiblingDirectories =
-        prefs.getBool(_autoNavigateKey) ?? false;
+        _typed<bool>(prefs, _autoNavigateKey) ?? false;
     final navigateToSiblingAfterDirectoryDelete =
-        prefs.getBool(_navigateToSiblingAfterDirectoryDeleteKey) ?? false;
+        _typed<bool>(prefs, _navigateToSiblingAfterDirectoryDeleteKey) ??
+        false;
     final showDirectoryTaggedMediaCounts =
-        prefs.getBool(_showDirectoryTaggedMediaCountsKey) ?? false;
-    final storedHideDelay = prefs.getInt(_slideshowControlsHideDelayKey);
+        _typed<bool>(prefs, _showDirectoryTaggedMediaCountsKey) ?? false;
+    final storedHideDelay = _typed<int>(prefs, _slideshowControlsHideDelayKey);
     final hideDelaySeconds =
         (storedHideDelay ??
                 const AppSettings.initial()
@@ -247,5 +249,17 @@ class SettingsRepositoryImpl implements SettingsRepository {
     if (!acknowledged) {
       throw StateError('Failed to persist slideshow controls hide delay.');
     }
+  }
+}
+
+/// Type-tolerant read: returns the stored value only when it has the
+/// expected type, otherwise null so each field falls back independently
+/// instead of failing the whole load on a wrong-typed entry.
+T? _typed<T extends Object>(SharedPreferences prefs, String key) {
+  try {
+    final value = prefs.get(key);
+    return value is T ? value : null;
+  } catch (_) {
+    return null;
   }
 }

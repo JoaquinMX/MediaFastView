@@ -4,9 +4,19 @@ import 'package:media_fast_view/core/models/media_lookup_mode.dart';
 import 'package:media_fast_view/core/models/video_frame_lookup_precision.dart';
 import 'package:media_fast_view/features/settings/data/repositories/settings_repository_impl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+// ignore: depend_on_referenced_packages -- test-only fake store; hosted transitively via shared_preferences.
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  setUp(() {
+    SharedPreferences.resetStatic();
+  });
+
+  tearDown(() {
+    SharedPreferences.resetStatic();
+  });
 
   test(
     'legacy decode-cap setting is removed and real cache defaults on',
@@ -230,4 +240,79 @@ void main() {
     expect(settings.imageLookupHistoryEnabled, isFalse);
     expect(settings.playbackSettings.autoplayVideos, isFalse);
   });
+
+  test('a false acknowledgement on a single-key save throws StateError',
+      () async {
+    SharedPreferences.resetStatic();
+    final previous =
+        SharedPreferencesStorePlatform.instance;
+    SharedPreferencesStorePlatform.instance = _FalseAckStore(
+      failKeys: {'flutter.theme_mode'},
+    );
+    try {
+      await expectLater(
+        const SettingsRepositoryImpl().saveThemeMode(ThemeMode.dark),
+        throwsA(isA<StateError>()),
+      );
+    } finally {
+      SharedPreferencesStorePlatform.instance = previous;
+      SharedPreferences.resetStatic();
+    }
+  });
+
+  test('wrong-typed theme_mode falls back to system without failing load',
+      () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{
+      'theme_mode': 'dark',
+    });
+
+    final settings = await const SettingsRepositoryImpl().loadSettings();
+
+    expect(settings.themeMode, ThemeMode.system);
+  });
+
+  test('corrupt theme index load leaves the raw stored value untouched',
+      () async {
+    for (final corrupt in [-1, ThemeMode.values.length]) {
+      SharedPreferences.resetStatic();
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        'theme_mode': corrupt,
+      });
+
+      final settings = await const SettingsRepositoryImpl().loadSettings();
+      final preferences = await SharedPreferences.getInstance();
+
+      expect(settings.themeMode, ThemeMode.system);
+      expect(preferences.get('theme_mode'), corrupt);
+    }
+  });
+
+  test('wrong-typed bools fall back independently', () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{
+      'video_autoplay_enabled': 'yes',
+      'video_loop_enabled': 1,
+    });
+
+    final settings = await const SettingsRepositoryImpl().loadSettings();
+
+    expect(settings.playbackSettings.autoplayVideos, isFalse);
+    expect(settings.playbackSettings.loopVideos, isFalse);
+  });
+}
+
+/// Store that reports failure for the given prefixed keys while behaving
+/// like the in-memory store otherwise.
+class _FalseAckStore extends InMemorySharedPreferencesStore {
+  _FalseAckStore({required this.failKeys})
+    : super.withData(<String, Object>{});
+
+  final Set<String> failKeys;
+
+  @override
+  Future<bool> setValue(String valueType, String key, Object value) async {
+    if (failKeys.contains(key)) {
+      return false;
+    }
+    return super.setValue(valueType, key, value);
+  }
 }

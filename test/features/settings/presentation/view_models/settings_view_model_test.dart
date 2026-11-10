@@ -19,6 +19,11 @@ class _FakeSettingsRepository implements SettingsRepository {
   /// Remaining failures per method name; each hit throws a [StateError].
   final Map<String, int> failures = <String, int>{};
 
+  /// When true, a failing playback save first applies the attempted payload
+  /// to [persisted] before throwing, simulating surviving keys landing on
+  /// disk while the save reports failure.
+  bool partialPlaybackFailure = false;
+
   /// Remaining load failures for [loadSettings].
   int loadFailures = 0;
 
@@ -117,6 +122,15 @@ class _FakeSettingsRepository implements SettingsRepository {
   @override
   Future<void> savePlaybackSettings(PlaybackSettings settings) {
     playbackPayloads.add(settings);
+    final remaining = failures['savePlaybackSettings'] ?? 0;
+    if (remaining > 0 && partialPlaybackFailure) {
+      failures['savePlaybackSettings'] = remaining - 1;
+      events.add('savePlaybackSettings:start');
+      // Surviving keys land before the failure surfaces.
+      persisted = persisted.copyWith(playbackSettings: settings);
+      events.add('savePlaybackSettings:error');
+      throw StateError('fake savePlaybackSettings failure');
+    }
     return _save(
       'savePlaybackSettings',
       () => persisted = persisted.copyWith(playbackSettings: settings),
@@ -246,7 +260,13 @@ void main() {
     expect(fake.persisted.playbackSettings.loopVideos, isTrue);
     // The retried write was derived from confirmed settings, so the
     // rolled-back autoplay value did not leak into the loop payload.
-    expect(fake.playbackPayloads.length, 2);
+    // The failed write also triggers a best-effort repair of the confirmed
+    // snapshot, hence three payloads: attempt, repair, retried loop write.
+    expect(fake.playbackPayloads.length, 3);
+    expect(fake.playbackPayloads.first.autoplayVideos, isTrue);
+    expect(fake.playbackPayloads[1].autoplayVideos, isFalse);
+    expect(fake.playbackPayloads[1].loopVideos, isFalse);
+    expect(fake.playbackPayloads[1].startMuted, isFalse);
     expect(fake.playbackPayloads.last.autoplayVideos, isFalse);
     expect(fake.playbackPayloads.last.loopVideos, isTrue);
   });
@@ -274,7 +294,9 @@ void main() {
 
     final update = notifier.updateThemeMode(ThemeMode.dark);
     final refresh = notifier.refreshSettings();
-    await Future<void>.delayed(const Duration(milliseconds: 20));
+    for (var i = 0; i < 10; i++) {
+      await Future<void>.delayed(Duration.zero);
+    }
 
     // The reload has not started while the write is still gated.
     expect(fake.loadCalls, loadsBeforeRefresh);
@@ -341,5 +363,43 @@ void main() {
       const Duration(seconds: 30),
       const Duration(seconds: 1),
     ]);
+  });
+
+  test('failed playback write repairs disk to the confirmed snapshot',
+      () async {
+    final fake = _FakeSettingsRepository();
+    fake.partialPlaybackFailure = true;
+    fake.failures['savePlaybackSettings'] = 1;
+    final container = _makeContainer(fake);
+    final notifier = await _readyNotifier(container);
+    final confirmed = fake.persisted.playbackSettings;
+
+    await notifier.updateAutoplayVideos(true);
+
+    // The surviving key landed before the failure surfaced, but the repair
+    // re-persisted the confirmed snapshot so disk matches the reverted UI.
+    expect(_published(container).playbackSettings.autoplayVideos, isFalse);
+    expect(fake.persisted.playbackSettings.autoplayVideos, isFalse);
+    expect(fake.persisted.playbackSettings, confirmed);
+    expect(fake.playbackPayloads.length, 2);
+    expect(fake.playbackPayloads.first.autoplayVideos, isTrue);
+    expect(fake.playbackPayloads.last, confirmed);
+  });
+
+  test('repair failure still reverts the UI and keeps the queue usable',
+      () async {
+    final fake = _FakeSettingsRepository();
+    fake.partialPlaybackFailure = true;
+    fake.failures['savePlaybackSettings'] = 2;
+    final container = _makeContainer(fake);
+    final notifier = await _readyNotifier(container);
+
+    await notifier.updateAutoplayVideos(true);
+
+    expect(_published(container).playbackSettings.autoplayVideos, isFalse);
+    // Both the write and its repair failed; the queue must still recover.
+    await notifier.updateLoopVideos(true);
+    expect(_published(container).playbackSettings.loopVideos, isTrue);
+    expect(fake.persisted.playbackSettings.loopVideos, isTrue);
   });
 }

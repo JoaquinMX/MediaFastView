@@ -25,6 +25,15 @@ Future<void> _waitFor(bool Function() condition) async {
   throw StateError('Timed out waiting for condition.');
 }
 
+/// Flushes the event loop without wall-clock delays so not-yet-settled
+/// asserts are deterministic: pending futures and microtasks run, but no
+/// gated write can complete.
+Future<void> _pumpEventLoop([int turns = 10]) async {
+  for (var i = 0; i < turns; i++) {
+    await Future<void>.delayed(Duration.zero);
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -63,6 +72,30 @@ void main() {
                 return false;
               }
               backing[key] = value;
+              return true;
+            case 'setInt':
+            case 'setString':
+              final args = call.arguments as Map<Object?, Object?>;
+              final key = args['key'] as String;
+              final value = args['value'] as Object;
+              startedWrites.add(key);
+              final gate = writeGates[key];
+              if (gate != null) {
+                await gate.future;
+              }
+              final error = thrownErrors[key];
+              if (error != null) {
+                throw error;
+              }
+              if (falseAcks.contains(key)) {
+                return false;
+              }
+              backing[key] = value;
+              return true;
+            case 'remove':
+              final args = call.arguments as Map<Object?, Object?>;
+              final key = args['key'] as String;
+              backing.remove(key);
               return true;
             default:
               throw PlatformException(
@@ -108,7 +141,10 @@ void main() {
       // Two acknowledgements are not enough: the save must wait for all three.
       writeGates[_autoplayKey]!.complete();
       writeGates[_loopKey]!.complete();
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+      await _waitFor(
+        () => backing.containsKey(_autoplayKey) && backing.containsKey(_loopKey),
+      );
+      await _pumpEventLoop();
       expect(settled, isFalse);
 
       writeGates[_startMutedKey]!.complete();
@@ -190,7 +226,7 @@ void main() {
 
     await _waitFor(() => startedWrites.length == 3);
     // The immediate throw must not settle the save while writes are pending.
-    await Future<void>.delayed(const Duration(milliseconds: 20));
+    await _pumpEventLoop();
     expect(settled, isFalse);
 
     writeGates[_loopKey]!.complete();

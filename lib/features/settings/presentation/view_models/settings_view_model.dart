@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -125,8 +127,18 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
   }
 
   Future<void> refreshSettings() {
-    // Settle in-flight mutations first so the reload observes them.
-    final task = _writeQueue.then((_) => _reloadSettings());
+    // Settle in-flight mutations first so the reload observes them, but bound
+    // the wait so a never-settling write cannot make Retry inert.
+    Future<void> settledWrites() =>
+        _writeQueue.then<void>((_) {}, onError: (_) {}).timeout(
+          const Duration(seconds: 5),
+          onTimeout: () {
+            LoggingService.instance.error(
+              'Refresh proceeding with unsettled writes.',
+            );
+          },
+        );
+    final task = settledWrites().then((_) => _reloadSettings());
     _writeQueue = task.then<void>((_) {}, onError: (_) {});
     return task;
   }
@@ -412,6 +424,8 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
       mapper: mapper,
       persist: (persistBase) =>
           _updatePlaybackSettingsUseCase(builder(persistBase.playbackSettings)),
+      repair: (persistBase) =>
+          _updatePlaybackSettingsUseCase(persistBase.playbackSettings),
       candidate: mapper(current),
     );
     return _enqueueMutation(mutation);
@@ -454,6 +468,21 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
         'Failed to persist settings change: $error',
       );
       LoggingService.instance.debug('$stackTrace');
+      // A partial multi-key write (playback uses Future.wait with
+      // eagerError: false) can leave surviving keys on disk while the save
+      // throws. Best-effort re-persist the confirmed snapshot so disk
+      // matches the reverted UI instead of resurfacing the mix on restart.
+      final repair = mutation.repair;
+      if (repair != null) {
+        try {
+          await repair(persistBase);
+        } catch (repairError, repairStack) {
+          LoggingService.instance.error(
+            'Failed to repair settings after failed write: $repairError',
+          );
+          LoggingService.instance.debug('$repairStack');
+        }
+      }
       _pendingMutations.remove(mutation);
       _rebasePublished();
       return;
@@ -488,6 +517,7 @@ class _PendingSettingsMutation {
     required this.mapper,
     required this.persist,
     required this.candidate,
+    this.repair,
   });
 
   /// Re-applied over the confirmed settings when an older write fails.
@@ -496,6 +526,11 @@ class _PendingSettingsMutation {
   /// Persists this transaction. [persistBase] is the confirmed settings at
   /// execution time, never the mutable published state.
   final Future<void> Function(AppSettings persistBase) persist;
+
+  /// Best-effort repair run after [persist] throws, re-persisting the
+  /// confirmed snapshot so a partial multi-key write cannot diverge disk
+  /// from the reverted UI. Null when the write is atomic.
+  final Future<void> Function(AppSettings persistBase)? repair;
 
   /// The latest optimistic value for this transaction (updated on rebase).
   AppSettings candidate;
