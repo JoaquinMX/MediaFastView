@@ -69,18 +69,22 @@ class ImportSidecarsUseCase {
 
     // Invocation-local index: group current roots by their canonical path so
     // each saved root resolves with a single lookup instead of scanning every
-    // current root. The key uses the same absolutized + normalized form that
-    // [p.equals] compares, and each bucket keeps original candidate order so
-    // first-unused-ID matching is preserved.
+    // current root. The key uses p.canonicalize (absolute + normalized), the
+    // exact comparator p.equals uses on POSIX, and each bucket keeps original
+    // candidate order so first-unused-ID matching is preserved.
+    // Note: sidecar backup/import runs on Apple platforms only
+    // (FilePickerSidecarBackupFileService throws off macOS/iOS), so POSIX
+    // case-sensitive equivalence is the correct semantics here.
     final currentRootsByPath = <String, List<DirectoryEntity>>{};
     for (final currentRoot in currentRoots) {
-      final key = p.absolute(currentRoot.path);
+      final key = p.canonicalize(currentRoot.path);
       (currentRootsByPath[key] ??= <DirectoryEntity>[]).add(currentRoot);
     }
 
     for (final savedRoot in backup.roots) {
       DirectoryEntity? match;
-      final candidates = currentRootsByPath[p.absolute(savedRoot.originalPath)];
+      final candidates =
+          currentRootsByPath[p.canonicalize(savedRoot.originalPath)];
       if (candidates != null) {
         for (final candidate in candidates) {
           if (!usedCurrentRootIds.contains(candidate.id)) {

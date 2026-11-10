@@ -92,6 +92,13 @@ class FakeDirectoryRepository implements DirectoryRepository {
     final successes = <String>[];
     final failures = <String, String>{};
     for (final entry in directoryTags.entries) {
+      // Injected non-missing failures are reported without applying: each id
+      // is reported exactly once, mirroring real BatchUpdateResult semantics
+      // where an id never appears in both successfulIds and failureReasons.
+      if (injectedBatchFailures.containsKey(entry.key)) {
+        failures[entry.key] = injectedBatchFailures[entry.key]!;
+        continue;
+      }
       if (missingBatchIds.contains(entry.key)) {
         failures[entry.key] = 'Directory not found';
         continue;

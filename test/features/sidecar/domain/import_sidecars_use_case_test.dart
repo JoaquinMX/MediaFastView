@@ -556,11 +556,28 @@ void main() {
       rootMappings: <String, String?>{'/lib': root.id},
     );
     // Both snapshots must start before either finishes: with serial awaits the
-    // second starter would never fire until after release, hanging here.
-    await Future.wait([tagsStarted.future, mediaStarted.future]);
+    // second starter would never fire until after release. Poll with an
+    // iteration cap (mirroring the export gating test) so a serial
+    // regression fails fast instead of hanging until the global timeout.
+    // The release is guaranteed via addTearDown so a failure cannot leave
+    // the pending import hanging the suite.
+    addTearDown(() {
+      if (!release.isCompleted) {
+        release.complete();
+      }
+    });
+    for (
+      var i = 0;
+      i < 100 && !(tagsStarted.isCompleted && mediaStarted.isCompleted);
+      i++
+    ) {
+      await Future<void>.delayed(Duration.zero);
+    }
     expect(tagsStarted.isCompleted, isTrue);
     expect(mediaStarted.isCompleted, isTrue);
-    release.complete();
+    if (!release.isCompleted) {
+      release.complete();
+    }
 
     final result = await future;
     // Output assertions accompany the instrumentation: the import really ran.
@@ -630,6 +647,73 @@ void main() {
         '/photos/': 'id-second',
       });
       expect(preparation.unmatchedRoots, isEmpty);
+    },
+  );
+
+  test(
+    'prepare auto-matches saved roots differing only by normalization',
+    () async {
+      // Regression: the index key must use the same canonicalized form that
+      // p.equals compares, so a saved root that differs from the current
+      // root only by trailing separators, doubled separators, or dot
+      // segments still auto-maps instead of prompting. Export deliberately
+      // preserves raw stored paths, so these spellings reach prepare.
+      const aliases = <String>[
+        '/photos/',
+        '/photos//',
+        '/photos/./',
+        '/photos/sub/..',
+      ];
+      for (final alias in aliases) {
+        final currentRoot = DirectoryEntity(
+          id: 'id-only',
+          path: '/photos',
+          name: 'photos',
+          thumbnailPath: null,
+          tagIds: const <String>[],
+          lastModified: DateTime(2020),
+        );
+        final directoryRepository = FakeDirectoryRepository(
+          <DirectoryEntity>[currentRoot],
+        );
+        final mediaRepository = FakeMediaRepository();
+        final tagRepository = FakeTagRepository();
+        final useCase = ImportSidecarsUseCase(
+          directoryRepository: directoryRepository,
+          mediaRepository: mediaRepository,
+          favoritesRepository: FakeFavoritesRepository(),
+          tagRepository: tagRepository,
+          createTagUseCase: CreateTagUseCase(tagRepository),
+          assignTagUseCase: AssignTagUseCase(
+            directoryRepository: directoryRepository,
+            mediaRepository: mediaRepository,
+          ),
+          sidecarRepository: FakeSidecarRepository(),
+        );
+        final backup = SidecarBackup(
+          generatedAt: DateTime(2026),
+          roots: <SidecarBackupRoot>[
+            SidecarBackupRoot(
+              originalPath: alias,
+              name: 'photos',
+              manifestsByRelativeFolder: const <String, SidecarManifest>{},
+            ),
+          ],
+        );
+
+        final preparation = await useCase.prepare(backup);
+
+        expect(
+          preparation.automaticRootMappings,
+          <String, String>{alias: 'id-only'},
+          reason: 'saved root "$alias" should auto-match current "/photos"',
+        );
+        expect(
+          preparation.unmatchedRoots,
+          isEmpty,
+          reason: 'saved root "$alias" must not prompt for mapping',
+        );
+      }
     },
   );
 

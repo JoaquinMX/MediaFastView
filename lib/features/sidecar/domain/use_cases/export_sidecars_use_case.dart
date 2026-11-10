@@ -49,15 +49,30 @@ class ExportSidecarsUseCase {
       );
     }
 
-    // One concurrent phase: all three snapshot reads overlap.
+    // One concurrent phase: all three snapshot reads overlap. eagerError is
+    // false so every read runs to completion; the catch below then rethrows
+    // the media error first, preserving the old serial priority (media before
+    // favorites/tags) when several snapshots fail together.
     final mediaFuture = mediaRepository.getAllMedia();
     final favoritesFuture = favoritesRepository.getFavorites();
     final tagsFuture = tagRepository.getTags();
-    final snapshots = await Future.wait([
-      mediaFuture,
-      favoritesFuture,
-      tagsFuture,
-    ]);
+    List<dynamic> snapshots;
+    try {
+      snapshots = await Future.wait([
+        mediaFuture,
+        favoritesFuture,
+        tagsFuture,
+      ], eagerError: false);
+    } catch (_) {
+      // Preserve serial error priority: a media failure surfaces first even
+      // when favorites/tags also failed.
+      await mediaFuture.then<void>(
+        (_) {},
+        onError: (Object error, StackTrace stack) =>
+            Error.throwWithStackTrace(error, stack),
+      );
+      rethrow;
+    }
     final allMedia = snapshots[0] as List<MediaEntity>;
     final favorites = snapshots[1] as List<FavoriteEntity>;
     final tags = snapshots[2] as List<TagEntity>;

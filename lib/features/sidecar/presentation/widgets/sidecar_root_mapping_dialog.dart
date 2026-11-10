@@ -44,8 +44,10 @@ class _SidecarRootMappingDialogState extends State<_SidecarRootMappingDialog> {
   /// *lists* (which reuse these instances) are rebuilt on selection updates,
   /// so reserving/releasing a root is still reflected in every other row on
   /// the next build. The snapshot is explicitly invalidated in
-  /// [didUpdateWidget] if the preparation instance changes, so the cache
-  /// cannot go stale.
+  /// [didUpdateWidget] only when the currentRoots list identity changes, so a
+  /// new preparation reusing the same list keeps the existing cache (the
+  /// dialog is shown once per preparation via showDialog, so this path is
+  /// not reached in practice).
   late Map<String, DropdownMenuItem<String>> _cachedRootItems =
       _buildCachedRootItems(widget.preparation.currentRoots);
   late List<DirectoryEntity> _currentRootsSnapshot =
