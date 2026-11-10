@@ -241,6 +241,58 @@ void main() {
     expect(snapshots.where((snapshot) => snapshot.isComplete), hasLength(1));
   });
 
+  test(
+    'source changes and history opens keep reruns saving exactly once',
+    () async {
+      final repository = _RunGateRepository();
+      final viewModel = SimilarMediaViewModel(
+        profileId: 'profile-a',
+        findSimilarMedia: FindSimilarMediaUseCase(repository),
+        repository: repository,
+      );
+      addTearDown(viewModel.dispose);
+      final first = SimilarMediaSource(media: _source('/tmp/leak-a.jpg'));
+      final second = SimilarMediaSource(media: _source('/tmp/leak-b.jpg'));
+
+      // Complete a run on the first source (finalizes its run id).
+      var search = viewModel.start(first, mode: SimilarMediaMode.visual);
+      await repository.started(first.path);
+      repository.release(first.path);
+      await search;
+      expect(repository.saveCount, 1);
+
+      // A different source replaces the mode states with fresh run ids;
+      // completing it finalizes the replacement run.
+      search = viewModel.start(second, mode: SimilarMediaMode.visual);
+      await repository.started(second.path);
+      repository.release(second.path);
+      await search;
+      expect(repository.saveCount, 2);
+
+      // Opening a history snapshot replaces the mode states again with a
+      // fresh run id over the previously completed one.
+      final snapshot = viewModel.state.history.firstWhere(
+        (entry) => entry.query.source.path == second.path,
+      );
+      await viewModel.openHistory(snapshot);
+
+      // Rerunning the first source must still save exactly once: neither
+      // replacement path may leave a stale finalized id behind (which would
+      // leak one entry per new-source search) nor suppress/duplicate the
+      // new run's save.
+      search = viewModel.start(first, mode: SimilarMediaMode.visual);
+      await repository.started(first.path, occurrence: 1);
+      repository.release(first.path, occurrence: 1);
+      await search;
+      expect(repository.saveCount, 3);
+      final reruns = viewModel.state.history
+          .where((entry) => entry.query.source.path == first.path)
+          .toList();
+      expect(reruns, hasLength(2));
+      expect(reruns.where((entry) => entry.isComplete), hasLength(2));
+    },
+  );
+
   test('retry saves the interrupted run once before its replacement', () async {
     final repository = _RunGateRepository();
     final viewModel = SimilarMediaViewModel(
@@ -1313,7 +1365,7 @@ void main() {
   );
 
   test(
-    'fatal use-case throw on a capped backlog recomputes the summary',
+    'fatal use-case throw on a capped backlog retains the fatal and recounts',
     () async {
       final repository = _CappedThrowingRepository();
       final viewModel = SimilarMediaViewModel(
@@ -1333,6 +1385,17 @@ void main() {
       expect(modeState.phase, SimilarMediaModePhase.failed);
       expect(modeState.issues, hasLength(101));
       expect(modeState.issues.first.mediaId, 'issue-0');
+      // The terminal fatal is an operation issue (null mediaId) and must
+      // survive capping as the newest entry instead of being dropped.
+      final fatal = modeState.issues[99];
+      expect(fatal.mediaId, isNull);
+      expect(fatal.isOperationIssue, isTrue);
+      expect(fatal.kind, SimilarMediaIssueKind.nativeFailure);
+      expect(fatal.message, contains('Similar-media search failed'));
+      expect(
+        modeState.issues.any((issue) => issue.isOperationIssue),
+        isTrue,
+      );
       final summary = modeState.issues.last;
       expect(summary.mediaId, 'omitted-issues-summary');
       expect(
@@ -1374,10 +1437,12 @@ void main() {
       expect(modeState.issues, hasLength(101));
       final summary = modeState.issues.last;
       expect(summary.mediaId, 'omitted-issues-summary');
+      // Every prior summary's omitted count is carried forward instead of
+      // recounting the summary as one failure, so the totals stay exact.
       expect(
         summary.message,
-        '2 additional candidate issues omitted '
-        '(showing first 100 of 102 total failures).',
+        '50 additional candidate issues omitted '
+        '(showing first 100 of 150 total failures).',
       );
     },
   );

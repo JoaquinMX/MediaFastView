@@ -740,6 +740,59 @@ void main() {
       expect(updates.last.issue, isNotNull);
     },
   );
+
+  test(
+    'fatal comparison after a capped backlog survives with accurate counts',
+    () async {
+      final root = await Directory.systemTemp.createTemp('similar-fatal-cap-');
+      addTearDown(() => root.delete(recursive: true));
+      final source = _source('/tmp/similar-library/source.jpg');
+      const triggerPath = '/tmp/similar-library/trigger.jpg';
+      final trigger = _media('trigger', triggerPath);
+      final candidates = <MediaEntity>[
+        for (var index = 0; index < 120; index++)
+          _media('c$index', '/tmp/similar-library/candidate-$index.jpg'),
+        trigger,
+      ];
+      final repository = _repository(
+        root,
+        _FatalAfterCapBridge(triggerPath),
+        <MediaEntity>[_media('source', source.path), ...candidates],
+      );
+
+      final result = await repository.search(
+        SimilarMediaQuery(
+          source: SimilarMediaSource(media: source),
+          mode: SimilarMediaMode.visual,
+        ),
+      );
+
+      // The first 100 per-candidate notes are retained while the next 20
+      // are omitted; the fatal then evicts the oldest note instead of being
+      // dropped, keeping 100 retained (99 notes plus the fatal).
+      expect(result.matches, isEmpty);
+      expect(result.progress.isComplete, isFalse);
+      expect(result.progress.isCancelled, isFalse);
+      expect(result.issues, hasLength(101));
+      final fatal = result.issues
+          .where((issue) => issue.isOperationIssue)
+          .toList();
+      expect(fatal, hasLength(1));
+      expect(fatal.single.kind, SimilarMediaIssueKind.nativeFailure);
+      expect(
+        fatal.single.message,
+        contains('Could not compare visual descriptors'),
+      );
+      expect(result.hasOperationError, isTrue);
+      final summary = result.issues.last;
+      expect(summary.mediaId, 'omitted-issues-summary');
+      expect(
+        summary.message,
+        '21 additional candidate issues omitted '
+        '(showing first 100 of 121 total failures).',
+      );
+    },
+  );
 }
 
 SimilarMediaRepositoryImpl _repository(
@@ -1034,6 +1087,46 @@ class _AlwaysFailCandidateBridge extends _FakeNativeBridge {
     int? timestampMs,
   }) async {
     if (path.endsWith('source.jpg')) {
+      return super.describeMedia(
+        requestId: requestId,
+        path: path,
+        mediaType: mediaType,
+        bookmarkData: bookmarkData,
+        timestampMs: timestampMs,
+      );
+    }
+    throw const SimilarMediaNativeException(
+      code: 'SIMILAR_MEDIA_FAILED',
+      message: 'Vision failed',
+      details: <String, Object>{
+        'stage': 'describe',
+        'nativeErrorDomain': 'Vision',
+        'nativeErrorCode': 42,
+        'underlyingError': 'decode failed',
+      },
+    );
+  }
+}
+
+/// Fails per-candidate description like [_AlwaysFailCandidateBridge] except
+/// for one trigger path whose visual comparison throws, producing a fatal
+/// operation issue after the retained backlog is already capped.
+class _FatalAfterCapBridge extends _FakeNativeBridge {
+  _FatalAfterCapBridge(this.triggerPath) {
+    failComparison = true;
+  }
+
+  final String triggerPath;
+
+  @override
+  Future<SimilarMediaDescriptor> describeMedia({
+    required String requestId,
+    required String path,
+    required MediaType mediaType,
+    String? bookmarkData,
+    int? timestampMs,
+  }) async {
+    if (path == triggerPath || path.endsWith('source.jpg')) {
       return super.describeMedia(
         requestId: requestId,
         path: path,

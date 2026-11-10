@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -910,6 +911,55 @@ void main() {
     expect(fromDisk.diagnosticDetails, hasLength(8000));
   });
 
+  test(
+    'hand-edited over-long failure fields are bounded on the read path',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'similar-failure-read-bounds-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final store = SimilarMediaCacheStore(rootDirectory: root);
+      await store.writeFailure(profileId: 'travel', failure: _failure());
+      // Simulate a hand-edited/corrupt record: rewrite the persisted row
+      // with unbounded native strings (staying under the 8MiB record guard
+      // so the read path accepts and must bound it).
+      final file = await _singleJsonFile(root);
+      final row =
+          jsonDecode(await file.readAsString()) as Map<String, dynamic>;
+      final longDomain = 'd' * 5000;
+      final longDetails = 'x' * 70000;
+      row['nativeErrorDomain'] = longDomain;
+      row['diagnosticDetails'] = longDetails;
+      await file.writeAsString(jsonEncode(row), flush: true);
+
+      final reopened = SimilarMediaCacheStore(rootDirectory: root);
+      final fromDisk = await reopened.readFailure(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+        recipe: 'recipe1',
+      );
+      expect(fromDisk, isNotNull);
+      expect(fromDisk!.nativeErrorDomain, hasLength(200));
+      expect(fromDisk.nativeErrorDomain, longDomain.substring(0, 200));
+      expect(fromDisk.diagnosticDetails, hasLength(8000));
+      expect(fromDisk.diagnosticDetails, longDetails.substring(0, 8000));
+      // The canonical resident entry is bounded too: a second public read
+      // served from memory observes the same bounds.
+      final resident = await reopened.readFailure(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+        recipe: 'recipe1',
+      );
+      expect(resident, isNotNull);
+      expect(resident!.nativeErrorDomain, hasLength(200));
+      expect(resident.nativeErrorDomain, longDomain.substring(0, 200));
+      expect(resident.diagnosticDetails, hasLength(8000));
+      expect(resident.diagnosticDetails, longDetails.substring(0, 8000));
+    },
+  );
+
   test('clear and delete invalidate resident descriptions', () async {    final root = await Directory.systemTemp.createTemp('similar-clear-2-');
     addTearDown(() => root.delete(recursive: true));
     final store = SimilarMediaCacheStore(rootDirectory: root);
@@ -1014,4 +1064,13 @@ Future<void> _corruptFirstJsonFile(Directory root) async {
     }
   }
   throw StateError('Expected a cache record to corrupt.');
+}
+
+Future<File> _singleJsonFile(Directory root) async {
+  await for (final entity in root.list(recursive: true, followLinks: false)) {
+    if (entity is File && entity.path.endsWith('.json')) {
+      return entity;
+    }
+  }
+  throw StateError('Expected a cache record to edit.');
 }

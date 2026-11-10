@@ -387,6 +387,17 @@ class SimilarMediaRepositoryImpl implements SimilarMediaRepository {
         if (issue != null) {
           if (issues.length < maxRetainedIssues) {
             issues.add(issue);
+          } else if (issue.isOperationIssue) {
+            // A fatal operation issue (mediaId null) drives
+            // hasOperationError and must survive capping: evict the oldest
+            // per-candidate note instead, counting the eviction as omitted.
+            // (At most one fatal fits per search — the loop breaks below —
+            // so the retained list grows by one entry only when every
+            // retained entry is already an operation issue.)
+            if (_evictOldestNonOperationIssue(issues)) {
+              droppedIssueCount++;
+            }
+            issues.add(issue);
           } else {
             droppedIssueCount++;
           }
@@ -682,6 +693,19 @@ class SimilarMediaRepositoryImpl implements SimilarMediaRepository {
         createdAt: DateTime.now(),
       ),
     ]);
+  }
+
+  /// Makes room for an operation issue once the retained list is full by
+  /// dropping the oldest per-candidate note. Returns false when every
+  /// retained entry is itself an operation issue.
+  bool _evictOldestNonOperationIssue(List<SimilarMediaIssue> retained) {
+    for (var index = 0; index < retained.length; index++) {
+      if (!retained[index].isOperationIssue) {
+        retained.removeAt(index);
+        return true;
+      }
+    }
+    return false;
   }
 
   SimilarMediaIssue _nativeIssue(

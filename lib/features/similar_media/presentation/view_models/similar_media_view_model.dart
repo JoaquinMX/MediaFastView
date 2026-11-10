@@ -255,7 +255,12 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
   int _operation = 0;
   final List<SimilarMediaViewState> _navigationStack =
       <SimilarMediaViewState>[];
-  final Set<int> _finalizedRunIds = <int>{};
+  /// Last finalized run id per mode. Keying the exactly-once guard by mode
+  /// (instead of one app-scoped id set) keeps it bounded at one entry per
+  /// mode: state-replacing paths (_start fresh states, openHistory) install
+  /// new run ids over the previous mode state without pruning, so a flat set
+  /// would leak one id per new-source search.
+  final Map<SimilarMediaMode, int> _finalizedRunIds = <SimilarMediaMode, int>{};
   bool _selectionWasTouched = false;
   int _startGeneration = 0;
   int _nextRunId = 0;
@@ -580,13 +585,13 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
     final cancellation = DuplicateScanCancellation();
     _cancellation = cancellation;
     final previous = state.modeState(query.mode);
-    // Prune the superseded run id for this mode so the app-scoped set stays
-    // bounded (at most one retained id per mode). Safe because every
-    // finalization of the previous run (cancel/stop paths) runs synchronously
-    // before the new runId is allocated, and a stale async completion for the
-    // old operation returns early on the operation guard without touching the
-    // set; the old runId can never finalize again once replaced.
-    _finalizedRunIds.remove(previous.runId);
+    // No pruning needed here: the guard is keyed by mode (at most one
+    // retained id per mode), so a superseded id is overwritten on
+    // finalization. Safe because every finalization of the previous run
+    // (cancel/stop paths) runs synchronously before the new runId is
+    // allocated, and a stale async completion for the old operation returns
+    // early on the operation guard without touching the map; the old runId
+    // can never finalize again once replaced.
     _replaceMode(
       query.mode,
       previous.copyWith(
@@ -681,16 +686,19 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
       _replaceModeAndSource(query.mode, nextMode, result.query.source);
       if (phase == SimilarMediaModePhase.complete ||
           phase == SimilarMediaModePhase.stopped) {
-        final firstFinalization = _finalizedRunIds.add(runId);
-        if (firstFinalization && _historyEnabled()) {
-          unawaited(
-            _saveHistory(
-              result.query,
-              matches,
-              issues,
-              progress: result.progress,
-            ),
-          );
+        final alreadyFinalized = _finalizedRunIds[query.mode] == runId;
+        if (!alreadyFinalized) {
+          _finalizedRunIds[query.mode] = runId;
+          if (_historyEnabled()) {
+            unawaited(
+              _saveHistory(
+                result.query,
+                matches,
+                issues,
+                progress: result.progress,
+              ),
+            );
+          }
         }
       }
     } catch (error) {
@@ -779,9 +787,10 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
       return;
     }
     final runId = modeState.runId;
-    if (!_finalizedRunIds.add(runId)) {
+    if (_finalizedRunIds[mode] == runId) {
       return;
     }
+    _finalizedRunIds[mode] = runId;
     final stoppedProgress = modeState.progress.copyWith(
       isComplete: false,
       isCancelled: true,
@@ -1020,26 +1029,99 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
   }
 
   /// Defensive bound mirroring the repository cap for foreign/legacy result
-  /// lists: the first [maxRetainedViewModelIssues] plus one summary carrying
-  /// the exact omitted count (non-null mediaId so the note never reads as an
-  /// operation issue). No-op for already-bounded repository output.
+  /// lists: at most [maxRetainedViewModelIssues] genuine issues plus one
+  /// summary carrying the exact omitted count (non-null mediaId so the note
+  /// never reads as an operation issue). No-op for already-bounded
+  /// repository output.
+  ///
+  /// Capping prioritizes operation issues (null mediaId — e.g. the terminal
+  /// fatal 'Similar-media search failed: ...') and the newest entry: only the
+  /// oldest non-operation entries are truncated. A prior summary's omitted
+  /// count is parsed back out and carried forward instead of recounting the
+  /// summary itself as one failure.
   static const int maxRetainedViewModelIssues = 100;
 
+  /// Marker mediaId identifying a retention note; never an operation issue.
+  static const String omittedIssuesSummaryId = 'omitted-issues-summary';
+
+  static final RegExp _omittedCountPattern =
+      RegExp(r'^(\d+) additional candidate issues omitted');
+
+  static bool _isOmittedSummary(SimilarMediaIssue issue) =>
+      issue.mediaId == omittedIssuesSummaryId;
+
+  static int _parsedOmittedCount(SimilarMediaIssue summary) {
+    final match = _omittedCountPattern.firstMatch(summary.message);
+    if (match == null) {
+      return 0;
+    }
+    return int.tryParse(match.group(1)!) ?? 0;
+  }
+
+  static SimilarMediaIssue _omittedSummary(int omitted, int total) {
+    return SimilarMediaIssue(
+      kind: SimilarMediaIssueKind.nativeFailure,
+      message:
+          '$omitted additional candidate issues omitted '
+          '(showing first $maxRetainedViewModelIssues of $total total failures).',
+      mediaId: omittedIssuesSummaryId,
+      retryable: false,
+    );
+  }
+
   List<SimilarMediaIssue> _capIssues(List<SimilarMediaIssue> issues) {
-    if (issues.length <= maxRetainedViewModelIssues + 1) {
+    if (issues.length <= maxRetainedViewModelIssues + 1 &&
+        !issues.any(_isOmittedSummary)) {
       return issues;
     }
-    final omitted = issues.length - maxRetainedViewModelIssues;
+    var carriedOmitted = 0;
+    final List<SimilarMediaIssue> genuine = <SimilarMediaIssue>[];
+    for (final issue in issues) {
+      if (_isOmittedSummary(issue)) {
+        carriedOmitted += _parsedOmittedCount(issue);
+      } else {
+        genuine.add(issue);
+      }
+    }
+    final total = genuine.length + carriedOmitted;
+    if (genuine.length <= maxRetainedViewModelIssues) {
+      if (carriedOmitted == 0) {
+        return issues;
+      }
+      if (issues.length == genuine.length + 1 &&
+          _isOmittedSummary(issues.last) &&
+          _parsedOmittedCount(issues.last) == carriedOmitted) {
+        return issues;
+      }
+      return List<SimilarMediaIssue>.unmodifiable(<SimilarMediaIssue>[
+        ...genuine,
+        _omittedSummary(carriedOmitted, total),
+      ]);
+    }
+    // Over cap: always retain the newest entry plus operation issues,
+    // truncating the oldest non-operation entries instead.
+    final keepIndices = <int>{genuine.length - 1};
+    for (var index = 0; index < genuine.length - 1; index++) {
+      if (keepIndices.length >= maxRetainedViewModelIssues) {
+        break;
+      }
+      if (genuine[index].isOperationIssue) {
+        keepIndices.add(index);
+      }
+    }
+    for (var index = 0; index < genuine.length - 1; index++) {
+      if (keepIndices.length >= maxRetainedViewModelIssues) {
+        break;
+      }
+      if (!genuine[index].isOperationIssue) {
+        keepIndices.add(index);
+      }
+    }
+    final ordered = keepIndices.toList()..sort();
+    final omitted = total - ordered.length;
     return List<SimilarMediaIssue>.unmodifiable(<SimilarMediaIssue>[
-      ...issues.take(maxRetainedViewModelIssues),
-      SimilarMediaIssue(
-        kind: SimilarMediaIssueKind.nativeFailure,
-        message:
-            '$omitted additional candidate issues omitted '
-            '(showing first $maxRetainedViewModelIssues of ${issues.length} total failures).',
-        mediaId: 'omitted-issues-summary',
-        retryable: false,
-      ),
+      for (final index in ordered) genuine[index],
+      _omittedSummary(omitted, total),
     ]);
   }
 
@@ -1389,9 +1471,10 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
       if (modeState == null || !modeState.isBusy || modeState.query == null) {
         continue;
       }
-      if (!_finalizedRunIds.add(modeState.runId)) {
+      if (_finalizedRunIds[mode] == modeState.runId) {
         continue;
       }
+      _finalizedRunIds[mode] = modeState.runId;
       pendingSaves.add(
         _PendingDisposeSave(
           query: modeState.query!,

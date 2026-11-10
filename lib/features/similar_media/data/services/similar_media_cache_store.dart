@@ -541,17 +541,22 @@ Map<String, dynamic> _failureToJson(SimilarMediaCachedFailure value) => {
 
 SimilarMediaCachedFailure? _failureFromJson(Map<String, dynamic> row) {
   try {
-    return SimilarMediaCachedFailure(
-      path: row['path'] as String,
-      fingerprint: row['fingerprint'] as String,
-      recipe: row['recipe'] as String?,
-      timestampMs: row['timestampMs'] as int?,
-      message: _bounded(row['message'] as String, 2000),
-      attemptedAt: DateTime.parse(row['at'] as String),
-      stage: row['stage'] as String?,
-      nativeErrorDomain: row['nativeErrorDomain'] as String?,
-      nativeErrorCode: row['nativeErrorCode'] as int?,
-      diagnosticDetails: row['diagnosticDetails'] as String?,
+    // Route through the same bounds as the write path so a hand-edited or
+    // corrupt record (up to 8MiB) cannot retain large strings in the
+    // canonical resident entry for the session.
+    return _cloneFailure(
+      SimilarMediaCachedFailure(
+        path: row['path'] as String,
+        fingerprint: row['fingerprint'] as String,
+        recipe: row['recipe'] as String?,
+        timestampMs: row['timestampMs'] as int?,
+        message: row['message'] as String,
+        attemptedAt: DateTime.parse(row['at'] as String),
+        stage: row['stage'] as String?,
+        nativeErrorDomain: row['nativeErrorDomain'] as String?,
+        nativeErrorCode: row['nativeErrorCode'] as int?,
+        diagnosticDetails: row['diagnosticDetails'] as String?,
+      ),
     );
   } catch (_) {
     return null;
