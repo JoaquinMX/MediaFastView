@@ -183,11 +183,32 @@ class ImportSidecarsUseCase {
 
     // Snapshot the tag vocabulary and the media cache together: both futures
     // start before either is awaited, so the two serial waits become one
-    // concurrent phase.
+    // concurrent phase. eagerError is false so both reads run to completion;
+    // the catch below then rethrows the tags error first, preserving the old
+    // serial priority (tags before media) when both snapshots fail together.
+    // Without this, a media failure completing while getTags is still pending
+    // (or a tags failure thrown first) would leave mediaFuture without an
+    // error listener and surface as an unhandled async error.
     final tagsFuture = tagRepository.getTags();
     final mediaFuture = mediaRepository.getAllMedia();
-    final existingTags = await tagsFuture;
-    final allMedia = await mediaFuture;
+    List<dynamic> snapshots;
+    try {
+      snapshots = await Future.wait<dynamic>(<Future<dynamic>>[
+        tagsFuture,
+        mediaFuture,
+      ], eagerError: false);
+    } catch (_) {
+      // Preserve serial error priority: a tags failure surfaces first even
+      // when media also failed.
+      await tagsFuture.then<void>(
+        (_) {},
+        onError: (Object error, StackTrace stack) =>
+            Error.throwWithStackTrace(error, stack),
+      );
+      rethrow;
+    }
+    final existingTags = snapshots[0] as List<TagEntity>;
+    final allMedia = snapshots[1] as List<MediaEntity>;
     final tagByName = <String, TagEntity>{
       for (final tag in existingTags) tag.name.trim().toLowerCase(): tag,
     };

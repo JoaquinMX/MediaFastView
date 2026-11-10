@@ -1039,6 +1039,88 @@ void main() {
       expect(media.upserted, isNotEmpty);
     }
   });
+
+  test(
+    'joint snapshot failure throws the tags error without unhandled errors',
+    () async {
+      // Regression: both snapshot futures start together but only tags was
+      // awaited first, so a media failure left mediaFuture without an error
+      // listener and Dart reported an unhandled async error. flutter_test
+      // fails on uncaught async errors, so this test passing proves both the
+      // tags-priority error identity and the absence of the stray error.
+      final root = DirectoryEntity(
+        id: generateDirectoryId('/lib'),
+        path: '/lib',
+        name: 'lib',
+        thumbnailPath: null,
+        tagIds: const <String>[],
+        lastModified: DateTime(2020),
+      );
+      final manifest = SidecarManifest(
+        generatedAt: DateTime(2026),
+        files: const <String, SidecarFileEntry>{
+          'a.jpg': SidecarFileEntry(size: 10, mtimeMs: 1000, tags: <String>[]),
+        },
+      );
+      final folder = SidecarFolderData(
+        folderPath: '/lib',
+        manifest: manifest,
+        liveStats: const <String, SidecarFileStat>{
+          'a.jpg': SidecarFileStat(size: 10, mtimeMs: 1000),
+        },
+        missingFileNames: const <String>{},
+      );
+      final backup = SidecarBackup(
+        generatedAt: DateTime(2026),
+        roots: <SidecarBackupRoot>[
+          SidecarBackupRoot(
+            originalPath: '/lib',
+            name: 'lib',
+            manifestsByRelativeFolder: <String, SidecarManifest>{
+              '.': manifest,
+            },
+          ),
+        ],
+      );
+
+      final tagsError = StateError('tags snapshot failed');
+      final mediaError = StateError('media snapshot failed');
+      final tagRepository = _FailingTagRepository(tagsError);
+      final mediaRepository = _FailingMediaRepository(mediaError);
+      final directoryRepository = FakeDirectoryRepository(<DirectoryEntity>[
+        root,
+      ]);
+      final favoritesRepository = FakeFavoritesRepository();
+      final useCase = ImportSidecarsUseCase(
+        directoryRepository: directoryRepository,
+        mediaRepository: mediaRepository,
+        favoritesRepository: favoritesRepository,
+        tagRepository: tagRepository,
+        createTagUseCase: CreateTagUseCase(tagRepository),
+        assignTagUseCase: AssignTagUseCase(
+          directoryRepository: directoryRepository,
+          mediaRepository: mediaRepository,
+        ),
+        sidecarRepository: FakeSidecarRepository(
+          readData: <String, List<SidecarFolderData>>{
+            root.id: <SidecarFolderData>[folder],
+          },
+        ),
+        mediaTypeResolver: (_) => MediaType.image,
+      );
+
+      // Tags priority preserved with error identity: the exact tags instance
+      // surfaces even though media also failed.
+      await expectLater(
+        useCase(backup: backup, rootMappings: <String, String?>{'/lib': root.id}),
+        throwsA(same(tagsError)),
+      );
+      // The failed import writes nothing downstream.
+      expect(mediaRepository.upserted, isEmpty);
+      expect(favoritesRepository.added, isEmpty);
+      expect(tagRepository.created, isEmpty);
+    },
+  );
 }
 
 class _GatedTagRepository implements TagRepository {
@@ -1087,6 +1169,41 @@ class _GatedMediaRepository implements MediaRepository {
     await release.future;
     return const <MediaEntity>[];
   }
+
+  @override
+  Future<void> upsertMedia(List<MediaEntity> media) async =>
+      upserted.addAll(media);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+/// Tag snapshot that always fails with [error], recording created tags.
+class _FailingTagRepository implements TagRepository {
+  _FailingTagRepository(this.error);
+
+  final Object error;
+  final List<TagEntity> created = <TagEntity>[];
+
+  @override
+  Future<List<TagEntity>> getTags() async => throw error;
+
+  @override
+  Future<void> createTag(TagEntity tag) async => created.add(tag);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+/// Media snapshot that always fails with [error], recording upserts.
+class _FailingMediaRepository implements MediaRepository {
+  _FailingMediaRepository(this.error);
+
+  final Object error;
+  final List<MediaEntity> upserted = <MediaEntity>[];
+
+  @override
+  Future<List<MediaEntity>> getAllMedia() async => throw error;
 
   @override
   Future<void> upsertMedia(List<MediaEntity> media) async =>
