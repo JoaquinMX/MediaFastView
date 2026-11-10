@@ -5,10 +5,11 @@ import '../../../media_library/data/isar/isar_media_data_source.dart';
 import '../../../media_library/data/models/media_model.dart';
 import '../../../media_library/domain/entities/media_entity.dart';
 
-typedef FilesystemMediaDataSourceFactory = FilesystemMediaDataSource Function(
-  BookmarkService bookmarkService,
-  PermissionService permissionService,
-);
+typedef FilesystemMediaDataSourceFactory =
+    FilesystemMediaDataSource Function(
+      BookmarkService bookmarkService,
+      PermissionService permissionService,
+    );
 
 /// Use case for loading media for full-screen viewing
 class LoadMediaForViewingUseCase {
@@ -16,7 +17,7 @@ class LoadMediaForViewingUseCase {
     this._mediaDataSource, {
     FilesystemMediaDataSourceFactory? filesystemDataSourceFactory,
   }) : _filesystemDataSourceFactory =
-            filesystemDataSourceFactory ?? _defaultFilesystemFactory;
+           filesystemDataSourceFactory ?? _defaultFilesystemFactory;
 
   final IsarMediaDataSource _mediaDataSource;
   final FilesystemMediaDataSourceFactory _filesystemDataSourceFactory;
@@ -31,11 +32,14 @@ class LoadMediaForViewingUseCase {
     permissionService.logPermissionEvent(
       'usecase_load_media_start',
       path: directoryPath,
-      details: 'directoryId=$directoryId, bookmark_present=${bookmarkData != null}',
+      details:
+          'directoryId=$directoryId, bookmark_present=${bookmarkData != null}',
     );
 
-    final filesystemDataSource =
-        _filesystemDataSourceFactory(BookmarkService.instance, permissionService);
+    final filesystemDataSource = _filesystemDataSourceFactory(
+      BookmarkService.instance,
+      permissionService,
+    );
 
     // Validate permissions before attempting to load
     final validationResult = await filesystemDataSource.validateDirectoryAccess(
@@ -53,15 +57,16 @@ class LoadMediaForViewingUseCase {
     }
 
     try {
-      final scannedMediaModels =
-          await filesystemDataSource.scanMediaForDirectory(
-        directoryPath,
-        directoryId,
-        bookmarkData: bookmarkData,
-      );
+      final scannedMediaModels = await filesystemDataSource
+          .scanMediaForDirectory(
+            directoryPath,
+            directoryId,
+            bookmarkData: bookmarkData,
+          );
 
-      final persistedMediaModels =
-          await _mediaDataSource.getMediaForDirectory(directoryId);
+      final persistedMediaModels = await _mediaDataSource.getMediaForDirectory(
+        directoryId,
+      );
       final mergedMediaModels = _mergeWithPersistedTags(
         scannedMediaModels,
         persistedMediaModels,
@@ -119,9 +124,7 @@ class LoadMediaForViewingUseCase {
       return scanned;
     }
 
-    final persistedById = {
-      for (final model in persisted) model.id: model,
-    };
+    final persistedById = {for (final model in persisted) model.id: model};
 
     return scanned
         .map((model) {
@@ -134,9 +137,13 @@ class LoadMediaForViewingUseCase {
             return model.copyWith(tagIds: existing.tagIds);
           }
 
+          // Set-based membership (O(1)) instead of List.contains scan (O(n)
+          // per tag). Preserves scanned ordering and entries; appends only
+          // ordered unique persisted additions.
+          final seen = <String>{...model.tagIds};
           final mergedTagIds = List<String>.from(model.tagIds);
           for (final tagId in existing.tagIds) {
-            if (!mergedTagIds.contains(tagId)) {
+            if (seen.add(tagId)) {
               mergedTagIds.add(tagId);
             }
           }

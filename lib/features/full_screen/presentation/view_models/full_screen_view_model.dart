@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:collection';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -7,8 +8,6 @@ import '../../../media_library/domain/entities/media_entity.dart';
 import '../../../media_library/presentation/models/directory_navigation_target.dart';
 import '../../../tagging/domain/entities/tag_entity.dart';
 import '../../../tagging/domain/use_cases/assign_tag_use_case.dart';
-import '../../../tagging/presentation/view_models/tag_management_view_model.dart';
-import '../../../tagging/presentation/view_models/tags_view_model.dart';
 import '../../../settings/domain/entities/playback_settings.dart';
 import '../../../../core/services/permission_service.dart';
 import '../../../../shared/providers/repository_providers.dart';
@@ -24,7 +23,33 @@ import '../../domain/entities/viewer_state_entity.dart';
 import '../../domain/paged_media_viewer_source.dart';
 import '../../../../core/services/logging_service.dart';
 
-/// ViewModel for full-screen media viewing
+/// ViewModel for full-screen media viewing.
+///
+/// Overlapping-command policy (bounded):
+///
+/// * Initialization is guarded by a monotonic [_viewerGeneration]. Every
+///   `initialize`/`initializePaged` call bumps the generation, clears paged
+///   and derived caches, and resets the navigation lane. Async completions
+///   commit state only when `mounted` and their captured generation still
+///   matches; stale completions are discarded, so an older load can never
+///   restore an older selection or overwrite newer playback state. Terminal
+///   writes are direct, guarded, and awaited so each init entry finishes
+///   after its observable terminal state; ONLY the initial `Loading` write is
+///   deferred behind a guarded microtask (the screen calls these entries from
+///   `initState`, so a synchronous write would execute while the widget tree
+///   is building, which Riverpod asserts against in debug). The deferred
+///   `Loading` additionally requires the state to be untouched since entry,
+///   so a same-tick terminal write (e.g. an empty-list error with supplied
+///   media) is never overwritten by it.
+/// * Directory-lane commands (`next`/`previous`/`goTo`) serialize FIFO behind
+///   [_navigationLane]. Each command re-reads state when it reaches the front
+///   of the lane, so no step is lost and no stale read commits.
+/// * Paged commands never block local steps on a prefetch: at most one
+///   [loadWindow] future is in flight per viewer generation ([_pagedPrefetch]
+///   with [_pagedPrefetchGeneration]). Near-boundary local steps trigger that
+///   single shared prefetch without awaiting it; only a step whose requested
+///   item is unavailable locally awaits it. Stale prefetch results are
+///   discarded.
 class FullScreenViewModel extends StateNotifier<FullScreenState> {
   FullScreenViewModel(
     this._loadMediaUseCase,
@@ -63,11 +88,74 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
   int _currentDirectoryIndex = 0;
   PagedMediaViewerSource? _pagedSource;
   PagedMediaViewerWindow? _pagedWindow;
-  int _pagedGeneration = 0;
-  bool _pagedNavigationPending = false;
+  int _viewerGeneration = 0;
+
+  /// FIFO lane serializing directory-mode navigation commits so overlapping
+  /// `next`/`previous`/`goTo` commands each re-read fresh state instead of
+  /// committing stale reads. Reset on every init entry.
+  Future<void> _navigationLane = Future<void>.value();
+
+  /// The single in-flight paged prefetch/recenter window, shared by every
+  /// boundary-crossing step of the active viewer generation. Local steps
+  /// trigger it without awaiting it.
+  Future<PagedMediaViewerWindow>? _pagedPrefetch;
+  int _pagedPrefetchGeneration = -1;
+
+  /// Cached derived shortcut data, reused while window/list membership is
+  /// unchanged. Invalidated on init, tag mutation, removal, and refresh.
+  /// Never retained across viewer generations.
+  String? _shortcutCacheKey;
+  List<TagEntity>? _cachedShortcutTags;
 
   bool get canRemoveCurrentMembership =>
       _pagedSource is OrganizationalPagedMediaViewerSource;
+
+  /// P1-consumable neighbor getter.
+  ///
+  /// Exact API: `MediaEntity? Function(int offset)?`. Returns at most the
+  /// immediate previous (`offset == -1`) or next (`offset == 1`) AVAILABLE
+  /// image, or `null` for any other offset, when no media is loaded, when the
+  /// neighbor index is out of range, when the neighbor is not an image, or —
+  /// for paged sources — when the window flags the neighbor unavailable.
+  /// Availability comes from paged window membership only; no file probing.
+  /// P1 keeps compiling regardless: its `widget.neighborMediaGetter` input
+  /// stays `MediaEntity? Function(int offset)?` and nullable with a
+  /// loaded-list fallback, so callers may pass
+  /// `viewModel.neighborMediaGetter` directly or keep passing `null`.
+  MediaEntity? Function(int offset)? get neighborMediaGetter =>
+      getNeighborMedia;
+
+  /// Returns the immediate previous/next AVAILABLE image for [offset].
+  /// See [neighborMediaGetter] for the exact contract.
+  MediaEntity? getNeighborMedia(int offset) {
+    if (offset != -1 && offset != 1) {
+      return null;
+    }
+    final current = state;
+    if (current is! FullScreenLoaded) {
+      return null;
+    }
+    final targetIndex = current.currentIndex + offset;
+    if (targetIndex < 0 || targetIndex >= current.mediaList.length) {
+      return null;
+    }
+    final window = _pagedWindow;
+    if (window != null) {
+      if (targetIndex >= window.items.length) {
+        return null;
+      }
+      final item = window.items[targetIndex];
+      if (!item.available || !item.media.type.isImage) {
+        return null;
+      }
+      return item.media;
+    }
+    final media = current.mediaList[targetIndex];
+    if (!media.type.isImage) {
+      return null;
+    }
+    return media;
+  }
 
   /// Removes organization only, leaving originals and other collections intact.
   Future<bool> removeCurrentMembership() async {
@@ -79,10 +167,10 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
         window == null) {
       return false;
     }
-    final generation = _pagedGeneration;
+    final generation = _viewerGeneration;
     final assetId = window.items[current.currentIndex].assetId;
     await source.removeMember(assetId);
-    if (!mounted || generation != _pagedGeneration) {
+    if (!mounted || generation != _viewerGeneration) {
       return false;
     }
     final latest = state;
@@ -111,25 +199,45 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
   }
 
   /// Opens a collection source without creating a filesystem navigation target.
+  ///
+  /// Guarded init entry: bumps [_viewerGeneration], clears paged and derived
+  /// caches, schedules `Loading` via a guarded microtask (never a synchronous
+  /// build-phase write), and only commits a terminal state when still
+  /// `mounted` on the captured generation. Awaits the terminal write before
+  /// returning; stale completions are discarded.
   Future<void> initializePaged(
     PagedMediaViewerSource source,
     String anchorAssetId,
   ) async {
-    final generation = ++_pagedGeneration;
+    final generation = ++_viewerGeneration;
     _pagedSource = source;
     _pagedWindow = null;
+    _pagedPrefetch = null;
+    _pagedPrefetchGeneration = -1;
+    _invalidateShortcutCache();
+    _navigationLane = Future<void>.value();
     _currentDirectory = null;
     _siblingDirectories = const <DirectoryNavigationTarget>[];
-    await Future<void>(() {
-      if (mounted && generation == _pagedGeneration) {
-        state = const FullScreenLoading();
-      }
-    });
+    // Defer ONLY the initial Loading write: the screen calls this entry from
+    // initState, so a synchronous write would execute while the widget tree
+    // is building (Riverpod asserts in debug). The identical-state guard
+    // keeps a same-tick terminal write (e.g. an empty-window error) from
+    // being overwritten by the deferred Loading.
+    final previousState = state;
+    unawaited(
+      Future(() {
+        if (mounted &&
+            generation == _viewerGeneration &&
+            identical(state, previousState)) {
+          state = const FullScreenLoading();
+        }
+      }),
+    );
     try {
       final window = await source.loadWindow(anchorAssetId);
       await _installPagedWindow(window, generation);
     } catch (error) {
-      if (mounted && generation == _pagedGeneration) {
+      if (mounted && generation == _viewerGeneration) {
         state = FullScreenError('Could not load collection: $error');
       }
     }
@@ -137,49 +245,129 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
 
   Future<void> _installPagedWindow(
     PagedMediaViewerWindow window,
-    int generation,
-  ) async {
-    if (!mounted || generation != _pagedGeneration) {
+    int generation, {
+    bool preservePlayback = false,
+  }) async {
+    if (!mounted || generation != _viewerGeneration) {
       return;
     }
     if (window.items.isEmpty) {
       _pagedWindow = window;
+      _invalidateShortcutCache();
       state = const FullScreenError(
         'This collection has no remaining members.',
       );
       return;
     }
+    final previous = state;
+    final previousLoaded = previous is FullScreenLoaded ? previous : null;
     final index = window.currentIndex.clamp(0, window.items.length - 1);
     final media = window.items[index].media;
-    final mediaList = window.items
-        .map((item) => item.media)
-        .toList(growable: false);
-    final isFavorite = await _favoritesRepository.isFavorite(media.id);
-    final tags = await _tagLookup.getTagsByIds(media.tagIds);
-    final allTags = await _tagLookup.getAllTags();
-    final shortcutTags = await _buildShortcutTags(mediaList);
-    if (!mounted || generation != _pagedGeneration) {
+
+    // Reuse the media list and derived shortcut data while window membership
+    // (asset identity plus tag assignments) is unchanged; otherwise rebuild
+    // from one resolved tag snapshot.
+    final sameMembership =
+        _pagedWindow != null && _samePagedMembership(_pagedWindow!, window);
+    final List<MediaEntity> mediaList;
+    if (sameMembership && previousLoaded != null) {
+      mediaList = previousLoaded.mediaList;
+    } else {
+      mediaList = window.items
+          .map((item) => item.media)
+          .toList(growable: false);
+    }
+
+    // One concurrent load: the favorite check runs alongside the single tag
+    // snapshot read that warms the TagLookup cache. Current and shortcut tags
+    // are then derived from that one snapshot with no further cold reads.
+    final favoriteFuture = _favoritesRepository.isFavorite(media.id);
+    final snapshotFuture = _loadTagSnapshot();
+    final List<Object> resolved = await Future.wait<Object>([
+      favoriteFuture,
+      snapshotFuture,
+    ]);
+    if (!mounted || generation != _viewerGeneration) {
+      return;
+    }
+    final isFavorite = resolved[0] as bool;
+    final snapshot = resolved[1] as _TagSnapshot;
+    final tags = snapshot.resolve(media.tagIds);
+    final List<TagEntity> shortcutTags;
+    if (sameMembership && _cachedShortcutTags != null) {
+      shortcutTags = _cachedShortcutTags!;
+    } else {
+      shortcutTags = snapshot.resolveRanked(mediaList, _tagUsageRanker);
+      _storeShortcutCache(mediaList, shortcutTags);
+    }
+    if (!mounted || generation != _viewerGeneration) {
       return;
     }
     _pagedWindow = window;
     _loopOverridden = false;
+
+    final carryPlayback =
+        preservePlayback &&
+        previousLoaded != null &&
+        previousLoaded.currentMedia.id == media.id;
     state = FullScreenLoaded(
       mediaList: mediaList,
       currentIndex: index,
-      isPlaying:
-          window.items[index].available &&
-          media.type.isTimeBased &&
-          _playbackSettings.autoplayVideos,
-      isMuted: media.type.isTimeBased && _playbackSettings.startMuted,
-      isLooping: media.type.isTimeBased && _playbackSettings.loopVideos,
-      playbackSpeed: 1,
-      currentPosition: Duration.zero,
-      totalDuration: Duration.zero,
+      isPlaying: carryPlayback
+          ? previousLoaded.isPlaying
+          : window.items[index].available &&
+                media.type.isTimeBased &&
+                _playbackSettings.autoplayVideos,
+      isMuted: carryPlayback
+          ? previousLoaded.isMuted
+          : media.type.isTimeBased && _playbackSettings.startMuted,
+      isLooping: carryPlayback
+          ? previousLoaded.isLooping
+          : media.type.isTimeBased && _playbackSettings.loopVideos,
+      playbackSpeed: carryPlayback ? previousLoaded.playbackSpeed : 1,
+      currentPosition: carryPlayback
+          ? previousLoaded.currentPosition
+          : Duration.zero,
+      totalDuration: carryPlayback
+          ? previousLoaded.totalDuration
+          : Duration.zero,
       isFavorite: isFavorite,
       currentMediaTags: tags,
-      allTags: allTags,
+      allTags: snapshot.allTags,
       shortcutTags: shortcutTags,
     );
+  }
+
+  /// Shared single-flight prefetch: at most one [loadWindow] future is in
+  /// flight (or cached completed-but-unconsumed) per viewer generation.
+  /// Concurrent boundary steps share it; it is cleared when a crossing
+  /// consumes it, on error, and on every init entry. Completed results are
+  /// retained until consumed so a full near-boundary zone triggers exactly
+  /// one load per refill cycle instead of one load per step.
+  Future<PagedMediaViewerWindow> _sharedPrefetch(
+    PagedMediaViewerSource source,
+    String anchorAssetId,
+    int generation,
+  ) {
+    final inFlight = _pagedPrefetch;
+    if (inFlight != null && _pagedPrefetchGeneration == generation) {
+      return inFlight;
+    }
+    final future = source.loadWindow(anchorAssetId);
+    _pagedPrefetch = future;
+    _pagedPrefetchGeneration = generation;
+    future.then<void>(
+      (_) {
+        // Keep the completed window cached until a boundary crossing
+        // consumes it, so near-boundary local steps keep sharing one load.
+      },
+      onError: (Object _, StackTrace __) {
+        if (identical(_pagedPrefetch, future)) {
+          _pagedPrefetch = null;
+        }
+      },
+    );
+    return future;
   }
 
   Future<NavigationAttemptResult> _navigatePaged(int direction) async {
@@ -189,47 +377,325 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
     if (source == null ||
         window == null ||
         current is! FullScreenLoaded ||
-        _pagedNavigationPending) {
+        !mounted) {
       return const NavigationAttemptResult(mediaAdvanced: false);
     }
-    _pagedNavigationPending = true;
-    final generation = _pagedGeneration;
-    try {
-      var activeWindow = window;
-      var index = current.currentIndex;
+    final generation = _viewerGeneration;
+    final index = current.currentIndex;
+    final nextIndex = index + direction;
+
+    // Fast path: the requested item is available locally, so the step
+    // completes without waiting on any prefetch. A near-boundary step warms
+    // the single shared prefetch in the background.
+    if (nextIndex >= 0 && nextIndex < window.items.length) {
       final nearBoundary = direction > 0
-          ? window.hasLater && window.items.length - index <= 20
-          : window.hasEarlier && index < 20;
+          ? window.hasLater && window.items.length - nextIndex <= 20
+          : window.hasEarlier && nextIndex < 20;
       if (nearBoundary) {
         final anchor = window.items[index].assetId;
-        activeWindow = await source.loadWindow(anchor);
-        index = activeWindow.items.indexWhere((item) => item.assetId == anchor);
-        if (index < 0) {
-          await _installPagedWindow(activeWindow, generation);
-          return NavigationAttemptResult(
-            mediaAdvanced: activeWindow.items.isNotEmpty,
-          );
+        try {
+          _sharedPrefetch(source, anchor, generation);
+        } catch (_) {
+          // Prefetch failures surface only when a step actually needs them.
         }
       }
-      final nextIndex = index + direction;
-      if (nextIndex < 0 || nextIndex >= activeWindow.items.length) {
-        return const NavigationAttemptResult(mediaAdvanced: false);
-      }
-      await _installPagedWindow(
-        PagedMediaViewerWindow(
-          items: activeWindow.items,
-          currentIndex: nextIndex,
-          hasEarlier: activeWindow.hasEarlier,
-          hasLater: activeWindow.hasLater,
-        ),
+      final advanced = await _commitPagedIndex(
+        current,
+        window,
+        nextIndex,
         generation,
       );
-      return NavigationAttemptResult(
-        mediaAdvanced: mounted && generation == _pagedGeneration,
-      );
-    } finally {
-      _pagedNavigationPending = false;
+      return NavigationAttemptResult(mediaAdvanced: advanced);
     }
+
+    // Slow path: the requested item is unavailable locally. Wait for the one
+    // shared recenter window, then step from the re-anchored position. This
+    // is the only paged path that blocks on loadWindow.
+    final hasFurther = direction > 0 ? window.hasLater : window.hasEarlier;
+    if (!hasFurther) {
+      return const NavigationAttemptResult(mediaAdvanced: false);
+    }
+    final anchor = window.items[index].assetId;
+    final PagedMediaViewerWindow refilled;
+    try {
+      refilled = await _sharedPrefetch(source, anchor, generation);
+    } catch (_) {
+      return const NavigationAttemptResult(mediaAdvanced: false);
+    }
+    if (!mounted || generation != _viewerGeneration) {
+      return const NavigationAttemptResult(mediaAdvanced: false);
+    }
+    final anchorIndex = refilled.items.indexWhere(
+      (item) => item.assetId == anchor,
+    );
+    if (anchorIndex >= 0) {
+      // The shared prefetch is consumed by this crossing.
+      _pagedPrefetch = null;
+      final targetIndex = anchorIndex + direction;
+      if (targetIndex < 0 || targetIndex >= refilled.items.length) {
+        // Recenter landed but the step still has nowhere to go (stale edge
+        // flags): preserve the selected asset by installing the refilled
+        // window around the anchor without advancing.
+        await _installRefilledWindow(refilled, anchor, generation);
+        return const NavigationAttemptResult(mediaAdvanced: false);
+      }
+      final advanced = await _commitPagedIndex(
+        current,
+        refilled,
+        targetIndex,
+        generation,
+      );
+      return NavigationAttemptResult(mediaAdvanced: advanced);
+    }
+    // The shared window no longer contains the selected asset (stale
+    // prefetch): drop it and recenter directly around the live selection so
+    // a stale result can never restore an older selection.
+    _pagedPrefetch = null;
+    final PagedMediaViewerWindow fresh;
+    try {
+      fresh = await source.loadWindow(anchor);
+    } catch (_) {
+      return const NavigationAttemptResult(mediaAdvanced: false);
+    }
+    if (!mounted || generation != _viewerGeneration) {
+      return const NavigationAttemptResult(mediaAdvanced: false);
+    }
+    await _installRefilledWindow(fresh, anchor, generation);
+    if (!mounted || generation != _viewerGeneration) {
+      return const NavigationAttemptResult(mediaAdvanced: false);
+    }
+    final reseated = state;
+    final reseatedWindow = _pagedWindow;
+    if (reseated is! FullScreenLoaded ||
+        reseatedWindow == null ||
+        !identical(reseatedWindow, fresh)) {
+      return const NavigationAttemptResult(mediaAdvanced: false);
+    }
+    final freshAnchorIndex = fresh.items.indexWhere(
+      (item) => item.assetId == anchor,
+    );
+    final freshTarget = freshAnchorIndex + direction;
+    if (freshAnchorIndex < 0 ||
+        freshTarget < 0 ||
+        freshTarget >= fresh.items.length) {
+      return const NavigationAttemptResult(mediaAdvanced: false);
+    }
+    final advanced = await _commitPagedIndex(
+      reseated,
+      fresh,
+      freshTarget,
+      generation,
+    );
+    return NavigationAttemptResult(mediaAdvanced: advanced);
+  }
+
+  /// Commits a paged step to a locally available [targetIndex], reusing the
+  /// window's media list and derived shortcut data (membership unchanged by
+  /// construction) and resolving only favorite + tag snapshot concurrently.
+  Future<bool> _commitPagedIndex(
+    FullScreenLoaded current,
+    PagedMediaViewerWindow window,
+    int targetIndex,
+    int generation,
+  ) async {
+    return _commitPagedIndexInto(
+      current,
+      window,
+      targetIndex,
+      generation,
+      preservePlaybackOnSameAsset: false,
+    );
+  }
+
+  Future<bool> _commitPagedIndexInto(
+    FullScreenLoaded current,
+    PagedMediaViewerWindow window,
+    int targetIndex,
+    int generation, {
+    required bool preservePlaybackOnSameAsset,
+  }) async {
+    if (!mounted || generation != _viewerGeneration) {
+      return false;
+    }
+    final targetMedia = window.items[targetIndex].media;
+    final favoriteFuture = _favoritesRepository.isFavorite(targetMedia.id);
+    final snapshotFuture = _loadTagSnapshot();
+    final List<Object> resolved = await Future.wait<Object>([
+      favoriteFuture,
+      snapshotFuture,
+    ]);
+    if (!mounted || generation != _viewerGeneration) {
+      return false;
+    }
+    // Stale-commit guard: never overwrite a newer selection or playback
+    // state installed while metadata was resolving. The commit proceeds
+    // only when the loaded list identity and selection are untouched, so a
+    // concurrent init, mutation, or removal discards this completion.
+    final latest = state;
+    if (latest is! FullScreenLoaded ||
+        !identical(latest.mediaList, current.mediaList) ||
+        latest.currentIndex != current.currentIndex) {
+      return false;
+    }
+    final base = latest;
+    if (base.currentIndex == targetIndex &&
+        identical(base.mediaList, current.mediaList) &&
+        identical(_pagedWindow, window)) {
+      return true;
+    }
+    final snapshot = resolved[1] as _TagSnapshot;
+    final targetTags = snapshot.resolve(targetMedia.tagIds);
+    if (!mounted || generation != _viewerGeneration) {
+      return false;
+    }
+    // Shortcut tags follow the committed window: reuse the cache only while
+    // window membership is unchanged (the local-step case); a refilled window
+    // with different membership recomputes from this snapshot's ranking —
+    // mirroring [_installRefilledWindow] — so tags never go stale across a
+    // boundary refill.
+    final sameMembership =
+        _pagedWindow != null && _samePagedMembership(_pagedWindow!, window);
+    final windowMediaList = window.items
+        .map((item) => item.media)
+        .toList(growable: false);
+    final List<TagEntity> shortcutTags;
+    if (sameMembership && _cachedShortcutTags != null) {
+      shortcutTags = _cachedShortcutTags!;
+    } else {
+      shortcutTags = snapshot.resolveRanked(windowMediaList, _tagUsageRanker);
+      _storeShortcutCache(windowMediaList, shortcutTags);
+    }
+    if (!mounted || generation != _viewerGeneration) {
+      return false;
+    }
+    _pagedWindow = window;
+    _loopOverridden = false;
+    final carryPlayback =
+        preservePlaybackOnSameAsset && latest.currentMedia.id == targetMedia.id;
+    state = latest.copyWith(
+      mediaList: windowMediaList,
+      currentIndex: targetIndex,
+      isFavorite: resolved[0] as bool,
+      currentPosition: carryPlayback ? latest.currentPosition : Duration.zero,
+      totalDuration: carryPlayback ? latest.totalDuration : Duration.zero,
+      isPlaying: carryPlayback
+          ? latest.isPlaying
+          : window.items[targetIndex].available &&
+                targetMedia.type.isTimeBased &&
+                _playbackSettings.autoplayVideos,
+      isMuted: carryPlayback
+          ? latest.isMuted
+          : targetMedia.type.isTimeBased && _playbackSettings.startMuted,
+      isLooping: carryPlayback
+          ? latest.isLooping
+          : targetMedia.type.isTimeBased && _playbackSettings.loopVideos,
+      currentMediaTags: targetTags,
+      allTags: snapshot.allTags,
+      shortcutTags: shortcutTags,
+    );
+    return true;
+  }
+
+  /// Installs a refilled (recentered) window while preserving the selected
+  /// asset, its bookmark/availability from the window items, and its playback
+  /// state — never a fresh select when the anchor survives.
+  Future<void> _installRefilledWindow(
+    PagedMediaViewerWindow window,
+    String anchorAssetId,
+    int generation,
+  ) async {
+    final anchorIndex = window.items.indexWhere(
+      (item) => item.assetId == anchorAssetId,
+    );
+    if (anchorIndex < 0) {
+      await _installPagedWindow(window, generation);
+      return;
+    }
+    final current = state;
+    if (current is! FullScreenLoaded) {
+      await _installPagedWindow(window, generation);
+      return;
+    }
+    final favoriteFuture = _favoritesRepository.isFavorite(
+      window.items[anchorIndex].media.id,
+    );
+    final snapshotFuture = _loadTagSnapshot();
+    final List<Object> resolved = await Future.wait<Object>([
+      favoriteFuture,
+      snapshotFuture,
+    ]);
+    if (!mounted || generation != _viewerGeneration) {
+      return;
+    }
+    final latest = state;
+    if (latest is! FullScreenLoaded) {
+      return;
+    }
+    final snapshot = resolved[1] as _TagSnapshot;
+    final media = window.items[anchorIndex].media;
+    final sameMembership =
+        _pagedWindow != null && _samePagedMembership(_pagedWindow!, window);
+    final windowMediaList = window.items
+        .map((item) => item.media)
+        .toList(growable: false);
+    final List<TagEntity> shortcutTags;
+    if (sameMembership && _cachedShortcutTags != null) {
+      shortcutTags = _cachedShortcutTags!;
+    } else {
+      shortcutTags = snapshot.resolveRanked(windowMediaList, _tagUsageRanker);
+      _storeShortcutCache(windowMediaList, shortcutTags);
+    }
+    if (!mounted || generation != _viewerGeneration) {
+      return;
+    }
+    _pagedWindow = window;
+    final carryPlayback = latest.currentMedia.id == media.id;
+    state = latest.copyWith(
+      mediaList: window.items.map((item) => item.media).toList(growable: false),
+      currentIndex: anchorIndex,
+      isFavorite: resolved[0] as bool,
+      currentMediaTags: snapshot.resolve(media.tagIds),
+      allTags: snapshot.allTags,
+      shortcutTags: shortcutTags,
+      isPlaying: carryPlayback
+          ? latest.isPlaying
+          : window.items[anchorIndex].available &&
+                media.type.isTimeBased &&
+                _playbackSettings.autoplayVideos,
+      currentPosition: carryPlayback ? latest.currentPosition : Duration.zero,
+      totalDuration: carryPlayback ? latest.totalDuration : Duration.zero,
+    );
+  }
+
+  bool _samePagedMembership(
+    PagedMediaViewerWindow a,
+    PagedMediaViewerWindow b,
+  ) {
+    if (identical(a, b) || a.items.length != b.items.length) {
+      return identical(a, b);
+    }
+    for (var i = 0; i < a.items.length; i++) {
+      final first = a.items[i];
+      final second = b.items[i];
+      if (first.assetId != second.assetId ||
+          first.available != second.available ||
+          !_sameTagIds(first.media.tagIds, second.media.tagIds)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool _sameTagIds(List<String> a, List<String> b) {
+    if (a.length != b.length) {
+      return false;
+    }
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) {
+        return false;
+      }
+    }
+    return true;
   }
 
   DirectoryNavigationTarget? get currentDirectory => _currentDirectory;
@@ -313,7 +779,16 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
     }
   }
 
-  /// Initialize the viewer with media from a directory or provided media list
+  /// Initialize the viewer with media from a directory or provided media list.
+  ///
+  /// Guarded init entry: bumps [_viewerGeneration] (capturing the requested
+  /// selection for this generation), clears paged and derived caches, keeps
+  /// the supplied-media fast path (no scan when [mediaList] is provided, no
+  /// scan for paged sources anywhere here), schedules `Loading` via a
+  /// guarded microtask (never a synchronous build-phase write), and commits
+  /// every terminal state directly under `mounted` + generation guards.
+  /// Returns only after the terminal state is observable; stale completions
+  /// never restore an older selection or overwrite newer playback state.
   Future<void> initialize(
     String directoryPath, {
     String? directoryName,
@@ -325,21 +800,37 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
     int? initialIndex,
     bool startAtEnd = false,
   }) async {
-    _pagedGeneration++;
+    final generation = ++_viewerGeneration;
     _pagedSource = null;
     _pagedWindow = null;
+    _pagedPrefetch = null;
+    _pagedPrefetchGeneration = -1;
+    _invalidateShortcutCache();
+    _navigationLane = Future<void>.value();
     LoggingService.instance.info(
       'Initializing with directoryPath: $directoryPath, initialMediaId: $initialMediaId, mediaList provided: ${mediaList != null}',
     );
-    Future(() {
-      state = const FullScreenLoading();
-    });
+    // Defer ONLY the initial Loading write: the screen calls this entry from
+    // initState, so a synchronous write would execute while the widget tree
+    // is building (Riverpod asserts in debug). The identical-state guard
+    // keeps a same-tick terminal write (e.g. an empty-list error with
+    // supplied media) from being overwritten by the deferred Loading.
+    final previousState = state;
+    unawaited(
+      Future(() {
+        if (mounted &&
+            generation == _viewerGeneration &&
+            identical(state, previousState)) {
+          state = const FullScreenLoading();
+        }
+      }),
+    );
 
     try {
       final List<MediaEntity> finalMediaList;
 
       if (mediaList != null) {
-        // Use provided media list (e.g., favorites)
+        // Use provided media list (e.g., favorites): fast path, no scan.
         finalMediaList = mediaList;
         LoggingService.instance.info(
           'Using provided mediaList with ${finalMediaList.length} items',
@@ -363,13 +854,17 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
         );
       }
 
+      if (!mounted || generation != _viewerGeneration) {
+        return;
+      }
+
       if (finalMediaList.isEmpty) {
         LoggingService.instance.warning(
           'mediaList is empty, setting error state',
         );
-        Future(() {
+        if (mounted && generation == _viewerGeneration) {
           state = const FullScreenError('No media found');
-        });
+        }
         return;
       }
 
@@ -386,9 +881,9 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
           : (startAtEnd ? finalMediaList.length - 1 : (initialIndex ?? 0));
 
       if (initialMediaId != null && requestedIndex == -1) {
-        Future(() {
+        if (mounted && generation == _viewerGeneration) {
           state = const FullScreenError('Initial media not found');
-        });
+        }
         return;
       }
 
@@ -396,44 +891,59 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
       final currentMedia = finalMediaList[currentIndex];
       final isPlayable = currentMedia.type.isTimeBased;
 
-      // Check if current media is favorite
-      final isFavorite = await _favoritesRepository.isFavorite(currentMedia.id);
-
       _loopOverridden = false;
 
-      final currentTags = await _tagLookup.getTagsByIds(currentMedia.tagIds);
-      final allTags = await _tagLookup.getAllTags();
-      final shortcutTags = await _buildShortcutTags(finalMediaList);
+      // One concurrent load: the favorite check runs alongside the single tag
+      // snapshot read that warms the TagLookup cache (a single cold read, so
+      // the missing in-flight dedup in TagLookup is never stressed). Current
+      // and shortcut tags are then derived from that one snapshot, preserving
+      // incoming order and usage ranking.
+      final favoriteFuture = _favoritesRepository.isFavorite(currentMedia.id);
+      final snapshotFuture = _loadTagSnapshot();
+      final List<Object> resolved = await Future.wait<Object>([
+        favoriteFuture,
+        snapshotFuture,
+      ]);
+      if (!mounted || generation != _viewerGeneration) {
+        return;
+      }
+      final snapshot = resolved[1] as _TagSnapshot;
+      final currentTags = snapshot.resolve(currentMedia.tagIds);
+      final shortcutTags = snapshot.resolveRanked(
+        finalMediaList,
+        _tagUsageRanker,
+      );
+      _storeShortcutCache(finalMediaList, shortcutTags);
+      if (!mounted || generation != _viewerGeneration) {
+        return;
+      }
 
-      Future(() {
-        state = FullScreenLoaded(
-          mediaList: finalMediaList,
-          currentIndex: currentIndex,
-          isPlaying: isPlayable && _playbackSettings.autoplayVideos,
-          isMuted: isPlayable && _playbackSettings.startMuted,
-          isLooping: isPlayable && _playbackSettings.loopVideos,
-          playbackSpeed: 1.0,
-          currentPosition: Duration.zero,
-          totalDuration: Duration.zero,
-          isFavorite: isFavorite,
-          currentMediaTags: currentTags,
-          allTags: allTags,
-          shortcutTags: shortcutTags,
-        );
-      });
+      state = FullScreenLoaded(
+        mediaList: finalMediaList,
+        currentIndex: currentIndex,
+        isPlaying: isPlayable && _playbackSettings.autoplayVideos,
+        isMuted: isPlayable && _playbackSettings.startMuted,
+        isLooping: isPlayable && _playbackSettings.loopVideos,
+        playbackSpeed: 1.0,
+        currentPosition: Duration.zero,
+        totalDuration: Duration.zero,
+        isFavorite: resolved[0] as bool,
+        currentMediaTags: currentTags,
+        allTags: snapshot.allTags,
+        shortcutTags: shortcutTags,
+      );
     } catch (e) {
       LoggingService.instance.error('Error during initialization: $e');
+      if (!mounted || generation != _viewerGeneration) {
+        return;
+      }
       // Check if this is a permission-related error
       final errorMessage = e.toString();
       if (_isPermissionError(errorMessage)) {
         LoggingService.instance.warning('Permission error detected');
-        Future(() {
-          state = const FullScreenPermissionRevoked();
-        });
+        state = const FullScreenPermissionRevoked();
       } else {
-        Future(() {
-          state = FullScreenError(errorMessage);
-        });
+        state = FullScreenError(errorMessage);
       }
     }
   }
@@ -473,38 +983,7 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
     if (_pagedSource != null) {
       return _navigatePaged(1);
     }
-    final currentState = state;
-    if (currentState is! FullScreenLoaded) {
-      return const NavigationAttemptResult(mediaAdvanced: false);
-    }
-
-    if (currentState.currentIndex < currentState.mediaList.length - 1) {
-      final newIndex = currentState.currentIndex + 1;
-      final nextMedia = currentState.mediaList[newIndex];
-      final isFavorite = await _favoritesRepository.isFavorite(nextMedia.id);
-      final nextTags = await _tagLookup.getTagsByIds(nextMedia.tagIds);
-
-      state = currentState.copyWith(
-        currentIndex: newIndex,
-        isFavorite: isFavorite,
-        currentPosition: Duration.zero,
-        totalDuration: Duration.zero,
-        isPlaying:
-            nextMedia.type.isTimeBased && _playbackSettings.autoplayVideos,
-        isMuted: nextMedia.type.isTimeBased && _playbackSettings.startMuted,
-        isLooping: nextMedia.type.isTimeBased && _playbackSettings.loopVideos,
-        currentMediaTags: nextTags,
-      );
-
-      _loopOverridden = false;
-
-      return const NavigationAttemptResult(mediaAdvanced: true);
-    }
-
-    return NavigationAttemptResult(
-      mediaAdvanced: false,
-      directoryTarget: _nextDirectoryTarget(),
-    );
+    return _moveDirectory(1);
   }
 
   /// Navigate to previous media
@@ -512,41 +991,89 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
     if (_pagedSource != null) {
       return _navigatePaged(-1);
     }
-    final currentState = state;
-    if (currentState is! FullScreenLoaded) {
+    return _moveDirectory(-1);
+  }
+
+  /// Relative directory-lane step, FIFO-serialized with [goToMedia] so
+  /// overlapping commands each re-read fresh state.
+  Future<NavigationAttemptResult> _moveDirectory(int direction) async {
+    final previous = _navigationLane;
+    final gate = Completer<void>();
+    _navigationLane = gate.future;
+    await previous;
+    try {
+      final currentState = state;
+      if (currentState is! FullScreenLoaded || _pagedSource != null) {
+        return const NavigationAttemptResult(mediaAdvanced: false);
+      }
+      final generation = _viewerGeneration;
+      final targetIndex = currentState.currentIndex + direction;
+      if (targetIndex < 0 || targetIndex >= currentState.mediaList.length) {
+        return NavigationAttemptResult(
+          mediaAdvanced: false,
+          directoryTarget: direction > 0
+              ? _nextDirectoryTarget()
+              : _previousDirectoryTarget(),
+        );
+      }
+      final advanced = await _commitDirectoryIndex(
+        currentState,
+        targetIndex,
+        generation,
+      );
+      if (advanced) {
+        return const NavigationAttemptResult(mediaAdvanced: true);
+      }
       return const NavigationAttemptResult(mediaAdvanced: false);
+    } finally {
+      gate.complete();
     }
+  }
 
-    if (currentState.currentIndex > 0) {
-      final newIndex = currentState.currentIndex - 1;
-      final previousMedia = currentState.mediaList[newIndex];
-      final isFavorite = await _favoritesRepository.isFavorite(
-        previousMedia.id,
-      );
-      final previousTags = await _tagLookup.getTagsByIds(previousMedia.tagIds);
-
-      state = currentState.copyWith(
-        currentIndex: newIndex,
-        isFavorite: isFavorite,
-        currentPosition: Duration.zero,
-        totalDuration: Duration.zero,
-        isPlaying:
-            previousMedia.type.isTimeBased && _playbackSettings.autoplayVideos,
-        isMuted: previousMedia.type.isTimeBased && _playbackSettings.startMuted,
-        isLooping:
-            previousMedia.type.isTimeBased && _playbackSettings.loopVideos,
-        currentMediaTags: previousTags,
-      );
-
-      _loopOverridden = false;
-
-      return const NavigationAttemptResult(mediaAdvanced: true);
+  /// Commits a directory-lane move to an already-validated [targetIndex],
+  /// reusing the media list and derived shortcut data and resolving only
+  /// favorite + tag snapshot concurrently. Discards the commit when a newer
+  /// generation or selection landed while metadata was resolving.
+  Future<bool> _commitDirectoryIndex(
+    FullScreenLoaded current,
+    int targetIndex,
+    int generation,
+  ) async {
+    final nextMedia = current.mediaList[targetIndex];
+    final favoriteFuture = _favoritesRepository.isFavorite(nextMedia.id);
+    final snapshotFuture = _loadTagSnapshot();
+    final List<Object> resolved = await Future.wait<Object>([
+      favoriteFuture,
+      snapshotFuture,
+    ]);
+    if (!mounted || generation != _viewerGeneration) {
+      return false;
     }
-
-    return NavigationAttemptResult(
-      mediaAdvanced: false,
-      directoryTarget: _previousDirectoryTarget(),
+    final latest = state;
+    if (latest is! FullScreenLoaded ||
+        !identical(latest.mediaList, current.mediaList) ||
+        latest.currentIndex != current.currentIndex) {
+      return false;
+    }
+    final snapshot = resolved[1] as _TagSnapshot;
+    final nextTags = snapshot.resolve(nextMedia.tagIds);
+    if (!mounted || generation != _viewerGeneration) {
+      return false;
+    }
+    state = latest.copyWith(
+      currentIndex: targetIndex,
+      isFavorite: resolved[0] as bool,
+      currentPosition: Duration.zero,
+      totalDuration: Duration.zero,
+      isPlaying: nextMedia.type.isTimeBased && _playbackSettings.autoplayVideos,
+      isMuted: nextMedia.type.isTimeBased && _playbackSettings.startMuted,
+      isLooping: nextMedia.type.isTimeBased && _playbackSettings.loopVideos,
+      currentMediaTags: nextTags,
+      allTags: snapshot.allTags,
     );
+
+    _loopOverridden = false;
+    return true;
   }
 
   /// Toggles a [tag] assignment for the currently selected media item.
@@ -555,6 +1082,7 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
     if (currentState is! FullScreenLoaded) {
       return const TagMutationResult(outcome: TagMutationOutcome.unchanged);
     }
+    final generation = _viewerGeneration;
 
     try {
       final result = await _tagMutationService.toggleTagForMedia(
@@ -565,10 +1093,17 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
       if (result.updatedMedia == null) {
         return const TagMutationResult(outcome: TagMutationOutcome.unchanged);
       }
+      if (!mounted || generation != _viewerGeneration) {
+        return result;
+      }
 
       final updatedMediaList = [...currentState.mediaList];
       updatedMediaList[currentState.currentIndex] = result.updatedMedia!;
       final shortcutTags = await _buildShortcutTags(updatedMediaList);
+      if (!mounted || generation != _viewerGeneration) {
+        return result;
+      }
+      _syncPagedWindowMedia(currentState.currentMedia.id, result.updatedMedia!);
 
       state = currentState.copyWith(
         mediaList: updatedMediaList,
@@ -590,6 +1125,7 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
     if (currentState is! FullScreenLoaded) {
       return const TagUpdateResult(addedCount: 0, removedCount: 0);
     }
+    final generation = _viewerGeneration;
 
     final media = currentState.currentMedia;
     final sanitizedTagIds = LinkedHashSet<String>.from(
@@ -608,6 +1144,13 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
 
       final resolvedTags = await _tagLookup.getTagsByIds(updatedTagIds);
       final shortcutTags = await _buildShortcutTags(updatedMediaList);
+      if (!mounted || generation != _viewerGeneration) {
+        return TagUpdateResult(
+          addedCount: newTagSet.difference(previousTagSet).length,
+          removedCount: previousTagSet.difference(newTagSet).length,
+        );
+      }
+      _syncPagedWindowMedia(media.id, updatedMedia);
 
       state = currentState.copyWith(
         mediaList: updatedMediaList,
@@ -628,6 +1171,39 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
       LoggingService.instance.error('Failed to set tags for media: $error');
       LoggingService.instance.debug('Set tags stack trace: $stackTrace');
       throw Exception('Failed to save tags: $error');
+    }
+  }
+
+  /// Keeps the active paged window consistent with tag mutations applied to
+  /// the loaded list, so later steps never resurrect pre-mutation tags.
+  void _syncPagedWindowMedia(String mediaId, MediaEntity updatedMedia) {
+    final window = _pagedWindow;
+    if (window == null) {
+      return;
+    }
+    var changed = false;
+    final items = <PagedMediaViewerItem>[];
+    for (final item in window.items) {
+      if (item.media.id == mediaId) {
+        changed = true;
+        items.add(
+          PagedMediaViewerItem(
+            assetId: item.assetId,
+            media: updatedMedia,
+            available: item.available,
+          ),
+        );
+      } else {
+        items.add(item);
+      }
+    }
+    if (changed) {
+      _pagedWindow = PagedMediaViewerWindow(
+        items: items,
+        currentIndex: window.currentIndex,
+        hasEarlier: window.hasEarlier,
+        hasLater: window.hasLater,
+      );
     }
   }
 
@@ -697,6 +1273,9 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
     if (currentState is! FullScreenLoaded) return;
 
     if (currentState.currentMedia.type.isTimeBased) {
+      if (currentState.currentPosition == position) {
+        return;
+      }
       state = currentState.copyWith(currentPosition: position);
     }
   }
@@ -715,28 +1294,73 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
     }
   }
 
-  /// Update video position (called by video player widget)
+  /// Update video position (called by video player widget). Identical
+  /// positions emit no new state.
   void updateVideoPosition(Duration position) {
     final currentState = state;
     if (currentState is! FullScreenLoaded) return;
 
+    if (currentState.currentPosition == position) {
+      return;
+    }
     state = currentState.copyWith(currentPosition: position);
   }
 
-  /// Update video duration (called by video player widget)
+  /// Update video duration (called by video player widget). Identical
+  /// durations emit no new state.
   void updateVideoDuration(Duration duration) {
     final currentState = state;
     if (currentState is! FullScreenLoaded) return;
 
+    if (currentState.totalDuration == duration) {
+      return;
+    }
     state = currentState.copyWith(totalDuration: duration);
   }
 
-  /// Update playing state
+  /// Update playing state. Identical values emit no new state.
   void updatePlayingState(bool isPlaying) {
     final currentState = state;
     if (currentState is! FullScreenLoaded) return;
 
+    if (currentState.isPlaying == isPlaying) {
+      return;
+    }
     state = currentState.copyWith(isPlaying: isPlaying);
+  }
+
+  /// Single tag snapshot backing an install path: exactly one [TagLookup]
+  /// cold read ([getAllTags]) whose result answers both the current-media
+  /// and shortcut resolutions below with incoming/rank order preserved.
+  Future<_TagSnapshot> _loadTagSnapshot() async {
+    final allTags = await _tagLookup.getAllTags();
+    return _TagSnapshot(allTags);
+  }
+
+  void _invalidateShortcutCache() {
+    _shortcutCacheKey = null;
+    _cachedShortcutTags = null;
+  }
+
+  void _storeShortcutCache(
+    List<MediaEntity> mediaList,
+    List<TagEntity> shortcutTags,
+  ) {
+    _shortcutCacheKey = _shortcutCacheKeyFor(mediaList);
+    _cachedShortcutTags = shortcutTags;
+  }
+
+  String _shortcutCacheKeyFor(List<MediaEntity> mediaList) {
+    final buffer = StringBuffer()
+      ..write(mediaList.length)
+      ..write('|');
+    for (final media in mediaList) {
+      buffer.write(media.id);
+      buffer.write(':');
+      buffer.write(media.tagIds.join(','));
+      buffer.write(';');
+    }
+    return buffer.toString();
   }
 
   Future<List<TagEntity>> _buildShortcutTags(
@@ -744,20 +1368,30 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
   ) async {
     final rankedTagIds = _tagUsageRanker.rank(mediaList);
     if (rankedTagIds.isEmpty) {
+      _storeShortcutCache(mediaList, const <TagEntity>[]);
       return const <TagEntity>[];
+    }
+
+    final key = _shortcutCacheKeyFor(mediaList);
+    final cached = _cachedShortcutTags;
+    if (key == _shortcutCacheKey && cached != null) {
+      return cached;
     }
 
     final resolvedTags = await _tagLookup.getTagsByIds(rankedTagIds);
     if (resolvedTags.isEmpty) {
+      _storeShortcutCache(mediaList, const <TagEntity>[]);
       return const <TagEntity>[];
     }
 
     final tagsById = {for (final tag in resolvedTags) tag.id: tag};
 
-    return [
+    final ordered = [
       for (final tagId in rankedTagIds)
         if (tagsById.containsKey(tagId)) tagsById[tagId]!,
     ];
+    _storeShortcutCache(mediaList, ordered);
+    return ordered;
   }
 
   Future<void> _refreshTagCaches() async {
@@ -784,30 +1418,42 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
     }
   }
 
-  /// Go to specific media by index
+  /// Go to specific media by index. Shares the directory navigation lane with
+  /// [nextMedia]/[previousMedia]; paged targets resolve within the active
+  /// window without any directory scan.
   Future<void> goToMedia(int index) async {
-    final currentState = state;
-    if (currentState is! FullScreenLoaded) return;
+    if (_pagedSource != null) {
+      await _goToPaged(index);
+      return;
+    }
+    final previous = _navigationLane;
+    final gate = Completer<void>();
+    _navigationLane = gate.future;
+    await previous;
+    try {
+      final currentState = state;
+      if (currentState is! FullScreenLoaded || _pagedSource != null) return;
 
-    if (index < 0 || index >= currentState.mediaList.length) return;
+      if (index < 0 || index >= currentState.mediaList.length) return;
+      if (index == currentState.currentIndex) return;
 
-    final targetMedia = currentState.mediaList[index];
-    final isFavorite = await _favoritesRepository.isFavorite(targetMedia.id);
-    final targetTags = await _tagLookup.getTagsByIds(targetMedia.tagIds);
+      await _commitDirectoryIndex(currentState, index, _viewerGeneration);
+    } finally {
+      gate.complete();
+    }
+  }
 
-    state = currentState.copyWith(
-      currentIndex: index,
-      isFavorite: isFavorite,
-      currentPosition: Duration.zero,
-      totalDuration: Duration.zero,
-      isPlaying:
-          targetMedia.type.isTimeBased && _playbackSettings.autoplayVideos,
-      isMuted: targetMedia.type.isTimeBased && _playbackSettings.startMuted,
-      isLooping: targetMedia.type.isTimeBased && _playbackSettings.loopVideos,
-      currentMediaTags: targetTags,
-    );
-
-    _loopOverridden = false;
+  Future<void> _goToPaged(int index) async {
+    final current = state;
+    final window = _pagedWindow;
+    if (current is! FullScreenLoaded || window == null || !mounted) {
+      return;
+    }
+    if (index < 0 || index >= window.items.length) return;
+    if (index == current.currentIndex && identical(_pagedWindow, window)) {
+      return;
+    }
+    await _commitPagedIndex(current, window, index, _viewerGeneration);
   }
 
   /// Removes the current media from the in-memory list after it has been
@@ -830,7 +1476,7 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
           hasEarlier: window.hasEarlier,
           hasLater: window.hasLater,
         ),
-        _pagedGeneration,
+        _viewerGeneration,
       );
       return true;
     }
@@ -844,20 +1490,43 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
 
     final newIndex = currentState.currentIndex.clamp(0, updatedList.length - 1);
     final newMedia = updatedList[newIndex];
-    final isFavorite = await _favoritesRepository.isFavorite(newMedia.id);
-    final newTags = await _tagLookup.getTagsByIds(newMedia.tagIds);
-    final shortcutTags = await _buildShortcutTags(updatedList);
+    final generation = _viewerGeneration;
+    final favoriteFuture = _favoritesRepository.isFavorite(newMedia.id);
+    final snapshotFuture = _loadTagSnapshot();
+    final List<Object> resolved = await Future.wait<Object>([
+      favoriteFuture,
+      snapshotFuture,
+    ]);
+    // Generation + selection guards (mirroring [_commitDirectoryIndex]): a
+    // concurrent initialize installs the newer list, so this stale completion
+    // must not restore the removed-from media or clobber newer ticks with an
+    // older snapshot. Returning true keeps the viewer open on the newer
+    // state — a stale removal never proved the newer list empty.
+    if (!mounted || generation != _viewerGeneration) {
+      return true;
+    }
+    final latest = state;
+    if (latest is! FullScreenLoaded ||
+        !identical(latest.mediaList, currentState.mediaList) ||
+        latest.currentIndex != currentState.currentIndex) {
+      return true;
+    }
+    final snapshot = resolved[1] as _TagSnapshot;
+    final newTags = snapshot.resolve(newMedia.tagIds);
+    final shortcutTags = snapshot.resolveRanked(updatedList, _tagUsageRanker);
+    _storeShortcutCache(updatedList, shortcutTags);
 
-    state = currentState.copyWith(
+    state = latest.copyWith(
       mediaList: updatedList,
       currentIndex: newIndex,
-      isFavorite: isFavorite,
+      isFavorite: resolved[0] as bool,
       currentPosition: Duration.zero,
       totalDuration: Duration.zero,
       isPlaying: newMedia.type.isTimeBased && _playbackSettings.autoplayVideos,
       isMuted: newMedia.type.isTimeBased && _playbackSettings.startMuted,
       isLooping: newMedia.type.isTimeBased && _playbackSettings.loopVideos,
       currentMediaTags: newTags,
+      allTags: snapshot.allTags,
       shortcutTags: shortcutTags,
     );
 
@@ -872,6 +1541,42 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
         errorMessage.contains('Permission denied') ||
         errorMessage.contains('FileSystemError');
   }
+}
+
+/// Single resolved tag snapshot for one install/load.
+///
+/// Produced by exactly one [TagLookup.getAllTags] read so install paths never
+/// issue concurrent cold reads. Resolutions preserve the requested order
+/// (incoming id order, or usage-rank order) and skip unresolvable ids — the
+/// same semantics as [TagLookup.getTagsByIds] without further reads.
+class _TagSnapshot {
+  _TagSnapshot(this.allTags) : _byId = {for (final tag in allTags) tag.id: tag};
+
+  final List<TagEntity> allTags;
+  final Map<String, TagEntity> _byId;
+
+  List<TagEntity> resolve(Iterable<String> ids) {
+    final uniqueIds = LinkedHashSet<String>.from(ids);
+    return [
+      for (final id in uniqueIds)
+        if (_byId.containsKey(id)) _byId[id]!,
+    ];
+  }
+
+  List<TagEntity> resolveRanked(
+    List<MediaEntity> mediaList,
+    TagUsageRanker ranker,
+  ) {
+    final rankedTagIds = ranker.rank(mediaList);
+    return [
+      for (final tagId in rankedTagIds)
+        if (_byId.containsKey(tagId)) _byId[tagId]!,
+    ];
+  }
+}
+
+extension on MediaType {
+  bool get isImage => this == MediaType.image;
 }
 
 /// Summary describing how many tags were added or removed by a batch update.
