@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:visibility_detector/visibility_detector.dart';
 import 'package:media_fast_view/features/media_library/presentation/models/directory_preview.dart';
 import 'package:media_fast_view/features/media_library/presentation/providers/directory_preview_providers.dart';
 import 'package:media_fast_view/features/media_library/presentation/widgets/directory_thumbnail.dart';
@@ -72,6 +73,15 @@ Future<void> _moveMouse(
 }
 
 void main() {
+  setUp(() {
+    final previousInterval =
+        VisibilityDetectorController.instance.updateInterval;
+    VisibilityDetectorController.instance.updateInterval = Duration.zero;
+    addTearDown(
+      () => VisibilityDetectorController.instance.updateInterval =
+          previousInterval,
+    );
+  });
   testWidgets('keeps the interactive popup open while the pointer transfers', (
     tester,
   ) async {

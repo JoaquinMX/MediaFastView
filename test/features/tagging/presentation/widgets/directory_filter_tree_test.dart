@@ -5,6 +5,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:visibility_detector/visibility_detector.dart';
 import 'package:media_fast_view/features/media_library/domain/entities/directory_tree_node.dart';
 import 'package:media_fast_view/features/media_library/presentation/models/directory_preview.dart';
 import 'package:media_fast_view/features/media_library/presentation/providers/directory_preview_providers.dart';
@@ -107,6 +108,15 @@ class _CountingChildren extends ListBase<DirectoryTreeNode> {
 }
 
 void main() {
+  setUp(() {
+    final previousInterval =
+        VisibilityDetectorController.instance.updateInterval;
+    VisibilityDetectorController.instance.updateInterval = Duration.zero;
+    addTearDown(
+      () => VisibilityDetectorController.instance.updateInterval =
+          previousInterval,
+    );
+  });
   Future<List<String>> pumpTree(
     WidgetTester tester, {
     required List<DirectoryTreeNode> nodes,
