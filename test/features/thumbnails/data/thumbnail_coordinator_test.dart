@@ -93,6 +93,29 @@ class _ProgressGenerator extends _ControlledGenerator
   }
 }
 
+class _CountingCache extends ThumbnailDiskCache {
+  _CountingCache({required super.directoryResolver});
+
+  int reads = 0;
+
+  @override
+  Future<File?> read(ThumbnailRequest request) {
+    reads += 1;
+    return super.read(request);
+  }
+}
+
+ThumbnailRequest _diskRequest(String path) {
+  return ThumbnailRequest(
+    path: path,
+    mediaType: MediaType.image,
+    sourceSize: 10,
+    sourceLastModified: DateTime.utc(2025),
+    thumbnailSize: ThumbnailSize.medium,
+    diskCacheEnabled: true,
+  );
+}
+
 ThumbnailRequest _request(String path) {
   return ThumbnailRequest(
     path: path,
@@ -260,6 +283,144 @@ void main() {
         const ThumbnailCancelledException(),
       );
       await Future<void>.delayed(Duration.zero);
+    },
+  );
+
+  test(
+    'coalesces concurrent disk lookups into one read and one generation',
+    () async {
+      final countingCache = _CountingCache(
+        directoryResolver: () async => temporaryDirectory,
+      );
+      final diskCoordinator = ThumbnailCoordinator(
+        generator: generator,
+        cache: countingCache,
+      );
+      addTearDown(diskCoordinator.dispose);
+
+      final request = _diskRequest('/library/shared-miss.jpg');
+      final futures = <Future<ThumbnailResult>>[
+        for (var i = 0; i < 5; i++) diskCoordinator.load(request),
+      ];
+      // Real disk I/O backs the shared lookup; wait until it resolves and
+      // the single generation starts instead of assuming one event-loop
+      // turn is enough.
+      for (
+        var i = 0;
+        i < 100 && generator.generations.isEmpty;
+        i++
+      ) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+
+      expect(countingCache.reads, 1);
+      expect(generator.generations, hasLength(1));
+      generator.complete(0);
+
+      final results = await Future.wait(futures);
+      expect(results, hasLength(5));
+      for (final result in results) {
+        expect(result.isCacheHit, isFalse);
+        expect(result.payload, isA<FileThumbnailPayload>());
+      }
+    },
+  );
+
+  test(
+    'serves concurrent cache hits from one lookup without native work',
+    () async {
+      final countingCache = _CountingCache(
+        directoryResolver: () async => temporaryDirectory,
+      );
+      final diskCoordinator = ThumbnailCoordinator(
+        generator: generator,
+        cache: countingCache,
+      );
+      addTearDown(diskCoordinator.dispose);
+
+      final request = _diskRequest('/library/shared-hit.jpg');
+      final written = await countingCache.write(
+        request,
+        List<int>.filled(16, 7),
+      );
+      countingCache.reads = 0;
+
+      final futures = <Future<ThumbnailResult>>[
+        for (var i = 0; i < 5; i++) diskCoordinator.load(request),
+      ];
+      final results = await Future.wait(futures);
+
+      expect(countingCache.reads, 1);
+      expect(generator.generations, isEmpty);
+      for (final result in results) {
+        expect(result.isCacheHit, isTrue);
+        final payload = result.payload;
+        expect(payload, isA<FileThumbnailPayload>());
+        expect(
+          (payload as FileThumbnailPayload).path,
+          written.path,
+        );
+        expect(await File(payload.path).exists(), isTrue);
+      }
+    },
+  );
+
+  test(
+    'cancelling one disk-lookup subscriber leaves the other unaffected',
+    () async {
+      final countingCache = _CountingCache(
+        directoryResolver: () async => temporaryDirectory,
+      );
+      final diskCoordinator = ThumbnailCoordinator(
+        generator: generator,
+        cache: countingCache,
+      );
+      addTearDown(diskCoordinator.dispose);
+
+      final request = _diskRequest('/library/shared-cancel.jpg');
+      await countingCache.write(request, List<int>.filled(16, 7));
+
+      final cancellationToken = ThumbnailCancellationToken();
+      final first = diskCoordinator.load(
+        request,
+        cancellationToken: cancellationToken,
+      );
+      final second = diskCoordinator.load(request);
+      cancellationToken.cancel();
+
+      await expectLater(
+        first,
+        throwsA(isA<ThumbnailCancelledException>()),
+      );
+      final result = await second;
+      expect(result.isCacheHit, isTrue);
+      expect(generator.generations, isEmpty);
+    },
+  );
+
+  test(
+    'cancelling one generation subscriber leaves the other unaffected',
+    () async {
+      final cancellationToken = ThumbnailCancellationToken();
+      final request = _request('/library/shared-generation.jpg');
+      final first = coordinator.load(
+        request,
+        cancellationToken: cancellationToken,
+      );
+      final second = coordinator.load(request);
+      await Future<void>.delayed(Duration.zero);
+      expect(generator.generations, hasLength(1));
+
+      cancellationToken.cancel();
+      await expectLater(
+        first,
+        throwsA(isA<ThumbnailCancelledException>()),
+      );
+      expect(generator.cancelledRequestIds, isEmpty);
+
+      generator.complete(0);
+      final result = await second;
+      expect(result.isCacheHit, isFalse);
     },
   );
 }

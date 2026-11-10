@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -24,6 +25,11 @@ class ThumbnailDiskCache {
   final int maximumBytes;
   int _writesSinceTrim = 0;
   Future<void>? _trimFuture;
+  Directory? _cachedDirectory;
+
+  /// Temporary files with in-flight writes. Trim must never delete these;
+  /// entries are added before the first await that can expose them.
+  final Set<String> _activeTemporaryPaths = <String>{};
 
   String keyFor(ThumbnailRequest request) {
     final fingerprint = <Object>[
@@ -66,35 +72,51 @@ class ThumbnailDiskCache {
 
     final key = keyFor(request);
     final target = await _fileForKey(key);
-    await target.parent.create(recursive: true);
     final temporary = File(
       p.join(
         target.parent.path,
         '.$key.${DateTime.now().microsecondsSinceEpoch}.tmp',
       ),
     );
+    // Protect the temporary file before the first await that can let a
+    // concurrent trim observe it; always released in the finally below.
+    _activeTemporaryPaths.add(temporary.path);
 
     try {
+      await target.parent.create(recursive: true);
       await temporary.writeAsBytes(bytes, flush: true);
       if (await target.exists()) {
         await temporary.delete();
       } else {
-        await temporary.rename(target.path);
+        try {
+          await temporary.rename(target.path);
+        } on FileSystemException {
+          // A concurrent clear may have removed the storage directory
+          // between creation and rename. Recreate it and retry once; if the
+          // target appeared meanwhile, drop the temporary instead.
+          await target.parent.create(recursive: true);
+          if (await target.exists()) {
+            await temporary.delete();
+          } else {
+            await temporary.rename(target.path);
+          }
+        }
       }
     } catch (_) {
       if (await temporary.exists()) {
-        await temporary.delete();
+        try {
+          await temporary.delete();
+        } on FileSystemException {
+          // Best-effort cleanup of the abandoned temporary file.
+        }
       }
       rethrow;
+    } finally {
+      _activeTemporaryPaths.remove(temporary.path);
     }
 
     _writesSinceTrim += 1;
-    if (_writesSinceTrim >= _trimWriteInterval) {
-      _writesSinceTrim = 0;
-      _trimFuture ??= _runScheduledTrim().whenComplete(
-        () => _trimFuture = null,
-      );
-    }
+    _scheduleTrimIfNeeded();
     return target;
   }
 
@@ -127,12 +149,42 @@ class ThumbnailDiskCache {
 
   Future<void> clear() async {
     final directory = await _cacheDirectory();
-    if (await directory.exists()) {
+    if (!await directory.exists()) {
+      return;
+    }
+    try {
       await directory.delete(recursive: true);
+    } on FileSystemException {
+      // A concurrent clear or trim may have removed the directory first;
+      // succeed when the storage is already gone.
+      if (await directory.exists()) {
+        rethrow;
+      }
     }
   }
 
-  Future<void> trim() async {
+  /// Trims the cache, joining an in-flight trim first so concurrent trims
+  /// never scan and delete simultaneously.
+  Future<void> trim() {
+    final ongoing = _trimFuture;
+    if (ongoing != null) {
+      // Join the running trim, then re-trim to cover writes that landed
+      // while it was scanning.
+      return ongoing.then((_) => trim(), onError: (_) => trim());
+    }
+    final future = _trimEntries();
+    _trimFuture = future;
+    // Observe completion for slot bookkeeping without creating an unhandled
+    // error: callers awaiting the returned future still see failures.
+    future.then((_) {}, onError: (_) {}).whenComplete(() {
+      if (identical(_trimFuture, future)) {
+        _trimFuture = null;
+      }
+    });
+    return future;
+  }
+
+  Future<void> _trimEntries() async {
     final directory = await _cacheDirectory();
     if (!await directory.exists()) {
       return;
@@ -145,6 +197,10 @@ class ThumbnailDiskCache {
         continue;
       }
       if (entity.path.endsWith('.tmp')) {
+        if (_activeTemporaryPaths.contains(entity.path)) {
+          // An in-flight write owns this file; leave it alone.
+          continue;
+        }
         try {
           await entity.delete();
         } on FileSystemException {
@@ -186,8 +242,41 @@ class ThumbnailDiskCache {
   }
 
   Future<Directory> _cacheDirectory() async {
+    final cached = _cachedDirectory;
+    if (cached != null) {
+      return cached;
+    }
+    // Only successful resolutions are cached; a throwing resolver is retried
+    // on the next call.
     final root = await _directoryResolver();
-    return Directory(p.join(root.path, 'thumbnails', 'v$_algorithmVersion'));
+    final directory = Directory(
+      p.join(root.path, 'thumbnails', 'v$_algorithmVersion'),
+    );
+    _cachedDirectory = directory;
+    return directory;
+  }
+
+  void _scheduleTrimIfNeeded() {
+    if (_writesSinceTrim < _trimWriteInterval || _trimFuture != null) {
+      // A running trim keeps the counter intact so writes that land while it
+      // scans still count toward the next trim.
+      return;
+    }
+    _writesSinceTrim = 0;
+    // _runScheduledTrim never throws, so the tracked future completes
+    // normally and the whenComplete callback cannot produce an unhandled
+    // error.
+    final future = _runScheduledTrim();
+    _trimFuture = future;
+    future.whenComplete(() {
+      if (identical(_trimFuture, future)) {
+        _trimFuture = null;
+      }
+      // Writes that arrived while trimming were not in its scan; if they
+      // already crossed the threshold, schedule a follow-up immediately so
+      // quota enforcement is only deferred, never lost.
+      _scheduleTrimIfNeeded();
+    });
   }
 
   static Future<Directory> _defaultApplicationCacheDirectory() {
@@ -196,7 +285,9 @@ class ThumbnailDiskCache {
 
   Future<void> _runScheduledTrim() async {
     try {
-      await trim();
+      // Call the scan directly: going through trim() here would join the
+      // slot this scheduler is about to occupy (self-await).
+      await _trimEntries();
     } catch (_) {
       // Cache eviction is best-effort; foreground generation must continue if
       // the cache directory is temporarily unavailable.

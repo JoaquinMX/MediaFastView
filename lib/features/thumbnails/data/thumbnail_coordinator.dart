@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:uuid/uuid.dart';
 import 'package:media_fast_view/features/thumbnails/data/native_thumbnail_generator.dart';
@@ -62,6 +63,8 @@ class ThumbnailCoordinator {
   final List<_ThumbnailJob> _visibleQueue = <_ThumbnailJob>[];
   final List<_ThumbnailJob> _backgroundQueue = <_ThumbnailJob>[];
   final Map<String, _ThumbnailJob> _jobs = <String, _ThumbnailJob>{};
+  final Map<String, Future<File?>> _inflightDiskReads =
+      <String, Future<File?>>{};
   int _activeCount = 0;
   int _activeBackgroundCount = 0;
   bool _isDisposed = false;
@@ -109,7 +112,7 @@ class ThumbnailCoordinator {
     }
 
     if (request.diskCacheEnabled) {
-      final cached = await _cache.read(request);
+      final cached = await _sharedDiskLookup(request);
       if (_isDisposed || cancellationToken?.isCancelled == true) {
         throw const ThumbnailCancelledException();
       }
@@ -127,6 +130,35 @@ class ThumbnailCoordinator {
       cancellationToken: cancellationToken,
       onProgress: onProgress,
     );
+  }
+
+  /// Shares one disk read between concurrent equivalent loads. Each caller
+  /// awaits the same future, so a cache hit resolves for everyone without
+  /// creating a generation job (and without consuming a decoder slot), while
+  /// per-subscriber cancellation still applies after the await.
+  Future<File?> _sharedDiskLookup(ThumbnailRequest request) {
+    final lookupKey = 'disk:${_cache.keyFor(request)}';
+    final ongoing = _inflightDiskReads[lookupKey];
+    if (ongoing != null) {
+      return ongoing;
+    }
+    final lookup = _cache.read(request);
+    _inflightDiskReads[lookupKey] = lookup;
+    // Detach cleanup from the shared future so a throwing lookup does not
+    // surface as an unhandled error here; every awaiting caller still
+    // observes the original result through [lookup].
+    unawaited(
+      lookup.then((_) {
+        if (identical(_inflightDiskReads[lookupKey], lookup)) {
+          _inflightDiskReads.remove(lookupKey);
+        }
+      }, onError: (_) {
+        if (identical(_inflightDiskReads[lookupKey], lookup)) {
+          _inflightDiskReads.remove(lookupKey);
+        }
+      }),
+    );
+    return lookup;
   }
 
   Future<ThumbnailResult> _enqueue(
