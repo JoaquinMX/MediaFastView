@@ -34,6 +34,8 @@ import 'package:media_fast_view/shared/providers/collections_providers.dart';
 import 'package:media_fast_view/shared/providers/repository_providers.dart';
 import 'package:media_fast_view/features/collections/presentation/widgets/subject_suggestion_generation.dart';
 import 'package:media_fast_view/features/thumbnails/presentation/media_thumbnail.dart';
+import 'package:media_fast_view/features/thumbnails/presentation/thumbnail_providers.dart';
+import 'package:media_fast_view/shared/providers/settings_providers.dart';
 
 void main() {
   testWidgets('empty collections offers create and explicit opt-in', (
@@ -951,6 +953,287 @@ void main() {
     expect(find.byIcon(Icons.collections_bookmark_outlined), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+    'progress-only analysis events leave settled cards mounted with no cover churn',
+    (tester) async {
+      tester.view.physicalSize = const Size(800, 1200);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final progress = StreamController<CollectionAnalysisProgress>.broadcast();
+      addTearDown(progress.close);
+      final repository = _Collections(<CollectionSummary>[
+        _coverCard('album-a', 'Card A'),
+        _coverCard('album-b', 'Card B'),
+        _coverCard('album-c', 'Card C'),
+      ])..freshCopies = true;
+      addTearDown(repository.dispose);
+      final catalog = _ResolvingCatalog();
+      final grouping = _AnchorFaces(const <String, String>{
+        'anchor-album-a': 'asset-album-a',
+        'anchor-album-b': 'asset-album-b',
+        'anchor-album-c': 'asset-album-c',
+      });
+      await _pumpCollections(
+        tester,
+        const <CollectionSummary>[],
+        collectionsRepository: repository,
+        catalog: catalog,
+        peopleOrganization: _AnchorAssignments(<String, String>{
+          'anchor-album-a': 'album-a',
+          'anchor-album-b': 'album-b',
+          'anchor-album-c': 'album-c',
+        }),
+        peopleGrouping: grouping,
+        progress: progress.stream,
+        stubThumbnails: true,
+      );
+
+      progress.add(_runningProgress(scanned: 10, path: '/lib/a.jpg'));
+      await tester.pumpAndSettle();
+      expect(find.text('Card A'), findsOneWidget);
+      Map<String, CollectionSummaryCard> cardsById() =>
+          <String, CollectionSummaryCard>{
+            for (final card in tester.widgetList<CollectionSummaryCard>(
+              find.byType(CollectionSummaryCard),
+            ))
+              card.summary.collection.id: card,
+          };
+      final before = cardsById();
+      expect(before.keys.toSet(), <String>{'album-a', 'album-b', 'album-c'});
+      final memberCalls = repository.memberCalls;
+      final resolveCalls = catalog.resolveCalls;
+      final faceCalls = grouping.faceDetailsCalls;
+      final pageRequests = repository.pageCollectionsRequests;
+      expect(memberCalls, 3);
+
+      for (var scanned = 11; scanned <= 13; scanned++) {
+        progress.add(
+          _runningProgress(scanned: scanned, path: '/lib/file-$scanned.jpg'),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      final after = cardsById();
+      expect(after.keys.toSet(), before.keys.toSet());
+      for (final id in before.keys) {
+        expect(identical(before[id], after[id]), isTrue, reason: id);
+      }
+      expect(repository.memberCalls, memberCalls);
+      expect(catalog.resolveCalls, resolveCalls);
+      expect(grouping.faceDetailsCalls, faceCalls);
+      expect(repository.pageCollectionsRequests, pageRequests);
+      expect(find.text('Card A'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'equivalent background refresh skips replacement while edits propagate',
+    (tester) async {
+      tester.view.physicalSize = const Size(800, 1200);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final repository = _Collections(<CollectionSummary>[
+        _coverCard('album-a', 'Card A'),
+        _coverCard('album-b', 'Card B'),
+      ])..freshCopies = true;
+      addTearDown(repository.dispose);
+      final catalog = _ResolvingCatalog();
+      final grouping = _AnchorFaces(const <String, String>{
+        'anchor-album-a': 'asset-album-a',
+        'anchor-album-b': 'asset-album-b',
+      });
+      await _pumpCollections(
+        tester,
+        const <CollectionSummary>[],
+        collectionsRepository: repository,
+        catalog: catalog,
+        peopleOrganization: _AnchorAssignments(<String, String>{
+          'anchor-album-a': 'album-a',
+          'anchor-album-b': 'album-b',
+        }),
+        peopleGrouping: grouping,
+        progress: Stream<CollectionAnalysisProgress>.value(
+          _runningProgress(scanned: 4, path: '/lib/a.jpg'),
+        ),
+        stubThumbnails: true,
+      );
+      expect(find.text('Card A'), findsOneWidget);
+
+      Map<String, CollectionSummaryCard> cardsById() =>
+          <String, CollectionSummaryCard>{
+            for (final card in tester.widgetList<CollectionSummaryCard>(
+              find.byType(CollectionSummaryCard),
+            ))
+              card.summary.collection.id: card,
+          };
+      final before = cardsById();
+      final memberCalls = repository.memberCalls;
+      final pageRequests = repository.pageCollectionsRequests;
+
+      repository.notifyChange();
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pumpAndSettle();
+
+      final afterEquivalent = cardsById();
+      for (final id in before.keys) {
+        expect(identical(before[id], afterEquivalent[id]), isTrue, reason: id);
+      }
+      expect(repository.memberCalls, memberCalls);
+      expect(
+        repository.pageCollectionsRequests,
+        pageRequests + 1,
+        reason: 'the refresh still checks the repository for changes',
+      );
+      expect(find.text('Card A'), findsOneWidget);
+
+      final elementBeforeEdit = tester.element(
+        find.byKey(const ValueKey<String>('collection-card-album-b')),
+      );
+      repository.renameSummary('album-a', 'Card A Renamed');
+      repository.setSummaryCounts('album-a', memberCount: 9, availableCount: 9);
+      repository.notifyChange();
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Card A Renamed'), findsOneWidget);
+      expect(find.text('9 items'), findsOneWidget);
+      expect(repository.memberCalls, memberCalls);
+      expect(
+        identical(
+          elementBeforeEdit,
+          tester.element(
+            find.byKey(const ValueKey<String>('collection-card-album-b')),
+          ),
+        ),
+        isTrue,
+        reason: 'unaffected card element is preserved across a real change',
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'insert and remove preserve unaffected cards and scroll position',
+    (tester) async {
+      tester.view.physicalSize = const Size(800, 600);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final initial = List<CollectionSummary>.generate(
+        8,
+        (index) => CollectionSummary(
+          collection: CollectionEntity(
+            id: 'album-${index.toString().padLeft(2, '0')}',
+            profileId: 'profile-1',
+            kind: CollectionKind.manual,
+            name: 'Album ${index.toString().padLeft(2, '0')}',
+            createdAt: DateTime.utc(2026),
+            updatedAt: DateTime.utc(2026),
+          ),
+          memberCount: 1,
+          availableCount: 1,
+        ),
+      );
+      final repository = _Collections(initial);
+      addTearDown(repository.dispose);
+      await _pumpCollections(
+        tester,
+        const <CollectionSummary>[],
+        collectionsRepository: repository,
+      );
+      expect(find.text('Album 00'), findsOneWidget);
+
+      Finder gridScrollable() => find.descendant(
+        of: find.byType(CustomScrollView),
+        matching: find.byType(Scrollable),
+      );
+      await tester.drag(gridScrollable(), const Offset(0, -300));
+      await tester.pumpAndSettle();
+      double scrollPixels() =>
+          tester.state<ScrollableState>(gridScrollable()).position.pixels;
+      expect(scrollPixels(), greaterThan(0));
+
+      Map<String, Element> mountedCards() => <String, Element>{
+        for (final id in repository.summaries.map((s) => s.collection.id))
+          if (find
+              .byKey(ValueKey<String>('collection-card-$id'))
+              .evaluate()
+              .isNotEmpty)
+            id: tester.element(
+              find.byKey(ValueKey<String>('collection-card-$id')),
+            ),
+      };
+      final beforeInsert = mountedCards();
+      expect(beforeInsert.length, greaterThan(2));
+      final scrollBeforeInsert = scrollPixels();
+
+      repository.insertSummary(
+        CollectionSummary(
+          collection: CollectionEntity(
+            id: 'aaa-first',
+            profileId: 'profile-1',
+            kind: CollectionKind.manual,
+            name: 'First Album',
+            createdAt: DateTime.utc(2026),
+            updatedAt: DateTime.utc(2026),
+          ),
+          memberCount: 1,
+          availableCount: 1,
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pumpAndSettle();
+
+      // The pixel offset is preserved even though one card was inserted
+      // above; commonly mounted cards keep their exact elements.
+      expect(scrollPixels(), scrollBeforeInsert);
+      final afterInsert = mountedCards();
+      final commonInsert = beforeInsert.keys.toSet().intersection(
+        afterInsert.keys.toSet(),
+      );
+      expect(commonInsert.length, greaterThan(2));
+      for (final id in commonInsert) {
+        expect(afterInsert[id], isNotNull, reason: id);
+        expect(
+          identical(beforeInsert[id], afterInsert[id]),
+          isTrue,
+          reason: id,
+        );
+      }
+
+      // The inserted card is revealed by scrolling back to the top.
+      await tester.drag(gridScrollable(), const Offset(0, 400));
+      await tester.pumpAndSettle();
+      expect(find.text('First Album'), findsOneWidget);
+
+      repository.removeSummaryWithoutNotify('aaa-first');
+      repository.notifyChange();
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pumpAndSettle();
+
+      expect(find.text('First Album'), findsNothing);
+      expect(find.text('Album 00'), findsOneWidget);
+      expect(scrollPixels(), 0);
+      final afterRemove = mountedCards();
+      final commonRemove = beforeInsert.keys.toSet().intersection(
+        afterRemove.keys.toSet(),
+      );
+      expect(commonRemove.length, greaterThan(2));
+      for (final id in commonRemove) {
+        expect(afterRemove[id], isNotNull, reason: id);
+        expect(
+          identical(beforeInsert[id], afterRemove[id]),
+          isTrue,
+          reason: id,
+        );
+      }
+      expect(tester.takeException(), isNull);
+    },
+  );
 }
 
 Future<void> _pumpCollections(
@@ -966,6 +1249,9 @@ Future<void> _pumpCollections(
   IsarCollectionsRepository? analysisRepository,
   SubjectSuggestionEngine? subjectSuggestionEngine,
   List<DirectoryEntity> trackedDirectories = const <DirectoryEntity>[],
+  LibraryMediaCatalog? catalog,
+  PeopleOrganizationRepository? peopleOrganization,
+  bool stubThumbnails = false,
 }) async {
   await tester.pumpWidget(
     ProviderScope(
@@ -1011,8 +1297,20 @@ Future<void> _pumpCollections(
           subjectSuggestionEngineProvider.overrideWithValue(
             subjectSuggestionEngine,
           ),
-        if (peopleGrouping != null)
+        if (catalog != null)
+          libraryMediaCatalogProvider.overrideWithValue(catalog),
+        if (peopleGrouping != null && catalog == null)
           libraryMediaCatalogProvider.overrideWithValue(_UnavailableCatalog()),
+        if (peopleOrganization != null)
+          peopleOrganizationRepositoryProvider.overrideWithValue(
+            peopleOrganization,
+          ),
+        if (stubThumbnails)
+          thumbnailDiskCacheEnabledProvider.overrideWithValue(false),
+        if (stubThumbnails)
+          thumbnailProvider.overrideWith(
+            (ref, request) async => throw StateError('No decoder in test'),
+          ),
         if (peopleGrouping != null)
           peopleFaceCatalogGenerationProvider.overrideWith(
             (ref) => Stream<int>.value(0),
@@ -1146,6 +1444,11 @@ final class _Collections extends Fake implements CollectionsRepository {
   List<CollectionSummary> peopleSummaries = <CollectionSummary>[];
   int pageCollectionsRequests = 0;
   int peopleCollectionsRequests = 0;
+  int memberCalls = 0;
+
+  /// When true, page methods return equal-but-fresh summary objects,
+  /// simulating a real repository that materializes new rows per read.
+  bool freshCopies = false;
 
   List<CollectionSummary> get summaries => _summaries;
 
@@ -1164,6 +1467,164 @@ final class _Collections extends Fake implements CollectionsRepository {
 
   void removeSummaryWithoutNotify(String collectionId) {
     _summaries.removeWhere((summary) => summary.collection.id == collectionId);
+  }
+
+  void insertSummary(CollectionSummary summary) {
+    _summaries.add(summary);
+    _changes.add(null);
+  }
+
+  void renameSummary(String collectionId, String name) {
+    final index = _summaries.indexWhere(
+      (summary) => summary.collection.id == collectionId,
+    );
+    if (index < 0) {
+      return;
+    }
+    _summaries[index] = _withCollection(
+      _summaries[index],
+      (collection) => CollectionEntity(
+        id: collection.id,
+        profileId: collection.profileId,
+        kind: collection.kind,
+        name: name,
+        coverAssetId: collection.coverAssetId,
+        coverFaceAnchorId: collection.coverFaceAnchorId,
+        subjectRule: collection.subjectRule,
+        isInitializingSubjectCandidates:
+            collection.isInitializingSubjectCandidates,
+        subjectCandidateBootstrapRevision:
+            collection.subjectCandidateBootstrapRevision,
+        subjectCandidateBootstrapError:
+            collection.subjectCandidateBootstrapError,
+        createdAt: collection.createdAt,
+        updatedAt: collection.updatedAt,
+      ),
+    );
+  }
+
+  void setSummaryCover(String collectionId, String assetId, String anchorId) {
+    final index = _summaries.indexWhere(
+      (summary) => summary.collection.id == collectionId,
+    );
+    if (index < 0) {
+      return;
+    }
+    _summaries[index] = _withCollection(
+      _summaries[index],
+      (collection) => CollectionEntity(
+        id: collection.id,
+        profileId: collection.profileId,
+        kind: collection.kind,
+        name: collection.name,
+        coverAssetId: assetId,
+        coverFaceAnchorId: anchorId,
+        subjectRule: collection.subjectRule,
+        isInitializingSubjectCandidates:
+            collection.isInitializingSubjectCandidates,
+        subjectCandidateBootstrapRevision:
+            collection.subjectCandidateBootstrapRevision,
+        subjectCandidateBootstrapError:
+            collection.subjectCandidateBootstrapError,
+        createdAt: collection.createdAt,
+        updatedAt: collection.updatedAt,
+      ),
+    );
+  }
+
+  void setSummaryCounts(
+    String collectionId, {
+    required int memberCount,
+    required int availableCount,
+  }) {
+    final index = _summaries.indexWhere(
+      (summary) => summary.collection.id == collectionId,
+    );
+    if (index < 0) {
+      return;
+    }
+    final summary = _summaries[index];
+    _summaries[index] = CollectionSummary(
+      collection: summary.collection,
+      memberCount: memberCount,
+      availableCount: availableCount,
+      pendingCount: summary.pendingCount,
+      unavailableCount: summary.unavailableCount,
+    );
+  }
+
+  CollectionSummary _withCollection(
+    CollectionSummary summary,
+    CollectionEntity Function(CollectionEntity) update,
+  ) => CollectionSummary(
+    collection: update(summary.collection),
+    memberCount: summary.memberCount,
+    availableCount: summary.availableCount,
+    pendingCount: summary.pendingCount,
+    unavailableCount: summary.unavailableCount,
+  );
+
+  CollectionSummary _freshCopy(CollectionSummary summary) {
+    final collection = summary.collection;
+    final rule = collection.subjectRule;
+    return CollectionSummary(
+      collection: CollectionEntity(
+        id: collection.id,
+        profileId: collection.profileId,
+        kind: collection.kind,
+        name: collection.name,
+        coverAssetId: collection.coverAssetId,
+        coverFaceAnchorId: collection.coverFaceAnchorId,
+        subjectRule: rule == null
+            ? null
+            : SubjectCollectionRule(
+                visionLabel: rule.visionLabel,
+                strongConfidence: rule.strongConfidence,
+                possibleConfidence: rule.possibleConfidence,
+                minimumStrongFiles: rule.minimumStrongFiles,
+                directoryPaths: List<String>.of(rule.directoryPaths),
+              ),
+        isInitializingSubjectCandidates:
+            collection.isInitializingSubjectCandidates,
+        subjectCandidateBootstrapRevision:
+            collection.subjectCandidateBootstrapRevision,
+        subjectCandidateBootstrapError:
+            collection.subjectCandidateBootstrapError,
+        createdAt: collection.createdAt,
+        updatedAt: collection.updatedAt,
+      ),
+      memberCount: summary.memberCount,
+      availableCount: summary.availableCount,
+      pendingCount: summary.pendingCount,
+      unavailableCount: summary.unavailableCount,
+    );
+  }
+
+  @override
+  Future<CollectionMember?> getMember({
+    required String profileId,
+    required String collectionId,
+    required String assetId,
+  }) async {
+    memberCalls++;
+    return CollectionMember(
+      asset: CollectionAssetRef(
+        assetId: assetId,
+        profileId: profileId,
+        mediaId: 'media-$collectionId',
+        path: '/profile-1/$assetId.jpg',
+        name: '$assetId.jpg',
+        revision: 'r1',
+        type: MediaType.image,
+        size: 100,
+        lastModified: DateTime.utc(2026),
+        directoryId: 'root-1',
+        availability: CollectionAssetAvailability.available,
+        lastObservedAt: DateTime.utc(2026),
+        bookmarkData: 'test-bookmark',
+      ),
+      contributions: const <CollectionMembershipContribution>[],
+    );
   }
 
   @override
@@ -1267,8 +1728,11 @@ final class _Collections extends Fake implements CollectionsRepository {
           .toList(growable: false);
     }
     final page = result.take(limit).toList(growable: false);
+    final visible = freshCopies
+        ? page.map(_freshCopy).toList(growable: false)
+        : page;
     return CollectionSummaryPage(
-      collections: page,
+      collections: visible,
       nextCursor: result.length > limit ? page.last.collection.id : null,
       hasMore: result.length > limit,
     );
@@ -1309,8 +1773,11 @@ final class _Collections extends Fake implements CollectionsRepository {
           .toList(growable: false);
     }
     final page = result.take(limit).toList(growable: false);
+    final visible = freshCopies
+        ? page.map(_freshCopy).toList(growable: false)
+        : page;
     return CollectionSummaryPage(
-      collections: page,
+      collections: visible,
       nextCursor: result.length > limit ? page.last.collection.id : null,
       hasMore: result.length > limit,
     );
@@ -1407,4 +1874,127 @@ final class _CoverCollections extends Fake implements CollectionsRepository {
     ),
     contributions: const <CollectionMembershipContribution>[],
   );
+}
+
+CollectionSummary _coverCard(String id, String name) => CollectionSummary(
+  collection: CollectionEntity(
+    id: id,
+    profileId: 'profile-1',
+    kind: CollectionKind.manual,
+    name: name,
+    coverAssetId: 'asset-$id',
+    coverFaceAnchorId: 'anchor-$id',
+    createdAt: DateTime.utc(2026),
+    updatedAt: DateTime.utc(2026),
+  ),
+  memberCount: 3,
+  availableCount: 3,
+);
+
+CollectionAnalysisProgress _runningProgress({
+  required int scanned,
+  required String path,
+}) => CollectionAnalysisProgress(
+  profileId: 'profile-1',
+  jobs: <CollectionAnalysisJobProgress>[
+    CollectionAnalysisJobProgress(
+      jobId: 'job-1',
+      profileId: 'profile-1',
+      kind: CollectionAnalysisJobKind.subjects,
+      status: CollectionAnalysisJobStatus.running,
+      rootDirectoryIds: const <String>['root-1'],
+      counters: CollectionAnalysisCounters(scanned: scanned),
+      currentPath: path,
+      currentStage: 'Indexing',
+    ),
+  ],
+);
+
+final class _ResolvingCatalog extends Fake implements LibraryMediaCatalog {
+  int resolveCalls = 0;
+
+  @override
+  int get generation => 1;
+
+  @override
+  Future<Map<String, LibraryCatalogAsset>> resolvePaths({
+    required String profileId,
+    required Iterable<String> paths,
+    List<String> rootDirectoryIds = const <String>[],
+  }) async {
+    resolveCalls++;
+    return <String, LibraryCatalogAsset>{
+      for (final path in paths)
+        path: LibraryCatalogAsset(
+          mediaId: 'current-$path',
+          path: path,
+          name: path.split('/').last,
+          revision: 'r1',
+          type: MediaType.image,
+          size: 120,
+          lastModified: DateTime.utc(2026, 2),
+          directoryId: 'root-1',
+          bookmarkData: 'fresh-profile-bookmark',
+        ),
+    };
+  }
+}
+
+final class _AnchorAssignments extends Fake
+    implements PeopleOrganizationRepository {
+  _AnchorAssignments(this.collectionsByAnchor);
+
+  final Map<String, String> collectionsByAnchor;
+
+  @override
+  Future<FaceAssignment?> getFaceAssignment({
+    required String profileId,
+    required String anchorId,
+  }) async {
+    final collectionId = collectionsByAnchor[anchorId];
+    if (collectionId == null) {
+      return null;
+    }
+    return FaceAssignment(
+      anchorId: anchorId,
+      profileId: profileId,
+      personCollectionId: collectionId,
+      assignedAt: DateTime.utc(2026),
+    );
+  }
+}
+
+final class _AnchorFaces extends Fake implements PeopleGroupingService {
+  _AnchorFaces(this.assetsByAnchor);
+
+  final Map<String, String> assetsByAnchor;
+  int faceDetailsCalls = 0;
+
+  @override
+  Future<PeopleGroupSuggestionFace?> getFaceDetails({
+    required String profileId,
+    required String anchorId,
+    required List<String> rootDirectoryIds,
+    List<String> directoryPaths = const <String>[],
+  }) async {
+    faceDetailsCalls++;
+    final assetId = assetsByAnchor[anchorId];
+    if (assetId == null) {
+      return null;
+    }
+    return PeopleGroupSuggestionFace(
+      anchorId: anchorId,
+      assetId: assetId,
+      mediaId: 'media-$assetId',
+      path: '/profile-1/$assetId.jpg',
+      revision: 'r1',
+      sourceWidth: 1600,
+      sourceHeight: 900,
+      left: 0.6,
+      top: 0.12,
+      width: 0.16,
+      height: 0.36,
+      similarity: 1,
+    );
+  }
 }

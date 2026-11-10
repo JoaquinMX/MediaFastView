@@ -12,6 +12,7 @@ import 'package:media_fast_view/features/collections/domain/analysis/subject_evi
 import 'package:media_fast_view/features/collections/domain/entities/collection_analysis_records.dart';
 import 'package:media_fast_view/features/collections/domain/entities/collection_entity.dart';
 import 'package:media_fast_view/features/collections/domain/entities/collection_types.dart';
+import 'package:media_fast_view/features/collections/presentation/collection_summary_comparison.dart';
 import 'package:media_fast_view/features/collections/presentation/screens/collection_detail_screen.dart';
 import 'package:media_fast_view/features/collections/presentation/screens/people_review_screen.dart';
 import 'package:media_fast_view/features/collections/presentation/screens/person_detail_screen.dart';
@@ -123,7 +124,10 @@ class _CollectionsScreenState extends ConsumerState<CollectionsScreen> {
     final savedSelection = ref.watch(
       collectionAnalysisSelectionProvider(profileId),
     );
-    final analysisProgress = ref.watch(collectionAnalysisProgressProvider);
+    // The full progress stream is watched only by progress-displaying
+    // consumers (CollectionAnalysisProgressPanel and the suggestions
+    // empty-status below). Watching it here would rebuild the settled
+    // grids on every progress-only event (counters + current-path).
     final projectionGeneration = subjectSuggestionGenerationProvider(profileId);
     ref.listen<AsyncValue<int>>(projectionGeneration, (previous, next) {
       final generation = next.valueOrNull;
@@ -277,7 +281,6 @@ class _CollectionsScreenState extends ConsumerState<CollectionsScreen> {
                 context,
                 profileId,
                 savedSelection,
-                analysisProgress,
                 reviewGridColumns ?? 1,
               ),
               _CollectionsSection.people =>
@@ -498,6 +501,9 @@ class _CollectionsScreenState extends ConsumerState<CollectionsScreen> {
           padding: const EdgeInsets.fromLTRB(12, 8, 12, 16),
           sliver: SliverGrid.builder(
             itemCount: _collections.length,
+            // Child-index mapping: lets the sliver move keyed cards instead
+            // of remounting every card positionally on insertions/removals.
+            findChildIndexCallback: (key) => _collectionCardIndexForKey(key),
             gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
               maxCrossAxisExtent: 360,
               mainAxisExtent: 246,
@@ -506,7 +512,13 @@ class _CollectionsScreenState extends ConsumerState<CollectionsScreen> {
             ),
             itemBuilder: (context, index) {
               final summary = _collections[index];
+              // Stable outer key: insertions/removals elsewhere on the page
+              // keep the mounted card (and its cover subscription) in place
+              // instead of shifting every card's subtree by position.
               return CollectionSummaryCard(
+                key: ValueKey<String>(
+                  '$_collectionCardKeyPrefix${summary.collection.id}',
+                ),
                 summary: summary,
                 profileId: profileId,
                 onTap: () => _openCollection(summary.collection),
@@ -523,6 +535,23 @@ class _CollectionsScreenState extends ConsumerState<CollectionsScreen> {
         ),
       ],
     );
+  }
+
+  static const String _collectionCardKeyPrefix = 'collection-card-';
+
+  /// Maps a stable card key back to its current index so insertions and
+  /// removals elsewhere on the page move the mounted card (keeping its
+  /// cover subscription) instead of remounting every shifted card.
+  int? _collectionCardIndexForKey(Key? key) {
+    final value = (key as ValueKey<String>?)?.value;
+    if (value == null || !value.startsWith(_collectionCardKeyPrefix)) {
+      return null;
+    }
+    final id = value.substring(_collectionCardKeyPrefix.length);
+    final index = _collections.indexWhere(
+      (summary) => summary.collection.id == id,
+    );
+    return index < 0 ? null : index;
   }
 
   Widget _buildCollectionPageControls() => Padding(
@@ -563,7 +592,6 @@ class _CollectionsScreenState extends ConsumerState<CollectionsScreen> {
     BuildContext context,
     String profileId,
     AsyncValue<CollectionAnalysisSelection?> savedSelection,
-    AsyncValue<CollectionAnalysisProgress> analysisProgress,
     int preferredColumns,
   ) {
     if ((_loading || savedSelection.isLoading) && _suggestions.isEmpty) {
@@ -644,11 +672,6 @@ class _CollectionsScreenState extends ConsumerState<CollectionsScreen> {
         );
       }
 
-      final subjectJobs = analysisProgress.valueOrNull?.profileId == profileId
-          ? analysisProgress.valueOrNull!.jobs
-                .where((job) => job.kind == CollectionAnalysisJobKind.subjects)
-                .toList(growable: false)
-          : const <CollectionAnalysisJobProgress>[];
       final reviewPeople = peopleEnabled && widget.peopleAnalysisAvailable
           ? _showPeopleReview
           : null;
@@ -666,14 +689,11 @@ class _CollectionsScreenState extends ConsumerState<CollectionsScreen> {
         );
       }
 
-      return _EmptyCollectionsState(
-        title: 'No subject suggestions to review',
-        description: _subjectSuggestionStatus(
-          selection: selection!,
-          jobs: subjectJobs,
-          progress: analysisProgress,
-        ),
-        onCreate: null,
+      // Progress is watched by this leaf consumer only, so progress-only
+      // events rebuild the status text without touching settled grids.
+      return _SubjectSuggestionEmptyStatus(
+        profileId: profileId,
+        selection: selection!,
         onConfigureAnalysis: _enableSuggestions,
         onReviewPeople: reviewPeople,
         onLoadMore: loadMore,
@@ -781,48 +801,6 @@ class _CollectionsScreenState extends ConsumerState<CollectionsScreen> {
       ),
     ),
   );
-
-  String _subjectSuggestionStatus({
-    required CollectionAnalysisSelection selection,
-    required List<CollectionAnalysisJobProgress> jobs,
-    required AsyncValue<CollectionAnalysisProgress> progress,
-  }) {
-    final analysisStatus = switch (true) {
-      _ when progress.hasError =>
-        'Subject analysis is enabled, but run status is unavailable: ${progress.error}.',
-      _ when progress.isLoading =>
-        'Subject analysis is enabled for this profile. Checking its run status.',
-      _
-          when jobs.any(
-            (job) => job.status == CollectionAnalysisJobStatus.running,
-          ) =>
-        'Subject analysis is running. New proposals can appear as files are analyzed.',
-      _
-          when jobs.any(
-            (job) => job.status == CollectionAnalysisJobStatus.queued,
-          ) =>
-        'Subject analysis is queued for this profile.',
-      _
-          when selection.subjectsPaused ||
-              jobs.any(
-                (job) => job.status == CollectionAnalysisJobStatus.paused,
-              ) =>
-        'Subject analysis is paused. Resume it from the analysis controls above when you want it to continue.',
-      _
-          when jobs.any(
-            (job) => job.status == CollectionAnalysisJobStatus.failed,
-          ) =>
-        'The latest subject analysis job failed. See its status above and retry if appropriate.',
-      _
-          when jobs.any(
-            (job) => job.status == CollectionAnalysisJobStatus.completed,
-          ) =>
-        'Subject analysis has completed.',
-      _ =>
-        'Subject suggestions are enabled for this profile, but no subject job is queued or running.',
-    };
-    return '$analysisStatus No subject proposals are currently waiting for review. A completed run may produce no proposals.';
-  }
 
   String? _analysisStatusSignature(
     AsyncValue<CollectionAnalysisProgress>? progress,
@@ -989,6 +967,22 @@ class _CollectionsScreenState extends ConsumerState<CollectionsScreen> {
         query: query,
         pageStarts: pageStarts,
       )) {
+        return;
+      }
+      // Equivalent fresh objects skip the grid replacement so settled cards
+      // (and their cover subscriptions) are untouched. Any display-relevant
+      // change — names, counts, covers/anchors, bootstrap state or errors,
+      // rules, ordering, or pagination — still propagates below. A visible
+      // load error still falls through so the refresh can clear it.
+      if (_error == null &&
+          collectionSummaryPagesEquivalent(
+            current: _collections,
+            next: page.collections,
+            currentCursor: _collectionCursor,
+            nextCursor: page.nextCursor,
+            currentHasMore: _collectionHasMore,
+            nextHasMore: page.hasMore,
+          )) {
         return;
       }
       setState(() {
@@ -1699,6 +1693,92 @@ class _CollectionsScreenState extends ConsumerState<CollectionsScreen> {
         );
       }
     }
+  }
+}
+
+String _subjectSuggestionStatusText({
+  required CollectionAnalysisSelection selection,
+  required List<CollectionAnalysisJobProgress> jobs,
+  required AsyncValue<CollectionAnalysisProgress> progress,
+}) {
+  final analysisStatus = switch (true) {
+    _ when progress.hasError =>
+      'Subject analysis is enabled, but run status is unavailable: ${progress.error}.',
+    _ when progress.isLoading =>
+      'Subject analysis is enabled for this profile. Checking its run status.',
+    _
+        when jobs.any(
+          (job) => job.status == CollectionAnalysisJobStatus.running,
+        ) =>
+      'Subject analysis is running. New proposals can appear as files are analyzed.',
+    _
+        when jobs.any(
+          (job) => job.status == CollectionAnalysisJobStatus.queued,
+        ) =>
+      'Subject analysis is queued for this profile.',
+    _
+        when selection.subjectsPaused ||
+            jobs.any(
+              (job) => job.status == CollectionAnalysisJobStatus.paused,
+            ) =>
+      'Subject analysis is paused. Resume it from the analysis controls above when you want it to continue.',
+    _
+        when jobs.any(
+          (job) => job.status == CollectionAnalysisJobStatus.failed,
+        ) =>
+      'The latest subject analysis job failed. See its status above and retry if appropriate.',
+    _
+        when jobs.any(
+          (job) => job.status == CollectionAnalysisJobStatus.completed,
+        ) =>
+      'Subject analysis has completed.',
+    _ =>
+      'Subject suggestions are enabled for this profile, but no subject job is queued or running.',
+  };
+  return '$analysisStatus No subject proposals are currently waiting for review. A completed run may produce no proposals.';
+}
+
+/// Empty-state for the suggestions section that owns the only
+/// progress subscription outside the analysis progress panel.
+///
+/// Confining the [collectionAnalysisProgressProvider] watch to this leaf
+/// keeps progress-only events (counter and current-path updates) from
+/// rebuilding the settled suggestion and collection grids above it.
+class _SubjectSuggestionEmptyStatus extends ConsumerWidget {
+  const _SubjectSuggestionEmptyStatus({
+    required this.profileId,
+    required this.selection,
+    required this.onConfigureAnalysis,
+    required this.onReviewPeople,
+    required this.onLoadMore,
+  });
+
+  final String profileId;
+  final CollectionAnalysisSelection selection;
+  final VoidCallback onConfigureAnalysis;
+  final VoidCallback? onReviewPeople;
+  final VoidCallback? onLoadMore;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final progress = ref.watch(collectionAnalysisProgressProvider);
+    final subjectJobs = progress.valueOrNull?.profileId == profileId
+        ? progress.valueOrNull!.jobs
+              .where((job) => job.kind == CollectionAnalysisJobKind.subjects)
+              .toList(growable: false)
+        : const <CollectionAnalysisJobProgress>[];
+    return _EmptyCollectionsState(
+      title: 'No subject suggestions to review',
+      description: _subjectSuggestionStatusText(
+        selection: selection,
+        jobs: subjectJobs,
+        progress: progress,
+      ),
+      onCreate: null,
+      onConfigureAnalysis: onConfigureAnalysis,
+      onReviewPeople: onReviewPeople,
+      onLoadMore: onLoadMore,
+    );
   }
 }
 

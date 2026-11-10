@@ -151,11 +151,20 @@ class IsarLibraryMediaCatalog implements LibraryMediaCatalog {
       }
 
       final knownTagIds = await _tagIdsForProfile(profileId);
+      final distinctIds = _boundedDistinct(mediaIds);
       final records = <String, LibraryCatalogAsset>{};
-      for (final mediaId in _boundedDistinct(mediaIds)) {
-        final record = await _isar.collection<MediaCollection>().get(
-          mediaCollectionIdFromMediaId(mediaId),
-        );
+      if (distinctIds.isEmpty) {
+        return Map<String, LibraryCatalogAsset>.unmodifiable(records);
+      }
+      final fetched = await _isar.collection<MediaCollection>().getAll(
+        <int>[
+          for (final mediaId in distinctIds)
+            mediaCollectionIdFromMediaId(mediaId),
+        ],
+      );
+      for (var index = 0; index < distinctIds.length; index++) {
+        final mediaId = distinctIds[index];
+        final record = fetched[index];
         if (record == null || record.mediaId != mediaId) {
           continue;
         }

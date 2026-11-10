@@ -8,11 +8,14 @@ import 'package:media_fast_view/features/collections/application/collection_anal
 import 'package:media_fast_view/features/collections/domain/analysis/collection_analysis_coordinator.dart';
 import 'package:media_fast_view/features/collections/domain/analysis/people_grouping_service.dart';
 import 'package:media_fast_view/features/collections/domain/catalog/library_media_catalog.dart';
+import 'package:media_fast_view/features/collections/domain/entities/collection_asset.dart';
 import 'package:media_fast_view/features/collections/domain/entities/collection_entity.dart';
 import 'package:media_fast_view/features/collections/domain/entities/collection_types.dart';
 import 'package:media_fast_view/features/collections/domain/people/people_analysis_bridge.dart';
 import 'package:media_fast_view/features/collections/domain/repositories/collections_repository.dart';
+import 'package:media_fast_view/features/media_library/domain/entities/media_entity.dart';
 import 'package:media_fast_view/features/collections/presentation/screens/people_review_screen.dart';
+import 'package:media_fast_view/features/collections/presentation/widgets/collection_summary_card.dart';
 import 'package:media_fast_view/features/collections/presentation/widgets/people_face_preview.dart';
 import 'package:media_fast_view/shared/providers/active_profile_provider.dart';
 import 'package:media_fast_view/shared/providers/collection_analysis_providers.dart';
@@ -455,6 +458,75 @@ void main() {
     );
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+    'equivalent named refresh skips replacement while edits propagate',
+    (tester) async {
+      tester.view.physicalSize = const Size(1200, 1000);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final catalog = _Catalog();
+      final collections = _Collections()
+        ..freshCopies = true
+        ..peopleSummaries = <CollectionSummary>[
+          _namedPerson('person-jordan', 'Jordan'),
+          _namedPerson('person-alex', 'Alex'),
+        ];
+      await _pumpPeopleReview(
+        tester,
+        collections: collections,
+        catalog: catalog,
+        preferredColumns: 6,
+      );
+      await tester.tap(find.text('Named people'));
+      await tester.pumpAndSettle();
+      expect(find.text('Jordan'), findsOneWidget);
+
+      Map<String, CollectionSummaryCard> cardsById() =>
+          <String, CollectionSummaryCard>{
+            for (final card in tester.widgetList<CollectionSummaryCard>(
+              find.byType(CollectionSummaryCard),
+            ))
+              card.summary.collection.id: card,
+          };
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(PeopleReviewScreen)),
+      );
+      final before = cardsById();
+      expect(before.keys.toSet(), <String>{'person-jordan', 'person-alex'});
+      final memberCalls = collections.memberCalls;
+      final resolveCalls = catalog.resolveCalls;
+      final pageRequests = collections.peopleCollectionsRequests;
+
+      container.read(peopleNamedSummaryRefreshProvider.notifier).state++;
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pumpAndSettle();
+
+      final afterEquivalent = cardsById();
+      for (final id in before.keys) {
+        expect(identical(before[id], afterEquivalent[id]), isTrue, reason: id);
+      }
+      expect(collections.memberCalls, memberCalls);
+      expect(
+        collections.peopleCollectionsRequests,
+        pageRequests + 1,
+        reason: 'the refresh still checks the repository for changes',
+      );
+      expect(find.text('Jordan'), findsOneWidget);
+
+      collections.renamePeopleSummary('person-jordan', 'Jordan Renamed');
+      container.read(peopleNamedSummaryRefreshProvider.notifier).state++;
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Jordan Renamed'), findsOneWidget);
+      expect(find.text('Alex'), findsOneWidget);
+      expect(collections.memberCalls, memberCalls);
+      expect(catalog.resolveCalls, resolveCalls);
+      expect(tester.takeException(), isNull);
+    },
+  );
 }
 
 Future<void> _pumpPeopleReview(
@@ -466,6 +538,7 @@ Future<void> _pumpPeopleReview(
   List<String> directoryPaths = const <String>[],
   int preferredColumns = 1,
   double textScale = 1,
+  LibraryMediaCatalog? catalog,
 }) async {
   await tester.pumpWidget(
     ProviderScope(
@@ -493,7 +566,7 @@ Future<void> _pumpPeopleReview(
             const CollectionLifecycleState(profileId: 'profile-1', ready: true),
           ),
         ),
-        libraryMediaCatalogProvider.overrideWithValue(_Catalog()),
+        libraryMediaCatalogProvider.overrideWithValue(catalog ?? _Catalog()),
         peopleFaceCatalogGenerationProvider.overrideWith(
           (ref) => Stream<int>.value(0),
         ),
@@ -674,6 +747,8 @@ final class _PeopleBridge extends Fake implements PeopleAnalysisBridge {
 }
 
 final class _Catalog extends Fake implements LibraryMediaCatalog {
+  int resolveCalls = 0;
+
   @override
   int get generation => 0;
 
@@ -682,7 +757,10 @@ final class _Catalog extends Fake implements LibraryMediaCatalog {
     required String profileId,
     required Iterable<String> paths,
     List<String> rootDirectoryIds = const <String>[],
-  }) async => const <String, LibraryCatalogAsset>{};
+  }) async {
+    resolveCalls++;
+    return const <String, LibraryCatalogAsset>{};
+  }
 }
 
 final class _Collections extends Fake implements CollectionsRepository {
@@ -690,6 +768,86 @@ final class _Collections extends Fake implements CollectionsRepository {
   String? coverFaceAnchorId;
   List<CollectionSummary> peopleSummaries = <CollectionSummary>[];
   List<String> requestedPeopleDirectoryPaths = <String>[];
+  int memberCalls = 0;
+  int peopleCollectionsRequests = 0;
+
+  /// When true, page methods return equal-but-fresh summary objects,
+  /// simulating a real repository that materializes new rows per read.
+  bool freshCopies = false;
+
+  void renamePeopleSummary(String collectionId, String name) {
+    peopleSummaries = peopleSummaries
+        .map(
+          (summary) => summary.collection.id == collectionId
+              ? CollectionSummary(
+                  collection: CollectionEntity(
+                    id: summary.collection.id,
+                    profileId: summary.collection.profileId,
+                    kind: summary.collection.kind,
+                    name: name,
+                    coverAssetId: summary.collection.coverAssetId,
+                    coverFaceAnchorId: summary.collection.coverFaceAnchorId,
+                    subjectRule: summary.collection.subjectRule,
+                    createdAt: summary.collection.createdAt,
+                    updatedAt: summary.collection.updatedAt,
+                  ),
+                  memberCount: summary.memberCount,
+                  availableCount: summary.availableCount,
+                  pendingCount: summary.pendingCount + 1,
+                  unavailableCount: summary.unavailableCount,
+                )
+              : summary,
+        )
+        .toList(growable: false);
+  }
+
+  CollectionSummary _freshCopy(CollectionSummary summary) {
+    final collection = summary.collection;
+    return CollectionSummary(
+      collection: CollectionEntity(
+        id: collection.id,
+        profileId: collection.profileId,
+        kind: collection.kind,
+        name: collection.name,
+        coverAssetId: collection.coverAssetId,
+        coverFaceAnchorId: collection.coverFaceAnchorId,
+        subjectRule: collection.subjectRule,
+        createdAt: collection.createdAt,
+        updatedAt: collection.updatedAt,
+      ),
+      memberCount: summary.memberCount,
+      availableCount: summary.availableCount,
+      pendingCount: summary.pendingCount,
+      unavailableCount: summary.unavailableCount,
+    );
+  }
+
+  @override
+  Future<CollectionMember?> getMember({
+    required String profileId,
+    required String collectionId,
+    required String assetId,
+  }) async {
+    memberCalls++;
+    return CollectionMember(
+      asset: CollectionAssetRef(
+        assetId: assetId,
+        profileId: profileId,
+        mediaId: 'media-$collectionId',
+        path: '/profile-1/$assetId.jpg',
+        name: '$assetId.jpg',
+        revision: 'r1',
+        type: MediaType.image,
+        size: 100,
+        lastModified: DateTime.utc(2026),
+        directoryId: 'root-1',
+        availability: CollectionAssetAvailability.available,
+        lastObservedAt: DateTime.utc(2026),
+        bookmarkData: 'test-bookmark',
+      ),
+      contributions: const <CollectionMembershipContribution>[],
+    );
+  }
 
   @override
   Future<CollectionSummaryPage> pageCollections({
@@ -712,6 +870,7 @@ final class _Collections extends Fake implements CollectionsRepository {
     int limit = 100,
     List<String> directoryPaths = const <String>[],
   }) async {
+    peopleCollectionsRequests++;
     requestedPeopleDirectoryPaths = List<String>.of(directoryPaths);
     var visible = peopleSummaries;
     if (nameQuery case final query? when query.isNotEmpty) {
@@ -723,8 +882,11 @@ final class _Collections extends Fake implements CollectionsRepository {
           )
           .toList(growable: false);
     }
+    final page = visible.take(limit).toList(growable: false);
     return CollectionSummaryPage(
-      collections: visible.take(limit).toList(growable: false),
+      collections: freshCopies
+          ? page.map(_freshCopy).toList(growable: false)
+          : page,
       nextCursor: null,
       hasMore: false,
     );
@@ -758,3 +920,17 @@ final class _Collections extends Fake implements CollectionsRepository {
     coverFaceAnchorId = faceAnchorId;
   }
 }
+
+CollectionSummary _namedPerson(String id, String name) => CollectionSummary(
+  collection: CollectionEntity(
+    id: id,
+    profileId: 'profile-1',
+    kind: CollectionKind.person,
+    name: name,
+    coverAssetId: 'asset-$id',
+    createdAt: DateTime.utc(2026),
+    updatedAt: DateTime.utc(2026),
+  ),
+  memberCount: 2,
+  availableCount: 2,
+);
