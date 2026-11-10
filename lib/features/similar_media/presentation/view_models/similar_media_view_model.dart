@@ -658,8 +658,8 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
       _replaceModeAndSource(query.mode, nextMode, result.query.source);
       if (phase == SimilarMediaModePhase.complete ||
           phase == SimilarMediaModePhase.stopped) {
-        _finalizedRunIds.add(runId);
-        if (_historyEnabled()) {
+        final firstFinalization = _finalizedRunIds.add(runId);
+        if (firstFinalization && _historyEnabled()) {
           unawaited(
             _saveHistory(
               result.query,
@@ -757,6 +757,7 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
     final stoppedProgress = modeState.progress.copyWith(
       isComplete: false,
       isCancelled: true,
+      clearCurrentMedia: true,
     );
     _replaceMode(
       mode,
@@ -991,7 +992,34 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
       if (identical(a, b)) {
         continue;
       }
-      if (a.media.id != b.media.id || a.distance != b.distance) {
+      if (a.media.id != b.media.id ||
+          a.distance != b.distance ||
+          a.score != b.score ||
+          a.media.path != b.media.path ||
+          a.media.name != b.media.name ||
+          a.media.size != b.media.size ||
+          a.media.lastModified != b.media.lastModified ||
+          a.media.type != b.media.type ||
+          a.sourceTimestampMs != b.sourceTimestampMs ||
+          a.candidateTimestampMs != b.candidateTimestampMs ||
+          a.sourceDurationMs != b.sourceDurationMs ||
+          a.candidateDurationMs != b.candidateDurationMs ||
+          !_sameStringList(a.sharedSubjects, b.sharedSubjects)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool _sameStringList(List<String> first, List<String> second) {
+    if (identical(first, second)) {
+      return true;
+    }
+    if (first.length != second.length) {
+      return false;
+    }
+    for (var index = 0; index < first.length; index++) {
+      if (first[index] != second[index]) {
         return false;
       }
     }
@@ -1017,7 +1045,15 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
       if (a.kind != b.kind ||
           a.message != b.message ||
           a.mediaId != b.mediaId ||
-          a.mediaPath != b.mediaPath) {
+          a.mediaPath != b.mediaPath ||
+          a.stage != b.stage ||
+          a.nativeErrorDomain != b.nativeErrorDomain ||
+          a.nativeErrorCode != b.nativeErrorCode ||
+          a.diagnosticDetails != b.diagnosticDetails ||
+          a.createdAt != b.createdAt ||
+          a.wasPreviouslySuppressed != b.wasPreviouslySuppressed ||
+          a.isNew != b.isNew ||
+          a.retryable != b.retryable) {
         return false;
       }
     }

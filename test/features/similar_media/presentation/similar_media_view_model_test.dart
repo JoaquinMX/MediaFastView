@@ -1024,6 +1024,141 @@ void main() {
     },
   );
 
+  test('metadata-only refresh with same id and distance updates matches',
+      () async {
+    final repository = _TickRepository();
+    final viewModel = SimilarMediaViewModel(
+      profileId: 'profile-a',
+      findSimilarMedia: FindSimilarMediaUseCase(repository),
+      repository: repository,
+      historyEnabled: false,
+    );
+    addTearDown(viewModel.dispose);
+    addTearDown(repository.releaseAll);
+    final source = SimilarMediaSource(media: _source('/tmp/refresh.jpg'));
+
+    final search = viewModel.start(source, mode: SimilarMediaMode.visual);
+    await repository.started.future;
+    final beforeMatch = SimilarMediaMatch(
+      media: MediaEntity(
+        id: 'refresh-1',
+        path: '/tmp/refresh-1.jpg',
+        name: 'refresh-1.jpg',
+        type: MediaType.image,
+        size: 1,
+        lastModified: DateTime(2026),
+        tagIds: <String>[],
+        directoryId: 'library',
+      ),
+      distance: 0.3,
+    );
+    repository.emit(
+      SimilarMediaUpdate(
+        progress: const SimilarMediaProgress(processed: 1, total: 3),
+        matches: <SimilarMediaMatch>[beforeMatch],
+        issues: const <SimilarMediaIssue>[],
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    final before = viewModel.state.modeState(SimilarMediaMode.visual);
+    expect(before.matches.single.media.name, 'refresh-1.jpg');
+
+    final afterMatch = SimilarMediaMatch(
+      media: MediaEntity(
+        id: 'refresh-1',
+        path: '/tmp/refresh-1.jpg',
+        name: 'renamed.jpg',
+        type: MediaType.image,
+        size: 99,
+        lastModified: DateTime(2027),
+        tagIds: <String>[],
+        directoryId: 'library',
+      ),
+      distance: 0.3,
+    );
+    repository.emit(
+      SimilarMediaUpdate(
+        progress: const SimilarMediaProgress(processed: 2, total: 3),
+        matches: <SimilarMediaMatch>[afterMatch],
+        issues: const <SimilarMediaIssue>[],
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    final after = viewModel.state.modeState(SimilarMediaMode.visual);
+    expect(after.matches.single.media.name, 'renamed.jpg');
+    expect(after.matches.single.media.size, 99);
+    expect(identical(after.matches, before.matches), isFalse);
+
+    repository.complete();
+    await search;
+  });
+
+  test('issue diagnostics refresh with same message updates issues', () async {
+    final repository = _TickRepository();
+    final viewModel = SimilarMediaViewModel(
+      profileId: 'profile-a',
+      findSimilarMedia: FindSimilarMediaUseCase(repository),
+      repository: repository,
+      historyEnabled: false,
+    );
+    addTearDown(viewModel.dispose);
+    addTearDown(repository.releaseAll);
+    final source = SimilarMediaSource(media: _source('/tmp/diag.jpg'));
+
+    final search = viewModel.start(source, mode: SimilarMediaMode.visual);
+    await repository.started.future;
+    repository.emit(
+      const SimilarMediaUpdate(
+        progress: SimilarMediaProgress(processed: 1, total: 3),
+        matches: <SimilarMediaMatch>[],
+        issues: <SimilarMediaIssue>[
+          SimilarMediaIssue(
+            kind: SimilarMediaIssueKind.nativeFailure,
+            message: 'Could not decode the container.',
+            mediaId: 'diag-1',
+            mediaPath: '/tmp/diag-1.jpg',
+            stage: 'describe',
+            nativeErrorDomain: 'Vision',
+            nativeErrorCode: 1,
+            diagnosticDetails: 'first',
+          ),
+        ],
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    final before = viewModel.state.modeState(SimilarMediaMode.visual);
+    expect(before.issues.single.stage, 'describe');
+
+    repository.emit(
+      const SimilarMediaUpdate(
+        progress: SimilarMediaProgress(processed: 2, total: 3),
+        matches: <SimilarMediaMatch>[],
+        issues: <SimilarMediaIssue>[
+          SimilarMediaIssue(
+            kind: SimilarMediaIssueKind.nativeFailure,
+            message: 'Could not decode the container.',
+            mediaId: 'diag-1',
+            mediaPath: '/tmp/diag-1.jpg',
+            stage: 'compare',
+            nativeErrorDomain: 'AVFoundation',
+            nativeErrorCode: 2,
+            diagnosticDetails: 'second',
+          ),
+        ],
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    final after = viewModel.state.modeState(SimilarMediaMode.visual);
+    expect(after.issues.single.stage, 'compare');
+    expect(after.issues.single.nativeErrorDomain, 'AVFoundation');
+    expect(after.issues.single.nativeErrorCode, 2);
+    expect(after.issues.single.diagnosticDetails, 'second');
+    expect(identical(after.issues, before.issues), isFalse);
+
+    repository.complete();
+    await search;
+  });
+
   test('disposed view model ignores a pending onUpdate', () async {
     final repository = _ManualUpdateRepository();
     final viewModel = SimilarMediaViewModel(

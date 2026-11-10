@@ -416,7 +416,7 @@ class SimilarMediaRepositoryImpl implements SimilarMediaRepository {
     final progress = SimilarMediaProgress(
       processed: processed,
       total: eligible.length,
-      isComplete: !cancelled,
+      isComplete: !cancelled && !operationFailed,
       isCancelled: cancelled,
       storageWarning: storageWarning,
     );

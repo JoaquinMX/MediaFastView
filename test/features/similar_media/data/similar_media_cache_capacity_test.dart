@@ -49,6 +49,135 @@ void main() {
   );
 
   test(
+    'volatile failure suppression stays bounded while retaining recent entries',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'similar-volatile-bound-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final occupied = File('${root.path}/occupied');
+      await occupied.writeAsString('Not a directory.');
+      const maximumEntries = 2;
+      final store = SimilarMediaCacheStore(
+        rootDirectory: Directory(occupied.path),
+        maximumEntries: maximumEntries,
+      );
+      const limit = maximumEntries * 4;
+      const total = limit + 4;
+      for (var index = 0; index < total; index++) {
+        await store.writeFailure(
+          profileId: 'travel',
+          failure: SimilarMediaCachedFailure(
+            path: '/volatile$index.mp4',
+            fingerprint: 'v1',
+            recipe: 'recipe1',
+            message: 'Cannot open video.',
+            attemptedAt: DateTime.utc(2026, 10, 5),
+          ),
+        );
+      }
+      // The oldest insertions are evicted so memory cannot grow per file.
+      for (var index = 0; index < total - limit; index++) {
+        expect(
+          await store.readFailure(
+            profileId: 'travel',
+            path: '/volatile$index.mp4',
+            fingerprint: 'v1',
+            recipe: 'recipe1',
+          ),
+          isNull,
+          reason: 'Volatile entry $index should have been evicted.',
+        );
+      }
+      // Recent failures still suppress retries for the session.
+      for (var index = total - limit; index < total; index++) {
+        expect(
+          await store.readFailure(
+            profileId: 'travel',
+            path: '/volatile$index.mp4',
+            fingerprint: 'v1',
+            recipe: 'recipe1',
+          ),
+          isNotNull,
+          reason: 'Recent volatile entry $index must still suppress.',
+        );
+      }
+    },
+  );
+
+  test(
+    'oversized records are rejected without poisoning the prior entry',
+    () async {
+      final root = await Directory.systemTemp.createTemp('similar-oversized-');
+      addTearDown(() => root.delete(recursive: true));
+      final store = SimilarMediaCacheStore(rootDirectory: root);
+      await store.writeDescription(
+        profileId: 'travel',
+        description: _description(path: '/video.mp4', bytes: [1, 2, 3]),
+      );
+      // Built in-memory: no multi-MB media files are written to disk. The
+      // base64 expansion pushes the encoded record past the 8MiB guard.
+      final huge = Uint8List(7 * 1024 * 1024);
+      await store.writeDescription(
+        profileId: 'travel',
+        description: SimilarMediaCachedDescription(
+          path: '/huge.mp4',
+          fingerprint: 'v1',
+          recipe: 'recipe1',
+          descriptor: SimilarMediaDescriptor(
+            recipe: 'recipe1',
+            visualDescriptors: [huge],
+            subjects: const {'coast': 0.8},
+          ),
+        ),
+      );
+      // Rejection is signaled without throwing: the record never reaches
+      // disk and a storage warning is recorded.
+      expect(store.warningFor('travel'), contains('exceeds its limit'));
+      final prior = await store.readDescription(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+        recipe: 'recipe1',
+      );
+      expect(prior, isNotNull);
+      expect(prior!.descriptor.visualDescriptors.single, [1, 2, 3]);
+      // The rejected record never reaches disk.
+      final reopened = SimilarMediaCacheStore(rootDirectory: root);
+      expect(
+        await reopened.readDescription(
+          profileId: 'travel',
+          path: '/huge.mp4',
+          fingerprint: 'v1',
+          recipe: 'recipe1',
+        ),
+        isNull,
+      );
+      expect(
+        await reopened.readDescription(
+          profileId: 'travel',
+          path: '/video.mp4',
+          fingerprint: 'v1',
+          recipe: 'recipe1',
+        ),
+        isNotNull,
+      );
+      // The store is not poisoned: the rejected key accepts a later write.
+      await reopened.writeDescription(
+        profileId: 'travel',
+        description: _description(path: '/huge.mp4', bytes: [4, 5]),
+      );
+      final recovered = await reopened.readDescription(
+        profileId: 'travel',
+        path: '/huge.mp4',
+        fingerprint: 'v1',
+        recipe: 'recipe1',
+      );
+      expect(recovered!.descriptor.visualDescriptors.single, [4, 5]);
+    },
+  );
+
+  test(
     'incomplete descriptions are rejected without poisoning later writes',
     () async {
       final root = await Directory.systemTemp.createTemp('similar-incomplete-');

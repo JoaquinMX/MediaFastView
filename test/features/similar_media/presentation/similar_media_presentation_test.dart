@@ -1215,6 +1215,11 @@ void main() {
     final modeState = viewModel.state.modeState(SimilarMediaMode.visual);
     expect(modeState.phase, SimilarMediaModePhase.stopped);
     expect(modeState.matches, hasLength(1));
+    expect(modeState.progress.isCancelled, isTrue);
+    expect(modeState.progress.isComplete, isFalse);
+    expect(modeState.progress.currentMediaId, isNull);
+    expect(modeState.progress.currentMediaName, isNull);
+    expect(modeState.progress.currentMediaPath, isNull);
     repository.releaseSearch();
     viewModel.dispose();
   });
@@ -1406,7 +1411,13 @@ class _FakeSimilarMediaRepository implements SimilarMediaRepository {
     final match = SimilarMediaMatch(media: _media('match-1'), distance: 0.2);
     onUpdate?.call(
       SimilarMediaUpdate(
-        progress: const SimilarMediaProgress(processed: 1, total: 2),
+        progress: const SimilarMediaProgress(
+          processed: 1,
+          total: 2,
+          currentMediaId: 'pending-1',
+          currentMediaName: 'pending.jpg',
+          currentMediaPath: '/tmp/pending.jpg',
+        ),
         matches: <SimilarMediaMatch>[match],
         issues: const <SimilarMediaIssue>[],
         match: match,

@@ -627,6 +627,8 @@ void main() {
     expect(result.issues, hasLength(1));
     expect(result.issues.single.isOperationIssue, isTrue);
     expect(result.progress.processed, 1);
+    expect(result.progress.isComplete, isFalse);
+    expect(result.progress.isCancelled, isFalse);
     expect(result.progress.currentMediaPath, isNull);
     expect(native.describedPaths, <String>[source.path, first.path]);
     // Initial plus one fatal completion that retains the failed candidate

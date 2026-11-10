@@ -49,13 +49,20 @@ class SimilarMediaProgress {
     bool? isCancelled,
     String? storageWarning,
     bool clearStorageWarning = false,
+    bool clearCurrentMedia = false,
   }) {
     return SimilarMediaProgress(
       processed: processed ?? this.processed,
       total: total ?? this.total,
-      currentMediaId: currentMediaId ?? this.currentMediaId,
-      currentMediaName: currentMediaName ?? this.currentMediaName,
-      currentMediaPath: currentMediaPath ?? this.currentMediaPath,
+      currentMediaId: clearCurrentMedia
+          ? null
+          : currentMediaId ?? this.currentMediaId,
+      currentMediaName: clearCurrentMedia
+          ? null
+          : currentMediaName ?? this.currentMediaName,
+      currentMediaPath: clearCurrentMedia
+          ? null
+          : currentMediaPath ?? this.currentMediaPath,
       isComplete: isComplete ?? this.isComplete,
       isCancelled: isCancelled ?? this.isCancelled,
       storageWarning: clearStorageWarning

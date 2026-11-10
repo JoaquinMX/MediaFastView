@@ -39,9 +39,12 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
   /// bytes and no repeated base64 decoding or subject-map rebuild is needed.
   final LinkedHashMap<String, Object> _memory = LinkedHashMap();
 
-  /// Session-only failures whose disk commit failed. Unbounded by design so a
-  /// transient storage outage keeps suppressing retries for the session.
-  final Map<String, SimilarMediaCachedFailure> _volatileFailures = {};
+  /// Session-only failures whose disk commit failed. Bounded LRU (a multiple
+  /// of [maximumEntries]) so a persistent storage outage on a large library
+  /// cannot grow memory per examined file. Eviction is safe: committed
+  /// failures live on disk and an evicted suppression entry costs one retry.
+  final LinkedHashMap<String, SimilarMediaCachedFailure> _volatileFailures =
+      LinkedHashMap();
   final Map<String, Future<void>> _operations = {};
   final Map<String, int> _generations = {};
   final Set<String> _deletedProfiles = {};
@@ -168,7 +171,14 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
       return null;
     }
     final key = _key(profileId, path, timestampMs);
-    final cached = _volatileFailures[key] ?? _memory.remove(key);
+    final volatileHit = _volatileFailures.remove(key);
+    if (volatileHit != null) {
+      _volatileFailures[key] = volatileHit;
+      _enforceVolatileFailureBound();
+      _remember(key, volatileHit);
+      return volatileHit;
+    }
+    final cached = _memory.remove(key);
     if (cached != null) {
       _remember(key, cached);
       return cached;
@@ -273,7 +283,7 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
       if (valid()) {
         _remember(key, outcome);
         if (outcome is SimilarMediaCachedFailure) {
-          _volatileFailures[key] = outcome;
+          _rememberVolatileFailure(key, outcome);
         } else {
           _volatileFailures.remove(key);
         }
@@ -301,6 +311,23 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
     _memory[key] = outcome;
     while (_memory.length > maximumEntries) {
       _memory.remove(_memory.keys.first);
+    }
+  }
+
+  int get _volatileFailureLimit => maximumEntries * 4;
+
+  void _rememberVolatileFailure(
+    String key,
+    SimilarMediaCachedFailure failure,
+  ) {
+    _volatileFailures.remove(key);
+    _volatileFailures[key] = failure;
+    _enforceVolatileFailureBound();
+  }
+
+  void _enforceVolatileFailureBound() {
+    while (_volatileFailures.length > _volatileFailureLimit) {
+      _volatileFailures.remove(_volatileFailures.keys.first);
     }
   }
 
