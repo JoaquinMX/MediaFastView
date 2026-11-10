@@ -18,6 +18,7 @@ import '../../data/isar/isar_media_data_source.dart';
 import '../../domain/entities/directory_entity.dart';
 import '../../domain/entities/media_entity.dart';
 import '../../domain/repositories/directory_repository.dart';
+import '../../domain/repositories/paged_media_repository.dart';
 import '../../domain/use_cases/delete_directory_use_case.dart';
 import '../../domain/use_cases/delete_file_use_case.dart';
 import '../../domain/use_cases/reconcile_transferred_media_use_case.dart';
@@ -92,8 +93,13 @@ class FileOperationsViewModel extends StateNotifier<FileOperationsState> {
     this._mediaDataSource, {
     CollectionIdentityCoordinator? collectionsIdentity,
     String? profileId,
+    // Injectable so tests can exercise the Isar-purge and favorites-cleanup
+    // paths on any host. Only the native Trash/move channel itself is
+    // macOS-only; everything around it runs everywhere.
+    bool Function()? isMacOS,
   }) : _collectionsIdentity = collectionsIdentity,
        _profileId = profileId,
+       _isMacOS = isMacOS ?? (() => Platform.isMacOS),
        super(const FileOperationsInitial());
 
   final DeleteFileUseCase _deleteFileUseCase;
@@ -107,6 +113,7 @@ class FileOperationsViewModel extends StateNotifier<FileOperationsState> {
   final IsarMediaDataSource _mediaDataSource;
   final CollectionIdentityCoordinator? _collectionsIdentity;
   final String? _profileId;
+  final bool Function() _isMacOS;
 
   static const String _unsupportedMessage =
       'Deleting files from the device is only supported on macOS.';
@@ -125,7 +132,7 @@ class FileOperationsViewModel extends StateNotifier<FileOperationsState> {
     String? destinationBookmarkData,
     ConflictStrategy conflictStrategy = ConflictStrategy.fail,
   }) async {
-    if (!Platform.isMacOS) {
+    if (!_isMacOS()) {
       state = const FileOperationsError(_unsupportedTransferMessage);
       return;
     }
@@ -368,7 +375,7 @@ class FileOperationsViewModel extends StateNotifier<FileOperationsState> {
     if (!deleteFromSource) {
       return 'Delete from source is disabled in settings.';
     }
-    if (!Platform.isMacOS) {
+    if (!_isMacOS()) {
       return _unsupportedMessage;
     }
     return null;
@@ -467,26 +474,76 @@ class FileOperationsViewModel extends StateNotifier<FileOperationsState> {
   /// thing that removes the row. Left behind, it would keep inflating the
   /// directory count badges, keep matching tag filters, and keep the item listed
   /// on the tags screen.
+  ///
+  /// Descendants are resolved through bounded reads and removed in chunks of
+  /// [PagedMediaRepository.maxResolvedIds] so deleting a large folder never
+  /// materializes or deletes an unbounded id list at once.
   Future<void> _purgeCachedMedia(MediaEntity media) async {
     try {
-      final ids = <String>[media.id];
+      if (media.type != MediaType.directory) {
+        await _mediaDataSource.removeMediaByIds([media.id]);
+        return;
+      }
 
-      if (media.type == MediaType.directory) {
-        // A directory's rows are reachable by path, not by the folder's own id:
-        // its children were indexed under whichever directory last scanned them.
+      final pending = <String>[media.id];
+      Future<void> flush() async {
+        while (pending.isNotEmpty) {
+          final end =
+              pending.length >= PagedMediaRepository.maxResolvedIds
+              ? PagedMediaRepository.maxResolvedIds
+              : pending.length;
+          final chunk = pending.sublist(0, end);
+          pending.removeRange(0, end);
+          await _mediaDataSource.removeMediaByIds(chunk);
+        }
+      }
+
+      var streamed = false;
+      try {
+        await for (final page in _mediaDataSource.streamMediaUnderPath(
+          media.path,
+        )) {
+          for (final row in page) {
+            pending.add(row.id);
+          }
+          if (pending.length >= PagedMediaRepository.maxResolvedIds) {
+            await flush();
+          }
+        }
+        streamed = true;
+      } catch (e) {
+        LoggingService.instance.warning(
+          'Bounded delete scan unavailable for ${media.id} ($e); '
+          'using chunked fallback read',
+        );
+      }
+      if (!streamed) {
+        // In-memory/test stores without native Isar: chunk the unbounded read
+        // into bounded removals, skipping ids already queued above so a
+        // failing stream never re-queues flushed ids.
+        final pendingBeforeFallback = Set<String>.of(pending);
         final descendants = await _mediaDataSource.getMediaUnderPath(
           media.path,
         );
-        ids.addAll(descendants.map((descendant) => descendant.id));
+        for (var start = 0; start < descendants.length; start += 256) {
+          final end = (start + 256).clamp(0, descendants.length);
+          for (final descendant in descendants.sublist(start, end)) {
+            if (pendingBeforeFallback.add(descendant.id)) {
+              pending.add(descendant.id);
+            }
+          }
+          // Keep the queue bounded: flush as soon as a full chunk accrues
+          // rather than holding the whole fallback read at once.
+          if (pending.length >= PagedMediaRepository.maxResolvedIds) {
+            await flush();
+          }
+        }
       }
+      await flush();
 
-      await _mediaDataSource.removeMediaByIds(ids);
-
-      if (media.type == MediaType.directory) {
-        await _mediaDataSource.removeMediaForDirectory(
-          generateDirectoryId(media.path),
-        );
-      }
+      await _mediaDataSource.removeMediaForDirectory(
+        generateDirectoryId(media.path),
+      );
     } catch (e) {
       LoggingService.instance.warning(
         'Failed to purge the cached row for deleted media ${media.id}: $e',

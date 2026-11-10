@@ -8,6 +8,11 @@ import 'directory_cover_picker_dialog.dart';
 import 'directory_tag_assignment_dialog.dart';
 import 'directory_thumbnail.dart';
 
+/// Tile heights below this threshold (e.g. three columns in a ~600px-wide
+/// window) cannot fit full info padding plus the action row, so they fall
+/// back to compact padding instead of overflowing the info column.
+const double _compactTileHeightThreshold = 260;
+
 /// Grid item widget for displaying a directory with hover effects.
 class DirectoryGridItem extends StatefulWidget {
   const DirectoryGridItem({
@@ -113,10 +118,15 @@ class _DirectoryGridItemState extends State<DirectoryGridItem>
   Widget build(BuildContext context) {
     return LayoutBuilder(
       builder: (context, constraints) {
-        // Responsive padding: smaller on small heights
+        // Responsive padding: smaller on small heights. Tiles below the
+        // compact threshold cannot fit full padding plus the action row,
+        // so they fall back to compact padding (see
+        // [_compactTileHeightThreshold]).
         final double paddingValue =
             constraints.maxHeight < UiSizing.responsiveHeightThreshold
             ? UiSpacing.extraSmallGap
+            : constraints.maxHeight < _compactTileHeightThreshold
+            ? UiSpacing.smallGap
             : UiSpacing.verticalGap;
         final double iconSize =
             constraints.maxHeight < UiSizing.responsiveHeightThreshold
@@ -125,9 +135,11 @@ class _DirectoryGridItemState extends State<DirectoryGridItem>
 
         return AnimatedBuilder(
           animation: _animationController,
+          // The preview stack (including the directory thumbnail and its
+          // providers) is passed as [child] so hover-animation ticks only
+          // rebuild the scale transform, card chrome, and elevation instead
+          // of the thumbnail children.
           builder: (context, child) {
-            final theme = Theme.of(context);
-            final selectionHighlightColor = theme.colorScheme.primary;
             return Transform.scale(
               scale: _scaleAnimation.value,
               child: Listener(
@@ -147,7 +159,7 @@ class _DirectoryGridItemState extends State<DirectoryGridItem>
                     ),
                     side: widget.isSelected
                         ? BorderSide(
-                            color: selectionHighlightColor,
+                            color: Theme.of(context).colorScheme.primary,
                             width: UiSizing.borderWidth,
                           )
                         : BorderSide.none,
@@ -162,214 +174,199 @@ class _DirectoryGridItemState extends State<DirectoryGridItem>
                       },
                       onHover: _onHover,
                       onFocusChange: _onFocusChange,
-                      child: Stack(
-                        children: [
-                          Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              // Thumbnail area
-                              Expanded(
-                                flex: UiGrid.thumbnailFlex,
-                                child: Container(
-                                  color: Theme.of(
-                                    context,
-                                  ).colorScheme.surfaceContainerHighest,
-                                  child: DirectoryThumbnail(
-                                    directoryPath: widget.directory.path,
-                                    bookmarkData: widget.directory.bookmarkData,
-                                    isPointerHovering: _isPointerHovering,
-                                    isFocused: _hasKeyboardFocus,
-                                    controller: _carouselController,
-                                    placeholderBuilder: (_) =>
-                                        _buildPlaceholder(),
-                                    emptyBuilder: (_) => _buildPlaceholder(),
-                                    errorBuilder: (_) => _buildPlaceholder(),
-                                  ),
-                                ),
-                              ),
-                              // Directory info
-                              Expanded(
-                                flex: UiGrid.infoFlex,
-                                child: Padding(
-                                  padding: EdgeInsets.all(paddingValue),
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        widget.directory.name,
-                                        style: Theme.of(
-                                          context,
-                                        ).textTheme.titleMedium,
-                                        maxLines: UiContent.maxLinesTitle,
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                      SizedBox(height: UiSpacing.extraSmallGap),
-                                      Text(
-                                        '${widget.directory.tagIds.length} tags',
-                                        style: Theme.of(context)
-                                            .textTheme
-                                            .bodySmall
-                                            ?.copyWith(
-                                              color: Theme.of(
-                                                context,
-                                              ).colorScheme.onSurfaceVariant,
-                                            ),
-                                      ),
-                                      if (widget.showTaggedMediaCounts) ...[
-                                        SizedBox(
-                                          height: UiSpacing.extraSmallGap,
-                                        ),
-                                        Text(
-                                          '${widget.directory.mediaCounts.taggedMediaCount} / '
-                                          '${widget.directory.mediaCounts.totalMediaCount} tagged',
-                                          style: Theme.of(context)
-                                              .textTheme
-                                              .bodySmall
-                                              ?.copyWith(
-                                                color: Theme.of(
-                                                  context,
-                                                ).colorScheme.onSurfaceVariant,
-                                              ),
-                                        ),
-                                      ],
-                                      const Spacer(),
-                                      Row(
-                                        children: [
-                                          IconButton(
-                                            icon: Icon(
-                                              Icons.tag,
-                                              size: iconSize,
-                                            ),
-                                            onPressed: () =>
-                                                _showTagAssignmentDialog(
-                                                  context,
-                                                ),
-                                            color: Theme.of(
-                                              context,
-                                            ).colorScheme.primary,
-                                            padding: EdgeInsets.zero,
-                                            constraints: BoxConstraints.tight(
-                                              Size(iconSize, iconSize),
-                                            ),
-                                            tooltip: 'Assign tags',
-                                          ),
-                                          IconButton(
-                                            icon: Icon(
-                                              Icons.people_outline,
-                                              size: iconSize,
-                                            ),
-                                            onPressed: () =>
-                                                DirectoryProfileDialog.show(
-                                                  context,
-                                                  widget.directory,
-                                                ),
-                                            color: Theme.of(
-                                              context,
-                                            ).colorScheme.primary,
-                                            padding: EdgeInsets.zero,
-                                            constraints: BoxConstraints.tight(
-                                              Size(iconSize, iconSize),
-                                            ),
-                                            tooltip: 'Profiles',
-                                          ),
-                                          IconButton(
-                                            icon: Icon(
-                                              Icons.image_outlined,
-                                              size: iconSize,
-                                            ),
-                                            onPressed: _showCoverPicker,
-                                            color: Theme.of(
-                                              context,
-                                            ).colorScheme.primary,
-                                            tooltip: 'Choose directory cover',
-                                            padding: EdgeInsets.zero,
-                                            constraints: BoxConstraints.tight(
-                                              Size(iconSize, iconSize),
-                                            ),
-                                          ),
-                                          const Spacer(),
-                                          IconButton(
-                                            icon: Icon(
-                                              Icons.delete,
-                                              size: iconSize,
-                                            ),
-                                            onPressed: widget.onDelete,
-                                            color: Theme.of(
-                                              context,
-                                            ).colorScheme.error,
-                                            padding: EdgeInsets.zero,
-                                            constraints: BoxConstraints.tight(
-                                              Size(iconSize, iconSize),
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                          if (widget.isSelectionMode || widget.isSelected)
-                            Positioned(
-                              top: UiSpacing.extraSmallGap,
-                              left: UiSpacing.extraSmallGap,
-                              child: Semantics(
-                                selected: widget.isSelected,
-                                button: true,
-                                label: widget.isSelected
-                                    ? 'Deselect directory ${widget.directory.name}'
-                                    : 'Select directory ${widget.directory.name}',
-                                child: Material(
-                                  color: Colors.transparent,
-                                  child: InkWell(
-                                    onTap: widget.onSelectionToggle,
-                                    borderRadius: BorderRadius.circular(
-                                      UiSizing.borderRadiusSmall,
-                                    ),
-                                    child: Container(
-                                      decoration: BoxDecoration(
-                                        color: widget.isSelected
-                                            ? selectionHighlightColor
-                                            : theme.colorScheme.surface,
-                                        borderRadius: BorderRadius.circular(
-                                          UiSizing.borderRadiusSmall,
-                                        ),
-                                        border: Border.all(
-                                          color: widget.isSelected
-                                              ? selectionHighlightColor
-                                              : theme.colorScheme.outline,
-                                          width: UiSizing.borderWidth / 1.5,
-                                        ),
-                                      ),
-                                      padding: EdgeInsets.all(
-                                        UiSpacing.extraSmallGap / 2,
-                                      ),
-                                      child: Icon(
-                                        widget.isSelected
-                                            ? Icons.check
-                                            : Icons.circle_outlined,
-                                        size: UiSizing.iconExtraSmall,
-                                        color: widget.isSelected
-                                            ? theme.colorScheme.onPrimary
-                                            : theme
-                                                  .colorScheme
-                                                  .onSurfaceVariant,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                        ],
-                      ),
+                      child: child,
                     ),
                   ),
                 ),
               ),
             );
           },
+          child: Stack(
+            children: [
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  // Thumbnail area
+                  Expanded(
+                    flex: UiGrid.thumbnailFlex,
+                    child: Container(
+                      color: Theme.of(
+                        context,
+                      ).colorScheme.surfaceContainerHighest,
+                      child: DirectoryThumbnail(
+                        directoryPath: widget.directory.path,
+                        bookmarkData: widget.directory.bookmarkData,
+                        isPointerHovering: _isPointerHovering,
+                        isFocused: _hasKeyboardFocus,
+                        controller: _carouselController,
+                        placeholderBuilder: (_) => _buildPlaceholder(),
+                        emptyBuilder: (_) => _buildPlaceholder(),
+                        errorBuilder: (_) => _buildPlaceholder(),
+                      ),
+                    ),
+                  ),
+                  // Directory info
+                  Expanded(
+                    flex: UiGrid.infoFlex,
+                    child: Padding(
+                      padding: EdgeInsets.all(paddingValue),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            widget.directory.name,
+                            style: Theme.of(context).textTheme.titleMedium,
+                            maxLines: UiContent.maxLinesTitle,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          SizedBox(height: UiSpacing.extraSmallGap),
+                          Text(
+                            '${widget.directory.tagIds.length} tags',
+                            style: Theme.of(context).textTheme.bodySmall
+                                ?.copyWith(
+                                  color: Theme.of(
+                                    context,
+                                  ).colorScheme.onSurfaceVariant,
+                                ),
+                          ),
+                          if (widget.showTaggedMediaCounts) ...[
+                            SizedBox(height: UiSpacing.extraSmallGap),
+                            Text(
+                              '${widget.directory.mediaCounts.taggedMediaCount} / '
+                              '${widget.directory.mediaCounts.totalMediaCount} tagged',
+                              style: Theme.of(context).textTheme.bodySmall
+                                  ?.copyWith(
+                                    color: Theme.of(
+                                      context,
+                                    ).colorScheme.onSurfaceVariant,
+                                  ),
+                            ),
+                          ],
+                          const Spacer(),
+                          // Shrink-wrap the tap targets so the tight
+                          // icon-sized constraints on the buttons below take
+                          // effect. Without this, Material enforces a 48px
+                          // minimum that overflows the info column on tiles
+                          // shorter than ~320px.
+                          IconButtonTheme(
+                            data: IconButtonThemeData(
+                              style: IconButton.styleFrom(
+                                tapTargetSize:
+                                    MaterialTapTargetSize.shrinkWrap,
+                              ),
+                            ),
+                            child: Row(
+                              children: [
+                              IconButton(
+                                icon: Icon(Icons.tag, size: iconSize),
+                                onPressed: () =>
+                                    _showTagAssignmentDialog(context),
+                                color: Theme.of(context).colorScheme.primary,
+                                padding: EdgeInsets.zero,
+                                constraints: BoxConstraints.tight(
+                                  Size(iconSize, iconSize),
+                                ),
+                                tooltip: 'Assign tags',
+                              ),
+                              IconButton(
+                                icon: Icon(
+                                  Icons.people_outline,
+                                  size: iconSize,
+                                ),
+                                onPressed: () => DirectoryProfileDialog.show(
+                                  context,
+                                  widget.directory,
+                                ),
+                                color: Theme.of(context).colorScheme.primary,
+                                padding: EdgeInsets.zero,
+                                constraints: BoxConstraints.tight(
+                                  Size(iconSize, iconSize),
+                                ),
+                                tooltip: 'Profiles',
+                              ),
+                              IconButton(
+                                icon: Icon(
+                                  Icons.image_outlined,
+                                  size: iconSize,
+                                ),
+                                onPressed: _showCoverPicker,
+                                color: Theme.of(context).colorScheme.primary,
+                                tooltip: 'Choose directory cover',
+                                padding: EdgeInsets.zero,
+                                constraints: BoxConstraints.tight(
+                                  Size(iconSize, iconSize),
+                                ),
+                              ),
+                              const Spacer(),
+                              IconButton(
+                                icon: Icon(Icons.delete, size: iconSize),
+                                onPressed: widget.onDelete,
+                                color: Theme.of(context).colorScheme.error,
+                                padding: EdgeInsets.zero,
+                                constraints: BoxConstraints.tight(
+                                  Size(iconSize, iconSize),
+                                ),
+                              ),
+                            ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              if (widget.isSelectionMode || widget.isSelected)
+                Positioned(
+                  top: UiSpacing.extraSmallGap,
+                  left: UiSpacing.extraSmallGap,
+                  child: Semantics(
+                    selected: widget.isSelected,
+                    button: true,
+                    label: widget.isSelected
+                        ? 'Deselect directory ${widget.directory.name}'
+                        : 'Select directory ${widget.directory.name}',
+                    child: Material(
+                      color: Colors.transparent,
+                      child: InkWell(
+                        onTap: widget.onSelectionToggle,
+                        borderRadius: BorderRadius.circular(
+                          UiSizing.borderRadiusSmall,
+                        ),
+                        child: Container(
+                          decoration: BoxDecoration(
+                            color: widget.isSelected
+                                ? Theme.of(context).colorScheme.primary
+                                : Theme.of(context).colorScheme.surface,
+                            borderRadius: BorderRadius.circular(
+                              UiSizing.borderRadiusSmall,
+                            ),
+                            border: Border.all(
+                              color: widget.isSelected
+                                  ? Theme.of(context).colorScheme.primary
+                                  : Theme.of(context).colorScheme.outline,
+                              width: UiSizing.borderWidth / 1.5,
+                            ),
+                          ),
+                          padding: EdgeInsets.all(UiSpacing.extraSmallGap / 2),
+                          child: Icon(
+                            widget.isSelected
+                                ? Icons.check
+                                : Icons.circle_outlined,
+                            size: UiSizing.iconExtraSmall,
+                            color: widget.isSelected
+                                ? Theme.of(context).colorScheme.onPrimary
+                                : Theme.of(
+                                    context,
+                                  ).colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
         );
       },
     );

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_fast_view/core/services/directory_access_grant.dart';
@@ -13,6 +15,8 @@ import 'package:media_fast_view/features/media_library/domain/entities/directory
 import 'package:media_fast_view/features/media_library/domain/entities/media_entity.dart';
 import 'package:media_fast_view/features/media_library/domain/repositories/directory_repository.dart';
 import 'package:media_fast_view/features/media_library/domain/repositories/media_repository.dart';
+import 'package:media_fast_view/features/media_library/domain/use_cases/remove_directory_use_case.dart';
+import 'package:media_fast_view/features/media_library/domain/use_cases/clear_directories_use_case.dart';
 import 'package:media_fast_view/features/media_library/presentation/view_models/directory_grid_view_model.dart';
 import 'package:media_fast_view/shared/providers/repository_providers.dart';
 import 'package:media_fast_view/shared/providers/active_profile_provider.dart';
@@ -143,19 +147,26 @@ class InMemoryDirectoryRepository implements DirectoryRepository {
   Future<BatchUpdateResult> updateDirectoryTagsBatch(
     Map<String, List<String>> directoryTags,
   ) async {
-    int updated = 0;
-    int failed = 0;
+    // Id-based like production: only known ids succeed, unknown ids fail with
+    // a reason. (A first-N success list would silently credit the wrong rows
+    // and drop failures, making partial-failure tests meaningless.)
+    final successfulIds = <String>[];
+    final failureReasons = <String, String>{};
     for (final entry in directoryTags.entries) {
       final index = _directories.indexWhere((dir) => dir.id == entry.key);
       if (index != -1) {
-        _directories[index] = _directories[index].copyWith(tagIds: entry.value);
-        updated++;
+        _directories[index] = _directories[index].copyWith(
+          tagIds: entry.value,
+        );
+        successfulIds.add(entry.key);
       } else {
-        failed++;
+        failureReasons[entry.key] = 'Unknown directory ${entry.key}';
       }
     }
-    final successfulIds = _directories.take(updated).map((d) => d.id).toList();
-    return BatchUpdateResult(successfulIds: successfulIds);
+    return BatchUpdateResult(
+      successfulIds: successfulIds,
+      failureReasons: failureReasons,
+    );
   }
 }
 
@@ -673,6 +684,30 @@ void main() {
       expect(loaded.directories.firstWhere((dir) => dir.id == '1').tagIds, [
         'bulk',
       ]);
+      // The success list is id-based: the second selected directory is
+      // updated in state too, not whatever row happens to sit second.
+      expect(loaded.directories.firstWhere((dir) => dir.id == '3').tagIds, [
+        'bulk',
+      ]);
+      expect(loaded.directories.firstWhere((dir) => dir.id == '2').tagIds, [
+        'shared',
+        'tag2',
+      ]);
+    },
+  );
+
+  test(
+    'updateDirectoryTagsBatch reports id-based successes and failures',
+    () async {
+      final result = await directoryRepository.updateDirectoryTagsBatch({
+        '1': const ['x'],
+        'missing': const ['y'],
+      });
+
+      expect(result.successfulIds, ['1']);
+      expect(result.failureReasons.keys, ['missing']);
+      final repoDirectories = await directoryRepository.getDirectories();
+      expect(repoDirectories.firstWhere((dir) => dir.id == '1').tagIds, ['x']);
     },
   );
 
@@ -885,4 +920,468 @@ void main() {
       );
     },
   );
+
+  test('removeDirectory patches locally without a catalog reload', () async {
+    final container = await _createCountingContainer(
+      directoryRepository: directoryRepository,
+      mediaRepository: mediaRepository,
+      favoritesRepository: favoritesRepository,
+      dataSource: FakeLocalDirectoryDataSource(),
+    );
+    addTearDown(container.dispose);
+
+    final viewModel = container.read(directoryViewModelProvider.notifier);
+    await viewModel.loadDirectories();
+    final callsBeforeRemove = directoryRepository.getDirectoriesCallCount;
+    viewModel.selectDirectoryRange(const ['1', '2']);
+    expect(viewModel.selectedDirectoryIds, {'1', '2'});
+
+    await viewModel.removeDirectory('1');
+
+    expect(
+      directoryRepository.getDirectoriesCallCount,
+      callsBeforeRemove,
+      reason: 'incremental removal must not refetch the catalog',
+    );
+    final state = container.read(directoryViewModelProvider);
+    expect(state, isA<DirectoryLoaded>());
+    final loaded = state as DirectoryLoaded;
+    expect(loaded.directories.map((dir) => dir.id), isNot(contains('1')));
+    expect(loaded.directories, hasLength(2));
+    // Selection is pruned to surviving ids without clearing the rest.
+    expect(loaded.selectedDirectoryIds, {'2'});
+    expect(loaded.isSelectionMode, isTrue);
+    expect(container.read(selectedDirectoryIdsProvider), {'2'});
+  });
+
+  test('removeDirectory of an unknown id is a no-op retaining state', () async {
+    final container = await _createCountingContainer(
+      directoryRepository: directoryRepository,
+      mediaRepository: mediaRepository,
+      favoritesRepository: favoritesRepository,
+      dataSource: FakeLocalDirectoryDataSource(),
+    );
+    addTearDown(container.dispose);
+
+    final viewModel = container.read(directoryViewModelProvider.notifier);
+    await viewModel.loadDirectories();
+    viewModel.selectDirectoryRange(const ['1']);
+    final before =
+        container.read(directoryViewModelProvider) as DirectoryLoaded;
+
+    await viewModel.removeDirectory('missing-id');
+
+    final after =
+        container.read(directoryViewModelProvider) as DirectoryLoaded;
+    expect(after.directories.map((dir) => dir.id).toList(), [
+      '1',
+      '2',
+      '3',
+    ]);
+    expect(after.selectedDirectoryIds, {'1'});
+    expect(identical(before.directories, after.directories), isTrue);
+  });
+
+  test('selection-only updates retain projection list identity', () async {
+    final container = await _createDirectoryTestContainer(
+      directoryRepository: directoryRepository,
+      mediaRepository: mediaRepository,
+      favoritesRepository: favoritesRepository,
+    );
+    addTearDown(container.dispose);
+
+    final viewModel = container.read(directoryViewModelProvider.notifier);
+    await viewModel.loadDirectories();
+    final before =
+        container.read(directoryViewModelProvider) as DirectoryLoaded;
+
+    viewModel.toggleDirectorySelection('1');
+    final selected =
+        container.read(directoryViewModelProvider) as DirectoryLoaded;
+    expect(selected.selectedDirectoryIds, {'1'});
+    expect(identical(before.directories, selected.directories), isTrue);
+
+    viewModel.clearDirectorySelection();
+    final cleared =
+        container.read(directoryViewModelProvider) as DirectoryLoaded;
+    expect(cleared.selectedDirectoryIds, isEmpty);
+    expect(identical(selected.directories, cleared.directories), isTrue);
+
+    // Re-emitting the same filter keeps the projection instance.
+    viewModel.searchDirectories('');
+    final searched =
+        container.read(directoryViewModelProvider) as DirectoryLoaded;
+    expect(identical(cleared.directories, searched.directories), isTrue);
+  });
+
+  test('sort change rebuilds order but retains selection identity', () async {
+    final container = await _createDirectoryTestContainer(
+      directoryRepository: directoryRepository,
+      mediaRepository: mediaRepository,
+      favoritesRepository: favoritesRepository,
+    );
+    addTearDown(container.dispose);
+
+    final viewModel = container.read(directoryViewModelProvider.notifier);
+    await viewModel.loadDirectories();
+    viewModel.selectDirectoryRange(const ['1']);
+    final before =
+        container.read(directoryViewModelProvider) as DirectoryLoaded;
+
+    viewModel.changeSortOption(DirectorySortOption.nameDescending);
+    final after =
+        container.read(directoryViewModelProvider) as DirectoryLoaded;
+    expect(after.directories.map((dir) => dir.id).toList(), ['3', '2', '1']);
+    expect(identical(before.directories, after.directories), isFalse);
+    expect(after.selectedDirectoryIds, {'1'});
+    expect(
+      identical(before.selectedDirectoryIds, after.selectedDirectoryIds),
+      isTrue,
+    );
+  });
+
+  test('clearDirectories patches locally without a catalog reload', () async {
+    final container = await _createCountingContainer(
+      directoryRepository: directoryRepository,
+      mediaRepository: mediaRepository,
+      favoritesRepository: favoritesRepository,
+      dataSource: FakeLocalDirectoryDataSource(),
+    );
+    addTearDown(container.dispose);
+
+    final viewModel = container.read(directoryViewModelProvider.notifier);
+    await viewModel.loadDirectories();
+    final callsBeforeClear = directoryRepository.getDirectoriesCallCount;
+
+    await viewModel.clearDirectories();
+
+    expect(
+      directoryRepository.getDirectoriesCallCount,
+      callsBeforeClear,
+      reason: 'clear must patch locally instead of refetching',
+    );
+    expect(
+      container.read(directoryViewModelProvider),
+      isA<DirectoryEmpty>(),
+    );
+  });
+
+  test('addDirectories validates only new paths and reuses counts', () async {
+    final countingDataSource = _CountingDataSource();
+    final container = await _createCountingContainer(
+      directoryRepository: directoryRepository,
+      mediaRepository: mediaRepository,
+      favoritesRepository: favoritesRepository,
+      dataSource: countingDataSource,
+    );
+    addTearDown(container.dispose);
+
+    final viewModel = container.read(directoryViewModelProvider.notifier);
+    await viewModel.loadDirectories();
+    // The constructor also triggers a load; measure deltas from here.
+    final validationsAfterLoad = countingDataSource.validateCalls;
+    final callsAfterLoad = directoryRepository.getDirectoriesCallCount;
+
+    final result = await viewModel.addDirectories(const [
+      DirectoryAccessGrant(path: '/new/dir'),
+    ]);
+
+    expect(result.successfulPaths, ['/new/dir']);
+    expect(result.failureReasonsByPath, isEmpty);
+    // One incremental catalog fetch, not a full reload cascade.
+    expect(
+      directoryRepository.getDirectoriesCallCount,
+      callsAfterLoad + 1,
+    );
+    // Only the new path pays for validation; cached partitions are reused.
+    expect(
+      countingDataSource.validateCalls,
+      validationsAfterLoad + 1,
+    );
+    final state =
+        container.read(directoryViewModelProvider) as DirectoryLoaded;
+    expect(state.directories, hasLength(4));
+    final added = state.directories.firstWhere(
+      (dir) => dir.path == '/new/dir',
+    );
+    expect(added.mediaCounts.totalMediaCount, 0);
+    expect(added.mediaCounts.taggedMediaCount, 0);
+  });
+
+  test('stale full-refresh requests do not clobber newer state', () async {
+    final gatedDataSource = _GatedDataSource(blockFirst: 3);
+    final container = await _createCountingContainer(
+      directoryRepository: directoryRepository,
+      mediaRepository: mediaRepository,
+      favoritesRepository: favoritesRepository,
+      dataSource: gatedDataSource,
+    );
+    addTearDown(container.dispose);
+
+    final viewModel = container.read(directoryViewModelProvider.notifier);
+    await viewModel.loadDirectories();
+    expect(
+      (container.read(directoryViewModelProvider) as DirectoryLoaded)
+          .directories,
+      hasLength(3),
+    );
+
+    // First refresh blocks inside validation; the repo mutates meanwhile.
+    final staleLoad = viewModel.loadDirectories();
+    await gatedDataSource.waitForBlocked(3);
+    directoryRepository.addForTest(
+      DirectoryEntity(
+        id: '4',
+        path: '/dir4',
+        name: 'Directory 4',
+        thumbnailPath: null,
+        tagIds: const [],
+        lastModified: DateTime(2024, 1, 4),
+      ),
+    );
+    await viewModel.loadDirectories();
+    expect(
+      (container.read(directoryViewModelProvider) as DirectoryLoaded)
+          .directories
+          .map((dir) => dir.id),
+      contains('4'),
+    );
+
+    // The stale request resumes last but must be discarded.
+    gatedDataSource.release();
+    await staleLoad;
+    final finalState =
+        container.read(directoryViewModelProvider) as DirectoryLoaded;
+    expect(finalState.directories.map((dir) => dir.id), contains('4'));
+    expect(finalState.directories, hasLength(4));
+  });
+
+  test('permission recovery revalidates only the recovered path', () async {
+    final gatedAccess = _AccessControlledDataSource(
+      inaccessiblePaths: {'/dir2'},
+    );
+    directoryRepository = InMemoryDirectoryRepository([
+      DirectoryEntity(
+        id: '1',
+        path: '/dir1',
+        name: 'Directory 1',
+        thumbnailPath: null,
+        tagIds: const [],
+        lastModified: DateTime(2024, 1, 1),
+      ),
+      DirectoryEntity(
+        id: '2',
+        path: '/dir2',
+        name: 'Directory 2',
+        thumbnailPath: null,
+        tagIds: const [],
+        lastModified: DateTime(2024, 1, 2),
+      ),
+    ]);
+    final container = await _createCountingContainer(
+      directoryRepository: directoryRepository,
+      mediaRepository: mediaRepository,
+      favoritesRepository: favoritesRepository,
+      dataSource: gatedAccess,
+      permissionService: FakePermissionService(
+        recoveryResult: const DirectoryRecoveryResult(
+          directoryPath: '/dir2-recovered',
+          bookmarkData: 'fresh-bookmark',
+        ),
+      ),
+    );
+    addTearDown(container.dispose);
+
+    final viewModel = container.read(directoryViewModelProvider.notifier);
+    await viewModel.loadDirectories();
+    expect(
+      container.read(directoryViewModelProvider),
+      isA<DirectoryPermissionRevoked>(),
+    );
+    final callsAfterLoad = gatedAccess.validateCalls;
+
+    await viewModel.recoverDirectoryBookmark('2', '/dir2');
+
+    final state = container.read(directoryViewModelProvider);
+    expect(state, isA<DirectoryLoaded>());
+    final loaded = state as DirectoryLoaded;
+    expect(
+      loaded.directories.map((dir) => dir.path),
+      contains('/dir2-recovered'),
+    );
+    // Only the recovered (changed) path is revalidated; /dir1 is reused.
+    expect(gatedAccess.validateCalls, callsAfterLoad + 1);
+  });
+
+  test('classification bounds validation concurrency', () async {
+    final tracking = _ConcurrencyTrackingDataSource();
+    final many = InMemoryDirectoryRepository([
+      for (var i = 0; i < 20; i++)
+        DirectoryEntity(
+          id: 'dir-$i',
+          path: '/many-$i',
+          name: 'Many $i',
+          thumbnailPath: null,
+          tagIds: const [],
+          lastModified: DateTime(2024, 1, 1),
+        ),
+    ]);
+    final container = await _createCountingContainer(
+      directoryRepository: many,
+      mediaRepository: mediaRepository,
+      favoritesRepository: favoritesRepository,
+      dataSource: tracking,
+    );
+    addTearDown(container.dispose);
+
+    DirectoryState state = container.read(directoryViewModelProvider);
+    for (var i = 0; i < 200 && state is! DirectoryLoaded; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      state = container.read(directoryViewModelProvider);
+    }
+    expect(state, isA<DirectoryLoaded>());
+    // Same outcome as an unbounded run: every directory validated accessible.
+    expect(
+      (state as DirectoryLoaded).directories.map((dir) => dir.id).toSet(),
+      <String>{for (var i = 0; i < 20; i++) 'dir-$i'},
+    );
+    // ...but never more than one bounded batch in flight at once.
+    expect(tracking.validateCalls, 20);
+    expect(
+      tracking.maxObserved,
+      lessThanOrEqualTo(DirectoryViewModel.validationConcurrency),
+    );
+  });
+}
+
+class _CountingDataSource extends FakeLocalDirectoryDataSource {
+  int validateCalls = 0;
+
+  @override
+  Future<bool> validateDirectory(DirectoryEntity directory) async {
+    validateCalls++;
+    return super.validateDirectory(directory);
+  }
+}
+
+/// Records peak concurrent validations to prove classification is bounded.
+class _ConcurrencyTrackingDataSource extends FakeLocalDirectoryDataSource {
+  int validateCalls = 0;
+  int _inFlight = 0;
+  int maxObserved = 0;
+
+  @override
+  Future<bool> validateDirectory(DirectoryEntity directory) async {
+    validateCalls++;
+    _inFlight++;
+    if (_inFlight > maxObserved) {
+      maxObserved = _inFlight;
+    }
+    try {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      return true;
+    } finally {
+      _inFlight--;
+    }
+  }
+}
+
+class _AccessControlledDataSource extends FakeLocalDirectoryDataSource {
+  _AccessControlledDataSource({required this.inaccessiblePaths});
+
+  final Set<String> inaccessiblePaths;
+  int validateCalls = 0;
+
+  @override
+  Future<bool> validateDirectory(DirectoryEntity directory) async {
+    validateCalls++;
+    if (inaccessiblePaths.contains(directory.path)) {
+      return false;
+    }
+    return true;
+  }
+}
+
+class _GatedDataSource extends FakeLocalDirectoryDataSource {
+  _GatedDataSource({required this.blockFirst});
+
+  final int blockFirst;
+  int _seen = 0;
+  int _blocked = 0;
+  final Completer<void> _gate = Completer<void>();
+
+  Future<void> waitForBlocked(int count) async {
+    for (var i = 0; i < 1000 && _blocked < count; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+    assert(_blocked >= count, 'timed out waiting for blocked validations');
+  }
+
+  void release() {
+    if (!_gate.isCompleted) {
+      _gate.complete();
+    }
+  }
+
+  @override
+  Future<bool> validateDirectory(DirectoryEntity directory) async {
+    _seen++;
+    if (_seen <= blockFirst) {
+      _blocked++;
+      await _gate.future;
+    }
+    return true;
+  }
+}
+
+Future<ProviderContainer> _createCountingContainer({
+  required InMemoryDirectoryRepository directoryRepository,
+  required InMemoryMediaRepository mediaRepository,
+  required InMemoryFavoritesRepository favoritesRepository,
+  required FakeLocalDirectoryDataSource dataSource,
+  PermissionService? permissionService,
+}) async {
+  final container = ProviderContainer(
+    overrides: [
+      isarDatabaseProvider.overrideWithValue(FakeIsarDatabase()),
+      activeProfileIdProvider.overrideWith(
+        () => ActiveProfileIdNotifier('profile-1'),
+      ),
+      localDirectoryDataSourceProvider.overrideWithValue(dataSource),
+      permissionServiceProvider.overrideWithValue(
+        permissionService ?? FakePermissionService(),
+      ),
+      directoryRepositoryProvider.overrideWith((ref) {
+        return DirectoryRepositoryNotifier(directoryRepository);
+      }),
+      mediaRepositoryProvider.overrideWith((ref) {
+        return MediaRepositoryNotifier(mediaRepository);
+      }),
+      favoritesRepositoryProvider.overrideWith((ref) {
+        return FavoritesRepositoryNotifier(favoritesRepository);
+      }),
+      // Infra-free use cases: the real cascade against the same fakes,
+      // without Isar scope/cover lookups that need platform channels.
+      removeDirectoryUseCaseProvider.overrideWith(
+        (ref) => RemoveDirectoryUseCase(
+          directoryRepository,
+          mediaRepository,
+          favoritesRepository,
+        ),
+      ),
+      clearDirectoriesUseCaseProvider.overrideWith(
+        (ref) => ClearDirectoriesUseCase(directoryRepository),
+      ),
+    ],
+  );
+  final keepAlive = container.listen(directoryViewModelProvider, (_, _) {});
+  addTearDown(keepAlive.close);
+
+  return container;
+}
+
+extension _TestDirectoryRepositoryAdd on InMemoryDirectoryRepository {
+  void addForTest(DirectoryEntity directory) {
+    _directories.add(directory);
+  }
 }

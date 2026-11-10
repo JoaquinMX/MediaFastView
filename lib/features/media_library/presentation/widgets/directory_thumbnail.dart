@@ -7,7 +7,9 @@ import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as path;
+import 'package:visibility_detector/visibility_detector.dart';
 
+import '../../../thumbnails/domain/thumbnail_request.dart';
 import '../../../thumbnails/presentation/file_thumbnail.dart';
 import '../../../thumbnails/presentation/media_thumbnail.dart';
 import '../models/directory_preview.dart';
@@ -297,16 +299,19 @@ class DirectoryPreviewCarousel extends StatefulWidget {
 }
 
 class _DirectoryPreviewCarouselState extends State<DirectoryPreviewCarousel>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   Timer? _hoverDwellTimer;
   Timer? _autoAdvanceTimer;
   final FocusNode _focusNode = FocusNode();
+  final Key _visibilityKey = UniqueKey();
   late final AnimationController _snapController;
   Animation<double>? _snapAnimation;
   bool _isDisposed = false;
   bool _isPointerBrowsing = false;
   bool _hasInteractiveFocus = false;
   bool _isManuallyBrowsing = false;
+  bool _isVisible = true;
+  bool _isAppResumed = true;
   int? _activeScrubPointer;
   double? _scrubPosition;
   int _currentIndex = 0;
@@ -336,12 +341,19 @@ class _DirectoryPreviewCarouselState extends State<DirectoryPreviewCarousel>
   bool get _canAutoAdvance =>
       _isPointerBrowsing &&
       widget.isPointerHovering &&
+      _isVisible &&
+      _isAppResumed &&
       !_reduceAnimations &&
       widget.catalog.previews.length > 1;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _isAppResumed =
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.paused &&
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.detached &&
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.hidden;
     _snapController = AnimationController(
       duration: widget.transitionDuration,
       vsync: this,
@@ -411,6 +423,7 @@ class _DirectoryPreviewCarouselState extends State<DirectoryPreviewCarousel>
   @override
   void dispose() {
     _isDisposed = true;
+    WidgetsBinding.instance.removeObserver(this);
     _activeScrubPointer = null;
     _snapController.removeListener(_updateSnapPosition);
     _cancelHoverDwell();
@@ -429,8 +442,55 @@ class _DirectoryPreviewCarouselState extends State<DirectoryPreviewCarousel>
     );
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (_isDisposed) {
+      return;
+    }
+    final resumed =
+        state == AppLifecycleState.resumed ||
+        state == AppLifecycleState.inactive;
+    if (_isAppResumed == resumed) {
+      return;
+    }
+    setState(() => _isAppResumed = resumed);
+    if (!resumed) {
+      _cancelHoverDwell();
+      _stopAutoAdvance();
+    } else {
+      _ensureHoverDwell();
+      _syncAutoAdvance();
+    }
+  }
+
+  void _onVisibilityChanged(VisibilityInfo info) {
+    if (_isDisposed || !mounted) {
+      return;
+    }
+    final visible = info.visibleFraction > 0;
+    if (_isVisible == visible) {
+      return;
+    }
+    setState(() {
+      _isVisible = visible;
+      if (!visible) {
+        _isPointerBrowsing = false;
+      }
+    });
+    if (!visible) {
+      _cancelHoverDwell();
+      _stopAutoAdvance();
+    } else {
+      _ensureHoverDwell();
+      _syncAutoAdvance();
+    }
+  }
+
   void _startHoverDwell() {
     _cancelHoverDwell();
+    if (!_isVisible || !_isAppResumed) {
+      return;
+    }
     _hoverDwellTimer = Timer(widget.hoverDwell, () {
       _hoverDwellTimer = null;
       if (!mounted || !widget.isPointerHovering) {
@@ -446,6 +506,8 @@ class _DirectoryPreviewCarouselState extends State<DirectoryPreviewCarousel>
 
   void _ensureHoverDwell() {
     if (!widget.isPointerHovering ||
+        !_isVisible ||
+        !_isAppResumed ||
         _isPointerBrowsing ||
         _hoverDwellTimer != null) {
       return;
@@ -707,55 +769,59 @@ class _DirectoryPreviewCarouselState extends State<DirectoryPreviewCarousel>
     final duration = _reduceAnimations
         ? Duration.zero
         : widget.transitionDuration;
-    return Focus(
-      focusNode: _focusNode,
-      onFocusChange: _onFocusChange,
-      onKeyEvent: _onKeyEvent,
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final width = constraints.maxWidth;
-          return GestureDetector(
-            key: DirectoryPreviewCarousel.interactionKey,
-            behavior: HitTestBehavior.opaque,
-            // Leave a tap to the containing directory card. The preview
-            // still starts browsing on pointer-down, while a horizontal drag
-            // is claimed by this child and therefore cannot activate the card.
-            onTap: null,
-            onLongPress: _isIos ? () {} : null,
-            onHorizontalDragStart: _isIos ? (_) {} : null,
-            child: Listener(
+    return VisibilityDetector(
+      key: _visibilityKey,
+      onVisibilityChanged: _onVisibilityChanged,
+      child: Focus(
+        focusNode: _focusNode,
+        onFocusChange: _onFocusChange,
+        onKeyEvent: _onKeyEvent,
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final width = constraints.maxWidth;
+            return GestureDetector(
+              key: DirectoryPreviewCarousel.interactionKey,
               behavior: HitTestBehavior.opaque,
-              onPointerDown: _isIos
-                  ? (event) => _onIosPointerDown(event, width)
-                  : null,
-              onPointerMove: _isIos
-                  ? (event) => _onIosPointerMove(event, width)
-                  : null,
-              onPointerUp: _isIos ? _onIosPointerUp : null,
-              onPointerCancel: _isIos ? _onIosPointerUp : null,
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  AnimatedSwitcher(
-                    key: DirectoryPreviewCarousel.carouselKey,
-                    duration: duration,
-                    switchInCurve: Curves.easeOut,
-                    switchOutCurve: Curves.easeIn,
-                    transitionBuilder: (child, animation) {
-                      return FadeTransition(opacity: animation, child: child);
-                    },
-                    child: _isBrowsing
-                        ? _buildBrowsingPreview()
-                        : _buildRestingContent(),
-                  ),
-                  if (_shouldShowBrowsingOverlay) _buildNavigationOverlay(),
-                  if (_isIos && !_isBrowsing && !widget.catalog.isEmpty)
-                    _buildPreviewSemantics(),
-                ],
+              // Leave a tap to the containing directory card. The preview
+              // still starts browsing on pointer-down, while a horizontal drag
+              // is claimed by this child and therefore cannot activate the card.
+              onTap: null,
+              onLongPress: _isIos ? () {} : null,
+              onHorizontalDragStart: _isIos ? (_) {} : null,
+              child: Listener(
+                behavior: HitTestBehavior.opaque,
+                onPointerDown: _isIos
+                    ? (event) => _onIosPointerDown(event, width)
+                    : null,
+                onPointerMove: _isIos
+                    ? (event) => _onIosPointerMove(event, width)
+                    : null,
+                onPointerUp: _isIos ? _onIosPointerUp : null,
+                onPointerCancel: _isIos ? _onIosPointerUp : null,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    AnimatedSwitcher(
+                      key: DirectoryPreviewCarousel.carouselKey,
+                      duration: duration,
+                      switchInCurve: Curves.easeOut,
+                      switchOutCurve: Curves.easeIn,
+                      transitionBuilder: (child, animation) {
+                        return FadeTransition(opacity: animation, child: child);
+                      },
+                      child: _isBrowsing
+                          ? _buildBrowsingPreview()
+                          : _buildRestingContent(),
+                    ),
+                    if (_shouldShowBrowsingOverlay) _buildNavigationOverlay(),
+                    if (_isIos && !_isBrowsing && !widget.catalog.isEmpty)
+                      _buildPreviewSemantics(),
+                  ],
+                ),
               ),
-            ),
-          );
-        },
+            );
+          },
+        ),
       ),
     );
   }
@@ -1176,6 +1242,27 @@ class DirectoryPreviewTile extends StatelessWidget {
   final WidgetBuilder errorBuilder;
   final String? fallbackBookmarkData;
 
+  /// Quantized decode extent for a raw cached-video frame.
+  ///
+  /// Reuses the shared [ThumbnailSize] quanta so preview decodes stay
+  /// consistent with the thumbnail pipeline: the longest finite layout edge
+  /// times the device pixel ratio (DPR capped at 4x), quantized to 256/512/
+  /// 1024 and capped at 4096 physical pixels.
+  @visibleForTesting
+  static int decodeDimensionForConstraints(
+    BoxConstraints constraints,
+    double devicePixelRatio,
+  ) {
+    final width = constraints.maxWidth.isFinite ? constraints.maxWidth : 512.0;
+    final height = constraints.maxHeight.isFinite
+        ? constraints.maxHeight
+        : 512.0;
+    final longestEdge = width > height ? width : height;
+    final cappedDpr = devicePixelRatio.clamp(1.0, 4.0);
+    final physicalPixels = (longestEdge * cappedDpr).clamp(0.0, 4096.0);
+    return ThumbnailSize.forPhysicalPixels(physicalPixels).maxPixelSize;
+  }
+
   @override
   Widget build(BuildContext context) {
     final bookmarkData = preview.bookmarkData ?? fallbackBookmarkData;
@@ -1194,11 +1281,23 @@ class DirectoryPreviewTile extends StatelessWidget {
         placeholderBuilder: placeholderBuilder,
         errorBuilder: errorBuilder,
       ),
-      DirectoryVideoPreview(:final thumbnailPath) => Image.file(
-        File(thumbnailPath),
-        fit: fit,
-        gaplessPlayback: true,
-        errorBuilder: (_, __, ___) => errorBuilder(context),
+      DirectoryVideoPreview(:final thumbnailPath) => LayoutBuilder(
+        builder: (context, constraints) {
+          final dimension = decodeDimensionForConstraints(
+            constraints,
+            MediaQuery.devicePixelRatioOf(context),
+          );
+          return Image(
+            image: ResizeImage(
+              FileImage(File(thumbnailPath)),
+              width: dimension,
+              height: dimension,
+            ),
+            fit: fit,
+            gaplessPlayback: true,
+            errorBuilder: (_, __, ___) => errorBuilder(context),
+          );
+        },
       ),
       DirectoryEmptyPreview() => errorBuilder(context),
     };

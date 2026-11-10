@@ -130,6 +130,7 @@ class _MediaGridScreenState extends ConsumerState<MediaGridScreen> {
   void initState() {
     super.initState();
     _focusNode = FocusNode();
+    _gridScrollController.addListener(_onGridScroll);
     _applyNavigationContext(
       widget.siblingDirectories,
       widget.currentDirectoryIndex,
@@ -139,9 +140,26 @@ class _MediaGridScreenState extends ConsumerState<MediaGridScreen> {
   @override
   void dispose() {
     _revealHighlightTimer?.cancel();
+    _gridScrollController.removeListener(_onGridScroll);
     _gridScrollController.dispose();
     _focusNode.dispose();
     super.dispose();
+  }
+
+  /// Loads pages near the viewport. Fires when the grid nears its edge so
+  /// distant content arrives before the user reaches it, while distant pages
+  /// are evicted by the view model to keep residence bounded.
+  void _onGridScroll() {
+    final viewModel = _viewModel;
+    if (viewModel == null || !_gridScrollController.hasClients) {
+      return;
+    }
+    final position = _gridScrollController.position;
+    // Near the bottom edge: fetch the next page. The view model guards
+    // duplicate fetches and reports `hasMore`, so this stays cheap.
+    if (position.pixels >= position.maxScrollExtent - 800) {
+      unawaited(viewModel.loadMore());
+    }
   }
 
   @override
@@ -185,7 +203,13 @@ class _MediaGridScreenState extends ConsumerState<MediaGridScreen> {
 
   @override
   Widget build(BuildContext context) {
-    ref.watch(directoryCoverControllerProvider(widget.directoryPath));
+    // Retain the cover-controller lifetime without subscribing to irrelevant
+    // AsyncValue changes: listening keeps the provider alive while this
+    // screen is mounted, but rebuilds only happen on narrow slices below.
+    ref.listen<AsyncValue<void>>(
+      directoryCoverControllerProvider(widget.directoryPath),
+      (_, _) {},
+    );
     final screenSize = MediaQuery.of(context).size;
     if (_shouldLogBuild(screenSize)) {
       _logMediaDebug(
@@ -265,6 +289,24 @@ class _MediaGridScreenState extends ConsumerState<MediaGridScreen> {
     );
     final state = ref.watch(mediaViewModelProvider(_params!));
     _viewModel = ref.read(mediaViewModelProvider(_params!).notifier);
+    // Narrow subscriptions: grid, toolbar, and selection rebuild
+    // independently so unrelated tiles and preview catalogs do not rebuild.
+    final gridMedia = ref.watch(
+      mediaViewModelProvider(_params!).select(
+        (value) => switch (value) {
+          MediaLoaded(media: final media) => media,
+          _ => const <MediaEntity>[],
+        },
+      ),
+    );
+    final toolbarSortOption = ref.watch(
+      mediaViewModelProvider(_params!).select(
+        (value) => switch (value) {
+          MediaLoaded(sortOption: final sort) => sort,
+          _ => _viewModel?.currentSortOption ?? MediaSortOption.nameAscending,
+        },
+      ),
+    );
     final selectedMediaIds = ref.watch(selectedMediaIdsProvider(_params!));
     final isSelectionMode = ref.watch(mediaSelectionModeProvider(_params!));
     final selectedMediaCount = ref.watch(selectedMediaCountProvider(_params!));
@@ -272,11 +314,13 @@ class _MediaGridScreenState extends ConsumerState<MediaGridScreen> {
       _visibleMediaCache = media;
       _scheduleReveal();
     } else {
-      _visibleMediaCache = const [];
+      // Keep the last resident window for viewer navigation context, but
+      // fall back to the narrow grid slice when no loaded state exists.
+      _visibleMediaCache = gridMedia;
     }
     final sortOption = state is MediaLoaded
         ? state.sortOption
-        : _viewModel?.currentSortOption ?? MediaSortOption.nameAscending;
+        : toolbarSortOption;
     final hasSiblingNavigation = _siblingNavigationTargets.length > 1;
 
     return Shortcuts(
@@ -321,12 +365,12 @@ class _MediaGridScreenState extends ConsumerState<MediaGridScreen> {
           if (_isMacOS)
             _SelectAllMediaIntent: CallbackAction<_SelectAllMediaIntent>(
               onInvoke: (_) {
-                if (_viewModel == null || _visibleMediaCache.isEmpty) {
+                if (_viewModel == null) {
                   return null;
                 }
-                _viewModel!.selectMediaRange(
-                  _visibleMediaCache.map((media) => media.id),
-                );
+                // Whole-result semantics: select-all covers the entire query,
+                // not just the resident window.
+                unawaited(_viewModel!.selectAll());
                 return null;
               },
             ),
@@ -1211,22 +1255,29 @@ class _MediaGridScreenState extends ConsumerState<MediaGridScreen> {
       return;
     }
 
-    final index = _visibleMediaCache.indexWhere((item) => item.id == mediaId);
-    if (index < 0) {
-      // The item isn't here — it may have been moved or deleted since. Opening
-      // the folder is still the useful half of the request, so leave it at that.
+    final viewModel = _viewModel;
+    if (viewModel == null) {
       return;
     }
-
-    _scrollToIndex(index);
-
-    setState(() => _revealedMediaId = mediaId);
-    _revealHighlightTimer?.cancel();
-    _revealHighlightTimer = Timer(_revealHighlightDuration, () {
-      if (mounted) {
-        setState(() => _revealedMediaId = null);
+    // Bounded reveal: ensure the page holding the id is resident without
+    // loading every entity, then scroll within the resident window.
+    unawaited(() async {
+      final localIndex = await viewModel.ensureMediaVisible(mediaId);
+      if (!mounted || localIndex == null) {
+        // The item isn't here — it may have been moved or deleted since.
+        // Opening the folder is still the useful half of the request.
+        return;
       }
-    });
+      _scrollToIndex(localIndex);
+
+      setState(() => _revealedMediaId = mediaId);
+      _revealHighlightTimer?.cancel();
+      _revealHighlightTimer = Timer(_revealHighlightDuration, () {
+        if (mounted) {
+          setState(() => _revealedMediaId = null);
+        }
+      });
+    }());
   }
 
   void _scrollToIndex(int index) {
@@ -1468,7 +1519,35 @@ class _MediaGridScreenState extends ConsumerState<MediaGridScreen> {
         currentIndex: targetIndex == -1 ? null : targetIndex,
       );
     } else {
-      // Open full-screen viewer
+      // Open full-screen viewer with whole-result semantics: the resident
+      // window is usually the whole result; when paging has bounded it,
+      // resolve the whole result through bounded page fetches.
+      List<MediaEntity>? viewerList = _visibleMediaCache.isNotEmpty
+          ? _visibleMediaCache
+          : null;
+      final viewModel = _viewModel;
+      if (viewModel != null &&
+          viewerList != null &&
+          viewModel.totalCount > viewerList.length) {
+        try {
+          final whole = await viewModel.wholeResultForViewerResult();
+          if (whole.items.isNotEmpty) {
+            viewerList = whole.items;
+          }
+          if (whole.truncated) {
+            developer.log(
+              'Viewer list truncated at ${whole.items.length} of '
+              '${whole.totalCount} items',
+              name: 'MediaGridScreen',
+            );
+          }
+        } catch (_) {
+          // Fall back to the resident window.
+        }
+      }
+      if (!context.mounted) {
+        return;
+      }
       final result = await Navigator.of(context).push<FullScreenExitResult?>(
         MaterialPageRoute(
           builder: (context) => FullScreenViewerScreen(
@@ -1476,9 +1555,7 @@ class _MediaGridScreenState extends ConsumerState<MediaGridScreen> {
             directoryName: widget.directoryName,
             initialMediaId: media.id,
             bookmarkData: widget.bookmarkData,
-            mediaList: _visibleMediaCache.isNotEmpty
-                ? _visibleMediaCache
-                : null,
+            mediaList: viewerList,
             siblingDirectories: _siblingNavigationTargets,
             currentDirectoryIndex: _currentDirectoryNavigationIndex,
           ),

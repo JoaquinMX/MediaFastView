@@ -11,6 +11,7 @@ import 'package:media_fast_view/features/thumbnails/presentation/file_thumbnail.
 import 'package:media_fast_view/features/thumbnails/presentation/media_thumbnail.dart';
 import 'package:media_fast_view/features/thumbnails/presentation/thumbnail_providers.dart';
 import 'package:media_fast_view/shared/providers/repository_providers.dart';
+import 'package:visibility_detector/visibility_detector.dart';
 
 class _RecordingCoverRepository implements DirectoryCoverRepository {
   _RecordingCoverRepository([this.cover]);
@@ -121,6 +122,15 @@ Finder _tile(int index) =>
     find.byKey(Key('directory-preview-collage-tile-$index'));
 
 void main() {
+  setUp(() {
+    final previousInterval =
+        VisibilityDetectorController.instance.updateInterval;
+    VisibilityDetectorController.instance.updateInterval = Duration.zero;
+    addTearDown(
+      () => VisibilityDetectorController.instance.updateInterval =
+          previousInterval,
+    );
+  });
   testWidgets(
     'renders cached video thumbnails directly in an automatic collage',
     (tester) async {
@@ -139,7 +149,13 @@ void main() {
       );
 
       final image = tester.widget<Image>(find.byType(Image));
-      expect((image.image as FileImage).file.path, thumbnailPath);
+      final resizeImage = image.image as ResizeImage;
+      expect((resizeImage.imageProvider as FileImage).file.path, thumbnailPath);
+      // A 120x80 tile at the default test pixel ratio (3.0) maps to 360
+      // physical pixels, so it decodes at the shared medium quantum rather
+      // than at full resolution.
+      expect(resizeImage.width, 512);
+      expect(resizeImage.height, 512);
       expect(find.byType(FileThumbnail), findsNothing);
       expect(find.byKey(DirectoryPreviewCollage.collageKey), findsOneWidget);
     },
@@ -261,6 +277,77 @@ void main() {
     expect(find.byType(MediaThumbnail), findsOneWidget);
   });
 
+  group('cached video decode sizing', () {
+    test('quantizes constraints-times-DPR to the shared thumbnail quanta', () {
+      // 120 logical pixels at 1x DPR fall into the small quantum.
+      expect(
+        DirectoryPreviewTile.decodeDimensionForConstraints(
+          const BoxConstraints.tightFor(width: 120, height: 80),
+          1.0,
+        ),
+        256,
+      );
+      // 400 logical pixels at 2x DPR exceed the medium quantum.
+      expect(
+        DirectoryPreviewTile.decodeDimensionForConstraints(
+          const BoxConstraints.tightFor(width: 400, height: 300),
+          2.0,
+        ),
+        1024,
+      );
+      // Unbounded constraints fall back to a finite default tile.
+      expect(
+        DirectoryPreviewTile.decodeDimensionForConstraints(
+          const BoxConstraints(),
+          1.0,
+        ),
+        512,
+      );
+    });
+
+    test('caps DPR and physical pixels at sane bounds', () {
+      // An extreme pixel ratio is capped before quantization.
+      expect(
+        DirectoryPreviewTile.decodeDimensionForConstraints(
+          const BoxConstraints.tightFor(width: 100, height: 100),
+          10.0,
+        ),
+        512,
+      );
+      // A huge surface never decodes beyond the large quantum.
+      expect(
+        DirectoryPreviewTile.decodeDimensionForConstraints(
+          const BoxConstraints.tightFor(width: 2000, height: 2000),
+          3.0,
+        ),
+        1024,
+      );
+    });
+
+    testWidgets('uses the quantized decode size for the rendered tile', (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        _subject(
+          const DirectoryPreviewCatalog(
+            previews: <DirectoryPreview>[
+              DirectoryVideoPreview(
+                sourcePath: '/library/folder/video.mp4',
+                thumbnailPath: '/cache/video.jpg',
+              ),
+            ],
+          ),
+          width: 600,
+          height: 500,
+        ),
+      );
+
+      final image = tester.widget<Image>(find.byType(Image));
+      final resizeImage = image.image as ResizeImage;
+      expect(resizeImage.width, 1024);
+      expect(resizeImage.height, 1024);
+    });
+  });
   group('custom collage layouts', () {
     for (var count = 1; count <= 4; count += 1) {
       testWidgets('renders $count selected image tiles', (tester) async {

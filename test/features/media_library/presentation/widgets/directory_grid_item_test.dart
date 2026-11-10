@@ -11,8 +11,18 @@ import 'package:media_fast_view/features/media_library/presentation/providers/di
 import 'package:media_fast_view/features/media_library/presentation/widgets/directory_cover_picker_dialog.dart';
 import 'package:media_fast_view/features/media_library/presentation/widgets/directory_grid_item.dart';
 import 'package:media_fast_view/features/media_library/presentation/widgets/directory_thumbnail.dart';
+import 'package:visibility_detector/visibility_detector.dart';
 
 void main() {
+  setUp(() {
+    final previousInterval =
+        VisibilityDetectorController.instance.updateInterval;
+    VisibilityDetectorController.instance.updateInterval = Duration.zero;
+    addTearDown(
+      () => VisibilityDetectorController.instance.updateInterval =
+          previousInterval,
+    );
+  });
   testWidgets('opens the cover picker directly from a root directory card', (
     tester,
   ) async {
@@ -330,5 +340,103 @@ void main() {
     } finally {
       debugDefaultTargetPlatformOverride = null;
     }
+  });
+
+  testWidgets('retains the thumbnail through hover animation ticks', (
+    tester,
+  ) async {
+    const catalog = DirectoryPreviewCatalog(
+      previews: <DirectoryPreview>[
+        DirectoryVideoPreview(
+          sourcePath: '/library/root/one.mp4',
+          thumbnailPath: '/cache/one.jpg',
+        ),
+        DirectoryVideoPreview(
+          sourcePath: '/library/root/two.mp4',
+          thumbnailPath: '/cache/two.jpg',
+        ),
+      ],
+    );
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: <Override>[
+          directoryCoverProvider.overrideWith((ref, path) => null),
+          directoryPreviewCatalogProvider.overrideWith((ref, query) => catalog),
+        ],
+        child: MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 240,
+              height: 320,
+              child: DirectoryGridItem(
+                directory: DirectoryEntity(
+                  id: 'root',
+                  path: '/library/root',
+                  name: 'Root',
+                  thumbnailPath: null,
+                  tagIds: const [],
+                  lastModified: DateTime(2025),
+                ),
+                onTap: () {},
+                onDelete: () {},
+                onAssignTags: (_) async {},
+                onSelectionToggle: () {},
+                isSelected: false,
+                isSelectionMode: false,
+                showTaggedMediaCounts: false,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final thumbnailElement = tester.element(find.byType(DirectoryThumbnail));
+    final collageElement = tester.element(
+      find.byKey(DirectoryPreviewCollage.collageKey),
+    );
+
+    final mouse = TestPointer(1, PointerDeviceKind.mouse);
+    await tester.sendEventToBinding(
+      mouse.addPointer(location: const Offset(0, 0)),
+    );
+    await tester.sendEventToBinding(
+      mouse.hover(tester.getCenter(find.byType(DirectoryGridItem))),
+    );
+    // Step through the 200ms hover scale animation tick by tick: the
+    // thumbnail and collage elements must survive every rebuild.
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(
+      tester.element(find.byType(DirectoryThumbnail)),
+      same(thumbnailElement),
+    );
+    expect(
+      tester.element(find.byKey(DirectoryPreviewCollage.collageKey)),
+      same(collageElement),
+    );
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(
+      tester.element(find.byType(DirectoryThumbnail)),
+      same(thumbnailElement),
+    );
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(
+      tester.element(find.byType(DirectoryThumbnail)),
+      same(thumbnailElement),
+    );
+    expect(
+      tester.element(find.byKey(DirectoryPreviewCollage.collageKey)),
+      same(collageElement),
+    );
+    // Past the dwell the carousel browses, still without replacing the tile.
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pump(const Duration(milliseconds: 180));
+    expect(find.byKey(DirectoryPreviewCarousel.previewKey(0)), findsOneWidget);
+    expect(
+      tester.element(find.byType(DirectoryThumbnail)),
+      same(thumbnailElement),
+    );
+    expect(tester.takeException(), isNull);
   });
 }

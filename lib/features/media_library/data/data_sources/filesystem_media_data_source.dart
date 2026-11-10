@@ -79,6 +79,66 @@ class FilesystemMediaDataSource {
     ..._audioExtensions,
   };
 
+  /// Rows yielded per batch by [streamMediaForDirectory].
+  ///
+  /// Keeps any single in-memory batch bounded no matter how large the folder
+  /// is; callers that merge tags or persist do so incrementally per batch.
+  static const int scanBatchSize = 256;
+
+  /// Maximum folder entries held while enumerating a rescan.
+  ///
+  /// Enumeration itself stays a path set (not media rows), so this is a
+  /// sanity bound rather than a memory concern.
+  static const int maxEnumeratedFolders = 100000;
+
+  /// De-duplicates library [roots] for rescan enumeration.
+  ///
+  /// Normalizes every root, drops exact duplicates (case-insensitive, so two
+  /// spellings of one folder never scan twice) and drops roots nested under
+  /// a shallower root: the shallower walk already reaches them, and the
+  /// nested root's own bookmark-scoped pass covers its subtree. Pure and
+  /// synchronous so rescan planning stays testable without disk access.
+  static List<String> deduplicateRoots(List<String> roots) {
+    final normalized = <String>[];
+    final seen = <String>{};
+    for (final root in roots) {
+      final candidate = path.normalize(root);
+      final key = candidate.toLowerCase();
+      if (seen.add(key)) {
+        normalized.add(candidate);
+      }
+    }
+    normalized.sort((a, b) => a.length.compareTo(b.length));
+    final deduped = <String>[];
+    for (final candidate in normalized) {
+      var nested = false;
+      for (final kept in deduped) {
+        if (path.equals(candidate, kept) || path.isWithin(kept, candidate)) {
+          nested = true;
+          break;
+        }
+      }
+      if (!nested) {
+        deduped.add(candidate);
+      }
+    }
+    return deduped;
+  }
+
+  /// Whether [directoryPath] must be skipped during rescan enumeration.
+  ///
+  /// Hidden folders (`.git`, caches, ...) are skipped by the scanner too, so
+  /// walking into them would only cost time. Uses the same predicate as the
+  /// scanner's subdirectory pass and the repository's rescan enumeration:
+  /// dot-directories plus the shared excluded-name prefixes.
+  static bool isSkippedEnumerationDirectory(String directoryPath) {
+    final base = path.basename(directoryPath);
+    if (base.startsWith('.')) {
+      return true;
+    }
+    return excludedMediaFileNamePrefixes.contains(base);
+  }
+
   /// Validates permissions for directory access before scanning
   Future<PermissionValidationResult> validateDirectoryAccess(
     String directoryPath, {
@@ -165,17 +225,94 @@ class FilesystemMediaDataSource {
   }
 
   /// Scans a directory for media files and subdirectories.
+  ///
+  /// Collects [streamMediaForDirectory]: the union of the streamed batches,
+  /// in the same order. Prefer the stream when the folder may be large.
   Future<List<MediaModel>> scanMediaForDirectory(
     String directoryPath,
     String directoryId, {
     String? bookmarkData,
   }) async {
     final scanStartTime = DateTime.now();
+    final session = await _beginScan(directoryPath, bookmarkData: bookmarkData);
+    LoggingService.instance.info(
+      'Starting scan for directory: $directoryPath, bookmarkData present: ${session.effectiveBookmarkData?.isNotEmpty ?? false}',
+    );
+    try {
+      final mediaItems = <MediaModel>[];
+      await for (final batch in _streamBatches(
+        session.resolvedPath,
+        directoryId,
+      )) {
+        mediaItems.addAll(batch);
+      }
+
+      final totalScanDuration = DateTime.now().difference(scanStartTime);
+      LoggingService.instance.info(
+        'Scan completed, found ${mediaItems.where((m) => m.type != MediaType.directory).length} media files, '
+        'total scan duration: ${totalScanDuration.inMilliseconds}ms for ${mediaItems.length} items',
+      );
+
+      return mediaItems;
+    } catch (e) {
+      _throwScanError(
+        e,
+        session.resolvedPath,
+        startedAccess: session.startedAccess,
+      );
+    } finally {
+      await _endScan(
+        directoryPath,
+        session.effectiveBookmarkData,
+        startedAccess: session.startedAccess,
+      );
+    }
+  }
+
+  /// Streams one directory's scan in bounded batches.
+  ///
+  /// The scan itself is incremental: subdirectories are yielded in batches of
+  /// at most [scanBatchSize] as the OS enumerates them, then media files are
+  /// yielded the same way while their stats resolve with bounded concurrency.
+  /// Memory stays O([scanBatchSize]) no matter how large the folder is — at
+  /// no point is the whole listing, the whole stat set, or the whole result
+  /// materialized. The union of all batches equals [scanMediaForDirectory];
+  /// failures surface the same [DirectoryError]s.
+  Stream<List<MediaModel>> streamMediaForDirectory(
+    String directoryPath,
+    String directoryId, {
+    String? bookmarkData,
+  }) async* {
+    final session = await _beginScan(directoryPath, bookmarkData: bookmarkData);
+    try {
+      yield* _streamBatches(session.resolvedPath, directoryId);
+    } catch (e) {
+      _throwScanError(
+        e,
+        session.resolvedPath,
+        startedAccess: session.startedAccess,
+      );
+    } finally {
+      await _endScan(
+        directoryPath,
+        session.effectiveBookmarkData,
+        startedAccess: session.startedAccess,
+      );
+    }
+  }
+
+  /// Validates access and opens the bookmark scope for a scan.
+  ///
+  /// Throws [DirectoryAccessDeniedError] before touching the filesystem when
+  /// validation fails, so both entry points share one gate.
+  Future<
+    ({String resolvedPath, String? effectiveBookmarkData, bool startedAccess})
+  >
+  _beginScan(String directoryPath, {String? bookmarkData}) async {
     _permissionSvc.logPermissionEvent(
       'scan_media_start',
       path: directoryPath,
-      details:
-          'directoryId=$directoryId, bookmark_present=${bookmarkData != null}',
+      details: 'bookmark_present=${bookmarkData != null}',
     );
 
     // Validate permissions proactively
@@ -198,164 +335,201 @@ class FilesystemMediaDataSource {
     final effectiveBookmarkData =
         validationResult.renewedBookmarkData ?? bookmarkData;
 
-    LoggingService.instance.info(
-      'Starting scan for directory: $directoryPath, bookmarkData present: ${effectiveBookmarkData != null && effectiveBookmarkData.isNotEmpty}',
+    LoggingService.instance.debug(
+      'Bookmark data provided, checking validity...',
     );
     String resolvedPath = directoryPath;
-    bool startedAccess = false;
-    try {
-      // Start accessing bookmark if provided
-      if (effectiveBookmarkData != null && effectiveBookmarkData.isNotEmpty) {
-        LoggingService.instance.debug(
-          'Bookmark data provided, checking validity...',
+    var startedAccess = false;
+    if (effectiveBookmarkData != null && effectiveBookmarkData.isNotEmpty) {
+      try {
+        final isValid = await _bookmarkService.isBookmarkValid(
+          effectiveBookmarkData,
         );
-        try {
-          final isValid = await _bookmarkService.isBookmarkValid(
+        LoggingService.instance.debug(
+          'Bookmark validity check result: $isValid',
+        );
+        if (isValid) {
+          final scopePath = await _bookmarkService.startAccessingBookmark(
             effectiveBookmarkData,
           );
-          LoggingService.instance.debug(
-            'Bookmark validity check result: $isValid',
+          startedAccess = true;
+          resolvedPath = resolveScanTarget(directoryPath, scopePath);
+          LoggingService.instance.info(
+            'Started accessing bookmark scope $scopePath for directory: $directoryPath -> scanning $resolvedPath',
           );
-          if (isValid) {
-            final scopePath = await _bookmarkService.startAccessingBookmark(
-              effectiveBookmarkData,
-            );
-            startedAccess = true;
-            resolvedPath = resolveScanTarget(directoryPath, scopePath);
-            LoggingService.instance.info(
-              'Started accessing bookmark scope $scopePath for directory: $directoryPath -> scanning $resolvedPath',
-            );
-          } else {
-            LoggingService.instance.error(
-              'CRITICAL: Bookmark validation failed during scan for directory: $directoryPath - bookmark has expired. Falling back to stored path: $directoryPath',
-            );
-            // Don't throw here - let the directory access check below handle it
-          }
-        } catch (e) {
+        } else {
           LoggingService.instance.error(
-            'Failed to start accessing bookmark for directory $directoryPath: $e',
+            'CRITICAL: Bookmark validation failed during scan for directory: $directoryPath - bookmark has expired. Falling back to stored path: $directoryPath',
           );
-          // Fall back to original path
         }
-      } else {
-        LoggingService.instance.debug(
-          'No bookmark data provided, using original path: $directoryPath',
-        );
-      }
-
-      final directory = Directory(resolvedPath);
-      LoggingService.instance.debug(
-        'Checking if directory exists: $resolvedPath',
-      );
-      if (!await directory.exists()) {
+      } catch (e) {
         LoggingService.instance.error(
-          'CRITICAL: Directory does not exist at resolved path: $resolvedPath (original: $directoryPath). This indicates the directory was moved/renamed after bookmark creation.',
+          'Failed to start accessing bookmark for directory $directoryPath: $e',
         );
-        throw DirectoryNotFoundError('Directory does not exist: $resolvedPath');
+        // Fall back to original path
       }
-      LoggingService.instance.info(
-        'Directory exists at resolved path, starting scan',
+    } else {
+      LoggingService.instance.debug(
+        'No bookmark data provided, using original path: $directoryPath',
       );
+    }
+    return (
+      resolvedPath: resolvedPath,
+      effectiveBookmarkData: effectiveBookmarkData,
+      startedAccess: startedAccess,
+    );
+  }
 
-      final mediaItems = <MediaModel>[];
-
-      // First, scan for subdirectories
-      LoggingService.instance.debug('Scanning for subdirectories');
-      final subdirScanStart = DateTime.now();
-      await for (final entity in directory.list(
-        recursive: false,
-        followLinks: false,
-      )) {
-        if (entity is Directory) {
-          final dirName = path.basename(entity.path);
-          if (!dirName.startsWith('.') &&
-              !excludedMediaFileNamePrefixes.contains(dirName)) {
-            final dirStat = await entity.stat();
-            final dirId = _generateId(entity.path);
-
-            mediaItems.add(
-              MediaModel(
-                id: dirId,
-                path: entity.path,
-                name: dirName,
-                type: MediaType.directory,
-                size: 0, // Directories don't have a size in the same way
-                lastModified: dirStat.modified,
-                directoryId: directoryId,
-                tagIds: const [],
-                bookmarkData:
-                    null, // Subdirectories inherit access from parent directory
-              ),
-            );
-          }
-        }
+  /// Stops the bookmark scope opened by [_beginScan]. Cleanup failures never
+  /// break the scan itself.
+  Future<void> _endScan(
+    String directoryPath,
+    String? effectiveBookmarkData, {
+    required bool startedAccess,
+  }) async {
+    if (startedAccess && effectiveBookmarkData != null) {
+      try {
+        await _bookmarkService.stopAccessingBookmark(effectiveBookmarkData);
+        LoggingService.instance.debug(
+          'Stopped accessing bookmark for directory: $directoryPath',
+        );
+      } catch (e) {
+        LoggingService.instance.warning(
+          'Failed to stop accessing bookmark for directory $directoryPath: $e',
+        );
       }
-      final subdirScanDuration = DateTime.now().difference(subdirScanStart);
-      LoggingService.instance.info(
-        'Found ${mediaItems.where((m) => m.type == MediaType.directory).length} subdirectories, subdir scan took ${subdirScanDuration.inMilliseconds}ms',
-      );
+    }
+  }
 
-      // Then scan for media files
-      LoggingService.instance.debug('Starting recursive scan for media files');
-      final fileScanStart = DateTime.now();
-      await _scanDirectoryRecursive(directory, directoryId, mediaItems);
-      final fileScanDuration = DateTime.now().difference(fileScanStart);
-      final fileCount = mediaItems
-          .where((m) => m.type != MediaType.directory)
-          .length;
-      LoggingService.instance.info(
-        'Scan completed, found $fileCount media files, file scan took ${fileScanDuration.inMilliseconds}ms',
-      );
+  /// Maps a scan failure to the same [DirectoryError]s [scanMediaForDirectory]
+  /// has always surfaced, with the same permission-event logging.
+  Never _throwScanError(
+    Object error,
+    String resolvedPath, {
+    required bool startedAccess,
+  }) {
+    final errorMessage = error.toString();
+    _permissionSvc.logPermissionEvent(
+      'scan_failed',
+      path: resolvedPath,
+      error: errorMessage,
+      details: 'started_access=$startedAccess',
+    );
 
-      final totalScanDuration = DateTime.now().difference(scanStartTime);
-      LoggingService.instance.info(
-        'Total scan duration: ${totalScanDuration.inMilliseconds}ms for ${mediaItems.length} items',
-      );
-
-      return mediaItems;
-    } catch (e) {
-      // Log detailed error information for debugging
-      final errorMessage = e.toString();
+    LoggingService.instance.error(
+      'Failed to scan directory $resolvedPath: $error',
+    );
+    if (error is DirectoryNotFoundError) {
+      throw error;
+    }
+    if (errorMessage.contains('Operation not permitted') ||
+        errorMessage.contains('errno = 1')) {
       _permissionSvc.logPermissionEvent(
-        'scan_failed',
+        'permission_denied_detected',
         path: resolvedPath,
         error: errorMessage,
-        details: 'started_access=$startedAccess',
       );
+      LoggingService.instance.warning(
+        'Permission denied - security-scoped bookmark may have expired for directory: $resolvedPath',
+      );
+      throw DirectoryAccessDeniedError(
+        'Permission denied scanning directory: $resolvedPath',
+      );
+    }
+    throw DirectoryScanError('Failed to scan directory: $error');
+  }
 
+  /// Enumerates one directory incrementally, yielding bounded batches.
+  ///
+  /// Subdirectory entries stream first in batches of at most
+  /// [scanBatchSize], then media files stream the same way while stats
+  /// resolve in small concurrent groups. Two sequential non-recursive
+  /// listings — the same two passes the collecting scan always made — so
+  /// the union and order match [scanMediaForDirectory] exactly.
+  Stream<List<MediaModel>> _streamBatches(
+    String resolvedPath,
+    String directoryId,
+  ) async* {
+    final directory = Directory(resolvedPath);
+    LoggingService.instance.debug(
+      'Checking if directory exists: $resolvedPath',
+    );
+    if (!await directory.exists()) {
       LoggingService.instance.error(
-        'Failed to scan directory $resolvedPath: $e',
+        'CRITICAL: Directory does not exist at resolved path: $resolvedPath. This indicates the directory was moved/renamed after bookmark creation.',
       );
-      if (errorMessage.contains('Operation not permitted') ||
-          errorMessage.contains('errno = 1')) {
-        _permissionSvc.logPermissionEvent(
-          'permission_denied_detected',
-          path: resolvedPath,
-          error: errorMessage,
-        );
-        LoggingService.instance.warning(
-          'Permission denied - security-scoped bookmark may have expired for directory: $resolvedPath',
-        );
-        throw DirectoryAccessDeniedError(
-          'Permission denied scanning directory: $resolvedPath',
-        );
+      throw DirectoryNotFoundError('Directory does not exist: $resolvedPath');
+    }
+    LoggingService.instance.info(
+      'Directory exists at resolved path, starting scan',
+    );
+
+    var subdirectories = <MediaModel>[];
+    await for (final entity in directory.list(
+      recursive: false,
+      followLinks: false,
+    )) {
+      if (entity is! Directory) {
+        continue;
       }
-      throw DirectoryScanError('Failed to scan directory: $e');
-    } finally {
-      // Stop accessing bookmark if we started it
-      if (startedAccess && effectiveBookmarkData != null) {
-        try {
-          await _bookmarkService.stopAccessingBookmark(effectiveBookmarkData);
-          LoggingService.instance.debug(
-            'Stopped accessing bookmark for directory: $directoryPath',
-          );
-        } catch (e) {
-          LoggingService.instance.warning(
-            'Failed to stop accessing bookmark for directory $directoryPath: $e',
-          );
-          // Don't throw - cleanup failure shouldn't break the operation
+      final dirName = path.basename(entity.path);
+      if (dirName.startsWith('.') ||
+          excludedMediaFileNamePrefixes.contains(dirName)) {
+        continue;
+      }
+      final dirStat = await entity.stat();
+      subdirectories.add(
+        MediaModel(
+          id: _generateId(entity.path),
+          path: entity.path,
+          name: dirName,
+          type: MediaType.directory,
+          size: 0, // Directories don't have a size in the same way
+          lastModified: dirStat.modified,
+          directoryId: directoryId,
+          tagIds: const [],
+          bookmarkData:
+              null, // Subdirectories inherit access from parent directory
+        ),
+      );
+      if (subdirectories.length >= scanBatchSize) {
+        yield subdirectories;
+        subdirectories = <MediaModel>[];
+      }
+    }
+    if (subdirectories.isNotEmpty) {
+      yield subdirectories;
+    }
+
+    var batch = <MediaModel>[];
+    var pending = <File>[];
+    await for (final entity in directory.list(
+      recursive: false,
+      followLinks: false,
+    )) {
+      if (entity is! File) {
+        continue;
+      }
+      pending.add(entity);
+      if (pending.length >= _statGroupSize) {
+        batch.addAll(await _processFiles(pending, directoryId));
+        pending = <File>[];
+        while (batch.length >= scanBatchSize) {
+          yield batch.sublist(0, scanBatchSize);
+          batch = batch.sublist(scanBatchSize);
         }
       }
+    }
+    if (pending.isNotEmpty) {
+      batch.addAll(await _processFiles(pending, directoryId));
+    }
+    while (batch.isNotEmpty) {
+      if (batch.length <= scanBatchSize) {
+        yield batch;
+        break;
+      }
+      yield batch.sublist(0, scanBatchSize);
+      batch = batch.sublist(scanBatchSize);
     }
   }
 
@@ -386,87 +560,31 @@ class FilesystemMediaDataSource {
     }
   }
 
-  /// Recursively scans a directory for media files.
-  Future<void> _scanDirectoryRecursive(
-    Directory directory,
+  /// Files statted per group while a scan streams.
+  ///
+  /// Bounds stat concurrency and keeps the pending set small; batches still
+  /// yield at [scanBatchSize] regardless of this grouping.
+  static const int _statGroupSize = 64;
+
+  /// Stats one group of files with the same bounded concurrency the old
+  /// collecting scan used, preserving result order.
+  Future<List<MediaModel>> _processFiles(
+    List<File> files,
     String directoryId,
-    List<MediaModel> mediaFiles,
   ) async {
-    LoggingService.instance.debug(
-      'Scanning directory recursively: ${directory.path}',
-    );
-    final scanStart = DateTime.now();
-
-    try {
-      // First, collect all file entities
-      final fileEntities = <File>[];
-      await for (final entity in directory.list(
-        recursive: false,
-        followLinks: false,
-      )) {
-        if (entity is File) {
-          fileEntities.add(entity);
-        } else if (entity is Directory) {
-          // For nested directories, we could add them as special media items
-          // but for now, we'll focus on files only
-          continue;
+    final mediaFiles = <MediaModel>[];
+    for (var i = 0; i < files.length; i += 10) {
+      final end = (i + 10 < files.length) ? i + 10 : files.length;
+      final batchResults = await Future.wait(
+        files.sublist(i, end).map((file) => _processFile(file, directoryId)),
+      );
+      for (final media in batchResults) {
+        if (media != null) {
+          mediaFiles.add(media);
         }
       }
-
-      LoggingService.instance.debug(
-        'Found ${fileEntities.length} files to process',
-      );
-
-      // Process files in parallel batches to improve performance
-      const batchSize = 10; // Process 10 files concurrently
-      final batches = <List<File>>[];
-      for (var i = 0; i < fileEntities.length; i += batchSize) {
-        final end = (i + batchSize < fileEntities.length)
-            ? i + batchSize
-            : fileEntities.length;
-        batches.add(fileEntities.sublist(i, end));
-      }
-
-      LoggingService.instance.debug(
-        'Processing ${batches.length} batches of files',
-      );
-
-      for (final batch in batches) {
-        final batchFutures = batch.map(
-          (file) => _processFile(file, directoryId),
-        );
-        final batchResults = await Future.wait(batchFutures);
-
-        for (final media in batchResults) {
-          if (media != null) {
-            mediaFiles.add(media);
-          }
-        }
-      }
-
-      final scanDuration = DateTime.now().difference(scanStart);
-      final processedFiles = fileEntities.length;
-      final mediaFilesFound =
-          mediaFiles.length -
-          mediaFiles.where((m) => m.type == MediaType.directory).length;
-
-      LoggingService.instance.debug(
-        'Completed scanning directory: ${directory.path}, processed $processedFiles files, found $mediaFilesFound media files, took ${scanDuration.inMilliseconds}ms',
-      );
-    } catch (e) {
-      // Log permission errors for debugging
-      LoggingService.instance.error(
-        'Failed to scan subdirectory ${directory.path}: $e',
-      );
-      if (e.toString().contains('Operation not permitted') ||
-          e.toString().contains('errno = 1')) {
-        LoggingService.instance.warning(
-          'Permission denied in subdirectory - security-scoped bookmark may have expired for: ${directory.path}',
-        );
-      }
-      // Skip directories we can't access
-      return;
     }
+    return mediaFiles;
   }
 
   /// Processes a single file to determine if it's media and create a MediaModel.

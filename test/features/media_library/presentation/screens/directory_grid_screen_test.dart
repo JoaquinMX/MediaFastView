@@ -1,0 +1,801 @@
+import 'dart:ui' as ui;
+
+import 'package:flutter/gestures.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:media_fast_view/core/services/bookmark_service.dart';
+import 'package:media_fast_view/core/services/permission_service.dart';
+import 'package:media_fast_view/core/utils/batch_update_result.dart';
+import 'package:media_fast_view/features/favorites/domain/entities/favorite_entity.dart';
+import 'package:media_fast_view/features/favorites/domain/entities/favorite_item_type.dart';
+import 'package:media_fast_view/features/favorites/domain/repositories/favorites_repository.dart';
+import 'package:media_fast_view/features/media_library/data/data_sources/local_directory_data_source.dart';
+import 'package:media_fast_view/features/media_library/domain/entities/directory_entity.dart';
+import 'package:media_fast_view/features/media_library/domain/entities/directory_media_counts.dart';
+import 'package:media_fast_view/features/media_library/domain/entities/media_entity.dart';
+import 'package:media_fast_view/features/media_library/domain/entities/tag_entity.dart';
+import 'package:media_fast_view/features/media_library/domain/repositories/directory_repository.dart';
+import 'package:media_fast_view/features/media_library/domain/repositories/media_repository.dart';
+import 'package:media_fast_view/features/media_library/domain/repositories/tag_repository.dart';
+import 'package:media_fast_view/features/media_library/presentation/models/directory_preview.dart';
+import 'package:media_fast_view/features/media_library/presentation/providers/directory_cover_providers.dart';
+import 'package:media_fast_view/features/media_library/presentation/providers/directory_preview_providers.dart';
+import 'package:media_fast_view/features/media_library/presentation/screens/directory_grid_screen.dart';
+import 'package:media_fast_view/features/media_library/presentation/view_models/directory_grid_view_model.dart';
+import 'package:media_fast_view/features/media_library/presentation/view_models/directory_selection_view_model.dart';
+import 'package:media_fast_view/features/media_library/presentation/widgets/directory_grid_item.dart';
+import 'package:media_fast_view/shared/providers/active_profile_provider.dart';
+import 'package:media_fast_view/shared/providers/repository_providers.dart';
+import 'package:media_fast_view/shared/providers/settings_providers.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:visibility_detector/visibility_detector.dart';
+
+import '../../../../helpers/in_memory_isar_stores.dart';
+
+class _ScreenDirectoryRepository implements DirectoryRepository {
+  _ScreenDirectoryRepository(this._directories);
+
+  final List<DirectoryEntity> _directories;
+  int getDirectoriesCallCount = 0;
+
+  @override
+  Future<void> addDirectory(
+    DirectoryEntity directory, {
+    bool silent = false,
+  }) async {
+    _directories.add(directory);
+  }
+
+  @override
+  Future<void> clearAllDirectories() async => _directories.clear();
+
+  @override
+  Future<void> refreshChangedLibraryRoots() async {}
+
+  @override
+  Future<List<DirectoryEntity>> filterDirectoriesByTags(
+    List<String> tagIds,
+  ) async {
+    if (tagIds.isEmpty) {
+      return getDirectories();
+    }
+    return _directories
+        .where((dir) => dir.tagIds.any(tagIds.contains))
+        .toList();
+  }
+
+  @override
+  Future<List<DirectoryEntity>> getDirectories() async {
+    getDirectoriesCallCount++;
+    return List<DirectoryEntity>.from(_directories);
+  }
+
+  @override
+  Future<DirectoryEntity?> getDirectoryById(String id) async {
+    try {
+      return _directories.firstWhere((dir) => dir.id == id);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Future<void> removeDirectory(String id) async {
+    _directories.removeWhere((dir) => dir.id == id);
+  }
+
+  @override
+  Future<List<DirectoryEntity>> searchDirectories(String query) async {
+    if (query.isEmpty) {
+      return getDirectories();
+    }
+    final lower = query.toLowerCase();
+    return _directories
+        .where((dir) => dir.name.toLowerCase().contains(lower))
+        .toList();
+  }
+
+  @override
+  Future<void> updateDirectoryBookmark(
+    String directoryId,
+    String? bookmarkData,
+  ) async {}
+
+  @override
+  Future<void> updateDirectoryTags(
+    String directoryId,
+    List<String> tagIds,
+  ) async {
+    final index = _directories.indexWhere((dir) => dir.id == directoryId);
+    if (index != -1) {
+      _directories[index] = _directories[index].copyWith(tagIds: tagIds);
+    }
+  }
+
+  @override
+  Future<void> updateDirectoryMetadata(
+    String directoryId, {
+    String? path,
+    String? name,
+    String? bookmarkData,
+  }) async {
+    final index = _directories.indexWhere((dir) => dir.id == directoryId);
+    if (index == -1) {
+      return;
+    }
+    final existing = _directories[index];
+    _directories[index] = existing.copyWith(
+      path: path ?? existing.path,
+      name: name ?? existing.name,
+      bookmarkData: bookmarkData ?? existing.bookmarkData,
+    );
+  }
+
+  @override
+  Future<BatchUpdateResult> updateDirectoryTagsBatch(
+    Map<String, List<String>> directoryTags,
+  ) async {
+    return BatchUpdateResult(successfulIds: directoryTags.keys.toList());
+  }
+}
+
+class _ScreenMediaRepository implements MediaRepository {
+  @override
+  Future<List<MediaEntity>> filterMediaByTags(List<String> tagIds) async =>
+      const [];
+
+  @override
+  Future<List<MediaEntity>> filterMediaByTagsForDirectory(
+    List<String> tagIds,
+    String directoryPath, {
+    String? bookmarkData,
+  }) async => const [];
+
+  @override
+  Future<List<MediaEntity>> getMediaForDirectory(String directoryId) async =>
+      const [];
+
+  @override
+  Future<List<MediaEntity>> getMediaForDirectoryPath(
+    String directoryPath, {
+    String? bookmarkData,
+  }) async => const [];
+
+  @override
+  Future<List<MediaEntity>> getAllMedia() async => const [];
+
+  @override
+  Future<Map<String, DirectoryMediaCounts>> getDirectoryMediaCounts() async =>
+      const <String, DirectoryMediaCounts>{};
+
+  @override
+  Future<MediaEntity?> getMediaById(String id) async => null;
+
+  @override
+  Future<void> removeMediaForDirectory(String directoryId) async {}
+
+  @override
+  Future<void> updateMediaTags(String mediaId, List<String> tagIds) async {}
+
+  @override
+  Future<BatchUpdateResult> updateMediaTagsBatch(
+    Map<String, List<String>> mediaTags,
+  ) async =>
+      BatchUpdateResult(successfulIds: mediaTags.keys.toList());
+
+  @override
+  Future<void> removeMediaNotInDirectories(List<String> directoryIds) async {}
+
+  @override
+  Future<int> pruneMissingMedia() async => 0;
+
+  @override
+  Future<int> rescanLibrary({
+    void Function(int done, int total)? onProgress,
+  }) async => 0;
+
+  @override
+  Future<void> clearAllMedia() async {}
+
+  @override
+  Future<void> upsertMedia(List<MediaEntity> media) async {}
+}
+
+class _ScreenFavoritesRepository implements FavoritesRepository {
+  @override
+  Future<void> addFavorite(String mediaId) async {}
+
+  @override
+  Future<void> addFavorites(List<FavoriteEntity> favorites) async {}
+
+  @override
+  Future<List<FavoriteEntity>> getFavorites() async => const [];
+
+  @override
+  Future<List<String>> getFavoriteMediaIds() async => const [];
+
+  @override
+  Future<bool> isFavorite(
+    String itemId, {
+    FavoriteItemType type = FavoriteItemType.media,
+  }) async => false;
+
+  @override
+  Future<void> removeFavorite(String itemId) async {}
+
+  @override
+  Future<void> removeFavorites(List<String> itemIds) async {}
+
+  @override
+  Future<List<String>> getFavoriteDirectoryIds() async => const [];
+}
+
+class _ScreenTagRepository implements TagRepository {
+  @override
+  Future<List<TagEntity>> getTags() async => const [];
+
+  @override
+  Future<TagEntity?> getTagById(String id) async => null;
+
+  @override
+  Future<void> createTag(TagEntity tag) async {}
+
+  @override
+  Future<void> updateTag(TagEntity tag) async {}
+
+  @override
+  Future<void> deleteTag(String id) async {}
+
+  @override
+  Future<void> clearTags() async {}
+}
+
+class _ScreenDataSource extends LocalDirectoryDataSource {
+  _ScreenDataSource({required this.inaccessiblePaths})
+    : super(bookmarkService: BookmarkService.instance);
+
+  final Set<String> inaccessiblePaths;
+
+  @override
+  Future<bool> validateDirectory(DirectoryEntity directory) async {
+    return !inaccessiblePaths.contains(directory.path);
+  }
+}
+
+class _ScreenPermissionService extends PermissionService {
+  _ScreenPermissionService() : super();
+
+  @override
+  Future<DirectoryRecoveryResult?> recoverDirectoryAccess(
+    String directoryPath,
+  ) async => null;
+}
+
+DirectoryEntity _directory(String id, String name, String path) {
+  return DirectoryEntity(
+    id: id,
+    path: path,
+    name: name,
+    thumbnailPath: null,
+    tagIds: const [],
+    lastModified: DateTime(2024, 1, 1),
+  );
+}
+
+Future<ProviderContainer> _pumpDirectoryGridScreen(
+  WidgetTester tester, {
+  required _ScreenDirectoryRepository directoryRepository,
+  Set<String> inaccessiblePaths = const {},
+}) async {
+  SharedPreferences.setMockInitialValues(const <String, Object>{});
+  final container = ProviderContainer(
+    overrides: [
+      isarDatabaseProvider.overrideWithValue(FakeIsarDatabase()),
+      activeProfileIdProvider.overrideWith(
+        () => ActiveProfileIdNotifier('profile-1'),
+      ),
+      // Thumbnails are incidental to the asserted grid behaviors; stub the
+      // preview providers with empty fakes (same as the tile tests). This
+      // also avoids the catalog keep-alive dispose timer tripping the
+      // FakeAsync pending-timer check at teardown, and avoids real file IO.
+      directoryCoverProvider.overrideWith((ref, path) => null),
+      directoryCoverCandidatesProvider.overrideWith((ref, query) => const []),
+      directoryPreviewCatalogProvider.overrideWith(
+        (ref, query) =>
+            const DirectoryPreviewCatalog(previews: <DirectoryPreview>[]),
+      ),
+      localDirectoryDataSourceProvider.overrideWithValue(
+        _ScreenDataSource(inaccessiblePaths: inaccessiblePaths),
+      ),
+      permissionServiceProvider.overrideWithValue(_ScreenPermissionService()),
+      directoryRepositoryProvider.overrideWith(
+        (ref) => DirectoryRepositoryNotifier(directoryRepository),
+      ),
+      mediaRepositoryProvider.overrideWith(
+        (ref) => MediaRepositoryNotifier(_ScreenMediaRepository()),
+      ),
+      favoritesRepositoryProvider.overrideWith(
+        (ref) => FavoritesRepositoryNotifier(_ScreenFavoritesRepository()),
+      ),
+      tagRepositoryProvider.overrideWith(
+        (ref) => TagRepositoryNotifier(_ScreenTagRepository()),
+      ),
+      showDirectoryTaggedMediaCountsProvider.overrideWith((ref) => false),
+    ],
+  );
+  addTearDown(container.dispose);
+
+  await tester.pumpWidget(
+    UncontrolledProviderScope(
+      container: container,
+      child: const MaterialApp(home: DirectoryGridScreen()),
+    ),
+  );
+  return container;
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  setUp(() {
+    VisibilityDetectorController.instance.updateInterval = Duration.zero;
+  });
+
+  tearDown(() {
+    VisibilityDetectorController.instance.updateInterval =
+        const Duration(milliseconds: 500);
+  });
+
+  test('marquee coalesces N same-frame moves into one emission', () {
+    // Unit-level batching contract behind the widget marquee test below:
+    // several pointer moves landing in one frame must not rebuild the grid
+    // once per move.
+    final viewModel = DirectorySelectionViewModel();
+    var emissions = 0;
+    // No immediate fire: every emission below maps to exactly one operation.
+    viewModel.addListener((_) => emissions++, fireImmediately: false);
+    final geometry = <String, Rect>{
+      '1': const Rect.fromLTWH(0, 0, 100, 100),
+    };
+    viewModel.startMarquee(
+      baseSelection: const <String>{},
+      dragStart: Offset.zero,
+      appendMode: false,
+      cachedItemRects: geometry,
+    );
+    expect(emissions, 1);
+
+    // Five moves resolving to the same rect within one frame: only the
+    // first emits; the rest are coalesced.
+    for (var i = 0; i < 5; i++) {
+      viewModel.updateMarqueeDrag(
+        currentPosition: const Offset(50, 50),
+        cachedItemRects: geometry,
+      );
+    }
+    expect(emissions, 2);
+
+    // Moves to distinct rects still emit (no over-coalescing).
+    for (final target in <Offset>[
+      const Offset(60, 60),
+      const Offset(70, 70),
+      const Offset(80, 80),
+    ]) {
+      viewModel.updateMarqueeDrag(
+        currentPosition: target,
+        cachedItemRects: geometry,
+      );
+    }
+    expect(emissions, 5);
+
+    // Same-frame selection updates with an unchanged set stay quiet too.
+    viewModel.updateMarqueeSelection(desiredSelection: const {'1'});
+    expect(emissions, 6);
+    for (var i = 0; i < 5; i++) {
+      viewModel.updateMarqueeSelection(desiredSelection: const {'1'});
+    }
+    expect(emissions, 6);
+  });
+
+  testWidgets('renders directories in sibling order from the real view model',
+      (tester) async {
+    final directoryRepository = _ScreenDirectoryRepository([
+      _directory('1', 'Directory 1', '/dir1'),
+      _directory('2', 'Directory 2', '/dir2'),
+      _directory('3', 'Directory 3', '/dir3'),
+    ]);
+    final container = await _pumpDirectoryGridScreen(
+      tester,
+      directoryRepository: directoryRepository,
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(find.byType(DirectoryGridItem), findsNWidgets(3));
+    final tiles = tester
+        .widgetList<DirectoryGridItem>(find.byType(DirectoryGridItem))
+        .toList();
+    expect(tiles.map((tile) => tile.directory.id).toList(), ['1', '2', '3']);
+
+    final state =
+        container.read(directoryViewModelProvider) as DirectoryLoaded;
+    expect(state.directories.map((dir) => dir.id).toList(), ['1', '2', '3']);
+  });
+
+  testWidgets('selection survives sort without a catalog refetch',
+      (tester) async {
+    final directoryRepository = _ScreenDirectoryRepository([
+      _directory('1', 'Directory 1', '/dir1'),
+      _directory('2', 'Directory 2', '/dir2'),
+    ]);
+    final container = await _pumpDirectoryGridScreen(
+      tester,
+      directoryRepository: directoryRepository,
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    final callsAfterLoad = directoryRepository.getDirectoriesCallCount;
+
+    container
+        .read(directoryViewModelProvider.notifier)
+        .selectDirectoryRange(const ['1']);
+    await tester.pump();
+    expect(find.text('1 selected'), findsOneWidget);
+
+    // The tile element for the selected directory is reused (keyed by id).
+    final tileBefore = tester.element(
+      find.byWidgetPredicate(
+        (widget) =>
+            widget is DirectoryGridItem && widget.directory.id == '1',
+      ),
+    );
+
+    container
+        .read(directoryViewModelProvider.notifier)
+        .changeSortOption(DirectorySortOption.nameDescending);
+    await tester.pump();
+
+    final tileAfter = tester.element(
+      find.byWidgetPredicate(
+        (widget) =>
+            widget is DirectoryGridItem && widget.directory.id == '1',
+      ),
+    );
+    expect(identical(tileBefore, tileAfter), isTrue);
+    expect(find.text('1 selected'), findsOneWidget);
+    expect(
+      directoryRepository.getDirectoriesCallCount,
+      callsAfterLoad,
+      reason: 'selection and sort must not refetch the catalog',
+    );
+  });
+
+  testWidgets('permission panel keeps recovery controls and sibling order',
+      (tester) async {
+    final directoryRepository = _ScreenDirectoryRepository([
+      _directory('1', 'Directory 1', '/dir1'),
+      _directory('2', 'Directory 2', '/dir2'),
+    ]);
+    final container = await _pumpDirectoryGridScreen(
+      tester,
+      directoryRepository: directoryRepository,
+      inaccessiblePaths: {'/dir2'},
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    // Recovery banner is shown for the degraded partition.
+    expect(find.textContaining('revoked'), findsOneWidget);
+    expect(find.text('Re-grant Permissions'), findsOneWidget);
+
+    // Sibling order is preserved: accessible first, then inaccessible.
+    final tiles = tester
+        .widgetList<DirectoryGridItem>(find.byType(DirectoryGridItem))
+        .toList();
+    expect(tiles.map((tile) => tile.directory.id).toList(), ['1', '2']);
+
+    final state = container.read(directoryViewModelProvider);
+    expect(state, isA<DirectoryPermissionRevoked>());
+  });
+
+  testWidgets('marquee overlay shows and clears; scroll and resize keep state',
+      (tester) async {
+    Set<String> selectedIds(ProviderContainer container) {
+      final state = container.read(directoryViewModelProvider);
+      return switch (state) {
+        DirectoryLoaded(selectedDirectoryIds: final ids) => ids,
+        DirectoryPermissionRevoked(selectedDirectoryIds: final ids) => ids,
+        DirectoryBookmarkInvalid(selectedDirectoryIds: final ids) => ids,
+        _ => const <String>{},
+      };
+    }
+
+    /// Drives a real mouse marquee from [downGlobal] to [moveGlobal] and
+    /// returns the ids the screen selected for it. While the drag is active,
+    /// asserts the marquee ran on real geometry: every cached tile rect
+    /// matches its laid-out tile up to one shared overlay translation.
+    Future<Set<String>> realMarquee(
+      ProviderContainer container,
+      Offset downGlobal,
+      Offset moveGlobal,
+      List<Rect> expectedTileRects,
+      List<String> expectedTileIds,
+    ) async {
+      // Mirror of the screen's marquee-start predicate
+      // (_handleDirectoryPointerDown starts a marquee only when the
+      // overlay-local pointer-down point lies inside no cached tile rect):
+      // in global coordinates the down point must be inside the grid and
+      // outside every laid-out tile. Assert BEFORE startGesture so a miss
+      // fails here with a clear diagnostic instead of surfacing as Idle.
+      final marqueeGridRect = tester.getRect(find.byType(GridView));
+      expect(
+        marqueeGridRect.contains(downGlobal),
+        isTrue,
+        reason:
+            'marquee down $downGlobal must be inside the grid $marqueeGridRect',
+      );
+      for (var i = 0; i < expectedTileRects.length; i++) {
+        expect(
+          expectedTileRects[i].contains(downGlobal),
+          isFalse,
+          reason:
+              'marquee down $downGlobal must be outside tile '
+              '${expectedTileIds[i]} ${expectedTileRects[i]}',
+        );
+      }
+      final gesture = await tester.startGesture(
+        downGlobal,
+        kind: ui.PointerDeviceKind.mouse,
+        buttons: kPrimaryMouseButton,
+      );
+      addTearDown(() async {
+        try {
+          await gesture.up();
+        } catch (_) {
+          // Already released on the happy path.
+        }
+      });
+      await tester.pump();
+      var selectionState = container.read(directorySelectionViewModelProvider);
+      expect(
+        selectionState,
+        isA<DirectorySelectionActive>(),
+        reason: 'pointer down in a tile gap must start a real marquee',
+      );
+      await gesture.moveTo(moveGlobal);
+      await tester.pump();
+      selectionState = container.read(directorySelectionViewModelProvider);
+      expect(selectionState, isA<DirectorySelectionActive>());
+      final active = selectionState as DirectorySelectionActive;
+      // Real geometry check: cached rects are the laid-out tiles translated
+      // into overlay coordinates (one shared offset for every tile).
+      expect(
+        active.cachedItemRects.keys.toSet(),
+        containsAll(expectedTileIds),
+      );
+      Offset? overlayOrigin;
+      for (var i = 0; i < expectedTileIds.length; i++) {
+        final Rect? maybeCached = active.cachedItemRects[expectedTileIds[i]];
+        expect(
+          maybeCached,
+          isNotNull,
+          reason: 'tile ${expectedTileIds[i]} cached',
+        );
+        if (maybeCached == null) {
+          fail('tile ${expectedTileIds[i]} missing from marquee cache');
+        }
+        final Rect rect = maybeCached;
+        final origin = expectedTileRects[i].topLeft - rect.topLeft;
+        if (overlayOrigin == null) {
+          overlayOrigin = origin;
+        } else {
+          expect(
+            (origin - overlayOrigin).distance,
+            lessThanOrEqualTo(1.0),
+            reason: 'tile ${expectedTileIds[i]} shares the overlay origin',
+          );
+        }
+        // (Rect.size is non-nullable, so asserting non-nullness would pass
+        // vacuously; the width/height checks below carry the real weight.)
+        expect(
+          (rect.width - expectedTileRects[i].width).abs(),
+          lessThanOrEqualTo(1.0),
+          reason: 'tile ${expectedTileIds[i]} width matches layout',
+        );
+        expect(
+          (rect.height - expectedTileRects[i].height).abs(),
+          lessThanOrEqualTo(1.0),
+          reason: 'tile ${expectedTileIds[i]} height matches layout',
+        );
+      }
+      await gesture.up();
+      await tester.pump();
+      expect(
+        container.read(directorySelectionViewModelProvider),
+        isA<DirectorySelectionIdle>(),
+        reason: 'pointer up must end the marquee',
+      );
+      return selectedIds(container);
+    }
+
+    /// Global rects of the currently laid-out tiles, in grid order.
+    List<Rect> laidOutTileRects() => <Rect>[
+      for (
+        var i = 0;
+        i < find.byType(DirectoryGridItem).evaluate().length;
+        i++
+      )
+        tester.getRect(find.byType(DirectoryGridItem).at(i)),
+    ];
+
+    /// Spec for one real drag: start in a proven gap between the first two
+    /// tiles of the top visible row (inside the grid, outside every tile, so
+    /// it satisfies the screen's marquee-start predicate), drag to the third
+    /// tile's center. Returns the drag points and the ids the laid-out
+    /// geometry says it must select.
+    ({Offset down, Offset move, Set<String> expected}) dragSpec(
+      List<Rect> rects,
+      List<String> ids,
+    ) {
+      expect(rects.length, greaterThanOrEqualTo(3));
+      final gridRect = tester.getRect(find.byType(GridView));
+      // Rows top-to-bottom, tiles left-to-right; tolerance grouping keeps
+      // partially clipped rows (after scroll/resize) intact. Off-screen
+      // rows mounted in the cache extent are skipped by the in-grid checks
+      // below, so the spec always aims at visible geometry.
+      final byTop = List<int>.generate(rects.length, (i) => i)
+        ..sort((a, b) => rects[a].top.compareTo(rects[b].top));
+      final rows = <List<int>>[];
+      for (final i in byTop) {
+        if (rows.isNotEmpty &&
+            (rects[i].top - rects[rows.last.first].top).abs() <= 1.0) {
+          rows.last.add(i);
+        } else {
+          rows.add(<int>[i]);
+        }
+      }
+      for (final r in rows) {
+        r.sort((a, b) => rects[a].left.compareTo(rects[b].left));
+      }
+      // First (topmost) row offering a proven in-grid gap plus an in-grid
+      // move target on a tile: satisfies the screen's marquee-start
+      // predicate and guarantees the move event lands in the grid.
+      for (final r in rows) {
+        if (r.length < 3) {
+          continue;
+        }
+        final first = rects[r[0]];
+        final second = rects[r[1]];
+        if (second.left <= first.right + 2.0) {
+          continue;
+        }
+        final sharedTop = first.top > second.top ? first.top : second.top;
+        final sharedBottom =
+            first.bottom < second.bottom ? first.bottom : second.bottom;
+        if (sharedBottom <= sharedTop + 2.0) {
+          continue;
+        }
+        final down = Offset(
+          (first.right + second.left) / 2,
+          (sharedTop + sharedBottom) / 2,
+        );
+        if (!gridRect.contains(down)) {
+          continue;
+        }
+        if (rects.any((tile) => tile.contains(down))) {
+          continue;
+        }
+        final moveIndex = r.lastWhere(
+          (i) => gridRect.contains(rects[i].center),
+          orElse: () => -1,
+        );
+        if (moveIndex < 0 || moveIndex == r[0] || moveIndex == r[1]) {
+          continue;
+        }
+        final move = rects[moveIndex].center;
+        final drag = Rect.fromPoints(down, move);
+        final expected = <String>{
+          for (var i = 0; i < rects.length; i++)
+            if (rects[i].overlaps(drag)) ids[i],
+        };
+        if (!expected.contains(ids[r[1]]) ||
+            !expected.contains(ids[moveIndex])) {
+          continue;
+        }
+        return (down: down, move: move, expected: expected);
+      }
+      fail(
+        'no top-row tile gap inside $gridRect stays clear of all '
+        '${rects.length} tiles',
+      );
+    }
+
+    /// Ids of the laid-out tiles, in the same order as [laidOutTileRects].
+    List<String> laidOutTileIds() => <String>[
+      for (final tile in tester.widgetList<DirectoryGridItem>(
+        find.byType(DirectoryGridItem),
+      ))
+        tile.directory.id,
+    ];
+
+    final directoryRepository = _ScreenDirectoryRepository([
+      for (var i = 0; i < 30; i++) _directory('$i', 'Directory $i', '/dir$i'),
+    ]);
+    final container = await _pumpDirectoryGridScreen(
+      tester,
+      directoryRepository: directoryRepository,
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.byType(GridView), findsOneWidget);
+
+    // --- First drag: real pointer events on laid-out tiles. ---
+    var tileRects = laidOutTileRects();
+    var tileIds = laidOutTileIds();
+    var spec = dragSpec(tileRects, tileIds);
+    var selected = await realMarquee(
+      container,
+      spec.down,
+      spec.move,
+      tileRects,
+      tileIds,
+    );
+
+    // The selection is exactly the tiles under the real drag rect.
+    expect(selected, spec.expected);
+
+    // Re-derive the drag rect in overlay-local coordinates from the live
+    // selection state and check the screen kept exactly the intersecting
+    // tiles (the overlay/selection round trip, not a hardcoded fixture).
+    expect(find.text('${selected.length} selected'), findsOneWidget);
+
+    // --- Scroll, then drag again: the geometry cache must be recomputed. ---
+    await tester.drag(find.byType(GridView), const Offset(0, -400));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    tileRects = laidOutTileRects();
+    tileIds = laidOutTileIds();
+    spec = dragSpec(tileRects, tileIds);
+    final scrolledSelection = await realMarquee(
+      container,
+      spec.down,
+      spec.move,
+      tileRects,
+      tileIds,
+    );
+    // After a scroll the tiles on screen are different ones, and the fresh
+    // drag selects exactly those (stale geometry would select the old ids).
+    expect(scrolledSelection, spec.expected);
+    expect(find.text('${scrolledSelection.length} selected'), findsOneWidget);
+
+    // --- Resize, then drag again: physicalSize change recomputes geometry. --
+    tester.view.physicalSize = const Size(600, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.byType(GridView), findsOneWidget);
+    tileRects = laidOutTileRects();
+    tileIds = laidOutTileIds();
+    spec = dragSpec(tileRects, tileIds);
+    final resizedSelection = await realMarquee(
+      container,
+      spec.down,
+      spec.move,
+      tileRects,
+      tileIds,
+    );
+    expect(resizedSelection, spec.expected);
+
+    // Selections derived from real marquee geometry are retained after the
+    // marquee ends.
+    final state = container.read(directoryViewModelProvider);
+    expect(
+      state is DirectoryLoaded &&
+          state.selectedDirectoryIds.containsAll(resizedSelection),
+      isTrue,
+    );
+  });
+}

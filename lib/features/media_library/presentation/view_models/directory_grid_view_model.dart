@@ -276,6 +276,35 @@ class DirectoryViewModel extends StateNotifier<DirectoryState> {
   List<DirectoryEntity> _cachedAccessibleDirectories = const [];
   List<DirectoryEntity> _cachedInaccessibleDirectories = const [];
   List<DirectoryEntity> _cachedInvalidDirectories = const [];
+
+  /// Canonical status partition index: every known directory id maps to
+  /// exactly one partition. The three cached lists above are materialized
+  /// views of this index, never independent mirrors.
+  final Map<String, DirectoryEntity> _entitiesById = <String, DirectoryEntity>{};
+  final Map<String, _DirectoryPartition> _partitionById =
+      <String, _DirectoryPartition>{};
+  final Map<String, String> _fingerprintById = <String, String>{};
+
+  /// Monotonic revision bumped whenever partitioned data changes. Projection
+  /// caches key off it so selection/column-only updates retain list identity.
+  int _dataRevision = 0;
+
+  /// Guards against stale async loads overwriting newer state.
+  int _loadRequestId = 0;
+
+  /// Projection cache: immutable filtered+sorted views keyed by
+  /// (dataRevision, filterSignature, sortOption).
+  int _projectedDataRevision = -1;
+  String _projectedFilterSignature = '';
+  DirectorySortOption _projectedSortOption = DirectorySortOption.nameAscending;
+  bool _hasProjectedCache = false;
+  List<DirectoryEntity> _projectedAccessible = const [];
+  List<DirectoryEntity> _projectedInaccessible = const [];
+  List<DirectoryEntity> _projectedInvalid = const [];
+  Set<String> _lastEmittedSelection = const <String>{};
+
+  /// Counts accessibility validations for diagnostics/tests.
+  int _validationCallCount = 0;
   String _currentSearchQuery = '';
   List<String> _currentSelectedTagIds = const <String>[];
   late int _currentColumns;
@@ -291,6 +320,14 @@ class DirectoryViewModel extends StateNotifier<DirectoryState> {
   bool get isSelectionMode => _isSelectionMode;
   int get selectedDirectoryCount => _selectedDirectoryIds.length;
   bool get showFavoritesOnly => _showFavoritesOnly;
+
+  /// Monotonic revision of the partitioned directory data. Screens use it to
+  /// invalidate cached marquee geometry only when data actually changes.
+  int get dataRevision => _dataRevision;
+
+  /// Number of accessibility validations performed since construction.
+  /// Tests use it to bound catalog/validation work for incremental updates.
+  int get validationCallCount => _validationCallCount;
 
   /// Returns the collection of tag IDs that are common to every selected
   /// directory. When no directories are selected the list will be empty.
@@ -383,21 +420,34 @@ class DirectoryViewModel extends StateNotifier<DirectoryState> {
 
     if (result.successfulIds.isNotEmpty) {
       final updatedIds = result.successfulIds.toSet();
-      _cachedAccessibleDirectories = _updateTagsForSelection(
-        _cachedAccessibleDirectories,
-        updatedIds,
-        sanitizedTags,
+      _cachedAccessibleDirectories = List<DirectoryEntity>.unmodifiable(
+        _updateTagsForSelection(
+          _cachedAccessibleDirectories,
+          updatedIds,
+          sanitizedTags,
+        ),
       );
-      _cachedInaccessibleDirectories = _updateTagsForSelection(
-        _cachedInaccessibleDirectories,
-        updatedIds,
-        sanitizedTags,
+      _cachedInaccessibleDirectories = List<DirectoryEntity>.unmodifiable(
+        _updateTagsForSelection(
+          _cachedInaccessibleDirectories,
+          updatedIds,
+          sanitizedTags,
+        ),
       );
-      _cachedInvalidDirectories = _updateTagsForSelection(
-        _cachedInvalidDirectories,
-        updatedIds,
-        sanitizedTags,
+      _cachedInvalidDirectories = List<DirectoryEntity>.unmodifiable(
+        _updateTagsForSelection(
+          _cachedInvalidDirectories,
+          updatedIds,
+          sanitizedTags,
+        ),
       );
+      for (final id in updatedIds) {
+        final current = _entitiesById[id];
+        if (current != null) {
+          _entitiesById[id] = current.copyWith(tagIds: sanitizedTags);
+        }
+      }
+      _dataRevision++;
     }
 
     if (result.hasFailures) {
@@ -406,6 +456,9 @@ class DirectoryViewModel extends StateNotifier<DirectoryState> {
       );
     }
 
+    if (!mounted) {
+      return;
+    }
     _emitFilteredState();
   }
 
@@ -460,16 +513,30 @@ class DirectoryViewModel extends StateNotifier<DirectoryState> {
     _isSelectionMode = _selectedDirectoryIds.isNotEmpty;
   }
 
-  /// Loads all directories.
+  /// Loads all directories with full revalidation.
+  ///
+  /// This is the explicit full-refresh entry point used by settings and
+  /// tag-cache refreshers. Incremental add/remove paths reuse validation and
+  /// count information and never call this.
   Future<void> loadDirectories() async {
+    final requestId = ++_loadRequestId;
+    if (!mounted) {
+      return;
+    }
     LoggingService.instance.debug('Starting loadDirectories operation');
     state = const DirectoryLoading();
     try {
       LoggingService.instance.debug('Fetching directories from use case');
-      final directories = await _getDirectoriesUseCase();
-      final mediaCountsByDirectory = await _ref
-          .read(mediaRepositoryProvider)
-          .getDirectoryMediaCounts();
+      final fetch = await Future.wait([
+        _getDirectoriesUseCase(),
+        _ref.read(mediaRepositoryProvider).getDirectoryMediaCounts(),
+      ]);
+      if (requestId != _loadRequestId || !mounted) {
+        return;
+      }
+      final directories = fetch[0] as List<DirectoryEntity>;
+      final mediaCountsByDirectory =
+          fetch[1] as Map<String, DirectoryMediaCounts>;
       final directoriesWithMediaCounts = directories
           .map(
             (directory) => _applyMediaCounts(
@@ -482,33 +549,12 @@ class DirectoryViewModel extends StateNotifier<DirectoryState> {
         'Retrieved ${directoriesWithMediaCounts.length} directories from use case',
       );
 
-      // Separate accessible and inaccessible directories
-      final accessibleDirectories = <DirectoryEntity>[];
-      final inaccessibleDirectories = <DirectoryEntity>[];
-
-      LoggingService.instance.debug(
-        'Checking directory accessibility for ${directoriesWithMediaCounts.length} directories',
-      );
-      for (final directory in directoriesWithMediaCounts) {
-        try {
-          if (await _isDirectoryAccessible(directory)) {
-            accessibleDirectories.add(directory);
-            LoggingService.instance.debug(
-              'Directory ${directory.path} is accessible',
-            );
-          } else {
-            inaccessibleDirectories.add(directory);
-            LoggingService.instance.debug(
-              'Directory ${directory.path} is not accessible',
-            );
-          }
-        } catch (e) {
-          LoggingService.instance.warning(
-            'Error checking accessibility for directory ${directory.path}: $e',
-          );
-          inaccessibleDirectories.add(directory);
-        }
+      final partitioned = await _classifyAll(directoriesWithMediaCounts);
+      if (requestId != _loadRequestId || !mounted) {
+        return;
       }
+      final accessibleDirectories = partitioned.accessible;
+      final inaccessibleDirectories = partitioned.inaccessible;
 
       LoggingService.instance.debug(
         'Accessibility check complete: ${accessibleDirectories.length} accessible, ${inaccessibleDirectories.length} inaccessible',
@@ -516,13 +562,16 @@ class DirectoryViewModel extends StateNotifier<DirectoryState> {
 
       if (accessibleDirectories.isEmpty && inaccessibleDirectories.isEmpty) {
         LoggingService.instance.info('Setting state to DirectoryEmpty');
-        _updateDirectoryCaches(
+        _setPartitions(
           accessible: const [],
           inaccessible: const [],
           invalid: const [],
         );
         _clearSelectionInternal();
         _resetFilters();
+        if (requestId != _loadRequestId || !mounted) {
+          return;
+        }
         state = const DirectoryEmpty();
       } else {
         if (accessibleDirectories.isNotEmpty &&
@@ -530,13 +579,7 @@ class DirectoryViewModel extends StateNotifier<DirectoryState> {
           LoggingService.instance.info(
             'Setting state to DirectoryLoaded with ${accessibleDirectories.length} directories',
           );
-          LoggingService.instance.debug('Directory details:');
-          for (final dir in accessibleDirectories) {
-            LoggingService.instance.debug(
-              '  Directory: ${dir.name} (id: ${dir.id}), tagIds: ${dir.tagIds}',
-            );
-          }
-          _updateDirectoryCaches(
+          _setPartitions(
             accessible: accessibleDirectories,
             inaccessible: const [],
             invalid: const [],
@@ -545,19 +588,7 @@ class DirectoryViewModel extends StateNotifier<DirectoryState> {
           LoggingService.instance.info(
             'Setting state to DirectoryPermissionRevoked: ${accessibleDirectories.length} accessible, ${inaccessibleDirectories.length} inaccessible',
           );
-          LoggingService.instance.debug('Accessible directory details:');
-          for (final dir in accessibleDirectories) {
-            LoggingService.instance.debug(
-              '  Directory: ${dir.name} (id: ${dir.id}), tagIds: ${dir.tagIds}',
-            );
-          }
-          LoggingService.instance.debug('Inaccessible directory details:');
-          for (final dir in inaccessibleDirectories) {
-            LoggingService.instance.debug(
-              '  Directory: ${dir.name} (id: ${dir.id}), tagIds: ${dir.tagIds}',
-            );
-          }
-          _updateDirectoryCaches(
+          _setPartitions(
             accessible: accessibleDirectories,
             inaccessible: inaccessibleDirectories,
             invalid: const [],
@@ -565,9 +596,15 @@ class DirectoryViewModel extends StateNotifier<DirectoryState> {
         }
         _clearSelectionInternal();
         _resetFilters();
+        if (requestId != _loadRequestId || !mounted) {
+          return;
+        }
         _emitFilteredState();
       }
     } catch (e) {
+      if (requestId != _loadRequestId || !mounted) {
+        return;
+      }
       LoggingService.instance.error('Error in loadDirectories: $e');
       if (e is BookmarkInvalidError) {
         LoggingService.instance.info(
@@ -583,7 +620,7 @@ class DirectoryViewModel extends StateNotifier<DirectoryState> {
           lastModified: DateTime.now(),
           bookmarkData: null,
         );
-        _updateDirectoryCaches(
+        _setPartitions(
           accessible: const [],
           inaccessible: const [],
           invalid: [invalidDirectory],
@@ -595,7 +632,7 @@ class DirectoryViewModel extends StateNotifier<DirectoryState> {
         LoggingService.instance.error(
           'Setting state to DirectoryError: ${ErrorHandler.getErrorMessage(ErrorHandler.toAppError(e))}',
         );
-        _updateDirectoryCaches(
+        _setPartitions(
           accessible: const [],
           inaccessible: const [],
           invalid: const [],
@@ -607,6 +644,9 @@ class DirectoryViewModel extends StateNotifier<DirectoryState> {
       }
     }
   }
+
+  /// Explicit full-refresh alias kept for settings/tag-cache refreshers.
+  Future<void> revalidateAll() => loadDirectories();
 
   /// Searches directories by query.
   void searchDirectories(String query) {
@@ -657,20 +697,50 @@ class DirectoryViewModel extends StateNotifier<DirectoryState> {
     _emitFilteredState();
   }
 
-  void _updateDirectoryCaches({
+  /// Replaces the status partitions atomically and bumps the data revision.
+  /// The three cached lists are materialized from the canonical index so they
+  /// stay disjoint and jointly exhaustive by construction.
+  void _setPartitions({
     List<DirectoryEntity>? accessible,
     List<DirectoryEntity>? inaccessible,
     List<DirectoryEntity>? invalid,
   }) {
     if (accessible != null) {
-      _cachedAccessibleDirectories = List<DirectoryEntity>.from(accessible);
+      _cachedAccessibleDirectories = List<DirectoryEntity>.unmodifiable(
+        accessible,
+      );
     }
     if (inaccessible != null) {
-      _cachedInaccessibleDirectories = List<DirectoryEntity>.from(inaccessible);
+      _cachedInaccessibleDirectories = List<DirectoryEntity>.unmodifiable(
+        inaccessible,
+      );
     }
     if (invalid != null) {
-      _cachedInvalidDirectories = List<DirectoryEntity>.from(invalid);
+      _cachedInvalidDirectories = List<DirectoryEntity>.unmodifiable(invalid);
     }
+    _entitiesById.clear();
+    _partitionById.clear();
+    _fingerprintById.clear();
+    for (final directory in _cachedAccessibleDirectories) {
+      _entitiesById[directory.id] = directory;
+      _partitionById[directory.id] = _DirectoryPartition.accessible;
+      _fingerprintById[directory.id] = _fingerprintOf(directory);
+    }
+    for (final directory in _cachedInaccessibleDirectories) {
+      if (!_entitiesById.containsKey(directory.id)) {
+        _entitiesById[directory.id] = directory;
+        _partitionById[directory.id] = _DirectoryPartition.inaccessible;
+        _fingerprintById[directory.id] = _fingerprintOf(directory);
+      }
+    }
+    for (final directory in _cachedInvalidDirectories) {
+      if (!_entitiesById.containsKey(directory.id)) {
+        _entitiesById[directory.id] = directory;
+        _partitionById[directory.id] = _DirectoryPartition.invalid;
+        _fingerprintById[directory.id] = _fingerprintOf(directory);
+      }
+    }
+    _dataRevision++;
   }
 
   void _resetFilters() {
@@ -680,19 +750,59 @@ class DirectoryViewModel extends StateNotifier<DirectoryState> {
     _showFavoritesOnly = false;
   }
 
-  void _emitFilteredState() {
-    final filteredAccessible = _filterDirectories(_cachedAccessibleDirectories);
-    final filteredInaccessible = _filterDirectories(
-      _cachedInaccessibleDirectories,
-    );
-    final filteredInvalid = _filterDirectories(_cachedInvalidDirectories);
+  String _computeFilterSignature() {
+    final buffer = StringBuffer(_currentSearchQuery);
+    buffer.write('|');
+    buffer.write(_currentSelectedTagIds.join(','));
+    buffer.write('|');
+    buffer.write(_showFavoritesOnly ? '1' : '0');
+    buffer.write('|');
+    buffer.write(_favoriteDirectoryIds.join(','));
+    return buffer.toString();
+  }
 
-    final sortedAccessible = _sortDirectories(filteredAccessible);
-    final sortedInaccessible = _sortDirectories(filteredInaccessible);
-    final sortedInvalid = _sortDirectories(filteredInvalid);
+  void _emitFilteredState() {
+    final filterSignature = _computeFilterSignature();
+    final useCachedProjection =
+        _hasProjectedCache &&
+        _projectedDataRevision == _dataRevision &&
+        _projectedFilterSignature == filterSignature &&
+        _projectedSortOption == _currentSortOption;
+
+    late final List<DirectoryEntity> sortedAccessible;
+    late final List<DirectoryEntity> sortedInaccessible;
+    late final List<DirectoryEntity> sortedInvalid;
+    if (useCachedProjection) {
+      sortedAccessible = _projectedAccessible;
+      sortedInaccessible = _projectedInaccessible;
+      sortedInvalid = _projectedInvalid;
+    } else {
+      final filteredAccessible = _filterDirectories(_cachedAccessibleDirectories);
+      final filteredInaccessible = _filterDirectories(
+        _cachedInaccessibleDirectories,
+      );
+      final filteredInvalid = _filterDirectories(_cachedInvalidDirectories);
+
+      sortedAccessible = List<DirectoryEntity>.unmodifiable(
+        _sortDirectories(filteredAccessible),
+      );
+      sortedInaccessible = List<DirectoryEntity>.unmodifiable(
+        _sortDirectories(filteredInaccessible),
+      );
+      sortedInvalid = List<DirectoryEntity>.unmodifiable(
+        _sortDirectories(filteredInvalid),
+      );
+      _projectedAccessible = sortedAccessible;
+      _projectedInaccessible = sortedInaccessible;
+      _projectedInvalid = sortedInvalid;
+      _projectedDataRevision = _dataRevision;
+      _projectedFilterSignature = filterSignature;
+      _projectedSortOption = _currentSortOption;
+      _hasProjectedCache = true;
+    }
 
     _synchronizeSelectionWithCaches();
-    final selectionSnapshot = Set<String>.unmodifiable(_selectedDirectoryIds);
+    final selectionSnapshot = _snapshotSelection();
     final selectionMode = selectionSnapshot.isNotEmpty && _isSelectionMode;
     _isSelectionMode = selectionMode;
 
@@ -700,6 +810,7 @@ class DirectoryViewModel extends StateNotifier<DirectoryState> {
         _cachedInaccessibleDirectories.isEmpty &&
         _cachedInvalidDirectories.isEmpty) {
       _clearSelectionInternal();
+      _lastEmittedSelection = const <String>{};
       state = const DirectoryEmpty();
       return;
     }
@@ -744,6 +855,224 @@ class DirectoryViewModel extends StateNotifier<DirectoryState> {
       isSelectionMode: selectionMode,
       showFavoritesOnly: _showFavoritesOnly,
     );
+  }
+
+  /// Returns a stable selection snapshot, retaining list identity when the
+  /// contents are unchanged so select()-based listeners stay quiet.
+  Set<String> _snapshotSelection() {
+    if (setEquals(_lastEmittedSelection, _selectedDirectoryIds)) {
+      return _lastEmittedSelection;
+    }
+    final snapshot = Set<String>.unmodifiable(_selectedDirectoryIds);
+    _lastEmittedSelection = snapshot;
+    return snapshot;
+  }
+
+  String _fingerprintOf(DirectoryEntity directory) =>
+      '${directory.path}|${directory.bookmarkData ?? ''}';
+
+  /// Maximum simultaneous directory validations. Bounds the
+  /// [Future.wait] fan-out so a large library never opens unbounded
+  /// concurrent validation work.
+  static const int validationConcurrency = 8;
+
+  Future<_PartitionedDirectories> _classifyAll(
+    List<DirectoryEntity> directories,
+  ) async {
+    final accessible = <DirectoryEntity>[];
+    final inaccessible = <DirectoryEntity>[];
+    for (
+      var start = 0;
+      start < directories.length;
+      start += validationConcurrency
+    ) {
+      final end = (start + validationConcurrency).clamp(
+        0,
+        directories.length,
+      );
+      final results = await Future.wait(
+        directories.sublist(start, end).map((directory) async {
+          try {
+            final accessible = await _isDirectoryAccessible(directory);
+            return MapEntry(directory, accessible);
+          } catch (_) {
+            return MapEntry(directory, false);
+          }
+        }),
+        eagerError: false,
+      );
+      for (final entry in results) {
+        if (entry.value) {
+          accessible.add(entry.key);
+        } else {
+          inaccessible.add(entry.key);
+        }
+      }
+    }
+    return _PartitionedDirectories(
+      accessible: accessible,
+      inaccessible: inaccessible,
+    );
+  }
+
+  /// Classifies [directories] reusing cached partitions for entries whose
+  /// path/bookmark fingerprint is unchanged. Only new or changed paths pay
+  /// for validation; per-path failures fall back to inaccessible.
+  Future<_PartitionedDirectories> _classifyIncremental(
+    List<DirectoryEntity> directories,
+  ) async {
+    final accessible = <DirectoryEntity>[];
+    final inaccessible = <DirectoryEntity>[];
+    final toValidate = <DirectoryEntity>[];
+    final reuseDecision = <String, bool>{};
+    for (final directory in directories) {
+      final previous = _fingerprintById[directory.id];
+      if (previous != null &&
+          previous == _fingerprintOf(directory) &&
+          _partitionById.containsKey(directory.id)) {
+        final wasAccessible =
+            _partitionById[directory.id] == _DirectoryPartition.accessible;
+        reuseDecision[directory.id] = wasAccessible;
+      } else {
+        toValidate.add(directory);
+      }
+    }
+    final validated = <String, bool>{};
+    if (toValidate.isNotEmpty) {
+      for (
+        var start = 0;
+        start < toValidate.length;
+        start += validationConcurrency
+      ) {
+        final end = (start + validationConcurrency).clamp(
+          0,
+          toValidate.length,
+        );
+        final results = await Future.wait(
+          toValidate.sublist(start, end).map((directory) async {
+            try {
+              return MapEntry(
+                directory.id,
+                await _isDirectoryAccessible(directory),
+              );
+            } catch (_) {
+              return MapEntry(directory.id, false);
+            }
+          }),
+          eagerError: false,
+        );
+        for (final entry in results) {
+          validated[entry.key] = entry.value;
+        }
+      }
+    }
+    for (final directory in directories) {
+      final reused = reuseDecision[directory.id];
+      final isAccessible = reused ?? validated[directory.id] ?? false;
+      if (isAccessible) {
+        accessible.add(directory);
+      } else {
+        inaccessible.add(directory);
+      }
+    }
+    return _PartitionedDirectories(
+      accessible: accessible,
+      inaccessible: inaccessible,
+    );
+  }
+
+  /// Incremental catalog refresh after add/recover mutations.
+  Future<void> _refreshAfterMutationIncremental() async {
+    final requestId = ++_loadRequestId;
+    if (!mounted) {
+      return;
+    }
+    final previousCountsById = <String, DirectoryMediaCounts>{
+      for (final directory in _entitiesById.values)
+        directory.id: directory.mediaCounts,
+    };
+    final directories = await _getDirectoriesUseCase();
+    if (requestId != _loadRequestId || !mounted) {
+      return;
+    }
+    final mediaCountsByDirectory = await _ref
+        .read(mediaRepositoryProvider)
+        .getDirectoryMediaCounts();
+    if (requestId != _loadRequestId || !mounted) {
+      return;
+    }
+    final withCounts = directories.map((directory) {
+      final fresh = mediaCountsByDirectory[directory.id];
+      final previous = previousCountsById[directory.id];
+      if (fresh == null) {
+        if (previous != null) {
+          return directory.copyWith(mediaCounts: previous);
+        }
+        return directory;
+      }
+      if (previous != null &&
+          previous.totalMediaCount == fresh.totalMediaCount &&
+          previous.taggedMediaCount == fresh.taggedMediaCount) {
+        // Reuse the previous entity instance when counts are unchanged so
+        // unchanged rows retain identity downstream.
+        final prior = _entitiesById[directory.id];
+        if (prior != null &&
+            _fingerprintOf(prior) == _fingerprintOf(directory) &&
+            listEquals(prior.tagIds, directory.tagIds) &&
+            prior.name == directory.name &&
+            prior.thumbnailPath == directory.thumbnailPath &&
+            prior.lastModified == directory.lastModified) {
+          return prior;
+        }
+      }
+      return _applyMediaCounts(directory, fresh);
+    }).toList(growable: false);
+
+    final partitioned = await _classifyIncremental(withCounts);
+    if (requestId != _loadRequestId || !mounted) {
+      return;
+    }
+    final freshIds = <String>{for (final directory in withCounts) directory.id};
+    final retainedInvalid =
+        _cachedInvalidDirectories.isEmpty
+            ? const <DirectoryEntity>[]
+            : _cachedInvalidDirectories
+                .where((directory) => !freshIds.contains(directory.id))
+                .toList(growable: false);
+    _setPartitions(
+      accessible: partitioned.accessible,
+      inaccessible: partitioned.inaccessible,
+      invalid: retainedInvalid,
+    );
+    _emitFilteredState();
+  }
+
+  /// Removes [id] from every status partition locally without a catalog reload.
+  ///
+  /// Returns true when an entry was actually removed. Unknown ids leave the
+  /// data revision untouched so projections retain list identity.
+  bool _removeFromCachesLocal(String id) {
+    if (!_entitiesById.containsKey(id)) {
+      _selectedDirectoryIds.remove(id);
+      _isSelectionMode = _selectedDirectoryIds.isNotEmpty;
+      return false;
+    }
+    _cachedAccessibleDirectories = List<DirectoryEntity>.unmodifiable(
+      _cachedAccessibleDirectories.where((d) => d.id != id).toList(),
+    );
+    _cachedInaccessibleDirectories = List<DirectoryEntity>.unmodifiable(
+      _cachedInaccessibleDirectories.where((d) => d.id != id).toList(),
+    );
+    _cachedInvalidDirectories = List<DirectoryEntity>.unmodifiable(
+      _cachedInvalidDirectories.where((d) => d.id != id).toList(),
+    );
+    _entitiesById.remove(id);
+    _partitionById.remove(id);
+    _fingerprintById.remove(id);
+    _dataRevision++;
+    _selectedDirectoryIds.remove(id);
+    _isSelectionMode = _selectedDirectoryIds.isNotEmpty;
+    return true;
   }
 
   List<DirectoryEntity> _applySearchIfNeeded(
@@ -792,6 +1121,9 @@ class DirectoryViewModel extends StateNotifier<DirectoryState> {
     final result = await addDirectories(<DirectoryAccessGrant>[
       DirectoryAccessGrant(path: path),
     ], silent: silent);
+    if (!mounted) {
+      return;
+    }
     final failureReasons = result.failureReasonsByPath.values;
     if (failureReasons.isNotEmpty) {
       state = DirectoryError(failureReasons.first);
@@ -837,7 +1169,13 @@ class DirectoryViewModel extends StateNotifier<DirectoryState> {
       }
     }
 
-    await loadDirectories();
+    if (successfulPaths.isNotEmpty) {
+      await _refreshAfterMutationIncremental();
+    } else if (_hasProjectedCache) {
+      _emitFilteredState();
+    } else {
+      await loadDirectories();
+    }
 
     return (
       successfulPaths: List<String>.unmodifiable(successfulPaths),
@@ -847,17 +1185,28 @@ class DirectoryViewModel extends StateNotifier<DirectoryState> {
     );
   }
 
-  /// Removes a directory.
+  /// Removes a directory with a local incremental patch (no catalog reload).
   Future<void> removeDirectory(String id) async {
     try {
       await _removeDirectoryUseCase(id);
-      await loadDirectories(); // Reload to reflect the removal
+      if (!mounted) {
+        return;
+      }
+      _removeFromCachesLocal(id);
+      _emitFilteredState();
     } catch (e) {
+      if (!mounted) {
+        return;
+      }
       state = DirectoryError(e.toString());
     }
   }
 
   /// Recovers directory access by prompting the user to re-select it.
+  ///
+  /// After the access record is updated, only the recovered path is
+  /// revalidated; unchanged directories reuse their cached partition and
+  /// counts.
   Future<void> recoverDirectoryBookmark(
     String directoryId,
     String directoryPath,
@@ -880,30 +1229,46 @@ class DirectoryViewModel extends StateNotifier<DirectoryState> {
           newName: recoveredName,
           bookmarkData: recoveryResult.bookmarkData,
         );
-        await loadDirectories();
+        await _refreshAfterMutationIncremental();
       }
     } catch (e) {
+      if (!mounted) {
+        return;
+      }
       state = DirectoryError(
         'Failed to recover directory access: ${ErrorHandler.getErrorMessage(ErrorHandler.toAppError(e))}',
       );
     }
   }
 
-  /// Clears all directory cache and stored data.
+  /// Clears all directory cache and stored data with a local patch.
   Future<void> clearDirectories() async {
     LoggingService.instance.info('Starting directory cache clear operation');
     try {
       LoggingService.instance.debug('Calling clear directories use case');
       await _clearDirectoriesUseCase();
+      if (!mounted) {
+        return;
+      }
       LoggingService.instance.debug(
-        'Clear directories use case completed, reloading directories',
+        'Clear directories use case completed, patching local state',
       );
-      await loadDirectories(); // Reload to show empty state
+      _setPartitions(
+        accessible: const [],
+        inaccessible: const [],
+        invalid: const [],
+      );
+      _clearSelectionInternal();
+      _lastEmittedSelection = const <String>{};
+      state = const DirectoryEmpty();
       LoggingService.instance.info(
         'Directory cache clear operation completed successfully',
       );
     } catch (e) {
       LoggingService.instance.error('Failed to clear directory cache: $e');
+      if (!mounted) {
+        return;
+      }
       state = DirectoryError(
         'Failed to clear directory cache: ${ErrorHandler.getErrorMessage(ErrorHandler.toAppError(e))}',
       );
@@ -956,6 +1321,7 @@ class DirectoryViewModel extends StateNotifier<DirectoryState> {
 
   /// Helper method to check if a directory is accessible.
   Future<bool> _isDirectoryAccessible(DirectoryEntity directory) async {
+    _validationCallCount++;
     try {
       LoggingService.instance.debug('Validating directory: ${directory.path}');
       final result = await _localDirectoryDataSource.validateDirectory(
@@ -1068,6 +1434,20 @@ class DirectoryViewModel extends StateNotifier<DirectoryState> {
   }
 }
 
+/// Status partition for a known directory id.
+enum _DirectoryPartition { accessible, inaccessible, invalid }
+
+/// Result of partitioning validated directories.
+class _PartitionedDirectories {
+  const _PartitionedDirectories({
+    required this.accessible,
+    required this.inaccessible,
+  });
+
+  final List<DirectoryEntity> accessible;
+  final List<DirectoryEntity> inaccessible;
+}
+
 /// Provider for DirectoryViewModel with auto-dispose.
 final directoryViewModelProvider =
     StateNotifierProvider.autoDispose<DirectoryViewModel, DirectoryState>(
@@ -1098,19 +1478,104 @@ bool _extractDirectorySelectionMode(DirectoryState state) => switch (state) {
 };
 
 /// Provider exposing the current set of selected directory IDs.
+///
+/// Uses `select` so tag/favorite/count updates that leave the selection
+/// untouched do not rebuild selection listeners.
 final selectedDirectoryIdsProvider = Provider.autoDispose<Set<String>>((ref) {
-  final state = ref.watch(directoryViewModelProvider);
-  return _extractDirectorySelection(state);
+  return ref.watch(
+    directoryViewModelProvider.select(_extractDirectorySelection),
+  );
 });
 
 /// Provider exposing whether selection mode is currently enabled for directories.
 final directorySelectionModeProvider = Provider.autoDispose<bool>((ref) {
-  final state = ref.watch(directoryViewModelProvider);
-  return _extractDirectorySelectionMode(state);
+  return ref.watch(
+    directoryViewModelProvider.select(_extractDirectorySelectionMode),
+  );
 });
 
 /// Provider exposing the current directory selection count.
 final selectedDirectoryCountProvider = Provider.autoDispose<int>((ref) {
-  final state = ref.watch(directoryViewModelProvider);
-  return _extractDirectorySelection(state).length;
+  return ref.watch(
+    directoryViewModelProvider.select(
+      (state) => _extractDirectorySelection(state).length,
+    ),
+  );
+});
+
+/// Narrow slice of the directory state for the grid body.
+///
+/// Records compare by value, so selection/column-only emissions retain list
+/// identity and skip grid rebuilds until data, filter, or sort changes.
+typedef DirectoryGridSlice = ({
+  List<DirectoryEntity> accessible,
+  List<DirectoryEntity> inaccessible,
+  List<DirectoryEntity> invalid,
+  int columns,
+  String kind,
+});
+
+/// Provider exposing the grid body slice via `select`.
+final directoryGridSliceProvider = Provider.autoDispose<DirectoryGridSlice>((
+  ref,
+) {
+  return ref.watch(
+    directoryViewModelProvider.select(
+      (state) => switch (state) {
+        DirectoryLoaded(
+          :final directories,
+          :final columns,
+        ) => (
+          accessible: directories,
+          inaccessible: const <DirectoryEntity>[],
+          invalid: const <DirectoryEntity>[],
+          columns: columns,
+          kind: 'loaded',
+        ),
+        DirectoryPermissionRevoked(
+          :final accessibleDirectories,
+          :final inaccessibleDirectories,
+          :final columns,
+        ) => (
+          accessible: accessibleDirectories,
+          inaccessible: inaccessibleDirectories,
+          invalid: const <DirectoryEntity>[],
+          columns: columns,
+          kind: 'revoked',
+        ),
+        DirectoryBookmarkInvalid(
+          :final accessibleDirectories,
+          :final invalidDirectories,
+          :final columns,
+        ) => (
+          accessible: accessibleDirectories,
+          inaccessible: const <DirectoryEntity>[],
+          invalid: invalidDirectories,
+          columns: columns,
+          kind: 'invalid',
+        ),
+        DirectoryLoading() => (
+          accessible: const <DirectoryEntity>[],
+          inaccessible: const <DirectoryEntity>[],
+          invalid: const <DirectoryEntity>[],
+          columns: 0,
+          kind: 'loading',
+        ),
+        DirectoryError() => (
+          accessible: const <DirectoryEntity>[],
+          inaccessible: const <DirectoryEntity>[],
+          invalid: const <DirectoryEntity>[],
+          columns: 0,
+          kind: 'error',
+        ),
+        DirectoryEmpty() => (
+          accessible: const <DirectoryEntity>[],
+          inaccessible: const <DirectoryEntity>[],
+          invalid: const <DirectoryEntity>[],
+          columns: 0,
+          kind: 'empty',
+        ),
+      },
+    ),
+  );
 });

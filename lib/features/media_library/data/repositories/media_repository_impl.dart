@@ -3,12 +3,14 @@ import '../../../../core/utils/batch_update_result.dart';
 import '../../../../shared/utils/directory_id_utils.dart';
 import '../../domain/entities/directory_media_counts.dart';
 import '../../domain/entities/media_entity.dart';
+import '../../domain/entities/media_query.dart';
 import '../../domain/repositories/media_repository.dart';
+import '../../domain/repositories/paged_media_repository.dart';
 import '../isar/isar_media_data_source.dart';
 import '../models/media_model.dart';
 
 /// Implementation of MediaRepository backed by Isar persistence.
-class MediaRepositoryImpl implements MediaRepository {
+class MediaRepositoryImpl implements MediaRepository, PagedMediaRepository {
   MediaRepositoryImpl(
     this._mediaDataSource,
   );
@@ -47,14 +49,31 @@ class MediaRepositoryImpl implements MediaRepository {
 
   @override
   Future<MediaEntity?> getMediaById(String id) async {
-    final allMedia = await _mediaDataSource.getMedia();
-    final model = allMedia.where((media) => media.id == id).firstOrNull;
+    // Bounded primary-key lookup: never loads the whole profile library,
+    // and rows invisible to this profile resolve to nothing.
+    final model = await _mediaDataSource.getMediaById(id);
     if (model != null) {
       LoggingService.instance.debug('Found media for ID $id: ${model.name}');
     } else {
-      LoggingService.instance.warning('No media found for ID $id among ${allMedia.length} items');
+      LoggingService.instance.debug('No media found for ID $id');
     }
     return model != null ? _modelToEntity(model) : null;
+  }
+
+  @override
+  Future<MediaPage> queryMediaPage(MediaQuery query) {
+    return _mediaDataSource.queryMediaPage(query);
+  }
+
+  @override
+  Future<int> countMedia(MediaQuery query) {
+    return _mediaDataSource.countMedia(query);
+  }
+
+  @override
+  Future<List<MediaEntity>> resolveMediaByIds(List<String> ids) async {
+    final models = await _mediaDataSource.resolveMediaByIds(ids);
+    return <MediaEntity>[for (final model in models) _modelToEntity(model)];
   }
 
   @override
@@ -65,8 +84,21 @@ class MediaRepositoryImpl implements MediaRepository {
 
   @override
   Future<Map<String, DirectoryMediaCounts>> getDirectoryMediaCounts() async {
-    final allMedia = await getAllMedia();
-    return _buildDirectoryMediaCounts(allMedia);
+    // Streams the cache in bounded batches instead of double-materializing
+    // the whole library; unverifiable rows are counted, not dropped.
+    final countsByDirectory = <String, DirectoryMediaCounts>{};
+    await for (final batch in _mediaDataSource.streamMediaBatches()) {
+      for (final item in batch) {
+        final previous = countsByDirectory[item.directoryId] ??
+            const DirectoryMediaCounts();
+        countsByDirectory[item.directoryId] = DirectoryMediaCounts(
+          totalMediaCount: previous.totalMediaCount + 1,
+          taggedMediaCount: previous.taggedMediaCount +
+              (item.tagIds.isNotEmpty ? 1 : 0),
+        );
+      }
+    }
+    return countsByDirectory;
   }
 
   @override
@@ -168,22 +200,4 @@ class MediaRepositoryImpl implements MediaRepository {
       media.map(_entityToModel).toList(growable: false),
     );
   }
-}
-
-Map<String, DirectoryMediaCounts> _buildDirectoryMediaCounts(
-  List<MediaEntity> media,
-) {
-  final countsByDirectory = <String, DirectoryMediaCounts>{};
-
-  for (final item in media) {
-    final previous = countsByDirectory[item.directoryId] ??
-        const DirectoryMediaCounts();
-    countsByDirectory[item.directoryId] = DirectoryMediaCounts(
-      totalMediaCount: previous.totalMediaCount + 1,
-      taggedMediaCount: previous.taggedMediaCount +
-          (item.tagIds.isNotEmpty ? 1 : 0),
-    );
-  }
-
-  return countsByDirectory;
 }

@@ -1,8 +1,11 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:video_player/video_player.dart';
 import 'package:visibility_detector/visibility_detector.dart';
@@ -17,7 +20,6 @@ import '../../../../shared/widgets/move_copy_button.dart';
 import '../../../favorites/presentation/widgets/favorite_toggle_button.dart';
 import '../../../tagging/presentation/widgets/tag_management_dialog.dart';
 import '../../../thumbnails/presentation/media_thumbnail.dart';
-import '../../domain/entities/directory_media_counts.dart';
 import '../../domain/entities/media_entity.dart';
 import 'directory_thumbnail.dart';
 
@@ -58,13 +60,26 @@ class MediaGridItem extends StatefulWidget {
   State<MediaGridItem> createState() => _MediaGridItemState();
 }
 
-class _MediaGridItemState extends State<MediaGridItem> {
+class _MediaGridItemState extends State<MediaGridItem>
+    with WidgetsBindingObserver {
   bool _isHovering = false;
+  bool _isVisible = true;
+  bool _isAppResumed = true;
   bool _hasDirectoryFocus = false;
   VideoPlayerController? _videoController;
   String? _activeVideoBookmark;
   int _videoSession = 0;
   Future<String>? _textPreviewFuture;
+
+  /// Maximum bytes read from a text file for its preview.
+  ///
+  /// The visible preview is at most [UiContent.textPreviewMaxLength]
+  /// characters; the byte budget covers multibyte UTF-8 encodings of that
+  /// prefix with headroom, so whole-file reads never happen on large files.
+  @visibleForTesting
+  static const int textPreviewByteBudget =
+      (UiContent.textPreviewMaxLength + 256) * 4;
+
   final DirectoryPreviewCarouselController _directoryCarouselController =
       DirectoryPreviewCarouselController();
   final FocusNode _directoryFocusNode = FocusNode();
@@ -72,6 +87,11 @@ class _MediaGridItemState extends State<MediaGridItem> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _isAppResumed =
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.paused &&
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.detached &&
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.hidden;
     _initializeTextPreviewFuture();
   }
 
@@ -79,7 +99,11 @@ class _MediaGridItemState extends State<MediaGridItem> {
   void didUpdateWidget(covariant MediaGridItem oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.media.path != widget.media.path ||
-        oldWidget.media.type != widget.media.type) {
+        oldWidget.media.type != widget.media.type ||
+        oldWidget.media.size != widget.media.size ||
+        oldWidget.media.lastModified != widget.media.lastModified ||
+        oldWidget.media.bookmarkData != widget.media.bookmarkData ||
+        oldWidget.bookmarkData != widget.bookmarkData) {
       unawaited(_disposeVideoController());
       _initializeTextPreviewFuture();
       if (_isHovering && widget.media.type == MediaType.video) {
@@ -104,13 +128,34 @@ class _MediaGridItemState extends State<MediaGridItem> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     unawaited(_disposeVideoController());
     _directoryFocusNode.dispose();
     super.dispose();
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final resumed =
+        state == AppLifecycleState.resumed ||
+        state == AppLifecycleState.inactive;
+    _isAppResumed = resumed;
+    if (!resumed) {
+      // Never keep native hover playback alive while backgrounded; the
+      // session bump cancels in-flight initialization, and the bookmark it
+      // may hold is released by [_disposeVideoController].
+      unawaited(_disposeVideoController());
+      if (_isHovering && mounted) {
+        setState(() => _isHovering = false);
+      }
+    }
+  }
+
   Future<void> _initializeVideoController() async {
-    if (_videoController != null || widget.media.type != MediaType.video) {
+    if (_videoController != null ||
+        widget.media.type != MediaType.video ||
+        !_isVisible ||
+        !_isAppResumed) {
       return;
     }
 
@@ -126,7 +171,11 @@ class _MediaGridItemState extends State<MediaGridItem> {
         // so initialization remains worth attempting.
       }
     }
-    if (!mounted || session != _videoSession || !_isHovering) {
+    if (!mounted ||
+        session != _videoSession ||
+        !_isHovering ||
+        !_isVisible ||
+        !_isAppResumed) {
       if (acquiredBookmark != null) {
         await BookmarkService.instance.stopAccessingBookmark(acquiredBookmark);
       }
@@ -141,7 +190,9 @@ class _MediaGridItemState extends State<MediaGridItem> {
       if (!mounted ||
           session != _videoSession ||
           controller != _videoController ||
-          !_isHovering) {
+          !_isHovering ||
+          !_isVisible ||
+          !_isAppResumed) {
         await _disposeVideoController();
         return;
       }
@@ -155,7 +206,11 @@ class _MediaGridItemState extends State<MediaGridItem> {
       if (controller == _videoController) {
         await _disposeVideoController();
       } else {
-        await controller.dispose();
+        try {
+          await controller.dispose();
+        } catch (_) {
+          // A never-initialized controller has nothing to release.
+        }
       }
     }
   }
@@ -166,17 +221,29 @@ class _MediaGridItemState extends State<MediaGridItem> {
     final bookmark = _activeVideoBookmark;
     _videoController = null;
     _activeVideoBookmark = null;
-    try {
-      if (controller != null) {
-        try {
-          await controller.pause();
-        } finally {
-          await controller.dispose();
+    // Release the security scope before awaiting player teardown: a hanging
+    // pause/dispose must not strand the scope. A scope-release failure is
+    // logged and never blocks player teardown below.
+    if (bookmark != null) {
+      try {
+        await BookmarkService.instance.stopAccessingBookmark(bookmark);
+      } catch (e) {
+        if (kDebugMode) {
+          debugPrint('Failed to release video bookmark scope: $e');
         }
       }
-    } finally {
-      if (bookmark != null) {
-        await BookmarkService.instance.stopAccessingBookmark(bookmark);
+    }
+    if (controller != null) {
+      try {
+        await controller.pause();
+      } catch (_) {
+        // A failed or never-initialized player has nothing to pause.
+      }
+      try {
+        await controller.dispose();
+      } catch (_) {
+        // Teardown races (backgrounding, unmount, failed init) must not
+        // throw out of disposal.
       }
     }
   }
@@ -192,7 +259,9 @@ class _MediaGridItemState extends State<MediaGridItem> {
             if (!mounted) {
               return;
             }
-            if (info.visibleFraction == 0) {
+            final visible = info.visibleFraction > 0;
+            _isVisible = visible;
+            if (!visible) {
               unawaited(_disposeVideoController());
               if (_isHovering) {
                 setState(() => _isHovering = false);
@@ -498,12 +567,18 @@ class _MediaGridItemState extends State<MediaGridItem> {
     final showTaggedMediaCounts = ref.watch(
       showDirectoryTaggedMediaCountsProvider,
     );
-    final directoryCountsAsync = ref.watch(directoryMediaCountsProvider);
-    final directoryCounts =
-        directoryCountsAsync.valueOrNull?[generateDirectoryId(
-          widget.media.path,
-        )] ??
-        const DirectoryMediaCounts();
+    // Select only this directory's counts as a value-equal int record, so
+    // unrelated directories and map-instance churn never rebuild this tile.
+    final directoryId = generateDirectoryId(widget.media.path);
+    final (:int tagged, :int total) = ref.watch(
+      directoryMediaCountsProvider.select((countsAsync) {
+        final counts = countsAsync.valueOrNull?[directoryId];
+        return (
+          tagged: counts?.taggedMediaCount ?? 0,
+          total: counts?.totalMediaCount ?? 0,
+        );
+      }),
+    );
     return Column(
       children: [
         Expanded(
@@ -551,8 +626,8 @@ class _MediaGridItemState extends State<MediaGridItem> {
                   if (showTaggedMediaCounts) ...[
                     const SizedBox(height: 4),
                     Text(
-                      '${directoryCounts.taggedMediaCount} / '
-                      '${directoryCounts.totalMediaCount} tagged',
+                      '$tagged / '
+                      '$total tagged',
                       style: Theme.of(context).textTheme.bodySmall?.copyWith(
                         color: Theme.of(context).colorScheme.onSurfaceVariant,
                       ),
@@ -599,19 +674,91 @@ class _MediaGridItemState extends State<MediaGridItem> {
     );
   }
 
+  /// Loads a bounded text preview for [widget.media].
+  ///
+  /// Scope resolution intentionally uses [widget.media.path] directly rather
+  /// than `resolveScanTarget`: that helper remaps a *directory* scan target
+  /// when a stale stored path disagrees with a moved bookmark scope, but a
+  /// preview reads one *file* whose row path is kept current by
+  /// relocate/replace on moves. Holding this file's own bookmark scope open
+  /// while reading the stored path is therefore the correct scope; remapping
+  /// it through the directory helper would point at the wrong file.
   Future<String> _loadTextPreview() async {
+    final bookmark = widget.bookmarkData ?? widget.media.bookmarkData;
+    String? acquiredBookmark;
+    if (bookmark != null && bookmark.isNotEmpty) {
+      try {
+        await BookmarkService.instance.startAccessingBookmark(bookmark);
+        acquiredBookmark = bookmark;
+      } on MissingPluginException {
+        // Tests/hosts without the native bookmark channel: plain filesystem
+        // paths remain readable without a fresh scope, so this is benign.
+      } catch (e) {
+        // A genuine device bookmark failure is not benign: log it and
+        // continue with the stored path rather than failing the preview.
+        if (kDebugMode) {
+          debugPrint('Bookmark scope unavailable for text preview: $e');
+        }
+      }
+    }
     try {
       final file = File(widget.media.path);
-      final content = await file.readAsString();
-      // Return first N characters as preview
-      return content.length > UiContent.textPreviewMaxLength
-          ? '${content.substring(0, UiContent.textPreviewMaxLength)}...'
+      // Read only a bounded byte prefix; the preview shows at most
+      // [UiContent.textPreviewMaxLength] characters.
+      final bytes = await file
+          .openRead(0, textPreviewByteBudget)
+          .fold<BytesBuilder>(
+            BytesBuilder(),
+            (builder, chunk) => builder..add(chunk),
+          )
+          .then((builder) => builder.takeBytes());
+      final content = _decodeBoundedUtf8Prefix(bytes);
+      // Return first N characters as preview, truncating on rune boundaries
+      // so an astral character straddling the cut is kept whole instead of
+      // splitting its UTF-16 surrogate pair.
+      final previewRunes = content.runes;
+      return previewRunes.length > UiContent.textPreviewMaxLength
+          ? '${String.fromCharCodes(previewRunes.take(UiContent.textPreviewMaxLength))}...'
           : content;
     } catch (e) {
       if (kDebugMode) {
         debugPrint('Failed to load text preview for ${widget.media.path}: $e');
       }
       throw Exception('Failed to load text file');
+    } finally {
+      if (acquiredBookmark != null) {
+        try {
+          await BookmarkService.instance.stopAccessingBookmark(acquiredBookmark);
+        } catch (e) {
+          // Scope-release failures must not fail the preview itself; the
+          // bytes are already decoded.
+          if (kDebugMode) {
+            debugPrint('Failed to release text preview scope: $e');
+          }
+        }
+      }
+    }
+  }
+
+  /// Decodes a bounded byte prefix as UTF-8 without splitting multibyte
+  /// sequences at the truncation boundary.
+  static String _decodeBoundedUtf8Prefix(List<int> bytes) {
+    try {
+      return utf8.decode(bytes, allowMalformed: false);
+    } on FormatException {
+      // The prefix may end mid-sequence; drop up to three trailing bytes
+      // (the longest possible incomplete suffix) and decode the rest.
+      for (var trim = 1; trim <= 3 && trim < bytes.length; trim++) {
+        try {
+          return utf8.decode(
+            bytes.sublist(0, bytes.length - trim),
+            allowMalformed: false,
+          );
+        } on FormatException {
+          continue;
+        }
+      }
+      return utf8.decode(bytes, allowMalformed: true);
     }
   }
 }

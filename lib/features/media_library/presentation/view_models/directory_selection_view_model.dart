@@ -1,5 +1,6 @@
 import 'dart:ui';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -72,6 +73,9 @@ class DirectorySelectionViewModel extends StateNotifier<DirectorySelectionState>
   }
 
   /// Updates the marquee selection rect and cached item rects during drag.
+  ///
+  /// Emits only when the rect or the geometry instance actually changes so
+  /// per-frame pointer moves that resolve to the same rect stay quiet.
   void updateMarqueeDrag({
     required Offset currentPosition,
     required Map<String, Rect> cachedItemRects,
@@ -80,13 +84,21 @@ class DirectorySelectionViewModel extends StateNotifier<DirectorySelectionState>
       return;
     }
     final active = state as DirectorySelectionActive;
+    final nextRect = Rect.fromPoints(active.dragStart, currentPosition);
+    if (nextRect == active.selectionRect &&
+        identical(cachedItemRects, active.cachedItemRects)) {
+      return;
+    }
     state = active.copyWith(
-      selectionRect: Rect.fromPoints(active.dragStart, currentPosition),
+      selectionRect: nextRect,
       cachedItemRects: cachedItemRects,
     );
   }
 
   /// Updates the marquee selection based on intersecting items.
+  ///
+  /// Emits only when the desired selection differs from the last emitted one
+  /// so the directory grid is not rebuilt for no-op moves.
   void updateMarqueeSelection({
     required Set<String> desiredSelection,
   }) {
@@ -94,9 +106,31 @@ class DirectorySelectionViewModel extends StateNotifier<DirectorySelectionState>
       return;
     }
     final active = state as DirectorySelectionActive;
+    if (setEquals(desiredSelection, active.lastMarqueeSelection)) {
+      return;
+    }
     state = active.copyWith(
-      lastMarqueeSelection: desiredSelection,
+      lastMarqueeSelection: Set<String>.unmodifiable(desiredSelection),
     );
+  }
+
+  /// Drops cached geometry for tiles that no longer exist.
+  ///
+  /// Screens call this when the directory list, columns, or layout change so
+  /// disposed keys never linger in the marquee geometry cache.
+  void pruneCachedRects(Set<String> validIds) {
+    if (state is! DirectorySelectionActive) {
+      return;
+    }
+    final active = state as DirectorySelectionActive;
+    if (active.cachedItemRects.keys.every(validIds.contains)) {
+      return;
+    }
+    final pruned = <String, Rect>{
+      for (final entry in active.cachedItemRects.entries)
+        if (validIds.contains(entry.key)) entry.key: entry.value,
+    };
+    state = active.copyWith(cachedItemRects: pruned);
   }
 
   /// Ends the marquee selection operation, returning to idle state.
@@ -116,3 +150,42 @@ final directorySelectionViewModelProvider = StateNotifierProvider.autoDispose<
     DirectorySelectionState>(
   (ref) => DirectorySelectionViewModel(),
 );
+
+/// Whether a marquee drag is currently active, via `select`.
+final directoryMarqueeActiveProvider = Provider.autoDispose<bool>((ref) {
+  return ref.watch(
+    directorySelectionViewModelProvider.select(
+      (state) => state is DirectorySelectionActive,
+    ),
+  );
+});
+
+/// Current marquee rect, or null when idle, via `select`.
+///
+/// Watching only the rect isolates the overlay from selection-set updates so
+/// grid tiles are not rebuilt on every pointer move.
+final directoryMarqueeRectProvider = Provider.autoDispose<Rect?>((ref) {
+  return ref.watch(
+    directorySelectionViewModelProvider.select(
+      (state) => switch (state) {
+        DirectorySelectionActive(:final selectionRect) => selectionRect,
+        _ => null,
+      },
+    ),
+  );
+});
+
+/// Last emitted marquee selection, via `select`.
+final directoryMarqueeSelectionProvider = Provider.autoDispose<Set<String>>((
+  ref,
+) {
+  return ref.watch(
+    directorySelectionViewModelProvider.select(
+      (state) => switch (state) {
+        DirectorySelectionActive(:final lastMarqueeSelection) =>
+          lastMarqueeSelection,
+        _ => const <String>{},
+      },
+    ),
+  );
+});

@@ -7,19 +7,24 @@ import '../../../../core/services/bookmark_service.dart';
 import '../../../../core/services/logging_service.dart';
 import '../../../../core/services/permission_service.dart';
 import '../../../../core/utils/batch_update_result.dart';
+import '../../../../core/utils/file_utils.dart';
 import '../../../../shared/utils/bookmark_resolver.dart';
 import '../../../../shared/utils/directory_id_utils.dart';
 import '../../../../shared/utils/media_cache_pruning.dart';
+import '../../domain/entities/directory_entity.dart';
 import '../../domain/entities/directory_media_counts.dart';
 import '../../domain/entities/media_entity.dart';
+import '../../domain/entities/media_query.dart';
 import '../../domain/repositories/directory_repository.dart';
 import '../../domain/repositories/media_repository.dart';
+import '../../domain/repositories/paged_media_repository.dart';
 import '../data_sources/filesystem_media_data_source.dart';
 import '../isar/isar_media_data_source.dart';
 import '../models/media_model.dart';
 
 /// Implementation of MediaRepository using filesystem scanning.
-class FilesystemMediaRepositoryImpl implements MediaRepository {
+class FilesystemMediaRepositoryImpl
+    implements MediaRepository, PagedMediaRepository {
   FilesystemMediaRepositoryImpl(
     BookmarkService bookmarkService,
     this._directoryRepository,
@@ -194,8 +199,40 @@ class FilesystemMediaRepositoryImpl implements MediaRepository {
 
   @override
   Future<Map<String, DirectoryMediaCounts>> getDirectoryMediaCounts() async {
-    final allMedia = await getAllMedia();
-    return _buildDirectoryMediaCounts(allMedia);
+    // Streams the cache in bounded batches so counting a large library never
+    // holds every row materialized twice; unverifiable rows are counted, not
+    // dropped — pruning is `pruneMissingMedia`'s job, not the counter's.
+    final countsByDirectory = <String, DirectoryMediaCounts>{};
+    await for (final batch in _mediaDataSource.streamMediaBatches()) {
+      for (final item in batch) {
+        final previous = countsByDirectory[item.directoryId] ??
+            const DirectoryMediaCounts();
+        countsByDirectory[item.directoryId] = DirectoryMediaCounts(
+          totalMediaCount: previous.totalMediaCount + 1,
+          taggedMediaCount: previous.taggedMediaCount +
+              (item.tagIds.isNotEmpty ? 1 : 0),
+        );
+      }
+    }
+    return countsByDirectory;
+  }
+
+  @override
+  Future<MediaPage> queryMediaPage(MediaQuery query) {
+    // Paged reads serve the verified cache; refreshing from disk stays an
+    // explicit `getMediaForDirectoryPath`/`rescanLibrary` decision.
+    return _mediaDataSource.queryMediaPage(query);
+  }
+
+  @override
+  Future<int> countMedia(MediaQuery query) {
+    return _mediaDataSource.countMedia(query);
+  }
+
+  @override
+  Future<List<MediaEntity>> resolveMediaByIds(List<String> ids) async {
+    final models = await _mediaDataSource.resolveMediaByIds(ids);
+    return <MediaEntity>[for (final model in models) _modelToEntity(model)];
   }
 
   /// Gets media by ID from a specific directory.
@@ -330,6 +367,19 @@ class FilesystemMediaRepositoryImpl implements MediaRepository {
   }
 
   /// Replaces a directory cache with a merged filesystem scan result.
+  ///
+  /// Tags merge incrementally per row: rows that survived the scan keep every
+  /// cached tag id alongside the scanned ones. Stale rows are removed only
+  /// after the scan enumerated successfully — a scan that throws leaves the
+  /// previous cache untouched. The write itself goes through
+  /// [IsarMediaDataSource.replaceDirectoryCache]: the common small-directory
+  /// case is a single atomic transaction (clear + write together), while
+  /// larger refreshes write new rows before deleting stale ones so a failure
+  /// between batches can never leave deleted-but-not-rewritten rows (and
+  /// their merged tags) behind. A mid-refresh failure therefore surfaces as
+  /// a loud error with the old rows still present or the new rows already
+  /// present — never as silent tag loss — and the documented recovery is to
+  /// re-run the refresh.
   Future<List<MediaModel>> _replaceDirectoryCacheWithMergedScan(
     String directoryId,
     List<MediaModel> scannedMedia,
@@ -360,8 +410,7 @@ class FilesystemMediaRepositoryImpl implements MediaRepository {
         bookmarkData: entity.bookmarkData,
       );
     }).toList();
-    await _mediaDataSource.removeMediaForDirectory(directoryId);
-    await _mediaDataSource.addMedia(mergedModels);
+    await _mediaDataSource.replaceDirectoryCache(directoryId, mergedModels);
     return mergedModels;
   }
 
@@ -399,17 +448,36 @@ class FilesystemMediaRepositoryImpl implements MediaRepository {
   /// strength of a check that never ran would delete a live file's tags.
   ///
   /// Existence is checked per enclosing library root so the root's scope is
-  /// opened once for the whole batch rather than per file.
+  /// opened once for the whole batch rather than per file, and the checks
+  /// themselves run in bounded chunks so a large library never blocks on one
+  /// giant round of filesystem stats.
   @override
   Future<int> pruneMissingMedia() async {
     final directories = await _directoryRepository.getDirectories();
-    final media = await getAllMedia();
-    if (media.isEmpty) {
+    if (directories.isEmpty) {
       return 0;
     }
+    var total = 0;
+    await for (final batch in _mediaDataSource.streamMediaBatches()) {
+      total += await _pruneBatch(batch, directories);
+    }
+    return total;
+  }
 
+  /// Checks one bounded batch of cached rows against disk, retaining every
+  /// row that cannot be positively verified. Returns the pruned count.
+  Future<int> _pruneBatch(
+    List<MediaModel> batch,
+    List<DirectoryEntity> directories,
+  ) async {
+    if (batch.isEmpty) {
+      return 0;
+    }
+    final models = <MediaEntity>[
+      for (final model in batch) _modelToEntity(model),
+    ];
     final byBookmark = <String?, List<MediaEntity>>{};
-    for (final item in media) {
+    for (final item in models) {
       final bookmark = resolveBookmarkForPath(
         p.dirname(item.path),
         directories,
@@ -419,41 +487,10 @@ class FilesystemMediaRepositoryImpl implements MediaRepository {
 
     final existingPaths = <String>{};
     for (final entry in byBookmark.entries) {
-      final bookmark = entry.key;
-      final group = entry.value;
-
-      if (bookmark == null) {
-        // Outside every bookmarked root: unverifiable, so keep it.
-        existingPaths.addAll(group.map((item) => item.path));
-        continue;
-      }
-
-      try {
-        await _bookmarkService.startAccessingBookmark(bookmark);
-      } catch (error) {
-        LoggingService.instance.warning(
-          '[MediaCache] Skipping prune for a group; could not start scoped '
-          'access: $error',
-        );
-        existingPaths.addAll(group.map((item) => item.path));
-        continue;
-      }
-
-      try {
-        for (final item in group) {
-          final exists = item.type == MediaType.directory
-              ? await Directory(item.path).exists()
-              : await File(item.path).exists();
-          if (exists) {
-            existingPaths.add(item.path);
-          }
-        }
-      } finally {
-        await _bookmarkService.stopAccessingBookmark(bookmark);
-      }
+      await _collectExistingPaths(entry.key, entry.value, existingPaths);
     }
 
-    final missing = missingMediaIds(media, existingPaths);
+    final missing = missingMediaIds(models, existingPaths);
     if (missing.isEmpty) {
       return 0;
     }
@@ -465,12 +502,67 @@ class FilesystemMediaRepositoryImpl implements MediaRepository {
     return missing.length;
   }
 
+  /// Confirms one bookmark group's paths in bounded existence chunks.
+  ///
+  /// Unverifiable groups (no covering bookmark, or scoped access that cannot
+  /// start) keep every path: retention is the default, pruning the exception.
+  Future<void> _collectExistingPaths(
+    String? bookmark,
+    List<MediaEntity> group,
+    Set<String> existingPaths,
+  ) async {
+    if (bookmark == null) {
+      // Outside every bookmarked root: unverifiable, so keep it.
+      existingPaths.addAll(group.map((item) => item.path));
+      return;
+    }
+
+    try {
+      await _bookmarkService.startAccessingBookmark(bookmark);
+    } catch (error) {
+      LoggingService.instance.warning(
+        '[MediaCache] Skipping prune for a group; could not start scoped '
+        'access: $error',
+      );
+      existingPaths.addAll(group.map((item) => item.path));
+      return;
+    }
+
+    try {
+      for (var index = 0; index < group.length; index += 256) {
+        final end = (index + 256).clamp(0, group.length);
+        for (final item in group.sublist(index, end)) {
+          final exists = item.type == MediaType.directory
+              ? await Directory(item.path).exists()
+              : await File(item.path).exists();
+          if (exists) {
+            existingPaths.add(item.path);
+          }
+        }
+      }
+    } finally {
+      try {
+        await _bookmarkService.stopAccessingBookmark(bookmark);
+      } catch (error) {
+        LoggingService.instance.warning(
+          '[MediaCache] Failed to release prune scope: $error',
+        );
+      }
+    }
+  }
+
   /// Re-reads every folder under every library root from disk.
   ///
   /// Two passes: enumerate the folders while holding each root's scope, then
   /// scan them. Scanning a folder replaces that folder's cached rows with what
   /// is actually on disk while merging tag assignments back onto the files that
   /// survived — so this picks up additions and removals without costing tags.
+  ///
+  /// Enumeration de-duplicates overlapping roots (a nested root is scanned
+  /// once under its own bookmark instead of twice) and skips hidden subtrees
+  /// the scanner would ignore anyway. Progress still reports `(done, total)`
+  /// over the final folder set, so one skipped subtree never shifts the
+  /// remaining callbacks.
   @override
   Future<int> rescanLibrary({
     void Function(int done, int total)? onProgress,
@@ -481,42 +573,7 @@ class FilesystemMediaRepositoryImpl implements MediaRepository {
     }
 
     // Folder path -> the bookmark that grants access to scan it.
-    final folders = <String, String?>{};
-    for (final root in directories) {
-      final bookmark = root.bookmarkData;
-      folders[root.path] = bookmark;
-      if (bookmark == null) {
-        continue;
-      }
-
-      try {
-        await _bookmarkService.startAccessingBookmark(bookmark);
-      } catch (error) {
-        LoggingService.instance.warning(
-          '[MediaCache] Cannot enumerate "${root.path}" for rescan: $error',
-        );
-        continue;
-      }
-
-      try {
-        await for (final entity
-            in Directory(root.path).list(recursive: true, followLinks: false)) {
-          // Hidden folders are skipped by the scanner too, so walking into
-          // them (.git, caches) would only cost time.
-          if (entity is Directory &&
-              !p.basename(entity.path).startsWith('.')) {
-            folders[entity.path] = bookmark;
-          }
-        }
-      } on FileSystemException catch (error) {
-        LoggingService.instance.warning(
-          '[MediaCache] Stopped enumerating "${root.path}" early: '
-          '${error.message}',
-        );
-      } finally {
-        await _bookmarkService.stopAccessingBookmark(bookmark);
-      }
-    }
+    final folders = await _enumerateRescanFolders(directories);
 
     final total = folders.length;
     var done = 0;
@@ -535,6 +592,123 @@ class FilesystemMediaRepositoryImpl implements MediaRepository {
 
     LoggingService.instance.info('[MediaCache] Rescanned $total folders');
     return total;
+  }
+
+  /// Enumerates every folder the rescan must visit.
+  ///
+  /// Each library root is walked with an explicit stack while holding its own
+  /// bookmark scope. Hidden directories are skipped, and a subtree that is
+  /// itself a tracked library root is not descended into — that root's own
+  /// pass covers it with the bookmark that reliably grants access there.
+  /// Duplicate spellings of one folder collapse to a single entry.
+  Future<Map<String, String?>> _enumerateRescanFolders(
+    List<DirectoryEntity> directories,
+  ) async {
+    final byNormalizedPath = <String, DirectoryEntity>{};
+    for (final directory in directories) {
+      byNormalizedPath[p.normalize(directory.path)] = directory;
+    }
+    // Every tracked root gets its own bookmark-scoped pass — including
+    // roots nested inside another root (A/B layout). Deduplicating nested
+    // roots away would drop B's subtree below its first level entirely: the
+    // parent walk refuses to descend into tracked nested dirs, so only B's
+    // own pass enumerates below B. Exact-duplicate spellings still collapse
+    // to one entry via the normalized map.
+    final rootPaths = byNormalizedPath.keys.toList(growable: false)
+      ..sort((a, b) => a.length.compareTo(b.length));
+
+    final folders = <String, String?>{};
+    for (final rootPath in rootPaths) {
+      final root = byNormalizedPath[p.normalize(rootPath)]!;
+      folders[root.path] = root.bookmarkData;
+      final bookmark = root.bookmarkData;
+      if (bookmark == null) {
+        continue;
+      }
+
+      try {
+        await _bookmarkService.startAccessingBookmark(bookmark);
+      } catch (error) {
+        LoggingService.instance.warning(
+          '[MediaCache] Cannot enumerate "${root.path}" for rescan: $error',
+        );
+        continue;
+      }
+
+      try {
+        final stack = <String>[root.path];
+        while (stack.isNotEmpty) {
+          final current = stack.removeLast();
+          if (folders.length >
+              FilesystemMediaDataSource.maxEnumeratedFolders) {
+            LoggingService.instance.warning(
+              '[MediaCache] Stopped enumerating "${root.path}" early: '
+              'folder bound reached',
+            );
+            break;
+          }
+          late final List<FileSystemEntity> children;
+          try {
+            children = await Directory(current)
+                .list(recursive: false, followLinks: false)
+                .toList();
+          } on FileSystemException catch (error) {
+            LoggingService.instance.warning(
+              '[MediaCache] Stopped enumerating "$current" early: '
+              '${error.message}',
+            );
+            continue;
+          }
+          for (final entity in children) {
+            if (entity is! Directory) {
+              continue;
+            }
+            // Same exclusion as the scanner's subdirectory pass (dot-dirs
+            // plus excludedMediaFileNamePrefixes): enumeration must never
+            // visit a subtree the scan would ignore.
+            if (_isSkippedRescanDirectory(entity.path)) {
+              continue;
+            }
+            final normalized = p.normalize(entity.path);
+            if (byNormalizedPath.containsKey(normalized) &&
+                !p.equals(normalized, p.normalize(root.path))) {
+              // A tracked nested root: its own pass covers this subtree with
+              // its own bookmark, so neither walk descends nor rescans it here.
+              final nested = byNormalizedPath[normalized]!;
+              folders.putIfAbsent(nested.path, () => nested.bookmarkData);
+              continue;
+            }
+            if (folders.containsKey(entity.path)) {
+              continue;
+            }
+            folders[entity.path] = bookmark;
+            stack.add(entity.path);
+          }
+        }
+      } finally {
+        try {
+          await _bookmarkService.stopAccessingBookmark(bookmark);
+        } catch (error) {
+          LoggingService.instance.warning(
+            '[MediaCache] Failed to release enumerate scope '
+            'for "${root.path}": $error',
+          );
+        }
+      }
+    }
+    return folders;
+  }
+
+  /// Mirrors the scanner's subdirectory exclusion: dot-directories plus the
+  /// shared excluded-name prefixes. Kept here (rather than reusing the data
+  /// source helper) so enumeration and scanning stay in step even though the
+  /// scanner lives outside this partition.
+  bool _isSkippedRescanDirectory(String directoryPath) {
+    final base = p.basename(directoryPath);
+    if (base.startsWith('.')) {
+      return true;
+    }
+    return excludedMediaFileNamePrefixes.contains(base);
   }
 
   @override
@@ -571,22 +745,4 @@ class FilesystemMediaRepositoryImpl implements MediaRepository {
 
     return null;
   }
-}
-
-Map<String, DirectoryMediaCounts> _buildDirectoryMediaCounts(
-  List<MediaEntity> media,
-) {
-  final countsByDirectory = <String, DirectoryMediaCounts>{};
-
-  for (final item in media) {
-    final previous = countsByDirectory[item.directoryId] ??
-        const DirectoryMediaCounts();
-    countsByDirectory[item.directoryId] = DirectoryMediaCounts(
-      totalMediaCount: previous.totalMediaCount + 1,
-      taggedMediaCount: previous.taggedMediaCount +
-          (item.tagIds.isNotEmpty ? 1 : 0),
-    );
-  }
-
-  return countsByDirectory;
 }

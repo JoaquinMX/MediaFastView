@@ -1,18 +1,27 @@
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mockito/annotations.dart';
 import 'package:mockito/mockito.dart';
 
+import 'package:media_fast_view/core/error/app_error.dart';
 import 'package:media_fast_view/core/services/bookmark_service.dart';
 import 'package:media_fast_view/core/services/permission_service.dart';
 import 'package:media_fast_view/features/media_library/data/data_sources/filesystem_media_data_source.dart';
+import 'package:media_fast_view/features/media_library/data/isar/directory_collection.dart';
+import 'package:media_fast_view/features/media_library/data/isar/media_collection.dart';
+import 'package:media_fast_view/features/media_library/data/models/directory_model.dart';
 import 'package:media_fast_view/features/media_library/data/models/media_model.dart';
 import 'package:media_fast_view/features/media_library/data/isar/isar_media_data_source.dart';
 import 'package:media_fast_view/features/media_library/data/repositories/filesystem_media_repository_impl.dart';
 import 'package:media_fast_view/features/media_library/domain/entities/directory_entity.dart';
-import 'package:media_fast_view/features/media_library/domain/entities/media_entity.dart' show MediaType;
+import 'package:media_fast_view/features/media_library/domain/entities/media_entity.dart'
+    show MediaType;
+import 'package:media_fast_view/features/media_library/domain/entities/media_query.dart';
 import 'package:media_fast_view/features/media_library/domain/repositories/directory_repository.dart';
 import 'package:media_fast_view/shared/utils/directory_id_utils.dart';
 
+import '../../../../helpers/in_memory_isar_stores.dart';
 import 'filesystem_media_repository_impl_test.mocks.dart';
 
 @GenerateMocks([
@@ -37,14 +46,27 @@ void main() {
     permissionService = MockPermissionService();
     isarMediaDataSource = MockIsarMediaDataSource();
 
-    when(isarMediaDataSource.getMedia()).thenAnswer((_) async => <MediaModel>[]);
-    when(isarMediaDataSource.getMediaForDirectory(any)).thenAnswer((_) async => <MediaModel>[]);
+    when(
+      isarMediaDataSource.getMedia(),
+    ).thenAnswer((_) async => <MediaModel>[]);
+    when(
+      isarMediaDataSource.getMediaForDirectory(any),
+    ).thenAnswer((_) async => <MediaModel>[]);
     when(isarMediaDataSource.saveMedia(any)).thenAnswer((_) async {});
     when(isarMediaDataSource.addMedia(any)).thenAnswer((_) async {});
     when(isarMediaDataSource.upsertMedia(any)).thenAnswer((_) async {});
-    when(isarMediaDataSource.updateMediaTags(any, any)).thenAnswer((_) async {});
-    when(isarMediaDataSource.removeMediaForDirectory(any)).thenAnswer((_) async {});
-    when(isarMediaDataSource.migrateDirectoryId(any, any)).thenAnswer((_) async {});
+    when(
+      isarMediaDataSource.updateMediaTags(any, any),
+    ).thenAnswer((_) async {});
+    when(
+      isarMediaDataSource.removeMediaForDirectory(any),
+    ).thenAnswer((_) async {});
+    when(
+      isarMediaDataSource.replaceDirectoryCache(any, any),
+    ).thenAnswer((_) async {});
+    when(
+      isarMediaDataSource.migrateDirectoryId(any, any),
+    ).thenAnswer((_) async {});
     when(
       filesystemDataSource.validateDirectoryAccess(
         any,
@@ -56,8 +78,9 @@ void main() {
         requiresRecovery: false,
       ),
     );
-    when(directoryRepository.updateDirectoryBookmark(any, any))
-        .thenAnswer((_) async {});
+    when(
+      directoryRepository.updateDirectoryBookmark(any, any),
+    ).thenAnswer((_) async {});
 
     repository = FilesystemMediaRepositoryImpl(
       bookmarkService,
@@ -101,7 +124,10 @@ void main() {
       );
 
       verify(
-        directoryRepository.updateDirectoryBookmark(directoryId, refreshedBookmark),
+        directoryRepository.updateDirectoryBookmark(
+          directoryId,
+          refreshedBookmark,
+        ),
       ).called(1);
       verify(
         filesystemDataSource.scanMediaForDirectory(
@@ -112,161 +138,212 @@ void main() {
       ).called(1);
     });
 
-    test('replaces cached rows for directory and preserves tags for scanned IDs', () async {
-      const directoryPath = '/test/scoped';
-      final directoryId = generateDirectoryId(directoryPath);
-      final scannedModel = MediaModel(
-        id: 'media-1',
-        path: '$directoryPath/file.jpg',
-        name: 'file.jpg',
-        type: MediaType.image,
-        size: 128,
-        lastModified: DateTime(2024),
-        tagIds: const ['from-scan'],
-        directoryId: directoryId,
-      );
-      final persistedModel = scannedModel.copyWith(tagIds: const ['from-cache']);
-      final removedModel = MediaModel(
-        id: 'media-removed',
-        path: '$directoryPath/removed.jpg',
-        name: 'removed.jpg',
-        type: MediaType.image,
-        size: 64,
-        lastModified: DateTime(2024),
-        tagIds: const ['removed-tag'],
-        directoryId: directoryId,
-      );
+    test(
+      'replaces cached rows for directory and preserves tags for scanned IDs',
+      () async {
+        const directoryPath = '/test/scoped';
+        final directoryId = generateDirectoryId(directoryPath);
+        final scannedModel = MediaModel(
+          id: 'media-1',
+          path: '$directoryPath/file.jpg',
+          name: 'file.jpg',
+          type: MediaType.image,
+          size: 128,
+          lastModified: DateTime(2024),
+          tagIds: const ['from-scan'],
+          directoryId: directoryId,
+        );
+        final persistedModel = scannedModel.copyWith(
+          tagIds: const ['from-cache'],
+        );
+        final removedModel = MediaModel(
+          id: 'media-removed',
+          path: '$directoryPath/removed.jpg',
+          name: 'removed.jpg',
+          type: MediaType.image,
+          size: 64,
+          lastModified: DateTime(2024),
+          tagIds: const ['removed-tag'],
+          directoryId: directoryId,
+        );
 
-      when(
-        filesystemDataSource.scanMediaForDirectory(
-          any,
-          any,
-          bookmarkData: anyNamed('bookmarkData'),
-        ),
-      ).thenAnswer((_) async => <MediaModel>[scannedModel]);
-      when(isarMediaDataSource.getMediaForDirectory(directoryId)).thenAnswer(
-        (_) async => <MediaModel>[persistedModel, removedModel],
-      );
+        when(
+          filesystemDataSource.scanMediaForDirectory(
+            any,
+            any,
+            bookmarkData: anyNamed('bookmarkData'),
+          ),
+        ).thenAnswer((_) async => <MediaModel>[scannedModel]);
+        when(
+          isarMediaDataSource.getMediaForDirectory(directoryId),
+        ).thenAnswer((_) async => <MediaModel>[persistedModel, removedModel]);
 
-      final media = await repository.getMediaForDirectoryPath(directoryPath);
+        final media = await repository.getMediaForDirectoryPath(directoryPath);
 
-      expect(media, hasLength(1));
-      expect(media.first.tagIds, containsAll(const ['from-scan', 'from-cache']));
-      verify(isarMediaDataSource.getMediaForDirectory(directoryId)).called(1);
-      verify(isarMediaDataSource.removeMediaForDirectory(directoryId)).called(1);
-      final captured = verify(isarMediaDataSource.addMedia(captureAny)).captured;
-      final persisted = captured.single as List<MediaModel>;
-      expect(persisted.map((model) => model.id), equals(const ['media-1']));
-      verifyNever(isarMediaDataSource.getMedia());
-    });
+        expect(media, hasLength(1));
+        expect(
+          media.first.tagIds,
+          containsAll(const ['from-scan', 'from-cache']),
+        );
+        verify(isarMediaDataSource.getMediaForDirectory(directoryId)).called(1);
+        // Atomic single-call refresh: one replace, never a remove-then-add
+        // split that could strand deleted-but-not-rewritten rows.
+        final captured = verify(
+          isarMediaDataSource.replaceDirectoryCache(
+            directoryId,
+            captureAny,
+          ),
+        ).captured;
+        final persisted = captured.single as List<MediaModel>;
+        expect(persisted.map((model) => model.id), equals(const ['media-1']));
+        verifyNever(isarMediaDataSource.removeMediaForDirectory(any));
+        verifyNever(isarMediaDataSource.addMedia(any));
+        verifyNever(isarMediaDataSource.getMedia());
+      },
+    );
   });
 
   group('filterMediaByTagsForDirectory', () {
-    test('replaces cached rows for directory and removes deleted files', () async {
-      const directoryPath = '/test/filter';
-      final directoryId = generateDirectoryId(directoryPath);
-      final scannedModel = MediaModel(
-        id: 'media-filter',
-        path: '$directoryPath/filter.jpg',
-        name: 'filter.jpg',
-        type: MediaType.image,
-        size: 512,
-        lastModified: DateTime(2024),
-        tagIds: const ['from-scan'],
-        directoryId: directoryId,
-      );
-      final persistedModel = scannedModel.copyWith(tagIds: const ['from-cache']);
-      final removedModel = MediaModel(
-        id: 'media-filter-removed',
-        path: '$directoryPath/removed.jpg',
-        name: 'removed.jpg',
-        type: MediaType.image,
-        size: 700,
-        lastModified: DateTime(2024),
-        tagIds: const ['from-cache'],
-        directoryId: directoryId,
-      );
+    test(
+      'replaces cached rows for directory and removes deleted files',
+      () async {
+        const directoryPath = '/test/filter';
+        final directoryId = generateDirectoryId(directoryPath);
+        final scannedModel = MediaModel(
+          id: 'media-filter',
+          path: '$directoryPath/filter.jpg',
+          name: 'filter.jpg',
+          type: MediaType.image,
+          size: 512,
+          lastModified: DateTime(2024),
+          tagIds: const ['from-scan'],
+          directoryId: directoryId,
+        );
+        final persistedModel = scannedModel.copyWith(
+          tagIds: const ['from-cache'],
+        );
+        final removedModel = MediaModel(
+          id: 'media-filter-removed',
+          path: '$directoryPath/removed.jpg',
+          name: 'removed.jpg',
+          type: MediaType.image,
+          size: 700,
+          lastModified: DateTime(2024),
+          tagIds: const ['from-cache'],
+          directoryId: directoryId,
+        );
 
-      when(
-        filesystemDataSource.filterMediaByTags(
-          any,
-          any,
-          any,
-          bookmarkData: anyNamed('bookmarkData'),
-          mediaPersistence: anyNamed('mediaPersistence'),
-        ),
-      ).thenAnswer((_) async => <MediaModel>[scannedModel]);
-      when(isarMediaDataSource.getMediaForDirectory(directoryId)).thenAnswer(
-        (_) async => <MediaModel>[persistedModel, removedModel],
-      );
+        when(
+          filesystemDataSource.filterMediaByTags(
+            any,
+            any,
+            any,
+            bookmarkData: anyNamed('bookmarkData'),
+            mediaPersistence: anyNamed('mediaPersistence'),
+          ),
+        ).thenAnswer((_) async => <MediaModel>[scannedModel]);
+        when(
+          isarMediaDataSource.getMediaForDirectory(directoryId),
+        ).thenAnswer((_) async => <MediaModel>[persistedModel, removedModel]);
 
-      final media = await repository.filterMediaByTagsForDirectory(
-        const ['tag-1'],
-        directoryPath,
-      );
+        final media = await repository.filterMediaByTagsForDirectory(const [
+          'tag-1',
+        ], directoryPath);
 
-      expect(media, hasLength(1));
-      expect(media.first.tagIds, containsAll(const ['from-scan', 'from-cache']));
-      verify(isarMediaDataSource.getMediaForDirectory(directoryId)).called(1);
-      verify(isarMediaDataSource.removeMediaForDirectory(directoryId)).called(1);
-      final captured = verify(isarMediaDataSource.addMedia(captureAny)).captured;
-      final persisted = captured.single as List<MediaModel>;
-      expect(persisted.map((model) => model.id), equals(const ['media-filter']));
-      verifyNever(isarMediaDataSource.getMedia());
-    });
+        expect(media, hasLength(1));
+        expect(
+          media.first.tagIds,
+          containsAll(const ['from-scan', 'from-cache']),
+        );
+        verify(isarMediaDataSource.getMediaForDirectory(directoryId)).called(1);
+        final captured = verify(
+          isarMediaDataSource.replaceDirectoryCache(
+            directoryId,
+            captureAny,
+          ),
+        ).captured;
+        final persisted = captured.single as List<MediaModel>;
+        expect(
+          persisted.map((model) => model.id),
+          equals(const ['media-filter']),
+        );
+        verifyNever(isarMediaDataSource.removeMediaForDirectory(any));
+        verifyNever(isarMediaDataSource.addMedia(any));
+        verifyNever(isarMediaDataSource.getMedia());
+      },
+    );
   });
 
   group('filterMediaByTagsFromDirectory', () {
-    test('replaces only target directory cache and preserves scanned tags', () async {
-      const directoryPath = '/test/filter/from-directory';
-      final directoryId = generateDirectoryId(directoryPath);
-      final scannedModel = MediaModel(
-        id: 'media-filter-directory',
-        path: '$directoryPath/file.jpg',
-        name: 'file.jpg',
-        type: MediaType.image,
-        size: 512,
-        lastModified: DateTime(2024),
-        tagIds: const ['from-scan'],
-        directoryId: directoryId,
-      );
-      final persistedModel = scannedModel.copyWith(tagIds: const ['from-cache']);
-      final removedModel = scannedModel.copyWith(
-        id: 'media-filter-directory-removed',
-        path: '$directoryPath/removed.jpg',
-      );
+    test(
+      'replaces only target directory cache and preserves scanned tags',
+      () async {
+        const directoryPath = '/test/filter/from-directory';
+        final directoryId = generateDirectoryId(directoryPath);
+        final scannedModel = MediaModel(
+          id: 'media-filter-directory',
+          path: '$directoryPath/file.jpg',
+          name: 'file.jpg',
+          type: MediaType.image,
+          size: 512,
+          lastModified: DateTime(2024),
+          tagIds: const ['from-scan'],
+          directoryId: directoryId,
+        );
+        final persistedModel = scannedModel.copyWith(
+          tagIds: const ['from-cache'],
+        );
+        final removedModel = scannedModel.copyWith(
+          id: 'media-filter-directory-removed',
+          path: '$directoryPath/removed.jpg',
+        );
 
-      when(
-        filesystemDataSource.filterMediaByTags(
-          any,
-          any,
-          any,
-          bookmarkData: anyNamed('bookmarkData'),
-          mediaPersistence: anyNamed('mediaPersistence'),
-        ),
-      ).thenAnswer((_) async => <MediaModel>[scannedModel]);
-      when(isarMediaDataSource.getMediaForDirectory(directoryId)).thenAnswer(
-        (_) async => <MediaModel>[persistedModel, removedModel],
-      );
+        when(
+          filesystemDataSource.filterMediaByTags(
+            any,
+            any,
+            any,
+            bookmarkData: anyNamed('bookmarkData'),
+            mediaPersistence: anyNamed('mediaPersistence'),
+          ),
+        ).thenAnswer((_) async => <MediaModel>[scannedModel]);
+        when(
+          isarMediaDataSource.getMediaForDirectory(directoryId),
+        ).thenAnswer((_) async => <MediaModel>[persistedModel, removedModel]);
 
-      final media = await repository.filterMediaByTagsFromDirectory(
-        const ['tag-1'],
-        directoryPath,
-        directoryId,
-      );
+        final media = await repository.filterMediaByTagsFromDirectory(
+          const ['tag-1'],
+          directoryPath,
+          directoryId,
+        );
 
-      expect(media, hasLength(1));
-      expect(media.first.tagIds, containsAll(const ['from-scan', 'from-cache']));
-      verify(isarMediaDataSource.getMediaForDirectory(directoryId)).called(1);
-      verify(isarMediaDataSource.removeMediaForDirectory(directoryId)).called(1);
-      final captured = verify(isarMediaDataSource.addMedia(captureAny)).captured;
-      final persisted = captured.single as List<MediaModel>;
-      expect(
-        persisted.map((model) => model.id),
-        equals(const ['media-filter-directory']),
-      );
-      verifyNever(isarMediaDataSource.removeMediaForDirectory('other-directory'));
-    });
+        expect(media, hasLength(1));
+        expect(
+          media.first.tagIds,
+          containsAll(const ['from-scan', 'from-cache']),
+        );
+        verify(isarMediaDataSource.getMediaForDirectory(directoryId)).called(1);
+        final captured = verify(
+          isarMediaDataSource.replaceDirectoryCache(
+            directoryId,
+            captureAny,
+          ),
+        ).captured;
+        final persisted = captured.single as List<MediaModel>;
+        expect(
+          persisted.map((model) => model.id),
+          equals(const ['media-filter-directory']),
+        );
+        verifyNever(isarMediaDataSource.removeMediaForDirectory(any));
+        verifyNever(isarMediaDataSource.addMedia(any));
+        verifyNever(
+          isarMediaDataSource.replaceDirectoryCache(
+            'other-directory',
+            any,
+          ),
+        );
+      },
+    );
   });
 
   group('getMediaById', () {
@@ -296,14 +373,20 @@ void main() {
         lastModified: DateTime(2024),
       );
 
-      when(isarMediaDataSource.getMedia()).thenAnswer((_) async => [persistedModel]);
-      when(directoryRepository.getDirectoryById(directoryId)).thenAnswer((_) async => directory);
-      when(filesystemDataSource.getMediaById(
-        any,
-        any,
-        any,
-        bookmarkData: anyNamed('bookmarkData'),
-      )).thenAnswer((_) async => refreshedModel);
+      when(
+        isarMediaDataSource.getMedia(),
+      ).thenAnswer((_) async => [persistedModel]);
+      when(
+        directoryRepository.getDirectoryById(directoryId),
+      ).thenAnswer((_) async => directory);
+      when(
+        filesystemDataSource.getMediaById(
+          any,
+          any,
+          any,
+          bookmarkData: anyNamed('bookmarkData'),
+        ),
+      ).thenAnswer((_) async => refreshedModel);
 
       final result = await repository.getMediaById('media-1');
 
@@ -334,14 +417,20 @@ void main() {
         lastModified: DateTime(2024),
       );
 
-      when(isarMediaDataSource.getMedia()).thenAnswer((_) async => [persistedModel]);
-      when(directoryRepository.getDirectoryById(directoryId)).thenAnswer((_) async => directory);
-      when(filesystemDataSource.getMediaById(
-        any,
-        any,
-        any,
-        bookmarkData: anyNamed('bookmarkData'),
-      )).thenAnswer((_) async => null);
+      when(
+        isarMediaDataSource.getMedia(),
+      ).thenAnswer((_) async => [persistedModel]);
+      when(
+        directoryRepository.getDirectoryById(directoryId),
+      ).thenAnswer((_) async => directory);
+      when(
+        filesystemDataSource.getMediaById(
+          any,
+          any,
+          any,
+          bookmarkData: anyNamed('bookmarkData'),
+        ),
+      ).thenAnswer((_) async => null);
 
       final result = await repository.getMediaById('media-2');
 
@@ -373,14 +462,19 @@ void main() {
       );
 
       when(isarMediaDataSource.getMedia()).thenAnswer((_) async => []);
-      when(directoryRepository.getDirectories()).thenAnswer((_) async => [directory]);
-      when(filesystemDataSource.getMediaById(
-        any,
-        any,
-        any,
-        bookmarkData: anyNamed('bookmarkData'),
-      )).thenAnswer((invocation) async {
-        final requestedDirectoryId = invocation.positionalArguments[2] as String;
+      when(
+        directoryRepository.getDirectories(),
+      ).thenAnswer((_) async => [directory]);
+      when(
+        filesystemDataSource.getMediaById(
+          any,
+          any,
+          any,
+          bookmarkData: anyNamed('bookmarkData'),
+        ),
+      ).thenAnswer((invocation) async {
+        final requestedDirectoryId =
+            invocation.positionalArguments[2] as String;
         if (requestedDirectoryId == directoryId) {
           return scannedModel;
         }
@@ -395,4 +489,405 @@ void main() {
       verify(directoryRepository.getDirectories()).called(1);
     });
   });
+
+  group('failure-safe refresh', () {
+    test('a failed scan leaves the previous cache untouched', () async {
+      when(
+        filesystemDataSource.scanMediaForDirectory(
+          any,
+          any,
+          bookmarkData: anyNamed('bookmarkData'),
+        ),
+      ).thenThrow(DirectoryScanError('disk vanished'));
+
+      await expectLater(
+        repository.getMediaForDirectoryPath('/test/failing'),
+        throwsA(isA<DirectoryScanError>()),
+      );
+      verifyNever(isarMediaDataSource.replaceDirectoryCache(any, any));
+      verifyNever(isarMediaDataSource.removeMediaForDirectory(any));
+      verifyNever(isarMediaDataSource.addMedia(any));
+    });
+
+    test('a failing replace surfaces loudly without silent tag loss',
+        () async {
+      const directoryPath = '/test/loud-failure';
+      final directoryId = generateDirectoryId(directoryPath);
+      final scannedModel = MediaModel(
+        id: 'media-loud',
+        path: '$directoryPath/file.jpg',
+        name: 'file.jpg',
+        type: MediaType.image,
+        size: 128,
+        lastModified: DateTime(2024),
+        tagIds: const [],
+        directoryId: directoryId,
+      );
+      when(
+        filesystemDataSource.scanMediaForDirectory(
+          any,
+          any,
+          bookmarkData: anyNamed('bookmarkData'),
+        ),
+      ).thenAnswer((_) async => <MediaModel>[scannedModel]);
+      when(
+        isarMediaDataSource.getMediaForDirectory(directoryId),
+      ).thenAnswer((_) async => <MediaModel>[]);
+      when(
+        isarMediaDataSource.replaceDirectoryCache(any, any),
+      ).thenThrow(Exception('injected replace failure'));
+
+      await expectLater(
+        repository.getMediaForDirectoryPath(directoryPath),
+        throwsA(isA<DirectoryScanError>()),
+      );
+      verify(
+        isarMediaDataSource.replaceDirectoryCache(directoryId, any),
+      ).called(1);
+    });
+  });
+
+  group('temp-filesystem refresh with real stores', () {
+    late Directory tempRoot;
+    late InMemoryDirectoryCollectionStore realDirectoryStore;
+    late InMemoryMediaCollectionStore realMediaStore;
+    late InMemoryTagCollectionStore realTagStore;
+    late IsarMediaDataSource realMediaDataSource;
+    late _StaticDirectoryRepository staticDirectories;
+
+    DirectoryEntity rootEntity(String path) {
+      return DirectoryEntity(
+        id: generateDirectoryId(path),
+        path: path,
+        name: path.split(Platform.pathSeparator).last,
+        thumbnailPath: null,
+        tagIds: const [],
+        profileIds: const ['repo-profile'],
+        lastModified: DateTime(2024),
+        bookmarkData: path,
+      );
+    }
+
+    Future<void> seedDirectoryRow(String path) async {
+      await realDirectoryStore.put(
+        DirectoryModel(
+          id: generateDirectoryId(path),
+          path: path,
+          name: path.split(Platform.pathSeparator).last,
+          profileIds: const ['repo-profile'],
+          lastModified: DateTime(2024),
+        ).toCollection(),
+      );
+    }
+
+    FilesystemMediaRepositoryImpl buildRepository() {
+      final bookmark = _EchoBookmarkService();
+      final permissions = _GrantingPermissionService();
+      return FilesystemMediaRepositoryImpl(
+        bookmark,
+        staticDirectories,
+        realMediaDataSource,
+        permissionService: permissions,
+        filesystemDataSource: FilesystemMediaDataSource(bookmark, permissions),
+      );
+    }
+
+    setUp(() async {
+      tempRoot = await Directory.systemTemp.createTemp('p1-repo-');
+      addTearDown(() async {
+        if (await tempRoot.exists()) {
+          await tempRoot.delete(recursive: true);
+        }
+      });
+      realDirectoryStore = InMemoryDirectoryCollectionStore();
+      realMediaStore = InMemoryMediaCollectionStore();
+      realTagStore = InMemoryTagCollectionStore();
+      realMediaDataSource = IsarMediaDataSource(
+        FakeIsarDatabase(),
+        profileId: 'repo-profile',
+        mediaStoreBuilder: (_) => realMediaStore,
+        directoryStoreBuilder: (_) => realDirectoryStore,
+        tagStoreBuilder: (_) => realTagStore,
+      );
+      staticDirectories = _StaticDirectoryRepository(<DirectoryEntity>[]);
+    });
+
+    test(
+      'rescan picks up changes once, skips hidden and nested roots',
+      () async {
+        final sub = Directory('${tempRoot.path}/sub')..createSync();
+        Directory('${tempRoot.path}/other').createSync();
+        Directory('${tempRoot.path}/.hidden').createSync();
+        File('${tempRoot.path}/keep.jpg').writeAsBytesSync(const <int>[1]);
+        File('${tempRoot.path}/gone.jpg').writeAsBytesSync(const <int>[1]);
+        File('${sub.path}/nested.jpg').writeAsBytesSync(const <int>[1]);
+        File(
+          '${tempRoot.path}/.hidden/secret.jpg',
+        ).writeAsBytesSync(const <int>[1]);
+
+        staticDirectories.directories.addAll(<DirectoryEntity>[
+          rootEntity(tempRoot.path),
+          rootEntity(sub.path),
+        ]);
+        await seedDirectoryRow(tempRoot.path);
+        await seedDirectoryRow(sub.path);
+        final realRepository = buildRepository();
+
+        final rootId = generateDirectoryId(tempRoot.path);
+        await realRepository.getMediaForDirectoryPath(tempRoot.path);
+        final cached = await realMediaDataSource.getMediaForDirectory(rootId);
+        final keep = cached.firstWhere((item) => item.name == 'keep.jpg');
+        await realMediaDataSource.updateMediaTags(keep.id, const <String>[
+          'retained',
+        ]);
+
+        File('${tempRoot.path}/gone.jpg').deleteSync();
+        File('${tempRoot.path}/new.jpg').writeAsBytesSync(const <int>[1]);
+
+        final progress = <List<int>>[];
+        final total = await realRepository.rescanLibrary(
+          onProgress: (done, whole) => progress.add(<int>[done, whole]),
+        );
+
+        // root, the nested root (its own pass), and other — hidden skipped and
+        // the nested subtree never walked twice.
+        expect(total, 3);
+        expect(progress.last, <int>[3, 3]);
+        expect(progress.map((entry) => entry[1]).toSet(), <int>{3});
+
+        final after = await realMediaDataSource.getMedia();
+        final names = <String>{for (final item in after) item.name};
+        expect(
+          names,
+          containsAll(<String>[
+            'keep.jpg',
+            'new.jpg',
+            'sub',
+            'other',
+            'nested.jpg',
+          ]),
+        );
+        expect(names, isNot(contains('gone.jpg')));
+        expect(names, isNot(contains('secret.jpg')));
+        final keepAfter = after.firstWhere((item) => item.name == 'keep.jpg');
+        expect(keepAfter.tagIds, contains('retained'));
+      },
+    );
+
+    test(
+      'nested tracked roots are rescanned below their first level',
+      () async {
+        // A/B/C layout: B is tracked inside A, C is an untracked child of B.
+        final rootA = Directory('${tempRoot.path}/a')..createSync();
+        final rootB = Directory('${rootA.path}/b')..createSync();
+        final dirC = Directory('${rootB.path}/c')..createSync();
+        File('${rootA.path}/f.jpg').writeAsBytesSync(const <int>[1]);
+        File('${rootB.path}/g.jpg').writeAsBytesSync(const <int>[1]);
+        File('${dirC.path}/h.jpg').writeAsBytesSync(const <int>[1]);
+        // A scanner-excluded directory name: enumeration must use the same
+        // exclusion predicate as the scan, not just the dot-directory check.
+        final excluded = Directory('${rootA.path}/Thumbs.db')..createSync();
+        File('${excluded.path}/junk.jpg').writeAsBytesSync(const <int>[1]);
+
+        staticDirectories.directories.addAll(<DirectoryEntity>[
+          rootEntity(tempRoot.path),
+          rootEntity(rootA.path),
+          rootEntity(rootB.path),
+        ]);
+        await seedDirectoryRow(tempRoot.path);
+        await seedDirectoryRow(rootA.path);
+        await seedDirectoryRow(rootB.path);
+        final realRepository = buildRepository();
+
+        final total = await realRepository.rescanLibrary();
+
+        // tempRoot, a, b and c — but never the excluded directory. B keeps
+        // its own bookmark-scoped pass, and that pass descends below B's
+        // first level to find C.
+        expect(total, 4);
+        final after = await realMediaDataSource.getMedia();
+        final names = <String>{for (final item in after) item.name};
+        expect(
+          names,
+          containsAll(<String>['f.jpg', 'g.jpg', 'c', 'h.jpg']),
+        );
+        expect(names, isNot(contains('junk.jpg')));
+      },
+    );
+
+    test(
+      'prune removes confirmed-missing rows, retains unverifiable ones',
+      () async {
+        final verifiedDir = Directory('${tempRoot.path}/verified')
+          ..createSync();
+        // Tracked root with a null bookmark: rows beneath it resolve to a
+        // null bookmark, so prune must retain them as unverifiable via the
+        // bookmark==null branch (not the outside-every-root filter).
+        final unverifiableDir = Directory('${tempRoot.path}/unverifiable')
+          ..createSync();
+        File('${verifiedDir.path}/stay.jpg').writeAsBytesSync(const <int>[1]);
+        File('${verifiedDir.path}/doomed.jpg').writeAsBytesSync(const <int>[1]);
+
+        staticDirectories.directories.add(rootEntity(verifiedDir.path));
+        staticDirectories.directories.add(
+          DirectoryEntity(
+            id: generateDirectoryId(unverifiableDir.path),
+            path: unverifiableDir.path,
+            name: 'unverifiable',
+            thumbnailPath: null,
+            tagIds: const [],
+            profileIds: const ['repo-profile'],
+            lastModified: DateTime(2024),
+            bookmarkData: null,
+          ),
+        );
+        await seedDirectoryRow(verifiedDir.path);
+        await seedDirectoryRow(unverifiableDir.path);
+        final realRepository = buildRepository();
+
+        await realRepository.getMediaForDirectoryPath(verifiedDir.path);
+        final cached = await realMediaDataSource.getMedia();
+        final stay = cached.firstWhere((item) => item.name == 'stay.jpg');
+        final doomed = cached.firstWhere((item) => item.name == 'doomed.jpg');
+        await realMediaDataSource.updateMediaTags(stay.id, const <String>[
+          'kept-tag',
+        ]);
+        // Cached but under a null-bookmark root: missing on disk, yet
+        // unverifiable, so it must be retained with its tags.
+        await realMediaStore.put(
+          MediaModel(
+            id: 'ghost-1',
+            path: '${unverifiableDir.path}/ghost.jpg',
+            name: 'ghost.jpg',
+            type: MediaType.image,
+            size: 1,
+            lastModified: DateTime(2024),
+            tagIds: const <String>['ghost-tag'],
+            directoryId: generateDirectoryId(unverifiableDir.path),
+          ).toCollection(),
+        );
+
+        File('${verifiedDir.path}/doomed.jpg').deleteSync();
+
+        final pruned = await realRepository.pruneMissingMedia();
+        expect(pruned, 1);
+        expect(await realMediaStore.getByMediaId(doomed.id), isNull);
+
+        final stayAfter = await realMediaStore.getByMediaId(stay.id);
+        expect(stayAfter, isNotNull);
+        expect(stayAfter!.tagIds, contains('kept-tag'));
+
+        final ghostAfter = await realMediaStore.getByMediaId('ghost-1');
+        expect(ghostAfter, isNotNull);
+        expect(ghostAfter!.tagIds, contains('ghost-tag'));
+      },
+    );
+    test(
+      'streams, counts and prunes a 300-row cache in bounded batches',
+      () async {
+        for (var index = 0; index < 300; index += 1) {
+          File(
+            '${tempRoot.path}/f-$index.jpg',
+          ).writeAsBytesSync(const <int>[1]);
+        }
+
+        staticDirectories.directories.add(rootEntity(tempRoot.path));
+        await seedDirectoryRow(tempRoot.path);
+        final realRepository = buildRepository();
+
+        await realRepository.getMediaForDirectoryPath(tempRoot.path);
+
+        // One seed, three assertions: bounded streaming, union equality with
+        // the cached library, and an exact count over the same rows.
+        final batches = <List<MediaModel>>[];
+        await for (final batch in realMediaDataSource.streamMediaBatches()) {
+          batches.add(batch);
+        }
+        expect(batches.length, 2);
+        expect(batches[0].length, 256);
+        expect(batches[1].length, 44);
+        final cached = await realMediaDataSource.getMedia();
+        expect(cached, hasLength(300));
+        expect(
+          <String>{
+            for (final batch in batches)
+              for (final item in batch) item.id,
+          },
+          <String>{for (final item in cached) item.id},
+        );
+        expect(
+          await realMediaDataSource.countMedia(const MediaQuery(pageSize: 100)),
+          300,
+        );
+
+        File('${tempRoot.path}/f-0.jpg').deleteSync();
+        expect(await realRepository.pruneMissingMedia(), 1);
+        expect(
+          await realMediaDataSource.countMedia(const MediaQuery(pageSize: 100)),
+          299,
+        );
+      },
+    );
+  });
+}
+
+class _EchoBookmarkService extends Fake implements BookmarkService {
+  @override
+  Future<bool> isBookmarkValid(String bookmarkData) async => true;
+
+  @override
+  Future<String> startAccessingBookmark(String bookmarkData) async =>
+      bookmarkData;
+
+  @override
+  Future<void> stopAccessingBookmark(String bookmarkData) async {}
+}
+
+class _GrantingPermissionService extends Fake implements PermissionService {
+  @override
+  Future<PermissionStatus> checkDirectoryAccess(
+    String directoryPath, {
+    String? bookmarkData,
+  }) async {
+    return PermissionStatus.granted;
+  }
+
+  @override
+  Future<BookmarkValidationResult> validateBookmark(String bookmarkData) async {
+    return const BookmarkValidationResult(isValid: true);
+  }
+
+  @override
+  void logPermissionEvent(
+    String event, {
+    String? path,
+    String? error,
+    String? details,
+  }) {}
+}
+
+class _StaticDirectoryRepository extends Fake implements DirectoryRepository {
+  _StaticDirectoryRepository(this.directories);
+
+  final List<DirectoryEntity> directories;
+
+  @override
+  Future<List<DirectoryEntity>> getDirectories() async =>
+      List<DirectoryEntity>.of(directories);
+
+  @override
+  Future<DirectoryEntity?> getDirectoryById(String id) async {
+    for (final directory in directories) {
+      if (directory.id == id) {
+        return directory;
+      }
+    }
+    return null;
+  }
+
+  @override
+  Future<void> updateDirectoryBookmark(
+    String directoryId,
+    String? bookmarkData,
+  ) async {}
 }

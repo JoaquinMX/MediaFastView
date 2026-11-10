@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -8,6 +10,7 @@ import 'package:media_fast_view/features/media_library/domain/entities/media_ent
 import 'package:media_fast_view/features/media_library/domain/repositories/directory_cover_repository.dart';
 import 'package:media_fast_view/features/media_library/presentation/models/directory_preview.dart';
 import 'package:media_fast_view/features/media_library/presentation/providers/directory_cover_controller.dart';
+import 'package:media_fast_view/features/media_library/presentation/providers/directory_preview_catalog_invalidator.dart';
 import 'package:media_fast_view/features/media_library/presentation/providers/directory_preview_providers.dart';
 import 'package:media_fast_view/features/thumbnails/data/thumbnail_disk_cache.dart';
 import 'package:media_fast_view/features/thumbnails/domain/thumbnail_request.dart';
@@ -40,6 +43,58 @@ class _FakeFileService extends FileService {
       throw const FileSystemException('Cannot scan directory');
     }
     return contentsByPath[directoryPath] ?? <FileSystemEntity>[];
+  }
+
+  @override
+  Future<FileStat> getFileStat(String filePath) async {
+    onFileStat?.call(filePath);
+    return File(filePath).stat();
+  }
+}
+
+class _BlockingFileService extends FileService {
+  _BlockingFileService(this.contentsByPath, this.gate, this.onScanDelta);
+
+  final Map<String, List<FileSystemEntity>> contentsByPath;
+  final Future<void> gate;
+  final void Function(int delta) onScanDelta;
+
+  @override
+  Future<List<FileSystemEntity>> getDirectoryContents(
+    String directoryPath,
+  ) async {
+    onScanDelta(1);
+    try {
+      await gate;
+    } finally {
+      onScanDelta(-1);
+    }
+    return contentsByPath[directoryPath] ?? <FileSystemEntity>[];
+  }
+
+  @override
+  Future<FileStat> getFileStat(String filePath) async {
+    return File(filePath).stat();
+  }
+}
+
+class _GatedFileService extends FileService {
+  _GatedFileService(this.contentsByPath, this.scanFuture, {this.onFileStat});
+
+  final Map<String, List<FileSystemEntity>> contentsByPath;
+  final Future<List<FileSystemEntity>> scanFuture;
+  final void Function(String filePath)? onFileStat;
+
+  /// Entries into the gated scan, so tests can wait for the in-flight
+  /// build deterministically instead of sleeping a fixed window.
+  int scanCalls = 0;
+
+  @override
+  Future<List<FileSystemEntity>> getDirectoryContents(
+    String directoryPath,
+  ) async {
+    scanCalls++;
+    return scanFuture;
   }
 
   @override
@@ -262,6 +317,100 @@ void main() {
         videoC.path,
       ]);
       expect(cache.requests.single.thumbnailSize, ThumbnailSize.medium);
+    },
+  );
+
+  test(
+    'retains the smallest bounded image candidates in sorted order',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'media-fast-view-preview-candidate-bound-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      // Eight images presented largest-first: the catalog must order by
+      // name, not retain scan order, and cap at five previews.
+      const names = <String>[
+        'h.jpg',
+        'g.jpg',
+        'f.jpg',
+        'e.jpg',
+        'd.jpg',
+        'c.jpg',
+        'b.jpg',
+        'a.jpg',
+      ];
+      for (final name in names) {
+        await _writeFile(directory, name);
+      }
+      final container = _createContainer(
+        fileService: _FakeFileService(<String, List<FileSystemEntity>>{
+          directory.path: <FileSystemEntity>[
+            for (final name in names) File('${directory.path}/$name'),
+          ],
+        }),
+        thumbnailDiskCache: _FakeThumbnailDiskCache(<String, String>{}),
+      );
+      addTearDown(container.dispose);
+
+      final catalog = await container.read(
+        directoryPreviewCatalogProvider(_query(directory.path)).future,
+      );
+
+      expect(catalog.previews, hasLength(5));
+      expect(catalog.previews.map((preview) => preview.sourcePath), <String>[
+        for (final name in <String>[
+          'a.jpg',
+          'b.jpg',
+          'c.jpg',
+          'd.jpg',
+          'e.jpg',
+        ])
+          '${directory.path}/$name',
+      ]);
+    },
+  );
+
+  test(
+    'single-preview and strip selects share the catalog ordering and count',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'media-fast-view-preview-derived-selects-',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      for (final name in <String>['c.jpg', 'a.jpg', 'b.jpg']) {
+        await _writeFile(directory, name);
+      }
+      final container = _createContainer(
+        fileService: _FakeFileService(<String, List<FileSystemEntity>>{
+          directory.path: <FileSystemEntity>[
+            for (final name in <String>['c.jpg', 'a.jpg', 'b.jpg'])
+              File('${directory.path}/$name'),
+          ],
+        }),
+        thumbnailDiskCache: _FakeThumbnailDiskCache(<String, String>{}),
+      );
+      addTearDown(container.dispose);
+
+      final catalog = await container.read(
+        directoryPreviewCatalogProvider(_query(directory.path)).future,
+      );
+      final single = await container.read(
+        directoryPreviewProvider(directory.path).future,
+      );
+      final strip = await container.read(
+        directoryPreviewStripProvider(directory.path).future,
+      );
+
+      // The derived selects narrow the same catalog: identical primary,
+      // identical ordered list, identical count.
+      expect(catalog.previews, hasLength(3));
+      expect(single?.sourcePath, catalog.primaryPreview?.sourcePath);
+      expect(
+        strip.previews.map((preview) => preview.sourcePath),
+        catalog.previews.map((preview) => preview.sourcePath),
+      );
+      expect(strip.previews, hasLength(catalog.previews.length));
+      expect(strip.hasStaleCustomCover, catalog.hasStaleCustomCover);
     },
   );
 
@@ -825,4 +974,382 @@ void main() {
     expect((await container.read(provider.future)).isEmpty, isTrue);
     expect(fileService.readCountForPath(directoryPath), 1);
   });
+
+  test('equal queries share one scan while live', () async {
+    const directoryPath = '/tmp/catalog-shared-query';
+    final fileService = _FakeFileService(<String, List<FileSystemEntity>>{
+      directoryPath: <FileSystemEntity>[File('$directoryPath/one.jpg')],
+    });
+    final container = _createContainer(
+      fileService: fileService,
+      thumbnailDiskCache: _FakeThumbnailDiskCache(<String, String>{}),
+    );
+    addTearDown(container.dispose);
+    final subscription = container.listen<AsyncValue<DirectoryPreviewCatalog>>(
+      directoryPreviewCatalogProvider(_query(directoryPath)),
+      (_, __) {},
+      fireImmediately: true,
+    );
+    addTearDown(subscription.close);
+
+    final first = await container.read(
+      directoryPreviewCatalogProvider(_query(directoryPath)).future,
+    );
+    final second = await container.read(
+      directoryPreviewCatalogProvider(_query(directoryPath)).future,
+    );
+
+    expect(first.primaryPreview?.sourcePath, '$directoryPath/one.jpg');
+    expect(second.primaryPreview?.sourcePath, '$directoryPath/one.jpg');
+    expect(fileService.readCountForPath(directoryPath), 1);
+  });
+
+  test(
+    'refetches an idle catalog after the keep-alive window expires',
+    () async {
+      // Timing note: the catalog keep-alive is 500ms
+      // (_previewProviderKeepAliveDuration). The delays below are
+      // deliberately generous — 100ms of idle must NOT expire (5x margin
+      // under the window) while 650ms of idle MUST (150ms past it) — so
+      // ordinary CI jitter cannot flip either assertion. This file does not
+      // run under FakeAsync, so wall-clock delays with wide margins are the
+      // honest option; no production timing is asserted tightly.
+      const directoryPath = '/tmp/catalog-expiry';
+      final fileService = _FakeFileService(<String, List<FileSystemEntity>>{
+        directoryPath: <FileSystemEntity>[File('$directoryPath/one.jpg')],
+      });
+      final container = _createContainer(
+        fileService: fileService,
+        thumbnailDiskCache: _FakeThumbnailDiskCache(<String, String>{}),
+      );
+      addTearDown(container.dispose);
+      final provider = directoryPreviewCatalogProvider(_query(directoryPath));
+
+      final firstSubscription = container
+          .listen<AsyncValue<DirectoryPreviewCatalog>>(
+            provider,
+            (_, __) {},
+            fireImmediately: true,
+          );
+      expect(
+        (await container.read(provider.future)).primaryPreview?.sourcePath,
+        '$directoryPath/one.jpg',
+      );
+      expect(fileService.readCountForPath(directoryPath), 1);
+      firstSubscription.close();
+
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      await container.pump();
+      final secondSubscription = container
+          .listen<AsyncValue<DirectoryPreviewCatalog>>(
+            provider,
+            (_, __) {},
+            fireImmediately: true,
+          );
+      expect(
+        (await container.read(provider.future)).primaryPreview?.sourcePath,
+        '$directoryPath/one.jpg',
+      );
+      expect(fileService.readCountForPath(directoryPath), 1);
+      secondSubscription.close();
+
+      await Future<void>.delayed(const Duration(milliseconds: 650));
+      await container.pump();
+      final thirdSubscription = container
+          .listen<AsyncValue<DirectoryPreviewCatalog>>(
+            provider,
+            (_, __) {},
+            fireImmediately: true,
+          );
+      addTearDown(thirdSubscription.close);
+      expect(
+        (await container.read(provider.future)).primaryPreview?.sourcePath,
+        '$directoryPath/one.jpg',
+      );
+      expect(fileService.readCountForPath(directoryPath), 2);
+    },
+  );
+
+  test('bounds concurrent catalog scans', () async {
+    final gate = Completer<void>();
+    var currentScans = 0;
+    var maxConcurrentScans = 0;
+    final contents = <String, List<FileSystemEntity>>{};
+    for (var index = 0; index < 8; index += 1) {
+      contents['/tmp/catalog-concurrency-$index'] = <FileSystemEntity>[];
+    }
+    final fileService = _BlockingFileService(contents, gate.future, (delta) {
+      currentScans += delta;
+      maxConcurrentScans = max(maxConcurrentScans, currentScans);
+    });
+    final container = _createContainer(
+      fileService: fileService,
+      thumbnailDiskCache: _FakeThumbnailDiskCache(<String, String>{}),
+    );
+    addTearDown(container.dispose);
+
+    final futures = <Future<DirectoryPreviewCatalog>>[
+      for (var index = 0; index < 8; index += 1)
+        container.read(
+          directoryPreviewCatalogProvider(
+            _query('/tmp/catalog-concurrency-$index'),
+          ).future,
+        ),
+    ];
+    // Wait until the provider gate saturates: the first
+    // [directoryPreviewCatalogMaxConcurrency] builds block in the scan gate
+    // while the rest queue on the provider gate. Polling (instead of a fixed
+    // sleep plus a single sample) keeps slow CI from missing the window and
+    // keeps fast scheduling from sampling before every build has arrived.
+    final target = min(8, directoryPreviewCatalogMaxConcurrency);
+    final deadline = DateTime.now().add(const Duration(seconds: 10));
+    while (currentScans < target && DateTime.now().isBefore(deadline)) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+
+    // Saturation must actually be observed: without it the bound below would
+    // pass vacuously on a serialized schedule instead of proving the limit.
+    expect(currentScans, equals(target));
+    expect(
+      currentScans,
+      lessThanOrEqualTo(directoryPreviewCatalogMaxConcurrency),
+    );
+    expect(
+      maxConcurrentScans,
+      lessThanOrEqualTo(directoryPreviewCatalogMaxConcurrency),
+    );
+    gate.complete();
+    final catalogs = await Future.wait(futures);
+    expect(catalogs, hasLength(8));
+    expect(
+      maxConcurrentScans,
+      lessThanOrEqualTo(directoryPreviewCatalogMaxConcurrency),
+    );
+  });
+
+  test(
+    'a build cancelled after permit handover does not leak the permit',
+    () async {
+      // Gate-health regression test: cancelling in-flight catalog builds
+      // (synchronously after the read, so the token dies while the build
+      // is still working — at or just after its permit handover) must hand
+      // every permit back. A leaked permit would strand one gate slot per
+      // cancelled build until all four are gone and fresh builds queue
+      // forever; this fails loudly via the timeout below instead.
+      final contents = <String, List<FileSystemEntity>>{
+        for (var index = 0;
+            index < directoryPreviewCatalogMaxConcurrency;
+            index += 1)
+          '/tmp/catalog-cancel-$index': <FileSystemEntity>[
+            File('/tmp/catalog-cancel-$index/one.jpg'),
+          ],
+        '/tmp/catalog-cancel-fresh': <FileSystemEntity>[
+          File('/tmp/catalog-cancel-fresh/one.jpg'),
+        ],
+      };
+      final container = _createContainer(
+        fileService: _FakeFileService(contents),
+        thumbnailDiskCache: _FakeThumbnailDiskCache(<String, String>{}),
+      );
+      addTearDown(container.dispose);
+
+      for (var index = 0;
+          index < directoryPreviewCatalogMaxConcurrency;
+          index += 1) {
+        final provider = directoryPreviewCatalogProvider(
+          _query('/tmp/catalog-cancel-$index'),
+        );
+        final subscription = container.listen<
+          AsyncValue<DirectoryPreviewCatalog>
+        >(provider, (_, __) {}, fireImmediately: true);
+        final stale = container.read(provider.future);
+        // Cancel the in-flight build after its permit handover.
+        container.invalidate(provider);
+        // The stale build still completes (with a discarded empty catalog).
+        await stale;
+        subscription.close();
+        // Drop the rebuild so iterations do not share state.
+        container.invalidate(provider);
+      }
+
+      // Every permit was handed out and must have come back: a fresh wave
+      // of builds still runs instead of queueing forever on a leaked gate.
+      final fresh = await container
+          .read(
+            directoryPreviewCatalogProvider(
+              _query('/tmp/catalog-cancel-fresh'),
+            ).future,
+          )
+          .timeout(const Duration(seconds: 10));
+      expect(
+        fresh.primaryPreview?.sourcePath,
+        '/tmp/catalog-cancel-fresh/one.jpg',
+      );
+    },
+  );
+  test('does not rescan an unrelated directory after a mutation', () async {
+    const directoryA = '/tmp/catalog-isolation-a';
+    const directoryB = '/tmp/catalog-isolation-b';
+    final fileService = _FakeFileService(<String, List<FileSystemEntity>>{
+      directoryA: <FileSystemEntity>[File('$directoryA/one.jpg')],
+      directoryB: <FileSystemEntity>[File('$directoryB/one.jpg')],
+    });
+    final container = _createContainer(
+      fileService: fileService,
+      thumbnailDiskCache: _FakeThumbnailDiskCache(<String, String>{}),
+    );
+    addTearDown(container.dispose);
+    final providerA = directoryPreviewCatalogProvider(_query(directoryA));
+    final subscriptionA = container.listen<AsyncValue<DirectoryPreviewCatalog>>(
+      providerA,
+      (_, __) {},
+      fireImmediately: true,
+    );
+    addTearDown(subscriptionA.close);
+    final providerB = directoryPreviewCatalogProvider(_query(directoryB));
+    final subscriptionB = container.listen<AsyncValue<DirectoryPreviewCatalog>>(
+      providerB,
+      (_, __) {},
+      fireImmediately: true,
+    );
+    addTearDown(subscriptionB.close);
+
+    expect(
+      (await container.read(providerA.future)).primaryPreview?.sourcePath,
+      '$directoryA/one.jpg',
+    );
+    expect(fileService.readCountForPath(directoryA), 1);
+
+    fileService.contentsByPath[directoryB] = <FileSystemEntity>[
+      File('$directoryB/two.jpg'),
+    ];
+    container.read(mediaMutationBusProvider.notifier).publishDeleted(
+      <MediaEntity>[_media('$directoryB/one.jpg')],
+    );
+    await container.pump();
+
+    expect(
+      (await container.read(providerB.future)).primaryPreview?.sourcePath,
+      '$directoryB/two.jpg',
+    );
+    expect(fileService.readCountForPath(directoryB), 2);
+    expect(fileService.readCountForPath(directoryA), 1);
+  });
+
+  test(
+    'bounds path-revision bookkeeping without suppressing invalidations',
+    () async {
+      const directoryPath = '/tmp/catalog-rollover';
+      final fileService = _FakeFileService(<String, List<FileSystemEntity>>{
+        directoryPath: <FileSystemEntity>[File('$directoryPath/one.jpg')],
+      });
+      final container = _createContainer(
+        fileService: fileService,
+        thumbnailDiskCache: _FakeThumbnailDiskCache(<String, String>{}),
+      );
+      addTearDown(container.dispose);
+      final revisions = container.read(
+        directoryPreviewCatalogRevisionProvider.notifier,
+      );
+
+      final overflow = DirectoryPreviewCatalogRevisions.maxPathRevisions + 50;
+      for (var index = 0; index < overflow; index += 1) {
+        revisions.invalidateDirectory('/tmp/catalog-rollover-filler-$index');
+      }
+      // One more invalidation for the watched directory, then overflow again so
+      // its entry is guaranteed to be evicted at least once.
+      revisions.invalidateDirectory(directoryPath);
+      final revisionBeforeEviction = container
+          .read(directoryPreviewCatalogRevisionProvider)
+          .revisionFor(directoryPath);
+      for (var index = 0; index < overflow; index += 1) {
+        revisions.invalidateDirectory('/tmp/catalog-rollover-second-$index');
+      }
+
+      final state = container.read(directoryPreviewCatalogRevisionProvider);
+      expect(
+        state.pathRevisions.length,
+        lessThanOrEqualTo(DirectoryPreviewCatalogRevisions.maxPathRevisions),
+      );
+      // Eviction folds each dropped counter into globalRevision, so live
+      // paths can only over-invalidate (move forward), never suppress.
+      // The correct invariant is monotonicity, not exact equality.
+      expect(
+        state.revisionFor(directoryPath),
+        greaterThanOrEqualTo(revisionBeforeEviction),
+      );
+
+      final provider = directoryPreviewCatalogProvider(_query(directoryPath));
+      final subscription = container
+          .listen<AsyncValue<DirectoryPreviewCatalog>>(
+            provider,
+            (_, __) {},
+            fireImmediately: true,
+          );
+      addTearDown(subscription.close);
+      expect(
+        (await container.read(provider.future)).primaryPreview?.sourcePath,
+        '$directoryPath/one.jpg',
+      );
+      expect(fileService.readCountForPath(directoryPath), 1);
+
+      // An active invalidation after rollover still refreshes the live catalog.
+      fileService.contentsByPath[directoryPath] = <FileSystemEntity>[
+        File('$directoryPath/two.jpg'),
+      ];
+      revisions.invalidateDirectory(directoryPath);
+      await container.pump();
+      expect(
+        (await container.read(provider.future)).primaryPreview?.sourcePath,
+        '$directoryPath/two.jpg',
+      );
+      expect(fileService.readCountForPath(directoryPath), 2);
+    },
+  );
+
+  test(
+    'discards a disposed build instead of touching the filesystem',
+    () async {
+      const directoryPath = '/tmp/catalog-disposed-build';
+      final scanGate = Completer<List<FileSystemEntity>>();
+      final statPaths = <String>[];
+      final fileService = _GatedFileService(
+        <String, List<FileSystemEntity>>{
+          directoryPath: <FileSystemEntity>[File('$directoryPath/one.jpg')],
+        },
+        scanGate.future,
+        onFileStat: statPaths.add,
+      );
+      final container = _createContainer(
+        fileService: fileService,
+        thumbnailDiskCache: _FakeThumbnailDiskCache(<String, String>{}),
+        directoryCoverRepository: _FakeDirectoryCoverRepository(
+          DirectoryCoverEntity.media(
+            directoryPath: directoryPath,
+            sourceFileName: 'one.jpg',
+            mediaType: MediaType.image,
+            updatedAt: DateTime(2025),
+          ),
+        ),
+      );
+
+      final provider = directoryPreviewCatalogProvider(_query(directoryPath));
+      final pending = container.read(provider.future);
+      // Wait until the build has entered the in-flight scan, then dispose
+      // underneath it: a deterministic gate instead of a fixed sleep.
+      final scanDeadline = DateTime.now().add(const Duration(seconds: 10));
+      while (fileService.scanCalls == 0 &&
+          DateTime.now().isBefore(scanDeadline)) {
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+      expect(fileService.scanCalls, 1);
+      container.dispose();
+      scanGate.complete(<FileSystemEntity>[File('$directoryPath/one.jpg')]);
+
+      final catalog = await pending;
+      expect(catalog.isEmpty, isTrue);
+      // No custom metadata resolution ran after disposal.
+      expect(statPaths, isEmpty);
+    },
+  );
 }

@@ -1,4 +1,4 @@
-import 'dart:io';
+import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_fast_view/core/error/app_error.dart';
@@ -244,6 +244,57 @@ class _FakeFavoritesRepository implements FavoritesRepository {
       super.noSuchMethod(invocation);
 }
 
+/// Delegates persistence to an inner source but streams one page of a
+/// subtree before failing, so the purge fallback runs after a partial flush.
+class _PartialStreamMediaSource extends IsarMediaDataSource {
+  _PartialStreamMediaSource(this._inner)
+    : super(FakeIsarDatabase(), profileId: 'profile-1');
+
+  final IsarMediaDataSource _inner;
+
+  /// Sizes of every removeMediaByIds chunk, in call order.
+  final List<int> removedChunkSizes = <int>[];
+
+  @override
+  Future<List<MediaModel>> getMedia() => _inner.getMedia();
+
+  @override
+  Future<void> upsertMedia(List<MediaModel> media) =>
+      _inner.upsertMedia(media);
+
+  @override
+  Future<List<MediaModel>> getMediaUnderPath(String directoryPath) =>
+      _inner.getMediaUnderPath(directoryPath);
+
+  @override
+  Stream<List<MediaModel>> streamMediaUnderPath(String directoryPath) async* {
+    final all = await _inner.getMediaUnderPath(directoryPath);
+    // Mirror production semantics: the subtree stream covers rows *under*
+    // the path, never the folder row itself (it is already queued).
+    final descendants = all
+        .where((row) => row.path != directoryPath)
+        .toList(growable: false);
+    final half = descendants.length ~/ 2;
+    if (half > 0) {
+      yield descendants.sublist(0, half);
+    }
+    throw StateError('injected subtree stream failure');
+  }
+
+  @override
+  Future<void> removeMediaByIds(List<String> mediaIds) {
+    removedChunkSizes.add(mediaIds.length);
+    return _inner.removeMediaByIds(mediaIds);
+  }
+
+  @override
+  Future<void> removeMediaForDirectory(String directoryId) =>
+      _inner.removeMediaForDirectory(directoryId);
+
+  @override
+  int get generation => _inner.generation;
+}
+
 MediaEntity _media({
   MediaType type = MediaType.image,
   String directoryId = 'dir-1',
@@ -307,7 +358,7 @@ void main() {
   late _FakeFavoritesRepository favoritesRepo;
   late IsarMediaDataSource mediaDataSource;
 
-  FileOperationsViewModel buildViewModel() {
+  FileOperationsViewModel buildViewModel({bool isMacOS = true}) {
     return FileOperationsViewModel(
       DeleteFileUseCase(repo),
       DeleteDirectoryUseCase(repo),
@@ -323,6 +374,10 @@ void main() {
         _NoopBookmarkService(),
       ),
       mediaDataSource,
+      // Only the native Trash/move channel is macOS-only; the repository and
+      // fake stand-ins run everywhere, so the Isar-purge and
+      // favorites-cleanup assertions below run on every host.
+      isMacOS: () => isMacOS,
     );
   }
 
@@ -361,10 +416,9 @@ void main() {
     expect(repo.deleteFileCalls, 0);
   });
 
-  // The real delete path is macOS-only (moves to Trash). On other hosts the
-  // view model short-circuits with an error, so only assert the routing where
-  // it actually runs.
-  final macOnly = Platform.isMacOS ? false : 'macOS-only delete path';
+  // The native Trash/move channel is macOS-only, but the tests inject the
+  // platform gate, so every test below runs on every host: only the channel
+  // itself is gated, never the Isar-purge or favorites-cleanup assertions.
 
   group('purging the cached row', () {
     test(
@@ -380,7 +434,6 @@ void main() {
         // filters, still listed on the tags screen.
         expect(await mediaDataSource.getMedia(), isEmpty);
       },
-      skip: macOnly,
     );
 
     test(
@@ -405,7 +458,6 @@ void main() {
         final remaining = await mediaDataSource.getMedia();
         expect(remaining.map((m) => m.id), ['keep.jpg']);
       },
-      skip: macOnly,
     );
 
     test(
@@ -419,7 +471,6 @@ void main() {
 
         expect(await mediaDataSource.getMedia(), hasLength(1));
       },
-      skip: macOnly,
     );
 
     test(
@@ -438,7 +489,6 @@ void main() {
         final remaining = await mediaDataSource.getMedia();
         expect(remaining.map((m) => m.id), ['stays.jpg']);
       },
-      skip: macOnly,
     );
   });
 
@@ -458,7 +508,6 @@ void main() {
       expect(state, isA<FileOperationsSuccess>());
       expect((state as FileOperationsSuccess).message, 'Moved to Trash');
     },
-    skip: macOnly,
   );
 
   test(
@@ -482,7 +531,6 @@ void main() {
         'Directory moved to Trash',
       );
     },
-    skip: macOnly,
   );
 
   test(
@@ -497,7 +545,6 @@ void main() {
       expect(favoritesRepo.removedIds, isEmpty);
       expect(viewModel.debugState, isA<FileOperationsSuccess>());
     },
-    skip: macOnly,
   );
 
   test(
@@ -538,7 +585,6 @@ void main() {
       expect(repo.deletedDirPath, '/library/photos/vacation');
       expect(repo.deletedDirBookmark, 'ROOT-BOOKMARK');
     },
-    skip: macOnly,
   );
 
   group('deleteMediaBatch', () {
@@ -579,6 +625,14 @@ void main() {
         expect(repo.deleteDirCalls, 1);
         expect(repo.deletedFileBookmark, 'BOOKMARK-DATA');
         expect(repo.deletedDirBookmark, 'BOOKMARK-DATA');
+        // Deletes run sequentially in selection order (the native Trash call
+        // blocks the platform thread): the recorded path order is the call
+        // order, files before the directory exactly as selected.
+        expect(repo.deletedPaths, <String>[
+          '/library/a.jpg',
+          '/library/b.jpg',
+          '/library/clips',
+        ]);
         expect(result.successfulIds, ['a.jpg', 'b.jpg', 'clips']);
         expect(result.hasFailures, isFalse);
         expect(progress, [1, 2, 3]);
@@ -588,7 +642,6 @@ void main() {
           'Moved 3 items to Trash',
         );
       },
-      skip: macOnly,
     );
 
     test(
@@ -623,7 +676,6 @@ void main() {
         expect(result.hasFailures, isFalse);
         expect(favoritesRepo.removedIds, ['nested.jpg']);
       },
-      skip: macOnly,
     );
 
     test(
@@ -649,7 +701,6 @@ void main() {
           'Moved 2 items to Trash, 1 failed',
         );
       },
-      skip: macOnly,
     );
 
     test(
@@ -676,7 +727,6 @@ void main() {
         expect(favoritesRepo.removedIds, isEmpty);
         expect(viewModel.debugState, isA<FileOperationsError>());
       },
-      skip: macOnly,
     );
   });
 
@@ -706,7 +756,6 @@ void main() {
         expect(transfer.mode, TransferMode.move);
         expect(viewModel.debugState, isA<FileOperationsTransferSuccess>());
       },
-      skip: macOnly,
     );
 
     test(
@@ -724,7 +773,6 @@ void main() {
         expect(repo.transfers.single.destinationBookmark, 'picked-bookmark');
         expect(repo.transfers.single.mode, TransferMode.copy);
       },
-      skip: macOnly,
     );
 
     test(
@@ -746,7 +794,6 @@ void main() {
         expect(repo.transfers, isEmpty);
         expect(viewModel.debugState, isA<FileOperationsError>());
       },
-      skip: macOnly,
     );
 
     test(
@@ -770,7 +817,6 @@ void main() {
         );
         expect(repo.transfers.single.strategy, ConflictStrategy.fail);
       },
-      skip: macOnly,
     );
 
     test(
@@ -791,11 +837,10 @@ void main() {
         expect(repo.transfers.single.strategy, ConflictStrategy.keepBoth);
         expect(viewModel.debugState, isA<FileOperationsTransferSuccess>());
       },
-      skip: macOnly,
     );
 
     test('is rejected off macOS, without touching the disk', () async {
-      final viewModel = buildViewModel();
+      final viewModel = buildViewModel(isMacOS: false);
 
       await viewModel.transferMedia(
         _file('image.jpg'),
@@ -804,12 +849,173 @@ void main() {
         mode: TransferMode.move,
       );
 
-      if (Platform.isMacOS) {
-        expect(viewModel.debugState, isA<FileOperationsTransferSuccess>());
-      } else {
-        expect(repo.transfers, isEmpty);
-        expect(viewModel.debugState, isA<FileOperationsError>());
-      }
+      expect(repo.transfers, isEmpty);
+      expect(viewModel.debugState, isA<FileOperationsError>());
     });
+
+    test('rejects deletes off macOS, without touching the disk', () async {
+      final viewModel = buildViewModel(isMacOS: false);
+
+      await viewModel.deleteMedia(_media(), deleteFromSource: true);
+
+      expect(repo.deleteFileCalls, 0);
+      expect(viewModel.debugState, isA<FileOperationsError>());
+      expect(await mediaDataSource.getMedia(), isEmpty);
+    });
+  });
+
+  group('chunked delete cleanup (P5)', () {
+    test(
+      'purges hundreds of descendants in bounded chunks',
+      () async {
+        final viewModel = buildViewModel();
+        final folder = _directoryMedia('vacation', '/library/vacation');
+        final children = <MediaEntity>[
+          for (var i = 0; i < 300; i++)
+            _file('nested_$i.jpg', path: '/library/vacation/nested_$i.jpg'),
+        ];
+        final bystander = _file('keep.jpg', path: '/library/keep.jpg');
+        await seed([folder, ...children, bystander]);
+        favoritesRepo.favoriteIds = {'vacation'};
+        final generationBefore = mediaDataSource.generation;
+
+        await viewModel.deleteMedia(folder, deleteFromSource: true);
+
+        final remaining = await mediaDataSource.getMedia();
+        expect(
+          remaining.map((m) => m.id),
+          ['keep.jpg'],
+          reason: 'every descendant row is purged, nothing else',
+        );
+        // Trash channel call order: exactly one directory delete for the
+        // folder root — the 300 descendants ride along with their parent and
+        // are never trashed individually.
+        expect(repo.deleteDirCalls, 1);
+        expect(repo.deleteFileCalls, 0);
+        expect(repo.deletedPaths, <String>['/library/vacation']);
+        // The cache mutation is published through the generation marker.
+        expect(mediaDataSource.generation, greaterThan(generationBefore));
+        // A single directory delete cleans its own favorite; covered children
+        // are cleaned through the batch path (see below).
+        expect(favoritesRepo.removedIds, ['vacation']);
+        expect(viewModel.state, isA<FileOperationsSuccess>());
+      },
+    );
+
+    test(
+      'a failed folder delete leaves every descendant cached',
+      () async {
+        final folder = _directoryMedia('vacation', '/library/vacation');
+        final child = _file('nested.jpg', path: '/library/vacation/nested.jpg');
+        await seed([folder, child]);
+        favoritesRepo.favoriteIds = {'vacation', 'nested.jpg'};
+        repo.failures['/library/vacation'] = 'permission denied';
+
+        final result = await buildViewModel().deleteMediaBatch(
+          [folder, child],
+          deleteFromSource: true,
+        );
+
+        // The parent covers the child, and the parent failed: both fail and
+        // neither is cleaned up.
+        expect(result.hasSuccesses, isFalse);
+        expect(
+          result.failureReasons.keys,
+          containsAll(['vacation', 'nested.jpg']),
+        );
+        final remaining = await mediaDataSource.getMedia();
+        expect(remaining, hasLength(2));
+        expect(favoritesRepo.removedIds, isEmpty);
+      },
+    );
+
+    test(
+      'a batch cleans only what was actually trashed',
+      () async {
+        final folder = _directoryMedia('gone', '/library/gone');
+        final nested = _file('inner.jpg', path: '/library/gone/inner.jpg');
+        final stays = _file('stays.jpg', path: '/library/stays.jpg');
+        await seed([folder, nested, stays]);
+        favoritesRepo.favoriteIds = {'gone', 'inner.jpg', 'stays.jpg'};
+        repo.failures['/library/stays.jpg'] = 'permission denied';
+
+        final result = await buildViewModel().deleteMediaBatch(
+          [folder, nested, stays],
+          deleteFromSource: true,
+        );
+
+        expect(
+          result.successfulIds,
+          containsAll(['gone', 'inner.jpg']),
+        );
+        expect(result.failureReasons.keys, ['stays.jpg']);
+        final remaining = await mediaDataSource.getMedia();
+        expect(remaining.map((m) => m.id), ['stays.jpg']);
+        expect(favoritesRepo.removedIds, containsAll(['gone', 'inner.jpg']));
+        expect(favoritesRepo.removedIds, isNot(contains('stays.jpg')));
+      },
+    );
+
+    test(
+      'a failing stream falls back chunked without re-queueing flushed ids',
+      () async {
+        final inner = mediaDataSource;
+        final partial = _PartialStreamMediaSource(inner);
+        final viewModel = FileOperationsViewModel(
+          DeleteFileUseCase(repo),
+          DeleteDirectoryUseCase(repo),
+          ValidatePathUseCase(repo),
+          directoryRepo,
+          favoritesRepo,
+          MoveMediaUseCase(repo),
+          CopyMediaUseCase(repo),
+          ReconcileTransferredMediaUseCase(
+            inner,
+            favoritesRepo,
+            directoryRepo,
+            _NoopBookmarkService(),
+          ),
+          partial,
+          isMacOS: () => true,
+        );
+        final folder = _directoryMedia('vacation', '/library/vacation');
+        final children = <MediaEntity>[
+          for (var i = 0; i < 300; i++)
+            _file('nested_$i.jpg', path: '/library/vacation/nested_$i.jpg'),
+        ];
+        final bystander = _file('keep.jpg', path: '/library/keep.jpg');
+        await partial.upsertMedia([
+          for (final item in [folder, ...children, bystander])
+            MediaModel(
+              id: item.id,
+              path: item.path,
+              name: item.name,
+              type: item.type,
+              size: item.size,
+              lastModified: item.lastModified,
+              tagIds: item.tagIds,
+              directoryId: item.directoryId,
+            ),
+        ]);
+        favoritesRepo.favoriteIds = {'vacation'};
+
+        await viewModel.deleteMedia(folder, deleteFromSource: true);
+
+        // Every descendant purged, the bystander retained.
+        final remaining = await inner.getMedia();
+        expect(remaining.map((m) => m.id), ['keep.jpg']);
+        // No flushed id is ever re-queued: total removals equal the unique
+        // purged count, and every chunk stays bounded.
+        final removed = partial.removedChunkSizes.fold<int>(
+          0,
+          (sum, size) => sum + size,
+        );
+        expect(removed, 301);
+        for (final size in partial.removedChunkSizes) {
+          expect(size, lessThanOrEqualTo(256));
+        }
+        expect(viewModel.state, isA<FileOperationsSuccess>());
+      },
+    );
   });
 }
