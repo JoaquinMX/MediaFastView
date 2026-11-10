@@ -207,7 +207,7 @@ class ExportSidecarsUseCase {
     // metadata-only backup, so stale cached entries remain recoverable.
     final manifestsByRootId = <String, Map<String, SidecarManifest>>{};
     final rootsById = <String, DirectoryEntity>{};
-    final failures = <String>[];
+    final failures = <String>{};
     for (final entry in manifestsByFolder.entries) {
       final root = _deepestRootCoveringOrdered(entry.key, orderedRoots);
       if (root == null) {
@@ -227,8 +227,10 @@ class ExportSidecarsUseCase {
 
     // Folders rejected for unsafe file names are reported even when their
     // manifest never reached the root-assignment loop (empty after skips).
+    // failures is a LinkedHashSet, so insertion order (and the resulting
+    // failures list order) matches the previous List-with-contains behavior.
     for (final folder in sortedCandidateFolders) {
-      if (unsafeNameFolders.contains(folder) && !failures.contains(folder)) {
+      if (unsafeNameFolders.contains(folder)) {
         failures.add(folder);
       }
     }
@@ -262,7 +264,7 @@ class ExportSidecarsUseCase {
         manifestsSaved: manifestsSaved,
         filesCovered: filesCovered,
         favoritesCovered: favoritesCovered,
-        failures: failures,
+        failures: failures.toList(),
       ),
     );
   }
