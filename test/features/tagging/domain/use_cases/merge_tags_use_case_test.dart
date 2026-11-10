@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_fast_view/core/utils/batch_update_result.dart';
 import 'package:media_fast_view/features/media_library/domain/entities/directory_entity.dart';
@@ -350,5 +352,182 @@ void main() {
       verifyNever(directoryRepository.updateDirectoryTagsBatch(any));
       verify(tagRepository.deleteTag('tag-beach')).called(1);
     });
+
+    test('starts both discovery reads before either completes', () async {
+      final mediaCompleter = Completer<List<MediaEntity>>();
+      final directoriesCompleter = Completer<List<DirectoryEntity>>();
+      when(mediaRepository.filterMediaByTags(any))
+          .thenAnswer((_) => mediaCompleter.future);
+      when(directoryRepository.filterDirectoriesByTags(any))
+          .thenAnswer((_) => directoriesCompleter.future);
+
+      final future = useCase(source: beach, target: seaside);
+
+      verify(mediaRepository.filterMediaByTags(['tag-beach'])).called(1);
+      verify(directoryRepository.filterDirectoriesByTags(['tag-beach']))
+          .called(1);
+
+      directoriesCompleter.complete([directory('d1', ['tag-beach'])]);
+      mediaCompleter.complete([media('m1', ['tag-beach'])]);
+
+      final result = await future;
+
+      expect(result.mediaMoved, 1);
+      expect(result.directoriesMoved, 1);
+      expect(capturedMediaPayload(), {
+        'm1': ['tag-seaside'],
+      });
+      expect(capturedDirectoryPayload(), {
+        'd1': ['tag-seaside'],
+      });
+      verifyNoMoreInteractions(mediaRepository);
+      verifyNoMoreInteractions(directoryRepository);
+    });
+
+    test('a failing directory discovery retains the source', () async {
+      await savedFilters.saveFilter(
+        savedFilter(required: {'tag-beach'}),
+      );
+      final mediaCompleter = Completer<List<MediaEntity>>();
+      final directoriesCompleter = Completer<List<DirectoryEntity>>();
+      when(mediaRepository.filterMediaByTags(any))
+          .thenAnswer((_) => mediaCompleter.future);
+      when(directoryRepository.filterDirectoriesByTags(any))
+          .thenAnswer((_) => directoriesCompleter.future);
+
+      final future = useCase(source: beach, target: seaside);
+
+      verify(mediaRepository.filterMediaByTags(['tag-beach'])).called(1);
+      verify(directoryRepository.filterDirectoriesByTags(['tag-beach']))
+          .called(1);
+
+      mediaCompleter.complete([media('m1', ['tag-beach'])]);
+      directoriesCompleter.completeError(Exception('directories down'));
+
+      await expectLater(future, throwsA(isA<Exception>()));
+      verifyNever(mediaRepository.updateMediaTagsBatch(any));
+      verifyNever(directoryRepository.updateDirectoryTagsBatch(any));
+      verifyNever(tagRepository.deleteTag(any));
+      expect(
+        savedFilters.filters.single.definition.requiredTagIds,
+        {'tag-beach'},
+      );
+    });
+
+    test('a failing media discovery retains the source', () async {
+      await savedFilters.saveFilter(
+        savedFilter(required: {'tag-beach'}),
+      );
+      when(mediaRepository.filterMediaByTags(any))
+          .thenThrow(Exception('media down'));
+
+      await expectLater(
+        () => useCase(source: beach, target: seaside),
+        throwsA(isA<Exception>()),
+      );
+      verifyNever(mediaRepository.updateMediaTagsBatch(any));
+      verifyNever(directoryRepository.updateDirectoryTagsBatch(any));
+      verifyNever(tagRepository.deleteTag(any));
+      expect(
+        savedFilters.filters.single.definition.requiredTagIds,
+        {'tag-beach'},
+      );
+    });
+
+    test('a failing directory batch retains the source and filters', () async {
+      await savedFilters.saveFilter(
+        savedFilter(required: {'tag-beach'}),
+      );
+      stubMedia([media('m1', ['tag-beach'])]);
+      when(directoryRepository.filterDirectoriesByTags(any))
+          .thenAnswer((_) async => [directory('d1', ['tag-beach'])]);
+      when(directoryRepository.updateDirectoryTagsBatch(any)).thenAnswer(
+        (_) async => const BatchUpdateResult(
+          failureReasons: {'d1': 'disk on fire'},
+        ),
+      );
+
+      final result = await useCase(source: beach, target: seaside);
+
+      expect(result.hasFailures, isTrue);
+      expect(result.failureReasons, contains('d1'));
+      verifyNever(tagRepository.deleteTag(any));
+      expect(
+        savedFilters.filters.single.definition.requiredTagIds,
+        {'tag-beach'},
+      );
+    });
+
+    test('a saved-filter rewrite failure blocks deletion', () async {
+      stubMedia([media('m1', ['tag-beach'])]);
+      final throwingFilters = _ThrowingRewriteFilters();
+      final throwingUseCase = MergeTagsUseCase(
+        tagRepository: tagRepository,
+        mediaRepository: mediaRepository,
+        directoryRepository: directoryRepository,
+        savedFilterRepository: throwingFilters,
+      );
+
+      await expectLater(
+        () => throwingUseCase(source: beach, target: seaside),
+        throwsA(isA<Exception>()),
+      );
+
+      verify(mediaRepository.updateMediaTagsBatch(any)).called(1);
+      verifyNever(tagRepository.deleteTag(any));
+    });
+
+    test('rewrite runs before deletion, after both batches', () async {
+      stubMedia([media('m1', ['tag-beach'])]);
+      stubDirectories([directory('d1', ['tag-beach'])]);
+      final log = <String>[];
+      final loggingFilters = _LoggingRewriteFilters(log);
+      when(tagRepository.deleteTag(any)).thenAnswer((invocation) async {
+        log.add('delete:${invocation.positionalArguments.single}');
+      });
+      final loggingUseCase = MergeTagsUseCase(
+        tagRepository: tagRepository,
+        mediaRepository: mediaRepository,
+        directoryRepository: directoryRepository,
+        savedFilterRepository: loggingFilters,
+      );
+
+      await loggingUseCase(source: beach, target: seaside);
+
+      expect(log, ['rewrite:tag-beach', 'delete:tag-beach']);
+      verifyInOrder([
+        mediaRepository.updateMediaTagsBatch(any),
+        directoryRepository.updateDirectoryTagsBatch(any),
+        tagRepository.deleteTag('tag-beach'),
+      ]);
+    });
   });
+}
+
+class _ThrowingRewriteFilters extends FakeSavedFilterRepository {
+  @override
+  Future<void> rewriteTagId({
+    required String sourceTagId,
+    required String targetTagId,
+  }) async {
+    throw Exception('filters unavailable');
+  }
+}
+
+class _LoggingRewriteFilters extends FakeSavedFilterRepository {
+  _LoggingRewriteFilters(this.log);
+
+  final List<String> log;
+
+  @override
+  Future<void> rewriteTagId({
+    required String sourceTagId,
+    required String targetTagId,
+  }) async {
+    log.add('rewrite:$sourceTagId');
+    await super.rewriteTagId(
+      sourceTagId: sourceTagId,
+      targetTagId: targetTagId,
+    );
+  }
 }

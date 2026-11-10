@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_fast_view/features/media_library/domain/entities/directory_entity.dart';
 import 'package:media_fast_view/features/media_library/domain/entities/media_entity.dart';
@@ -159,5 +161,67 @@ void main() {
       bookmarkData: directory.bookmarkData,
     )).called(1);
     verifyNever(mediaRepository.getMediaForDirectory(directory.id));
+  });
+
+  group('getFilteredResults', () {
+    test('starts both reads before either completes', () async {
+      final directoriesCompleter = Completer<List<DirectoryEntity>>();
+      final mediaCompleter = Completer<List<MediaEntity>>();
+      when(directoryRepository.filterDirectoriesByTags(any))
+          .thenAnswer((_) => directoriesCompleter.future);
+      when(mediaRepository.filterMediaByTags(any))
+          .thenAnswer((_) => mediaCompleter.future);
+
+      final future = useCase.getFilteredResults(const [tagId]);
+
+      verify(directoryRepository.filterDirectoriesByTags(const [tagId]))
+          .called(1);
+      verify(mediaRepository.filterMediaByTags(const [tagId])).called(1);
+
+      directoriesCompleter.complete([directory]);
+      mediaCompleter.complete([cachedMedia.first]);
+
+      final results = await future;
+
+      expect(results.directories, [directory]);
+      expect(results.media, [cachedMedia.first]);
+      expect(results.totalCount, 2);
+      expect(results.isEmpty, isFalse);
+      verifyNoMoreInteractions(directoryRepository);
+      verifyNoMoreInteractions(mediaRepository);
+    });
+
+    test('empty tags still fan out: all directories, no media', () async {
+      when(directoryRepository.getDirectories())
+          .thenAnswer((_) async => [directory]);
+
+      final results = await useCase.getFilteredResults(const []);
+
+      expect(results.directories, [directory]);
+      expect(results.media, isEmpty);
+      verify(directoryRepository.getDirectories()).called(1);
+      verifyNever(directoryRepository.filterDirectoriesByTags(any));
+      verifyNever(mediaRepository.filterMediaByTags(any));
+    });
+
+    test('a failing branch surfaces instead of partial results', () async {
+      final directoriesCompleter = Completer<List<DirectoryEntity>>();
+      final mediaCompleter = Completer<List<MediaEntity>>();
+      when(directoryRepository.filterDirectoriesByTags(any))
+          .thenAnswer((_) => directoriesCompleter.future);
+      when(mediaRepository.filterMediaByTags(any))
+          .thenAnswer((_) => mediaCompleter.future);
+
+      final future = useCase.getFilteredResults(const [tagId]);
+
+      verify(directoryRepository.filterDirectoriesByTags(const [tagId]))
+          .called(1);
+      verify(mediaRepository.filterMediaByTags(const [tagId])).called(1);
+
+      mediaCompleter.complete([cachedMedia.first]);
+      directoriesCompleter.completeError(Exception('directories down'));
+
+      await expectLater(future, throwsA(isA<Exception>()));
+    });
   });
 }

@@ -14,10 +14,13 @@ class ClearTagAssignmentsUseCase {
   /// Clears all tag assignments while leaving tag definitions intact.
   Future<void> call() async {
     final directories = await directoryRepository.getDirectories();
-    if (directories.isNotEmpty) {
-      final directoryPayload = {
-        for (final directory in directories) directory.id: const <String>[],
-      };
+    final directoryPayload = <String, List<String>>{};
+    for (final directory in directories) {
+      if (directory.tagIds.isNotEmpty) {
+        directoryPayload[directory.id] = const <String>[];
+      }
+    }
+    if (directoryPayload.isNotEmpty) {
       await directoryRepository.updateDirectoryTagsBatch(directoryPayload);
     }
 
