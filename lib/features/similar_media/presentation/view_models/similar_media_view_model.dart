@@ -569,6 +569,13 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
     final cancellation = DuplicateScanCancellation();
     _cancellation = cancellation;
     final previous = state.modeState(query.mode);
+    // Prune the superseded run id for this mode so the app-scoped set stays
+    // bounded (at most one retained id per mode). Safe because every
+    // finalization of the previous run (cancel/stop paths) runs synchronously
+    // before the new runId is allocated, and a stale async completion for the
+    // old operation returns early on the operation guard without touching the
+    // set; the old runId can never finalize again once replaced.
+    _finalizedRunIds.remove(previous.runId);
     _replaceMode(
       query.mode,
       previous.copyWith(
@@ -679,10 +686,11 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
         query.mode,
         SimilarMediaModeState._sharing(
           phase: SimilarMediaModePhase.failed,
-          progress: const SimilarMediaProgress(
-            processed: 0,
-            total: 0,
-            isComplete: true,
+          progress: SimilarMediaProgress(
+            processed: current.progress.processed,
+            total: current.progress.total,
+            isComplete: false,
+            storageWarning: current.progress.storageWarning,
           ),
           issues: List<SimilarMediaIssue>.unmodifiable(
             <SimilarMediaIssue>[
@@ -976,6 +984,14 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
     );
   }
 
+  // Equality covers the fields the search pipeline can mutate or the
+  // results display consumes (identity, ranking, path/name, size/mtime, type,
+  // timestamps, shared subjects). media.tagIds, media.directoryId and
+  // media.bookmarkData are intentionally excluded: they are constant within a
+  // run (the pipeline only refreshes size/lastModified, bookmarkData is
+  // derived from the path, tags/directory are unconsumed by the display), so
+  // comparing them would only churn state identity. Revisit this exclusion if
+  // the pipeline starts mutating those fields or the display consumes them.
   bool _sameMatchList(
     List<SimilarMediaMatch> first,
     List<SimilarMediaMatch> second,

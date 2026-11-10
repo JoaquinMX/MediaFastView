@@ -640,6 +640,62 @@ void main() {
     expect(updates[1].match, isNull);
     expect(updates[1].issue, isNotNull);
   });
+
+  test('operation failure keeps enumeration total without claiming completion',
+      () async {
+    final sourceRoot = await Directory.systemTemp.createTemp(
+      'similar-opfail-source-',
+    );
+    addTearDown(() => sourceRoot.delete(recursive: true));
+    final source = _source('/tmp/similar-library/source.jpg');
+    final candidate = _media('c1', '/tmp/similar-library/one.jpg');
+    final failingNative = _FakeNativeBridge()..failSource = true;
+    final failingRepository = _repository(
+      sourceRoot,
+      failingNative,
+      <MediaEntity>[_media('source', source.path), candidate],
+    );
+
+    final failed = await failingRepository.search(
+      SimilarMediaQuery(
+        source: SimilarMediaSource(media: source),
+        mode: SimilarMediaMode.visual,
+      ),
+    );
+
+    expect(failed.issues, hasLength(1));
+    expect(failed.issues.single.isOperationIssue, isTrue);
+    expect(failed.progress.processed, 0);
+    expect(failed.progress.total, 1);
+    expect(failed.progress.isComplete, isFalse);
+    expect(failed.progress.isCancelled, isFalse);
+
+    final enumRoot = await Directory.systemTemp.createTemp(
+      'similar-opfail-enum-',
+    );
+    addTearDown(() => enumRoot.delete(recursive: true));
+    final enumRepository = SimilarMediaRepositoryImpl(
+      profileId: 'profile-a',
+      mediaRepository: _ThrowingMediaRepository(),
+      directoryRepository: _FakeDirectoryRepository(const <DirectoryEntity>[]),
+      nativeBridge: _FakeNativeBridge(),
+      cacheStore: SimilarMediaCacheStore(rootDirectory: enumRoot),
+      historyStore: SimilarMediaHistoryStore(rootDirectory: enumRoot),
+      metadataReader: _FakeMetadataReader(const <MediaEntity>[]),
+    );
+
+    final enumFailed = await enumRepository.search(
+      SimilarMediaQuery(
+        source: SimilarMediaSource(media: source),
+        mode: SimilarMediaMode.visual,
+      ),
+    );
+
+    expect(enumFailed.issues, hasLength(1));
+    expect(enumFailed.progress.processed, 0);
+    expect(enumFailed.progress.total, 0);
+    expect(enumFailed.progress.isComplete, isFalse);
+  });
 }
 
 SimilarMediaRepositoryImpl _repository(
@@ -787,6 +843,17 @@ class _FakeMediaRepository implements MediaRepository {
 
   @override
   Future<List<MediaEntity>> getAllMedia() async => media;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) =>
+      throw UnimplementedError('${invocation.memberName}');
+}
+
+class _ThrowingMediaRepository implements MediaRepository {
+  @override
+  Future<List<MediaEntity>> getAllMedia() async {
+    throw StateError('enumeration boom');
+  }
 
   @override
   dynamic noSuchMethod(Invocation invocation) =>

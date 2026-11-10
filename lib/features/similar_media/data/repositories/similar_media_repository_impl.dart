@@ -151,6 +151,7 @@ class SimilarMediaRepositoryImpl implements SimilarMediaRepository {
             kind: SimilarMediaIssueKind.enumerationFailure,
             message: 'Could not enumerate library access grants: $error',
           ),
+          eligible.length,
         );
       }
     }
@@ -204,11 +205,13 @@ class SimilarMediaRepositoryImpl implements SimilarMediaRepository {
           stage: 'opening',
           createdAt: DateTime.now(),
         ),
+        eligible.length,
       );
     } on _SuppressedFailure catch (error) {
       return _operationFailure(
         query,
         _suppressedIssue(error, mediaPath: query.source.path),
+        eligible.length,
       );
     } on SimilarMediaNativeCancelledException {
       return _cancelledResult(query, eligible.length);
@@ -220,6 +223,7 @@ class SimilarMediaRepositoryImpl implements SimilarMediaRepository {
           message: 'Could not describe the source: $error',
           mediaPath: query.source.path,
         ),
+        eligible.length,
       );
     }
 
@@ -236,6 +240,7 @@ class SimilarMediaRepositoryImpl implements SimilarMediaRepository {
               'Vision did not recognize a confident subject or scene in the source.',
           retryable: false,
         ),
+        eligible.length,
       );
     }
 
@@ -681,16 +686,17 @@ class SimilarMediaRepositoryImpl implements SimilarMediaRepository {
 
   SimilarMediaSearchResult _operationFailure(
     SimilarMediaQuery query,
-    SimilarMediaIssue issue,
-  ) {
+    SimilarMediaIssue issue, [
+    int total = 0,
+  ]) {
     return SimilarMediaSearchResult(
       query: query,
       matches: const <SimilarMediaMatch>[],
       issues: <SimilarMediaIssue>[issue],
       progress: SimilarMediaProgress(
         processed: 0,
-        total: 0,
-        isComplete: true,
+        total: total,
+        isComplete: false,
         storageWarning: storageWarning,
       ),
     );

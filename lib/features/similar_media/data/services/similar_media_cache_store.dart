@@ -43,6 +43,9 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
   /// of [maximumEntries]) so a persistent storage outage on a large library
   /// cannot grow memory per examined file. Eviction is safe: committed
   /// failures live on disk and an evicted suppression entry costs one retry.
+  /// The cap is intentionally global across profiles: keys are
+  /// sha256-isolated per profile, so cross-profile eviction only costs one
+  /// retry of an uncommitted failure.
   final LinkedHashMap<String, SimilarMediaCachedFailure> _volatileFailures =
       LinkedHashMap();
   final Map<String, Future<void>> _operations = {};

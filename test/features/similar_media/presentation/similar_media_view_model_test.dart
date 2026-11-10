@@ -1198,6 +1198,32 @@ void main() {
     repository.release(0);
     await search;
   });
+
+  test('fatal use-case throw keeps counters and does not claim completion',
+      () async {
+    final repository = _ThrowingRepository();
+    final viewModel = SimilarMediaViewModel(
+      profileId: 'profile-a',
+      findSimilarMedia: FindSimilarMediaUseCase(repository),
+      repository: repository,
+      historyEnabled: false,
+    );
+    addTearDown(viewModel.dispose);
+    final source = SimilarMediaSource(media: _source('/tmp/fatal.jpg'));
+
+    await viewModel.start(source, mode: SimilarMediaMode.visual);
+
+    final modeState = viewModel.state.modeState(SimilarMediaMode.visual);
+    expect(modeState.phase, SimilarMediaModePhase.failed);
+    expect(modeState.progress.processed, 2);
+    expect(modeState.progress.total, 5);
+    expect(modeState.progress.isComplete, isFalse);
+    expect(modeState.progress.isCancelled, isFalse);
+    expect(modeState.matches, hasLength(1));
+    // One partial issue plus the fatal nativeFailure from the catch path.
+    expect(modeState.issues, hasLength(2));
+    expect(modeState.issues.last.kind, SimilarMediaIssueKind.nativeFailure);
+  });
 }
 
 ImageLookupSource _source(String path) => ImageLookupSource(
@@ -1647,8 +1673,7 @@ class _WarningRepository extends _FakeRepository {
   String? get storageWarning => warning;
 }
 
-class _ManualUpdateRepository extends _FakeRepository {
-  final Map<int, Completer<void>> _startedRuns = <int, Completer<void>>{};
+class _ManualUpdateRepository extends _FakeRepository {  final Map<int, Completer<void>> _startedRuns = <int, Completer<void>>{};
   final Map<int, Completer<void>> _gates = <int, Completer<void>>{};
   final Map<int, void Function(SimilarMediaUpdate update)?> _updates =
       <int, void Function(SimilarMediaUpdate update)?>{};
@@ -1706,4 +1731,27 @@ class _ManualUpdateRepository extends _FakeRepository {
     SimilarMediaHistorySnapshot snapshot, {
     int limit = 20,
   }) async {}
+}
+
+class _ThrowingRepository extends _FakeRepository {
+  @override
+  Future<SimilarMediaSearchResult> search(
+    SimilarMediaQuery query, {
+    List<MediaEntity>? candidates,
+    bool retryFailed = false,
+    DuplicateScanCancellation? cancellation,
+    void Function(SimilarMediaUpdate update)? onUpdate,
+  }) async {
+    final match = _matchFor(query);
+    final issue = _issueFor(query);
+    onUpdate?.call(
+      SimilarMediaUpdate(
+        progress: const SimilarMediaProgress(processed: 2, total: 5),
+        matches: <SimilarMediaMatch>[match],
+        issues: <SimilarMediaIssue>[issue],
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    throw StateError('boom');
+  }
 }
