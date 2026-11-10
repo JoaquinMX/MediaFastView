@@ -391,8 +391,14 @@ class ImportSidecarsUseCase {
           // display paths. Fall back to the raw id only if it no longer
           // resolves to a tracked root (removed concurrently), since an
           // opaque id is still better than dropping the failure.
-          for (final id in remaining.keys) {
-            failures.add(currentRootsById[id]?.path ?? id);
+          // Log each non-missing reason before returning: failures stays
+          // path-typed, so without this the reason text would be lost.
+          for (final entry in remaining.entries) {
+            final path = currentRootsById[entry.key]?.path ?? entry.key;
+            LoggingService.instance.warning(
+              '[Sidecar] Failed to update tags for directory "$path" (${entry.key}): ${entry.value}',
+            );
+            failures.add(path);
           }
           return SidecarImportResult(
             manifestsRead: folderDataByPath.length,

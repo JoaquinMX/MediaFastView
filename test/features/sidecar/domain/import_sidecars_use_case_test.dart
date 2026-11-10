@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:media_fast_view/core/services/logging_service.dart';
 import 'package:media_fast_view/features/favorites/domain/entities/favorite_item_type.dart';
 import 'package:media_fast_view/features/media_library/domain/entities/directory_entity.dart';
 import 'package:media_fast_view/features/media_library/domain/entities/media_entity.dart';
@@ -1047,6 +1048,105 @@ void main() {
   });
 
   test(
+    'non-missing batch failure reason survives in log diagnostics',
+    () async {
+      // Diagnostic regression: a non-missing batch failure (e.g. 'locked')
+      // was reported only as its path in failures, dropping the reason
+      // text. The reason must survive in the log diagnostics while failures
+      // stays path-typed and favorites stay blocked.
+      DirectoryEntity dir(String path) => DirectoryEntity(
+            id: generateDirectoryId(path),
+            path: path,
+            name: path.split('/').last,
+            thumbnailPath: null,
+            tagIds: const <String>[],
+            lastModified: DateTime(2020),
+          );
+      final root = dir('/b');
+      final manifest = SidecarManifest(
+        generatedAt: DateTime(2026),
+        folderTags: const <String>['TagB'],
+        folderFavorite: true,
+        tags: const <String, SidecarTagDef>{
+          'TagB': SidecarTagDef(color: 0xFF123456),
+        },
+        files: const <String, SidecarFileEntry>{
+          'a.jpg': SidecarFileEntry(size: 10, mtimeMs: 1000, tags: <String>[]),
+        },
+      );
+      final folder = SidecarFolderData(
+        folderPath: '/b',
+        manifest: manifest,
+        liveStats: const <String, SidecarFileStat>{
+          'a.jpg': SidecarFileStat(size: 10, mtimeMs: 1000),
+        },
+        missingFileNames: const <String>{},
+      );
+      final backup = SidecarBackup(
+        generatedAt: DateTime(2026),
+        roots: <SidecarBackupRoot>[
+          SidecarBackupRoot(
+            originalPath: '/old/b',
+            name: 'b',
+            manifestsByRelativeFolder: <String, SidecarManifest>{'.': manifest},
+          ),
+        ],
+      );
+
+      final captured = _CapturingLogOutput();
+      LoggingService.instance.addOutput(captured);
+      addTearDown(() {
+        LoggingService.instance.removeOutput(captured);
+      });
+
+      final tagRepository = FakeTagRepository();
+      final directoryRepository = FakeDirectoryRepository(<DirectoryEntity>[
+        dir('/b'),
+      ])
+        ..injectedBatchFailures[root.id] = 'locked';
+      final mediaRepository = FakeMediaRepository();
+      final favoritesRepository = FakeFavoritesRepository();
+      final useCase = ImportSidecarsUseCase(
+        directoryRepository: directoryRepository,
+        mediaRepository: mediaRepository,
+        favoritesRepository: favoritesRepository,
+        tagRepository: tagRepository,
+        createTagUseCase: CreateTagUseCase(tagRepository),
+        assignTagUseCase: AssignTagUseCase(
+          directoryRepository: directoryRepository,
+          mediaRepository: mediaRepository,
+        ),
+        sidecarRepository: FakeSidecarRepository(
+          readData: <String, List<SidecarFolderData>>{
+            root.id: <SidecarFolderData>[folder],
+          },
+        ),
+        mediaTypeResolver: (_) => MediaType.image,
+      );
+
+      final result = await useCase(
+        backup: backup,
+        rootMappings: <String, String?>{'/old/b': root.id},
+      );
+
+      // Path-typed failure entry retained, favorites still blocked.
+      expect(result.failures, contains('/b'));
+      expect(result.failures, isNot(contains(root.id)));
+      expect(result.favoritesApplied, 0);
+      expect(favoritesRepository.added, isEmpty);
+      // The injected reason survives in the captured log diagnostics with
+      // directory context, not just the bare path.
+      expect(
+        captured.messages.any(
+          (message) => message.contains('locked') && message.contains('/b'),
+        ),
+        isTrue,
+        reason: 'injected batch reason must survive in log diagnostics',
+      );
+    },
+  );
+
+  test(
     'joint snapshot failure throws the tags error without unhandled errors',
     () async {
       // Regression: both snapshot futures start together but only tags was
@@ -1168,6 +1268,16 @@ void main() {
       }
     },
   );
+}
+
+/// Capturing [LogOutput] for asserting diagnostic log content.
+class _CapturingLogOutput implements LogOutput {
+  final List<String> messages = <String>[];
+
+  @override
+  void write(LogLevel level, String message, Map<String, dynamic>? context) {
+    messages.add('${level.name}: $message${context ?? ''}');
+  }
 }
 
 class _GatedTagRepository implements TagRepository {
