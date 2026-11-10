@@ -377,6 +377,19 @@ void main() {
       await tester.tap(find.widgetWithText(FilledButton, 'Save'));
       await tester.pump();
 
+      // Checkboxes are visibly disabled while saving: onChanged is null so
+      // taps cannot even reach the _saving guard.
+      for (final name in <String>['Alpha', 'Beta']) {
+        final tile = tester.widget<CheckboxListTile>(
+          find.byWidgetPredicate(
+            (widget) =>
+                widget is CheckboxListTile &&
+                (widget.title as Text?)?.data == name,
+          ),
+        );
+        expect(tile.onChanged, isNull, reason: name);
+      }
+
       // Selection edits during the save are dropped: the pending write works
       // from the snapshot taken at save time.
       await tester.tap(find.text('Beta'));
@@ -392,6 +405,60 @@ void main() {
       expect(fixture.setProfiles.calls, 1);
       expect(await fixture.storedMembership(), <String>{'pa'});
       expect(find.byType(DirectoryProfileDialog), findsNothing);
+    });
+
+    testWidgets('dismiss-mid-save still refreshes the tracked list',
+        (tester) async {
+      final fixture = _DirectoryFixture();
+      await fixture.seedProfiles([
+        _profile('pa', 'Alpha'),
+        _profile('pb', 'Beta'),
+      ]);
+      final entered = Completer<void>();
+      final gate = Completer<void>();
+      fixture.directoryStore = _GatedDirectoryStore(entered, gate);
+      await fixture.seedDirectory(
+        path: '/library/dir1',
+        profileIds: <String>['pa'],
+      );
+      final container = fixture.container(activeId: 'pa');
+      addTearDown(container.dispose);
+
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            home: _DirectoryHost(directory: _directory(<String>['pa'])),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      _DirectoryHost.trackedBuilds = 0;
+
+      // Open through show() so Cancel dismisses a real dialog route, then
+      // start a save and dismiss it while the write is gated.
+      await tester.tap(find.text('open dialog'));
+      await tester.pumpAndSettle();
+      expect(find.byType(DirectoryProfileDialog), findsOneWidget);
+
+      await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+      await tester.pump();
+      await entered.future;
+      expect(_saveEnabled(tester), isFalse);
+
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(find.byType(DirectoryProfileDialog), findsNothing);
+
+      // The write still lands from its snapshot, and the invalidation goes
+      // through the captured container even though the dialog is gone: the
+      // library underneath rebuilds instead of showing stale membership.
+      gate.complete();
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(fixture.setProfiles.calls, 1);
+      expect(await fixture.storedMembership(), <String>{'pa'});
+      expect(_DirectoryHost.trackedBuilds, greaterThan(0));
     });
 
     testWidgets('dismissal during a pending save is safe', (tester) async {

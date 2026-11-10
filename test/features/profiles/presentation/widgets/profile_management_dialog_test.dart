@@ -16,6 +16,7 @@ import 'package:media_fast_view/features/profiles/domain/use_cases/create_profil
 import 'package:media_fast_view/features/profiles/domain/use_cases/delete_profile_use_case.dart';
 import 'package:media_fast_view/features/profiles/domain/use_cases/get_profiles_use_case.dart';
 import 'package:media_fast_view/features/profiles/domain/use_cases/rename_profile_use_case.dart';
+import 'package:media_fast_view/core/error/app_error.dart';
 import 'package:media_fast_view/features/profiles/presentation/widgets/profile_management_dialog.dart';
 import 'package:media_fast_view/features/tagging/data/isar/isar_saved_filter_data_source.dart';
 import 'package:media_fast_view/features/tagging/data/isar/isar_tag_data_source.dart';
@@ -57,6 +58,26 @@ class _RecordingGetProfilesUseCase implements GetProfilesUseCase {
     events.add('getProfiles');
     return _delegate();
   }
+}
+
+/// Delegates reads to the real repository but fails every write with a
+/// [PersistenceError], so the dialog's persistence-failure path is observed
+/// through the real use case without touching storage.
+class _FailingSaveRepository implements ProfileRepository {
+  _FailingSaveRepository(this._delegate);
+
+  final ProfileRepository _delegate;
+
+  @override
+  Future<List<ProfileEntity>> getProfiles() => _delegate.getProfiles();
+
+  @override
+  Future<void> saveProfile(ProfileEntity profile) async {
+    throw const PersistenceError('simulated storage failure');
+  }
+
+  @override
+  Future<void> removeProfile(String id) => _delegate.removeProfile(id);
 }
 
 ProfileEntity _profile(String id, String name, [int sortOrder = 0]) {
@@ -574,6 +595,39 @@ void main() {
         fixture.events.indexOf('activeWrite:pb'),
         lessThan(fixture.events.lastIndexOf('getProfiles')),
       );
+    });
+
+    testWidgets('a persistence failure surfaces a retry snackbar, not silence',
+        (tester) async {
+      final fixture = _ManagementFixture();
+      await fixture.seed([_profile('pa', 'Alpha')]);
+      final container = fixture.container(
+        activeId: 'pa',
+        extra: <Override>[
+          createProfileUseCaseProvider.overrideWithValue(
+            CreateProfileUseCase(_FailingSaveRepository(fixture.repository)),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      await fixture.pumpDialog(tester, container);
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('New profile'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'Gamma');
+      await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+      await tester.pumpAndSettle();
+
+      // The storage failure is reported generically instead of dying in the
+      // console; the internal message never leaks to the UI.
+      expect(
+        find.text('Could not save changes. Please try again.'),
+        findsOneWidget,
+      );
+      expect(find.text('simulated storage failure'), findsNothing);
+      expect((await fixture.storedProfiles()), hasLength(1));
     });
   });
 }

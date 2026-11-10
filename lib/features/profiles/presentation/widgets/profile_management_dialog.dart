@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../shared/providers/active_profile_provider.dart';
 import '../../../../shared/providers/profile_providers.dart';
 import '../../domain/entities/profile_entity.dart';
+import '../../../../core/error/app_error.dart';
 import '../../domain/profile_validation.dart';
 
 /// Create, rename and delete profiles.
@@ -153,6 +154,9 @@ class ProfileManagementDialog extends ConsumerWidget {
   }
 
   /// Surfaces a validation failure instead of letting it die in the console.
+  ///
+  /// Persistence failures get a generic retry snackbar (the storage detail is
+  /// internal); the validation path keeps reporting its own message.
   static Future<void> runGuarded(
     BuildContext context,
     Future<void> Function() action,
@@ -164,6 +168,14 @@ class ProfileManagementDialog extends ConsumerWidget {
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text(error.message)));
+      }
+    } on PersistenceError {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Could not save changes. Please try again.'),
+          ),
+        );
       }
     }
   }

@@ -55,8 +55,11 @@ class _DirectoryProfileDialogState
                 CheckboxListTile(
                   value: _selected.contains(profile.id),
                   title: Text(profile.name),
-                  onChanged: (checked) =>
-                      _toggle(profile.id, checked ?? false),
+                  // Disabled while saving so taps are visibly inert instead of
+                  // silently dropped by the _saving guard in _toggle.
+                  onChanged: _saving
+                      ? null
+                      : (checked) => _toggle(profile.id, checked ?? false),
                 ),
               if (_selected.isEmpty)
                 Padding(
@@ -106,6 +109,12 @@ class _DirectoryProfileDialogState
     if (submitted.isEmpty || _saving) {
       return;
     }
+    // Capture the container before the first await. Dismissing the dialog
+    // mid-save disposes ref, so `ref.invalidate` afterwards would throw;
+    // the container outlives the dialog and stays safe to invalidate through.
+    // Dismissal itself stays allowed: the write lands from its snapshot and
+    // the library underneath still refreshes via the invalidation below.
+    final container = ProviderScope.containerOf(context, listen: false);
     setState(() => _saving = true);
     try {
       await ref.read(setDirectoryProfilesUseCaseProvider)(
@@ -127,13 +136,13 @@ class _DirectoryProfileDialogState
         setState(() => _saving = false);
       }
     }
-    // Reachable only while mounted: touching ref after dismissal throws, and
-    // the guards above return early in that case.
+    // The active profile may have just lost — or gained — this folder.
+    // Invalidating through the captured container is safe even when the
+    // dialog was dismissed mid-save; only the pop needs a mounted widget.
+    container.invalidate(trackedDirectoriesProvider);
     if (!mounted) {
       return;
     }
-    // The active profile may have just lost — or gained — this folder.
-    ref.invalidate(trackedDirectoriesProvider);
     Navigator.of(context).pop();
   }
 }
