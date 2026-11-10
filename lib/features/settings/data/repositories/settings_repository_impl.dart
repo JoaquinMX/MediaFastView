@@ -34,25 +34,34 @@ class SettingsRepositoryImpl implements SettingsRepository {
   @override
   Future<AppSettings> loadSettings() async {
     final prefs = await SharedPreferences.getInstance();
-    final themeIndex = prefs.getInt(_themeKey) ?? ThemeMode.system.index;
-    final autoplay = prefs.getBool(_autoplayKey) ?? false;
-    final loop = prefs.getBool(_loopKey) ?? false;
-    final startMuted = prefs.getBool(_startMutedKey) ?? false;
+    final storedThemeIndex = _typed<int>(prefs, _themeKey);
+    final ThemeMode themeMode;
+    if (storedThemeIndex == null ||
+        storedThemeIndex < 0 ||
+        storedThemeIndex >= ThemeMode.values.length) {
+      themeMode = ThemeMode.system;
+    } else {
+      themeMode = ThemeMode.values[storedThemeIndex];
+    }
+    final autoplay = _typed<bool>(prefs, _autoplayKey) ?? false;
+    final loop = _typed<bool>(prefs, _loopKey) ?? false;
+    final startMuted = _typed<bool>(prefs, _startMutedKey) ?? false;
     final thumbnailDiskCacheEnabled =
-        prefs.getBool(_thumbnailDiskCacheKey) ?? true;
+        _typed<bool>(prefs, _thumbnailDiskCacheKey) ?? true;
     if (prefs.containsKey(_legacyThumbnailCachingKey)) {
       await prefs.remove(_legacyThumbnailCachingKey);
     }
     final deleteFromSourceEnabled =
-        prefs.getBool(_deleteFromSourceKey) ?? false;
+        _typed<bool>(prefs, _deleteFromSourceKey) ?? false;
     final imageLookupHistoryEnabled =
-        prefs.getBool(_imageLookupHistoryKey) ?? false;
-    final storedMediaLookupMode = prefs.getString(_mediaLookupModeKey);
+        _typed<bool>(prefs, _imageLookupHistoryKey) ?? false;
+    final storedMediaLookupMode = _typed<String>(prefs, _mediaLookupModeKey);
     final mediaLookupMode = MediaLookupMode.values.firstWhere(
       (mode) => mode.name == storedMediaLookupMode,
       orElse: () => MediaLookupMode.mediaMatches,
     );
-    final storedVideoFrameLookupPrecision = prefs.getString(
+    final storedVideoFrameLookupPrecision = _typed<String>(
+      prefs,
       _videoFrameLookupPrecisionKey,
     );
     final videoFrameLookupPrecision = VideoFrameLookupPrecision.values
@@ -61,12 +70,13 @@ class SettingsRepositoryImpl implements SettingsRepository {
           orElse: () => VideoFrameLookupPrecision.standard,
         );
     final autoNavigateSiblingDirectories =
-        prefs.getBool(_autoNavigateKey) ?? false;
+        _typed<bool>(prefs, _autoNavigateKey) ?? false;
     final navigateToSiblingAfterDirectoryDelete =
-        prefs.getBool(_navigateToSiblingAfterDirectoryDeleteKey) ?? false;
+        _typed<bool>(prefs, _navigateToSiblingAfterDirectoryDeleteKey) ??
+        false;
     final showDirectoryTaggedMediaCounts =
-        prefs.getBool(_showDirectoryTaggedMediaCountsKey) ?? false;
-    final storedHideDelay = prefs.getInt(_slideshowControlsHideDelayKey);
+        _typed<bool>(prefs, _showDirectoryTaggedMediaCountsKey) ?? false;
+    final storedHideDelay = _typed<int>(prefs, _slideshowControlsHideDelayKey);
     final hideDelaySeconds =
         (storedHideDelay ??
                 const AppSettings.initial()
@@ -79,7 +89,7 @@ class SettingsRepositoryImpl implements SettingsRepository {
             .toInt();
 
     return AppSettings(
-      themeMode: ThemeMode.values[themeIndex],
+      themeMode: themeMode,
       thumbnailDiskCacheEnabled: thumbnailDiskCacheEnabled,
       imageLookupHistoryEnabled: imageLookupHistoryEnabled,
       mediaLookupMode: mediaLookupMode,
@@ -101,31 +111,58 @@ class SettingsRepositoryImpl implements SettingsRepository {
   @override
   Future<void> saveThemeMode(ThemeMode themeMode) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setInt(_themeKey, themeMode.index);
+    final acknowledged = await prefs.setInt(_themeKey, themeMode.index);
+    if (!acknowledged) {
+      throw StateError('Failed to persist theme mode.');
+    }
   }
 
   @override
   Future<void> saveThumbnailDiskCacheEnabled(bool enabled) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool(_thumbnailDiskCacheKey, enabled);
+    final acknowledged = await prefs.setBool(
+      _thumbnailDiskCacheKey,
+      enabled,
+    );
+    if (!acknowledged) {
+      throw StateError('Failed to persist thumbnail disk cache setting.');
+    }
   }
 
   @override
   Future<void> saveDeleteFromSourceEnabled(bool enabled) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool(_deleteFromSourceKey, enabled);
+    final acknowledged = await prefs.setBool(
+      _deleteFromSourceKey,
+      enabled,
+    );
+    if (!acknowledged) {
+      throw StateError('Failed to persist delete-from-source setting.');
+    }
   }
 
   @override
   Future<void> saveImageLookupHistoryEnabled(bool enabled) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool(_imageLookupHistoryKey, enabled);
+    final acknowledged = await prefs.setBool(
+      _imageLookupHistoryKey,
+      enabled,
+    );
+    if (!acknowledged) {
+      throw StateError('Failed to persist image lookup history setting.');
+    }
   }
 
   @override
   Future<void> saveMediaLookupMode(MediaLookupMode mode) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_mediaLookupModeKey, mode.name);
+    final acknowledged = await prefs.setString(
+      _mediaLookupModeKey,
+      mode.name,
+    );
+    if (!acknowledged) {
+      throw StateError('Failed to persist media lookup mode.');
+    }
   }
 
   @override
@@ -133,38 +170,98 @@ class SettingsRepositoryImpl implements SettingsRepository {
     VideoFrameLookupPrecision precision,
   ) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_videoFrameLookupPrecisionKey, precision.name);
+    final acknowledged = await prefs.setString(
+      _videoFrameLookupPrecisionKey,
+      precision.name,
+    );
+    if (!acknowledged) {
+      throw StateError('Failed to persist video frame lookup precision.');
+    }
   }
 
   @override
   Future<void> savePlaybackSettings(PlaybackSettings settings) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool(_autoplayKey, settings.autoplayVideos);
-    await prefs.setBool(_loopKey, settings.loopVideos);
-    await prefs.setBool(_startMutedKey, settings.startMuted);
+    final autoplayWrite = prefs.setBool(
+      _autoplayKey,
+      settings.autoplayVideos,
+    );
+    final loopWrite = prefs.setBool(_loopKey, settings.loopVideos);
+    final startMutedWrite = prefs.setBool(
+      _startMutedKey,
+      settings.startMuted,
+    );
+    final acknowledgements = await Future.wait<bool>(
+      <Future<bool>>[autoplayWrite, loopWrite, startMutedWrite],
+      eagerError: false,
+    );
+    if (acknowledgements.any((acknowledged) => !acknowledged)) {
+      throw StateError('Failed to persist playback settings.');
+    }
   }
 
   @override
   Future<void> saveAutoNavigateSiblingDirectories(bool enabled) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool(_autoNavigateKey, enabled);
+    final acknowledged = await prefs.setBool(_autoNavigateKey, enabled);
+    if (!acknowledged) {
+      throw StateError(
+        'Failed to persist auto-navigate sibling directories setting.',
+      );
+    }
   }
 
   @override
   Future<void> saveNavigateToSiblingAfterDirectoryDelete(bool enabled) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool(_navigateToSiblingAfterDirectoryDeleteKey, enabled);
+    final acknowledged = await prefs.setBool(
+      _navigateToSiblingAfterDirectoryDeleteKey,
+      enabled,
+    );
+    if (!acknowledged) {
+      throw StateError(
+        'Failed to persist navigate-to-sibling-after-delete setting.',
+      );
+    }
   }
 
   @override
   Future<void> saveShowDirectoryTaggedMediaCounts(bool enabled) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool(_showDirectoryTaggedMediaCountsKey, enabled);
+    final acknowledged = await prefs.setBool(
+      _showDirectoryTaggedMediaCountsKey,
+      enabled,
+    );
+    if (!acknowledged) {
+      throw StateError(
+        'Failed to persist show-directory-tagged-media-counts setting.',
+      );
+    }
   }
 
   @override
   Future<void> saveSlideshowControlsHideDelay(Duration delay) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setInt(_slideshowControlsHideDelayKey, delay.inSeconds);
+    final clampedSeconds = delay.inSeconds
+        .clamp(
+          slideshowControlsHideDelayMinSeconds,
+          slideshowControlsHideDelayMaxSeconds,
+        )
+        .toInt();
+    final acknowledged = await prefs.setInt(
+      _slideshowControlsHideDelayKey,
+      clampedSeconds,
+    );
+    if (!acknowledged) {
+      throw StateError('Failed to persist slideshow controls hide delay.');
+    }
   }
+}
+
+/// Type-tolerant read: returns the stored value only when it has the
+/// expected type, otherwise null so each field falls back independently
+/// instead of failing the whole load on a wrong-typed entry.
+T? _typed<T extends Object>(SharedPreferences prefs, String key) {
+  final value = prefs.get(key);
+  return value is T ? value : null;
 }

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -44,6 +46,20 @@ final settingsViewModelProvider =
 /// View model responsible for orchestrating settings interactions and
 /// persistence via domain use cases.
 class SettingsViewModel extends AsyncNotifier<AppSettings> {
+  /// Serializes persistence work so concurrent updates apply in call order.
+  Future<void> _writeQueue = Future.value();
+
+  /// Mutations published optimistically but not yet confirmed by persistence.
+  final List<_PendingSettingsMutation> _pendingMutations = [];
+
+  /// The last settings snapshot known to be persisted (or freshly loaded).
+  AppSettings? _confirmedSettings;
+
+  /// Bound for a caller waiting on [refreshSettings]. The timeout only bounds
+  /// what the caller waits for; the reload itself stays chained on the real
+  /// write queue. Test-visible so tests do not wait real seconds.
+  Duration refreshSettleTimeout = const Duration(seconds: 5);
+
   late final GetAppSettingsUseCase _getAppSettingsUseCase = ref.read(
     getAppSettingsUseCaseProvider,
   );
@@ -109,19 +125,74 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
   );
 
   @override
-  Future<AppSettings> build() {
-    return _getAppSettingsUseCase();
+  Future<AppSettings> build() async {
+    final settings = await _getAppSettingsUseCase();
+    _confirmedSettings = settings;
+    return settings;
   }
 
-  Future<void> refreshSettings() async {
-    state = const AsyncValue.loading();
+  /// Reloads settings from the repository behind any in-flight writes.
+  ///
+  /// The reload is serialized on the write queue, so it never runs
+  /// concurrently with a persist. May be a no-op when writes are pending:
+  /// if a mutation is enqueued ahead of (or while) the reload, the disk
+  /// snapshot cannot include it, so the reload refuses to adopt anything and
+  /// leaves the optimistic UI as-is; the pending write advances the confirmed
+  /// baseline when it persists. The returned future still completes normally
+  /// in that case.
+  Future<void> refreshSettings() {
+    // Enqueue the reload on the real chain so it stays serialized behind any
+    // in-flight write and can never run concurrently with one. The timeout
+    // below only bounds what the caller waits for: on timeout a warning is
+    // logged and the caller returns, while the already-queued reload still
+    // runs (deferred) once the writes settle. The queue itself is never
+    // replaced by the timed-out wait, so later mutations still persist in
+    // order behind the slow write.
+    final reload = _writeQueue.then((_) => _reloadSettings());
+    _writeQueue = reload.then<void>((_) {}, onError: (_) {});
+    return reload.timeout(
+      refreshSettleTimeout,
+      onTimeout: () {
+        LoggingService.instance.warning(
+          'Refresh timed out waiting for pending writes; '
+          'the reload stays queued and will run once they settle.',
+        );
+      },
+    );
+  }
+
+  Future<void> _reloadSettings() async {
+    if (_pendingMutations.isNotEmpty) {
+      // A mutation was enqueued behind this reload, so the disk snapshot
+      // cannot include it. Refuse to adopt anything: the confirmed baseline
+      // stays untouched and the optimistic UI is left as-is. The pending
+      // write advances the baseline when it persists.
+      return;
+    }
+    state = const AsyncLoading<AppSettings>().copyWithPrevious(state);
     state = await AsyncValue.guard(_getAppSettingsUseCase.call);
+    final loaded = state.valueOrNull;
+    if (loaded == null) {
+      return;
+    }
+    if (_pendingMutations.isNotEmpty) {
+      // Enqueued while the load was in flight: the snapshot predates it, so
+      // it must not become the confirmed baseline. Re-publish over the
+      // still-current baseline to restore any optimistic UI the load
+      // clobbered.
+      _rebasePublished();
+      return;
+    }
+    _confirmedSettings = loaded;
   }
 
   Future<void> updateThemeMode(ThemeMode themeMode) async {
     await _updateSetting(
       () => _updateThemeModeUseCase(themeMode),
       (settings) => settings.copyWith(themeMode: themeMode),
+      keys: 'themeMode',
+      readValue: (s) => s.themeMode,
+      repair: (confirmed) => _updateThemeModeUseCase(confirmed.themeMode),
     );
   }
 
@@ -129,6 +200,11 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
     await _updateSetting(
       () => _updateThumbnailDiskCacheUseCase(enabled),
       (settings) => settings.copyWith(thumbnailDiskCacheEnabled: enabled),
+      keys: 'thumbnailDiskCacheEnabled',
+      readValue: (s) => s.thumbnailDiskCacheEnabled,
+      repair: (confirmed) => _updateThumbnailDiskCacheUseCase(
+        confirmed.thumbnailDiskCacheEnabled,
+      ),
     );
   }
 
@@ -136,6 +212,10 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
     await _updateSetting(
       () => _updateDeleteFromSourceUseCase(enabled),
       (settings) => settings.copyWith(deleteFromSourceEnabled: enabled),
+      keys: 'deleteFromSourceEnabled',
+      readValue: (s) => s.deleteFromSourceEnabled,
+      repair: (confirmed) =>
+          _updateDeleteFromSourceUseCase(confirmed.deleteFromSourceEnabled),
     );
   }
 
@@ -143,6 +223,11 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
     await _updateSetting(
       () => _updateImageLookupHistoryUseCase(enabled),
       (settings) => settings.copyWith(imageLookupHistoryEnabled: enabled),
+      keys: 'imageLookupHistoryEnabled',
+      readValue: (s) => s.imageLookupHistoryEnabled,
+      repair: (confirmed) => _updateImageLookupHistoryUseCase(
+        confirmed.imageLookupHistoryEnabled,
+      ),
     );
   }
 
@@ -150,6 +235,10 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
     await _updateSetting(
       () => _updateMediaLookupModeUseCase(mode),
       (settings) => settings.copyWith(mediaLookupMode: mode),
+      keys: 'mediaLookupMode',
+      readValue: (s) => s.mediaLookupMode,
+      repair: (confirmed) =>
+          _updateMediaLookupModeUseCase(confirmed.mediaLookupMode),
     );
   }
 
@@ -159,9 +248,15 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
     await _updateSetting(
       () => _updateVideoFrameLookupPrecisionUseCase(precision),
       (settings) => settings.copyWith(videoFrameLookupPrecision: precision),
+      keys: 'videoFrameLookupPrecision',
+      readValue: (s) => s.videoFrameLookupPrecision,
+      repair: (confirmed) => _updateVideoFrameLookupPrecisionUseCase(
+        confirmed.videoFrameLookupPrecision,
+      ),
     );
   }
 
+  /// Points at [maximumPrecisionCacheSizeProvider] for the cache size.
   Future<int> maximumPrecisionIndexCacheSize() {
     return ref.read(videoMaximumFrameIndexDataSourceProvider).getCacheSize();
   }
@@ -194,6 +289,11 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
     await _updateSetting(
       () => _updateAutoNavigateSiblingDirectoriesUseCase(enabled),
       (settings) => settings.copyWith(autoNavigateSiblingDirectories: enabled),
+      keys: 'autoNavigateSiblingDirectories',
+      readValue: (s) => s.autoNavigateSiblingDirectories,
+      repair: (confirmed) => _updateAutoNavigateSiblingDirectoriesUseCase(
+        confirmed.autoNavigateSiblingDirectories,
+      ),
     );
   }
 
@@ -202,6 +302,11 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
       () => _updateNavigateToSiblingAfterDirectoryDeleteUseCase(enabled),
       (settings) =>
           settings.copyWith(navigateToSiblingAfterDirectoryDelete: enabled),
+      keys: 'navigateToSiblingAfterDirectoryDelete',
+      readValue: (s) => s.navigateToSiblingAfterDirectoryDelete,
+      repair: (confirmed) => _updateNavigateToSiblingAfterDirectoryDeleteUseCase(
+        confirmed.navigateToSiblingAfterDirectoryDelete,
+      ),
     );
   }
 
@@ -209,6 +314,11 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
     await _updateSetting(
       () => _updateShowDirectoryTaggedMediaCountsUseCase(enabled),
       (settings) => settings.copyWith(showDirectoryTaggedMediaCounts: enabled),
+      keys: 'showDirectoryTaggedMediaCounts',
+      readValue: (s) => s.showDirectoryTaggedMediaCounts,
+      repair: (confirmed) => _updateShowDirectoryTaggedMediaCountsUseCase(
+        confirmed.showDirectoryTaggedMediaCounts,
+      ),
     );
   }
 
@@ -224,6 +334,11 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
     await _updateSetting(
       () => _updateSlideshowControlsHideDelayUseCase(clampedDelay),
       (settings) => settings.copyWith(slideshowControlsHideDelay: clampedDelay),
+      keys: 'slideshowControlsHideDelay',
+      readValue: (s) => s.slideshowControlsHideDelay,
+      repair: (confirmed) => _updateSlideshowControlsHideDelayUseCase(
+        confirmed.slideshowControlsHideDelay,
+      ),
     );
   }
 
@@ -344,7 +459,7 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
           'This is not a supported Media Fast View backup.',
         );
       }
-      return _importSidecarsUseCase.prepare(backup);
+      return await _importSidecarsUseCase.prepare(backup);
     } catch (error, stackTrace) {
       LoggingService.instance.error('Failed to prepare sidecar import: $error');
       LoggingService.instance.debug('$stackTrace');
@@ -376,40 +491,183 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
 
   Future<void> _updatePlayback(
     PlaybackSettings Function(PlaybackSettings) builder,
-  ) async {
-    await _updateSetting(
-      () async {
-        final current =
-            state.valueOrNull?.playbackSettings ??
-            const PlaybackSettings.initial();
-        await _updatePlaybackSettingsUseCase(builder(current));
-      },
-      (settings) => settings.copyWith(
-        playbackSettings: builder(settings.playbackSettings),
-      ),
+  ) {
+    // Fall back to the last confirmed snapshot so a mutation issued while a
+    // reload is in flight (state is loading-with-previous) is still enqueued
+    // against confirmed instead of being silently dropped; the post-load
+    // rebase guard restores the optimistic UI.
+    final current = state.valueOrNull ?? _confirmedSettings;
+    if (current == null) {
+      LoggingService.instance.debug(
+        'Skipping playback update: settings not yet loaded.',
+      );
+      return Future.value();
+    }
+    AppSettings mapper(AppSettings settings) => settings.copyWith(
+      playbackSettings: builder(settings.playbackSettings),
     );
+    // The payload is derived once from this transaction's persist base, never
+    // from the mutable published state, so a concurrent failure cannot leak
+    // a rolled-back value into this write.
+    final mutation = _PendingSettingsMutation(
+      keys: 'playbackSettings',
+      mapper: mapper,
+      persist: (persistBase) =>
+          _updatePlaybackSettingsUseCase(builder(persistBase.playbackSettings)),
+      repair: (persistBase) =>
+          _updatePlaybackSettingsUseCase(persistBase.playbackSettings),
+      candidate: mapper(current),
+    );
+    return _enqueueMutation(mutation);
   }
 
   Future<void> _updateSetting(
     Future<void> Function() persist,
-    AppSettings Function(AppSettings) mapper,
-  ) async {
-    final current = state.valueOrNull;
+    AppSettings Function(AppSettings) mapper, {
+    required String keys,
+    required Object? Function(AppSettings settings) readValue,
+    required Future<void> Function(AppSettings confirmed) repair,
+  }) {
+    // Same confirmed-fallback as [_updatePlayback]: never drop a mutation
+    // just because a reload flattened the published snapshot in flight.
+    final current = state.valueOrNull ?? _confirmedSettings;
     if (current == null) {
+      LoggingService.instance.debug(
+        'Skipping settings update: settings not yet loaded.',
+      );
+      return Future.value();
+    }
+    final mutation = _PendingSettingsMutation(
+      keys: keys,
+      mapper: mapper,
+      persist: (_) => persist(),
+      repair: (confirmed) async {
+        // Restore agreement only when the store actually diverges from
+        // confirmed (e.g. a false-acked write left the rejected value in the
+        // platform cache). A clean failure needs no extra write.
+        final stored = await _getAppSettingsUseCase();
+        if (readValue(stored) == readValue(confirmed)) {
+          return;
+        }
+        await repair(confirmed);
+      },
+      candidate: mapper(current),
+    );
+    return _enqueueMutation(mutation);
+  }
+
+  /// Publishes [mutation] optimistically and persists mutations strictly in
+  /// enqueue order.
+  Future<void> _enqueueMutation(_PendingSettingsMutation mutation) {
+    _pendingMutations.add(mutation);
+    state = AsyncValue.data(mutation.candidate);
+    final task = _writeQueue.then((_) => _persistMutation(mutation));
+    // A failed write is reported through the published state; keep the queue
+    // itself usable for the mutations behind it.
+    _writeQueue = task.then<void>((_) {}, onError: (_) {});
+    return task;
+  }
+
+  Future<void> _persistMutation(_PendingSettingsMutation mutation) async {
+    final persistBase = _confirmedSettings ?? mutation.candidate;
+    try {
+      await mutation.persist(persistBase);
+    } catch (error, stackTrace) {
+      LoggingService.instance.error(
+        'Failed to persist settings change (${mutation.keys}): $error',
+      );
+      LoggingService.instance.debug('$stackTrace');
+      // A partial multi-key write (playback uses Future.wait with
+      // eagerError: false) can leave surviving keys on disk while the save
+      // throws, and a false-acked single-key write leaves the platform
+      // cache holding the rejected value. Best-effort re-persist the
+      // confirmed snapshot so disk/cache matches the reverted UI instead of
+      // resurfacing the mix on restart or on the next same-process load.
+      final repair = mutation.repair;
+      if (repair != null) {
+        try {
+          await repair(persistBase);
+        } catch (firstRepairError, firstRepairStack) {
+          LoggingService.instance.debug(
+            'Settings repair attempt failed (${mutation.keys}): '
+            '$firstRepairError',
+          );
+          LoggingService.instance.debug('$firstRepairStack');
+          // ONE bounded retry of the repair, still inside this queued persist
+          // task so it stays serialized behind other writes and never adopts
+          // torn state. Log-and-continue if the retry also fails.
+          try {
+            await repair(persistBase);
+          } catch (repairError, repairStack) {
+            LoggingService.instance.error(
+              'Failed to repair settings after failed write '
+              '(${mutation.keys}); disk/cache may still hold the rejected '
+              'value: $repairError',
+            );
+            LoggingService.instance.debug('$repairStack');
+          }
+        }
+      }
+      _pendingMutations.remove(mutation);
+      _rebasePublished();
       return;
     }
-
-    final updatedSettings = mapper(current);
-    state = AsyncValue.data(updatedSettings);
-
-    final result = await AsyncValue.guard(persist);
-    if (result.hasError) {
-      LoggingService.instance.error(
-        'Failed to persist settings change: ${result.error}',
-      );
-      state = AsyncValue.data(current);
+    _confirmedSettings = mutation.candidate;
+    _pendingMutations.remove(mutation);
+    if (state.hasError ||
+        (state.valueOrNull == null && _confirmedSettings != null)) {
+      _rebasePublished();
     }
   }
+
+  /// Re-publishes the confirmed settings with every still-pending mutation
+  /// re-applied, so a failed write drops only its own delta instead of
+  /// erasing newer intentions.
+  void _rebasePublished() {
+    final confirmed = _confirmedSettings;
+    if (confirmed == null) {
+      return;
+    }
+    if (_pendingMutations.isEmpty) {
+      state = AsyncValue.data(confirmed);
+    } else {
+      var rebased = confirmed;
+      for (final mutation in _pendingMutations) {
+        rebased = mutation.mapper(rebased);
+        mutation.candidate = rebased;
+      }
+      state = AsyncValue.data(rebased);
+    }
+  }
+}
+
+class _PendingSettingsMutation {
+  _PendingSettingsMutation({
+    required this.keys,
+    required this.mapper,
+    required this.persist,
+    required this.candidate,
+    this.repair,
+  });
+
+  /// Affected keys, used in persist/repair failure logs so a divergence
+  /// between disk/cache and the reverted UI names what to inspect.
+  final String keys;
+
+  /// Re-applied over the confirmed settings when an older write fails.
+  final AppSettings Function(AppSettings) mapper;
+
+  /// Persists this transaction. [persistBase] is the confirmed settings at
+  /// execution time, never the mutable published state.
+  final Future<void> Function(AppSettings persistBase) persist;
+
+  /// Best-effort repair run after [persist] throws, re-persisting the
+  /// confirmed snapshot so a partial multi-key write cannot diverge disk
+  /// from the reverted UI. Null when the write is atomic.
+  final Future<void> Function(AppSettings persistBase)? repair;
+
+  /// The latest optimistic value for this transaction (updated on rebase).
+  AppSettings candidate;
 }
 
 String _sidecarBackupFileName(DateTime date) {
