@@ -51,8 +51,15 @@ class LocalSimilarMediaFileMetadataReader
     final FileStat stat;
     try {
       stat = await File(path).stat();
-    } on FileSystemException {
-      return null;
+    } on FileSystemException catch (error) {
+      // A throw here is a genuine IO or permission failure (missing and
+      // broken-link targets report notFound without throwing): surface it
+      // with the path context instead of treating the file as absent.
+      throw FileSystemException(
+        'Could not access "$path" to verify its current contents: ${error.message}',
+        path,
+        error.osError,
+      );
     }
     if (stat.type != FileSystemEntityType.file) {
       return null;

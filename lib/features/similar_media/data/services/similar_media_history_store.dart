@@ -34,6 +34,10 @@ class SimilarMediaHistoryStore {
   // writes are skipped only when the persisted value already matches.
   final Map<String, SimilarMediaMode?> _persistedModes =
       <String, SimilarMediaMode?>{};
+  // Filesystem path of the last confirmed history file per profile, so the
+  // suppression skip below revalidates with one cheap stat instead of
+  // re-resolving the support directory (which counts as storage IO).
+  final Map<String, String> _confirmedHistoryPaths = <String, String>{};
   final Map<String, Future<void>> _operations = <String, Future<void>>{};
   final Map<String, int> _generations = <String, int>{};
   final Set<String> _deletedProfiles = <String>{};
@@ -75,8 +79,14 @@ class SimilarMediaHistoryStore {
           _persistedModes[profileId] == mode) {
         // Already persisted: skip the redundant disk write. A failed
         // persistence leaves _persistedModes stale, so the retry below still
-        // flushes instead of being suppressed.
-        return;
+        // flushes instead of being suppressed. The file may also have been
+        // removed externally after a successful persist, so one cheap stat
+        // on the last confirmed path re-validates before skipping; a
+        // missing (or never-confirmed) path still flushes.
+        final confirmed = _confirmedHistoryPaths[profileId];
+        if (confirmed != null && await File(confirmed).exists()) {
+          return;
+        }
       }
       _lastModes[profileId] = mode;
       await _flush(profileId, _memory[profileId] ?? const []);
@@ -171,6 +181,7 @@ class SimilarMediaHistoryStore {
     final values = <SimilarMediaHistorySnapshot>[];
     try {
       final file = await _fileFor(profileId);
+      _confirmedHistoryPaths[profileId] = file.path;
       if (await file.exists()) {
         final decoded = await _decodeHistoryJson(await file.readAsString());
         final rawSnapshots = decoded is Map ? decoded['snapshots'] : decoded;
@@ -213,10 +224,11 @@ class SimilarMediaHistoryStore {
           'lastMode': _lastModes[profileId]?.name,
           'snapshots': values.map(_toJson).toList(growable: false),
         },
-        _historyContentUnits(values),
+        _historyPayloadBytes(values),
       );
       await temp.writeAsString(encoded, flush: true);
       await temp.rename(file.path);
+      _confirmedHistoryPaths[profileId] = file.path;
       _persistedModes[profileId] = _lastModes[profileId];
       _storageWarnings.remove(profileId);
     } catch (error) {
@@ -472,24 +484,51 @@ String _boundedHistoryWarning(String value) =>
 
 // Small histories encode inline: measurements show Isolate.run adds
 // ~70-190us of fixed overhead while direct jsonEncode of such payloads costs
-// <100us. The content-unit count (snapshots + matches + issues, ~tens of KB
-// at the threshold) is derived from already-typed values, so no extra
-// serialization pass is needed; larger histories stay off the main isolate.
-const int _historyInlineContentUnits = 32;
+// <100us. The byte estimate below sums the variable-length strings
+// (paths, names, security-scoped bookmark payloads, diagnostics) without an
+// extra serialization pass: bookmark payloads alone vary into multi-KB, so a
+// pure snapshot/match/issue count would ignore the dominant bytes.
+// The 64KiB threshold matches the cache-store isolate analogue; larger
+// histories stay off the main isolate.
+const int _historyInlineByteThreshold = 64 * 1024;
 
-int _historyContentUnits(List<SimilarMediaHistorySnapshot> values) {
-  var units = values.length;
+int _historyPayloadBytes(List<SimilarMediaHistorySnapshot> values) {
+  var total = 0;
   for (final snapshot in values) {
-    units += snapshot.matches.length + snapshot.issues.length;
+    final source = snapshot.query.source.media;
+    total +=
+        source.path.length +
+        source.name.length +
+        (source.bookmarkData?.length ?? 0) +
+        (source.originalUrl?.length ?? 0) +
+        (source.cachedAssetId?.length ?? 0);
+    for (final match in snapshot.matches) {
+      total +=
+          match.media.id.length +
+          match.media.path.length +
+          match.media.name.length +
+          match.media.directoryId.length +
+          (match.media.bookmarkData?.length ?? 0);
+      for (final subject in match.sharedSubjects) {
+        total += subject.length;
+      }
+    }
+    for (final issue in snapshot.issues) {
+      total +=
+          issue.message.length +
+          (issue.mediaId?.length ?? 0) +
+          (issue.mediaPath?.length ?? 0) +
+          (issue.diagnosticDetails?.length ?? 0);
+    }
   }
-  return units;
+  return total;
 }
 
 Future<String> _encodeHistoryJson(
   Map<String, dynamic> value,
-  int contentUnits,
+  int payloadBytes,
 ) async {
-  if (contentUnits <= _historyInlineContentUnits) {
+  if (payloadBytes < _historyInlineByteThreshold) {
     return jsonEncode(value);
   }
   return Isolate.run(() => jsonEncode(value));

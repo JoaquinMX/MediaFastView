@@ -265,10 +265,8 @@ class SimilarMediaRepositoryImpl implements SimilarMediaRepository {
       );
     }
 
-    List<SimilarMediaMatch> matchesSnapshot =
-        const <SimilarMediaMatch>[];
-    List<SimilarMediaIssue> issuesSnapshot =
-        const <SimilarMediaIssue>[];
+    List<SimilarMediaMatch> matchesSnapshot = const <SimilarMediaMatch>[];
+    List<SimilarMediaIssue> issuesSnapshot = const <SimilarMediaIssue>[];
     if (onUpdate != null) {
       onUpdate.call(
         SimilarMediaUpdate(
@@ -316,173 +314,174 @@ class SimilarMediaRepositoryImpl implements SimilarMediaRepository {
         cancelled = true;
       } else {
         for (var index = 0; index < eligible.length; index++) {
-        if (cancellation?.isCancelled ?? false) {
-          cancelled = true;
-          break;
-        }
-        final media = eligible[index];
-        SimilarMediaMatch? match;
-        SimilarMediaIssue? issue;
-        var comparisonStarted = false;
-        final resolvedCandidateBookmark =
-            media.bookmarkData ?? resolveBookmarkForPath(media.path, directories);
-        try {
-          final preparedCandidate = await _descriptionForMedia(
-            media,
-            bookmarkData: resolvedCandidateBookmark,
-            recipe: query.mode.recipe,
-            timestampMs: null,
-            generation: generation,
-            retryFailed: retryFailed,
-            cancellation: cancellation,
-          );
-          final candidate = preparedCandidate.descriptor;
-          if (query.mode == SimilarMediaMode.visual) {
-            comparisonStarted = true;
-            // Pre-dispatch cancellation recheck before allocating any
-            // comparison identity: cancelled or failed preparations must not
-            // consume a UUID prefix/ordinal.
-            if (cancellation?.isCancelled ?? false) {
-              throw const SimilarMediaNativeCancelledException();
-            }
-            comparisonPrefix ??= _uuid.v4();
-            ensureComparisonListener();
-            if (cancellation?.isCancelled ?? false) {
-              throw const SimilarMediaNativeCancelledException();
-            }
-            final requestId =
-                'similar-compare-$comparisonPrefix-${comparisonOrdinal++}';
-            final resultMedia = _refreshMedia(
-              media,
-              preparedCandidate.metadata,
-              resolvedCandidateBookmark,
-            );
-            match = await _visualMatch(
-              query,
-              resultMedia,
-              sourceDescription,
-              candidate,
-              cancellation,
-              requestId,
-              (id) => activeComparisonRequestId = id,
-            );
-          } else {
-            match = _subjectMatchWithPrepared(
-              media,
-              query,
-              sourceDescription,
-              candidate,
-              preparedSourceSubjects,
-              preparedCandidate.metadata,
-              resolvedCandidateBookmark,
-            );
-          }
-          if (cancellation?.isCancelled ?? false) {
-            throw const SimilarMediaNativeCancelledException();
-          }
-        } on _SimilarMediaFileUnavailable catch (error) {
-          issue = SimilarMediaIssue(
-            kind: SimilarMediaIssueKind.sourceUnavailable,
-            message: error.message,
-            mediaId: media.id,
-            mediaPath: error.path,
-            retryable: true,
-            stage: 'opening',
-            createdAt: DateTime.now(),
-          );
-        } on _SuppressedFailure catch (error) {
-          issue = _suppressedIssue(
-            error,
-            mediaId: media.id,
-            mediaPath: media.path,
-          );
-        } on SimilarMediaNativeCancelledException {
-          cancelled = true;
-          break;
-        } catch (error) {
           if (cancellation?.isCancelled ?? false) {
             cancelled = true;
             break;
           }
-          if (comparisonStarted) {
-            operationFailed = true;
-            issue = _nativeIssue(
-              error,
-              message: 'Could not compare visual descriptors: $error',
+          final media = eligible[index];
+          SimilarMediaMatch? match;
+          SimilarMediaIssue? issue;
+          var comparisonStarted = false;
+          final resolvedCandidateBookmark =
+              media.bookmarkData ??
+              resolveBookmarkForPath(media.path, directories);
+          try {
+            final preparedCandidate = await _descriptionForMedia(
+              media,
+              bookmarkData: resolvedCandidateBookmark,
+              recipe: query.mode.recipe,
+              timestampMs: null,
+              generation: generation,
+              retryFailed: retryFailed,
+              cancellation: cancellation,
             );
-          } else {
-            issue = _nativeIssue(
+            final candidate = preparedCandidate.descriptor;
+            if (query.mode == SimilarMediaMode.visual) {
+              comparisonStarted = true;
+              // Pre-dispatch cancellation recheck before allocating any
+              // comparison identity: cancelled or failed preparations must not
+              // consume a UUID prefix/ordinal.
+              if (cancellation?.isCancelled ?? false) {
+                throw const SimilarMediaNativeCancelledException();
+              }
+              comparisonPrefix ??= _uuid.v4();
+              ensureComparisonListener();
+              if (cancellation?.isCancelled ?? false) {
+                throw const SimilarMediaNativeCancelledException();
+              }
+              final requestId =
+                  'similar-compare-$comparisonPrefix-${comparisonOrdinal++}';
+              final resultMedia = _refreshMedia(
+                media,
+                preparedCandidate.metadata,
+                resolvedCandidateBookmark,
+              );
+              match = await _visualMatch(
+                query,
+                resultMedia,
+                sourceDescription,
+                candidate,
+                cancellation,
+                requestId,
+                (id) => activeComparisonRequestId = id,
+              );
+            } else {
+              match = _subjectMatchWithPrepared(
+                media,
+                query,
+                sourceDescription,
+                candidate,
+                preparedSourceSubjects,
+                preparedCandidate.metadata,
+                resolvedCandidateBookmark,
+              );
+            }
+            if (cancellation?.isCancelled ?? false) {
+              throw const SimilarMediaNativeCancelledException();
+            }
+          } on _SimilarMediaFileUnavailable catch (error) {
+            issue = SimilarMediaIssue(
+              kind: SimilarMediaIssueKind.sourceUnavailable,
+              message: error.message,
+              mediaId: media.id,
+              mediaPath: error.path,
+              retryable: true,
+              stage: 'opening',
+              createdAt: DateTime.now(),
+            );
+          } on _SuppressedFailure catch (error) {
+            issue = _suppressedIssue(
               error,
-              message: 'Could not describe ${media.name}: $error',
               mediaId: media.id,
               mediaPath: media.path,
             );
-          }
-        }
-
-        if (cancellation?.isCancelled ?? false) {
-          cancelled = true;
-          break;
-        }
-        processed++;
-        if (match != null) {
-          if (_insertBoundedMatch(matches, match, query.resultLimit)) {
-            if (onUpdate != null) {
-              matchesSnapshot = List<SimilarMediaMatch>.unmodifiable(matches);
+          } on SimilarMediaNativeCancelledException {
+            cancelled = true;
+            break;
+          } catch (error) {
+            if (cancellation?.isCancelled ?? false) {
+              cancelled = true;
+              break;
+            }
+            if (comparisonStarted) {
+              operationFailed = true;
+              issue = _nativeIssue(
+                error,
+                message: 'Could not compare visual descriptors: $error',
+              );
+            } else {
+              issue = _nativeIssue(
+                error,
+                message: 'Could not describe ${media.name}: $error',
+                mediaId: media.id,
+                mediaPath: media.path,
+              );
             }
           }
-        }
-        if (issue != null) {
-          if (issues.length < maxRetainedIssues) {
-            issues.add(issue);
-          } else if (issue.isOperationIssue) {
-            // A fatal operation issue (mediaId null) drives
-            // hasOperationError and must survive capping: evict the oldest
-            // per-candidate note instead, counting the eviction as omitted.
-            // (At most one fatal fits per search — the loop breaks below —
-            // so the retained list grows by one entry only when every
-            // retained entry is already an operation issue.)
-            if (_evictOldestNonOperationIssue(issues)) {
+
+          if (cancellation?.isCancelled ?? false) {
+            cancelled = true;
+            break;
+          }
+          processed++;
+          if (match != null) {
+            if (_insertBoundedMatch(matches, match, query.resultLimit)) {
+              if (onUpdate != null) {
+                matchesSnapshot = List<SimilarMediaMatch>.unmodifiable(matches);
+              }
+            }
+          }
+          if (issue != null) {
+            if (issues.length < maxRetainedIssues) {
+              issues.add(issue);
+            } else if (issue.isOperationIssue) {
+              // A fatal operation issue (mediaId null) drives
+              // hasOperationError and must survive capping: evict the oldest
+              // per-candidate note instead, counting the eviction as omitted.
+              // (At most one fatal fits per search — the loop breaks below —
+              // so the retained list grows by one entry only when every
+              // retained entry is already an operation issue.)
+              if (_evictOldestNonOperationIssue(issues)) {
+                droppedIssueCount++;
+              }
+              issues.add(issue);
+            } else {
               droppedIssueCount++;
             }
-            issues.add(issue);
-          } else {
-            droppedIssueCount++;
+            if (onUpdate != null) {
+              issuesSnapshot = _withIssueSummary(issues, droppedIssueCount);
+            }
           }
+          final bool isFatal = operationFailed;
           if (onUpdate != null) {
-            issuesSnapshot = _withIssueSummary(issues, droppedIssueCount);
+            final MediaEntity? upcoming = isFatal
+                ? media
+                : (index + 1 < eligible.length ? eligible[index + 1] : null);
+            final progress = SimilarMediaProgress(
+              processed: processed,
+              total: eligible.length,
+              currentMediaId: upcoming?.id,
+              currentMediaName: upcoming?.name,
+              currentMediaPath: upcoming?.path,
+              storageWarning: storageWarning,
+            );
+            onUpdate.call(
+              SimilarMediaUpdate(
+                progress: progress,
+                matches: matchesSnapshot,
+                issues: issuesSnapshot,
+                match: match,
+                issue: issue,
+              ),
+            );
           }
-        }
-        final bool isFatal = operationFailed;
-        if (onUpdate != null) {
-          final MediaEntity? upcoming = isFatal
-              ? media
-              : (index + 1 < eligible.length ? eligible[index + 1] : null);
-          final progress = SimilarMediaProgress(
-            processed: processed,
-            total: eligible.length,
-            currentMediaId: upcoming?.id,
-            currentMediaName: upcoming?.name,
-            currentMediaPath: upcoming?.path,
-            storageWarning: storageWarning,
-          );
-          onUpdate.call(
-            SimilarMediaUpdate(
-              progress: progress,
-              matches: matchesSnapshot,
-              issues: issuesSnapshot,
-              match: match,
-              issue: issue,
-            ),
-          );
-        }
-        if (cancellation?.isCancelled ?? false) {
-          cancelled = true;
-          break;
-        }
-        if (isFatal) {
-          break;
-        }
+          if (cancellation?.isCancelled ?? false) {
+            cancelled = true;
+            break;
+          }
+          if (isFatal) {
+            break;
+          }
         }
       }
     } finally {

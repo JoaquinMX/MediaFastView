@@ -243,8 +243,10 @@ class NativeSimilarMediaBridge implements SimilarMediaNativeBridge {
         }
         final key = entry.key as String;
         frameSubject[key] = value;
-        final current = subjects[key];
-        if (current == null || value > current) {
+        // Exact legacy parity with `_mergeSubjects` (`?? 0` + strict `>`):
+        // zero-only labels are omitted from the aggregate subjects.
+        final current = subjects[key] ?? 0;
+        if (value > current) {
           subjects[key] = value;
         }
       }
@@ -308,17 +310,4 @@ class NativeSimilarMediaBridge implements SimilarMediaNativeBridge {
       details: error.details,
     );
   }
-}
-
-/// Frame shape used while validating the native wire response.
-class SimilarMediaDescriptorFrame {
-  const SimilarMediaDescriptorFrame({
-    required this.visualDescriptor,
-    required this.subjects,
-    this.timestampMs,
-  });
-
-  final int? timestampMs;
-  final Uint8List visualDescriptor;
-  final Map<String, double> subjects;
 }

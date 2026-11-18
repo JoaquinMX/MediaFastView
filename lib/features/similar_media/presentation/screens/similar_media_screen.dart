@@ -1072,8 +1072,10 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
           ),
           childCount: matches.length,
           findChildIndexCallback: (Key key) {
-            final valueKey = key as ValueKey<String>;
-            return indexById[valueKey.value];
+            if (key is! ValueKey<String>) {
+              return null;
+            }
+            return indexById[key.value];
           },
         ),
         gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(

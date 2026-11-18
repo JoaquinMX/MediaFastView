@@ -15,7 +15,9 @@ import 'package:media_fast_view/features/similar_media/data/services/similar_med
 import 'package:media_fast_view/features/similar_media/data/services/similar_media_file_metadata_reader.dart';
 import 'package:media_fast_view/features/similar_media/data/services/similar_media_history_store.dart';
 import 'package:media_fast_view/features/similar_media/domain/entities/similar_media_descriptor.dart';
+import 'package:media_fast_view/features/similar_media/domain/entities/similar_media_history_snapshot.dart';
 import 'package:media_fast_view/features/similar_media/domain/entities/similar_media_issue.dart';
+import 'package:media_fast_view/features/similar_media/domain/entities/similar_media_match.dart';
 import 'package:media_fast_view/features/similar_media/domain/entities/similar_media_mode.dart';
 import 'package:media_fast_view/features/similar_media/domain/entities/similar_media_query.dart';
 import 'package:media_fast_view/features/similar_media/domain/entities/similar_media_search_result.dart';
@@ -898,10 +900,14 @@ void main() {
     expect(uuid.v4Calls, 1);
     // Listener removed even on the cancellation path.
     expect(cancellation.activeListenerCount, 0);
-    // Late cancellation after the search targets nothing new.
+    // Late cancellation after the search targets nothing new: the search
+    // future above already settled, so drain settled microtasks (bounded)
+    // before asserting no further native cancel fires.
     native.cancelRequestIds.clear();
     cancellation.cancel();
-    await Future<void>.delayed(const Duration(milliseconds: 10));
+    for (var i = 0; i < 10; i++) {
+      await Future<void>.microtask(() {});
+    }
     expect(native.cancelRequestIds, isEmpty);
   });
 
@@ -1193,6 +1199,198 @@ void main() {
     expect(miss.copyCount, 0);
     expect(hit.copyCount, 1);
   });
+  test('subject merge omits zero-only labels with legacy parity', () async {
+    // The one-pass bridge merge keeps exact `_mergeSubjects` parity
+    // (`?? 0` + strict `>`): a label seen only at 0.0 stays out of the
+    // aggregate subjects while per-frame vectors are preserved untouched.
+    const channel = MethodChannel('media_fast_view/similar_media');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+          return <String, dynamic>{
+            'recipe': similarMediaNativeRecipe,
+            'frames': <Map<String, dynamic>>[
+              <String, dynamic>{
+                'visualDescriptor': Uint8List.fromList([1, 2]),
+                'subjects': <String, double>{'coast': 0.5, 'zero': 0.0},
+              },
+              <String, dynamic>{
+                'visualDescriptor': Uint8List.fromList([3]),
+                'subjects': <String, double>{'zero': 0.0},
+              },
+            ],
+          };
+        });
+    addTearDown(
+      () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null),
+    );
+    final bridge = NativeSimilarMediaBridge(channel: channel);
+
+    final description = await bridge.describeMedia(
+      requestId: 'zero-parity',
+      path: '/clip.mp4',
+      mediaType: MediaType.video,
+    );
+
+    expect(description.subjects, {'coast': 0.5});
+    expect(description.subjects.containsKey('zero'), isFalse);
+    expect(description.frameSubjects, [
+      {'coast': 0.5, 'zero': 0.0},
+      {'zero': 0.0},
+    ]);
+  });
+
+  test('saveLastMode re-creates a history file removed externally', () async {
+    final root = await Directory.systemTemp.createTemp(
+      'similar-mode-recreate-',
+    );
+    addTearDown(() => root.delete(recursive: true));
+    final store = SimilarMediaHistoryStore(rootDirectory: root);
+
+    Future<bool> historyFileExists() async {
+      await for (final entity in root.list(
+        recursive: true,
+        followLinks: false,
+      )) {
+        if (entity is File && entity.path.contains('history_')) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    await store.saveLastMode('profile-a', SimilarMediaMode.subject);
+    expect(await store.loadLastMode('profile-a'), SimilarMediaMode.subject);
+    expect(await historyFileExists(), isTrue);
+
+    // External removal (user data wipe, restore): the in-memory mode still
+    // matches the persisted one, but the suppression skip stats the file
+    // first and must flush again instead of skipping.
+    await for (final entity in root.list(
+      recursive: true,
+      followLinks: false,
+    )) {
+      if (entity is File && entity.path.contains('history_')) {
+        await entity.delete();
+      }
+    }
+    expect(await historyFileExists(), isFalse);
+
+    await store.saveLastMode('profile-a', SimilarMediaMode.subject);
+    expect(await historyFileExists(), isTrue);
+    expect(await store.loadLastMode('profile-a'), SimilarMediaMode.subject);
+    final reopened = SimilarMediaHistoryStore(rootDirectory: root);
+    expect(await reopened.loadLastMode('profile-a'), SimilarMediaMode.subject);
+  });
+
+  test(
+    'metadata IO failures surface the access detail instead of vanishing',
+    () async {
+      // No File.stat error is triggerable on this platform (missing,
+      // permission-denied, overlong, and mis-typed paths all report a
+      // FileSystemEntityType instead of throwing), so the genuine failure is
+      // injected at the reader boundary with a real FileSystemException and
+      // asserted through the real repository path: the preparation wrap
+      // keeps the 'Could not access ... to verify its current contents'
+      // detail on the surfaced issue.
+      final root = await Directory.systemTemp.createTemp('similar-meta-io-');
+      addTearDown(() => root.delete(recursive: true));
+      const accessPath = '/tmp/similar-library/source.jpg';
+      final repository = _repositoryWith(
+        root,
+        _FakeNativeBridge(),
+        <MediaEntity>[_media('source', accessPath)],
+        metadataReader: _ThrowingMetadataReader(
+          FileSystemException(
+            'Access is denied',
+            accessPath,
+            const OSError('Access is denied', 13),
+          ),
+        ),
+      );
+
+      final result = await repository.search(
+        SimilarMediaQuery(
+          source: SimilarMediaSource(media: _source(accessPath)),
+          mode: SimilarMediaMode.visual,
+        ),
+      );
+
+      expect(result.matches, isEmpty);
+      expect(result.issues, hasLength(1));
+      expect(
+        result.issues.single.kind,
+        SimilarMediaIssueKind.sourceUnavailable,
+      );
+      expect(
+        result.issues.single.message,
+        contains('Could not access "$accessPath"'),
+      );
+      expect(
+        result.issues.single.message,
+        contains('to verify its current contents'),
+      );
+    },
+  );
+
+  test(
+    'large-bookmark history round-trips through the off-thread encode',
+    () async {
+      // The size decision counts bookmark/path/name bytes against the 64KiB
+      // isolate threshold (mirroring the cache-store analogue): a 70KB
+      // bookmark payload forces the Isolate.run branch, and this save/load
+      // round-trip exercises it through the public store behavior.
+      final root = await Directory.systemTemp.createTemp(
+        'similar-history-big-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final store = SimilarMediaHistoryStore(rootDirectory: root);
+      final bookmark = 'b' * (70 * 1024);
+      final snapshot = SimilarMediaHistorySnapshot(
+        id: 'big-1',
+        profileId: 'profile-a',
+        createdAt: DateTime.utc(2026),
+        query: SimilarMediaQuery(
+          source: SimilarMediaSource(
+            media: ImageLookupSource(
+              path: '/big.mov',
+              name: 'big.mov',
+              size: 1,
+              lastModified: DateTime.utc(2026),
+              mediaType: MediaType.video,
+              bookmarkData: bookmark,
+            ),
+          ),
+          mode: SimilarMediaMode.visual,
+        ),
+        matches: <SimilarMediaMatch>[
+          SimilarMediaMatch(
+            media: MediaEntity(
+              id: 'm1',
+              path: '/big.mov',
+              name: 'big.mov',
+              type: MediaType.video,
+              size: 1,
+              lastModified: DateTime.utc(2026),
+              tagIds: const <String>[],
+              directoryId: 'd',
+              bookmarkData: bookmark,
+            ),
+            distance: 0.1,
+          ),
+        ],
+        issues: const <SimilarMediaIssue>[],
+      );
+
+      await store.save(snapshot);
+      final reopened = SimilarMediaHistoryStore(rootDirectory: root);
+      final loaded = await reopened.load('profile-a');
+
+      expect(loaded, hasLength(1));
+      expect(loaded.single.query.source.media.bookmarkData, bookmark);
+      expect(loaded.single.matches.single.media.bookmarkData, bookmark);
+    },
+  );
 }
 
 SimilarMediaRepositoryImpl _repository(
@@ -1301,6 +1499,20 @@ class _FakeMetadataReader implements SimilarMediaFileMetadataReader {
       return SimilarMediaFileMetadata(size: 10, lastModified: DateTime(2026));
     }
     return null;
+  }
+}
+
+class _ThrowingMetadataReader implements SimilarMediaFileMetadataReader {
+  _ThrowingMetadataReader(this.error);
+
+  final FileSystemException error;
+
+  @override
+  Future<SimilarMediaFileMetadata?> read({
+    required String path,
+    String? bookmarkData,
+  }) async {
+    throw error;
   }
 }
 

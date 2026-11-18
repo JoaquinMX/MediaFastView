@@ -1513,6 +1513,89 @@ void main() {
     },
   );
 
+  testWidgets(
+    'typed selection identity clears on mode/run change, survives separators',
+    (tester) async {
+      // Red pre-verify note: the old interpolated '$path|$mode|$runId' key
+      // yields these same outcomes (mode names and run ids contain no '|'),
+      // so a red run against the old code would still pass here, and running
+      // old code is impractical on this frozen branch. The typed
+      // (path, mode, runId) record pins the semantics structurally instead
+      // of by separator convention: any-component change clears, and a
+      // source path containing '|' never corrupts the identity.
+      await tester.binding.setSurfaceSize(const Size(1000, 1200));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final repository = _FakeSimilarMediaRepository();
+      final viewModel = SimilarMediaViewModel(
+        profileId: 'profile-1',
+        findSimilarMedia: FindSimilarMediaUseCase(repository),
+        repository: repository,
+        historyEnabled: false,
+      );
+      final source = SimilarMediaSource(media: _source('/tmp/a|b.jpg'));
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            similarMediaViewModelProvider.overrideWith((ref) => viewModel),
+          ],
+          child: MaterialApp(home: SimilarMediaScreen(initialSource: source)),
+        ),
+      );
+      await _pumpUntilText(tester, 'match-1.jpg');
+
+      Finder filterText(String label) => find.descendant(
+        of: find.byType(SimilarMediaFilterBar),
+        matching: find.text(label),
+      );
+
+      await tester.tap(find.byType(Checkbox).first);
+      await tester.pump();
+      expect(
+        find.byTooltip('Save to collection (1 selected)'),
+        findsOneWidget,
+      );
+
+      // Same-key rebuild (display filter only): selection survives even
+      // though the source path contains the old interpolation separator.
+      // Under the video filter the selected image is hidden, so the button
+      // reports zero *visible* selected items while retaining the set.
+      await tester.tap(filterText('Videos'));
+      await tester.pump();
+      expect(
+        find.byTooltip('Save to collection (0 selected)'),
+        findsOneWidget,
+      );
+      await tester.tap(filterText('All media'));
+      await tester.pump();
+      expect(
+        find.byTooltip('Save to collection (1 selected)'),
+        findsOneWidget,
+      );
+
+      // Mode-only change clears the selection through the real view model.
+      await tester.tap(find.text('Subject & scene'));
+      await tester.pump();
+      await _pumpUntilText(tester, 'match-1.jpg');
+      expect(find.byTooltip('Save displayed results (1)'), findsOneWidget);
+
+      // Reseed, then rerun the same '|' path: the run id bumps while path
+      // and mode stay fixed, so the selection clears again.
+      await tester.tap(find.byType(Checkbox).first);
+      await tester.pump();
+      expect(
+        find.byTooltip('Save to collection (1 selected)'),
+        findsOneWidget,
+      );
+      await viewModel.start(
+        SimilarMediaSource(media: _source('/tmp/a|b.jpg')),
+      );
+      await tester.pump();
+      await _pumpUntilText(tester, 'match-1.jpg');
+      expect(find.byTooltip('Save displayed results (1)'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
   test('stop keeps progressive results and marks the mode stopped', () async {
     final repository = _FakeSimilarMediaRepository(blockSearch: true);
     final viewModel = SimilarMediaViewModel(

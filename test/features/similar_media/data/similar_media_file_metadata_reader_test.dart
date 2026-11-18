@@ -6,6 +6,12 @@ import 'package:media_fast_view/features/similar_media/data/services/similar_med
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  // Syscall counting is intentionally unasserted here: File.stat is a
+  // platform call whose invocation count is an implementation detail. The
+  // asserted contract is outcomes (size/mtime) plus the file-type matrix
+  // below: missing paths, directories, and broken links resolve to null,
+  // while valid files (and valid symlinks) return real metadata.
+
   test('returns real size and mtime for an existing file', () async {
     final root = await Directory.systemTemp.createTemp('similar-metadata-');
     addTearDown(() => root.delete(recursive: true));

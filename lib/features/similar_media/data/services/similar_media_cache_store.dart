@@ -24,14 +24,21 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
     Directory? rootDirectory,
     Future<Directory> Function()? directoryResolver,
     this.maximumEntries = 32,
+    Future<String> Function(Map<String, dynamic>)? encodeForTest,
   }) : assert(maximumEntries > 0),
        _rootDirectory = rootDirectory,
-       _directoryResolver = directoryResolver ?? getApplicationSupportDirectory;
+       _directoryResolver = directoryResolver ?? getApplicationSupportDirectory,
+       _encodeForTest = encodeForTest;
 
   static const int _maximumRecordBytes = 8 * 1024 * 1024;
   final Directory? _rootDirectory;
   final Future<Directory> Function() _directoryResolver;
   final int maximumEntries;
+
+  /// Test hook observing persistence serialization. Typed validation rejects
+  /// incomplete descriptors before [_commit], so a counting wrapper here
+  /// proves the rejection path performs no serialization work.
+  final Future<String> Function(Map<String, dynamic>)? _encodeForTest;
 
   /// Single bounded working set of validated typed outcomes. Resident reads
   /// clone the canonical entry so callers never observe or mutate shared
@@ -111,7 +118,7 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
       if (!_isValidDescription(canonical)) {
         throw const FormatException('Incomplete similarity descriptor.');
       }
-      await _commit(profileId, _descriptionToJson(canonical), canonical, generation, isStillValid);
+      await _commit(profileId, canonical, generation, isStillValid);
     });
   }
 
@@ -128,13 +135,7 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
         return;
       }
       final canonical = _cloneFailure(failure);
-      await _commit(
-        profileId,
-        _failureToJson(canonical),
-        canonical,
-        generation,
-        isStillValid,
-      );
+      await _commit(profileId, canonical, generation, isStillValid);
     });
   }
 
@@ -231,7 +232,6 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
 
   Future<void> _commit(
     String profileId,
-    Map<String, dynamic> row,
     Object outcome,
     int generation,
     bool Function()? isStillValid,
@@ -264,7 +264,12 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
     File? temporary;
     try {
       final file = await _fileForDigests(profileDigest, selectionDigest);
-      final contents = await _encodeCacheRecord(row);
+      // Row serialization happens here, after the validity rechecks above:
+      // rejected or cancelled writes never reach any serialization work.
+      final Map<String, dynamic> row = outcome is SimilarMediaCachedDescription
+          ? _descriptionToJson(outcome)
+          : _failureToJson(outcome as SimilarMediaCachedFailure);
+      final contents = await (_encodeForTest ?? _encodeCacheRecord)(row);
       if (contents.length > _maximumRecordBytes) {
         throw const FormatException(
           'Similarity cache record exceeds its limit.',

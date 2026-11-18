@@ -1019,11 +1019,18 @@ void main() {
   });
 
   test(
-    'typed validation rejects invalid descriptors without a decode round-trip',
+    'typed validation rejects invalid descriptors without serialization',
     () async {
       final root = await Directory.systemTemp.createTemp('similar-validate-');
       addTearDown(() => root.delete(recursive: true));
-      final store = SimilarMediaCacheStore(rootDirectory: root);
+      var encodeCalls = 0;
+      final store = SimilarMediaCacheStore(
+        rootDirectory: root,
+        encodeForTest: (row) async {
+          encodeCalls++;
+          return jsonEncode(row);
+        },
+      );
 
       Future<void> expectRejected(
         SimilarMediaDescriptor descriptor,
@@ -1127,6 +1134,10 @@ void main() {
         'negative duration must be rejected',
       );
 
+      // The counting encode wrapper proves the rejection path performs no
+      // serialization: validation throws before any row is built or encoded.
+      expect(encodeCalls, 0);
+
       // Boundary values are still accepted: 12 descriptors, confidences at
       // 0.0/1.0, null timestamps, and a null duration.
       await store.writeDescription(
@@ -1149,6 +1160,9 @@ void main() {
       );
       expect(accepted, isNotNull);
       expect(accepted!.descriptor.visualDescriptors, hasLength(12));
+      // The hook is actually wired: the one accepted write encoded exactly
+      // once, so the zero above is a real guard rather than a dead counter.
+      expect(encodeCalls, 1);
 
       // Rejections never poison later writes for the same key.
       await store.writeDescription(
@@ -1257,6 +1271,234 @@ void main() {
     expect(files, hasLength(1));
     expect(p.basenameWithoutExtension(files.single.path), expectedSelection);
     expect(p.basename(p.dirname(files.single.path)), expectedProfile);
+  });
+
+  test('write validation and disk-read validation accept the same corpus',
+      () async {
+    // Differential parity pin: [_isValidDescription] (write set) and the
+    // disk-read validator (read set) share no mechanical link, so this
+    // corpus asserts they accept/reject the same descriptors behaviorally.
+    // Each entry is offered to writeDescription and, independently, as a
+    // hand-crafted version-1 record written straight to disk and read back;
+    // no @visibleForTesting exposure is used on either side.
+    Uint8List corpusBytes(List<int> values) => Uint8List.fromList(values);
+    SimilarMediaDescriptor corpusDescriptor({
+      required List<Uint8List> visual,
+      Map<String, double> subjects = const {'coast': 0.8},
+      List<int?>? frameTimestampsMs,
+      List<Map<String, double>>? frameSubjects,
+      int? durationMs,
+    }) =>
+        SimilarMediaDescriptor(
+          recipe: 'recipe1',
+          visualDescriptors: visual,
+          subjects: subjects,
+          frameTimestampsMs: frameTimestampsMs,
+          frameSubjects: frameSubjects,
+          durationMs: durationMs,
+        );
+
+    final corpus = <({String name, SimilarMediaDescriptor Function() build, bool nanJson})>[
+      (
+        name: 'valid minimal',
+        build: () => corpusDescriptor(visual: [corpusBytes([1])]),
+        nanJson: false,
+      ),
+      (
+        name: 'valid boundary',
+        build: () => corpusDescriptor(
+          visual: List.generate(12, (_) => corpusBytes([7])),
+          subjects: const {'low': 0.0, 'high': 1.0},
+        ),
+        nanJson: false,
+      ),
+      (
+        name: 'empty visual list',
+        build: () => corpusDescriptor(visual: const []),
+        nanJson: false,
+      ),
+      (
+        name: 'thirteen visuals',
+        build: () => corpusDescriptor(
+          visual: List.generate(13, (_) => corpusBytes([1])),
+        ),
+        nanJson: false,
+      ),
+      (
+        name: 'timestamp length mismatch',
+        build: () => corpusDescriptor(
+          visual: [corpusBytes([1])],
+          frameTimestampsMs: const [1, 2],
+        ),
+        nanJson: false,
+      ),
+      (
+        name: 'frame-subject length mismatch',
+        build: () => corpusDescriptor(
+          visual: [corpusBytes([1])],
+          frameSubjects: const [
+            {'coast': 0.5},
+            {'coast': 0.5},
+          ],
+        ),
+        nanJson: false,
+      ),
+      (
+        name: 'empty descriptor bytes',
+        build: () => corpusDescriptor(visual: [Uint8List(0)]),
+        nanJson: false,
+      ),
+      (
+        name: 'negative frame timestamp',
+        build: () => corpusDescriptor(
+          visual: [corpusBytes([1]), corpusBytes([2])],
+          frameTimestampsMs: const [10, -3],
+        ),
+        nanJson: false,
+      ),
+      (
+        name: 'subject confidence above one',
+        build: () => corpusDescriptor(
+          visual: [corpusBytes([1])],
+          subjects: const {'coast': 1.5},
+        ),
+        nanJson: false,
+      ),
+      (
+        name: 'subject confidence NaN',
+        build: () => corpusDescriptor(
+          visual: [corpusBytes([1])],
+          subjects: const {'coast': double.nan},
+        ),
+        nanJson: true,
+      ),
+      (
+        name: 'frame-subject confidence negative',
+        build: () => corpusDescriptor(
+          visual: [corpusBytes([1])],
+          frameSubjects: const [
+            {'coast': -0.2},
+          ],
+        ),
+        nanJson: false,
+      ),
+      (
+        name: 'zero duration',
+        build: () => corpusDescriptor(
+          visual: [corpusBytes([1])],
+          durationMs: 0,
+        ),
+        nanJson: false,
+      ),
+      (
+        name: 'negative duration',
+        build: () => corpusDescriptor(
+          visual: [corpusBytes([1])],
+          durationMs: -3,
+        ),
+        nanJson: false,
+      ),
+    ];
+
+    Future<bool> writeAccepts(
+      SimilarMediaDescriptor descriptor,
+      String path,
+    ) async {
+      final writeRoot = await Directory.systemTemp.createTemp(
+        'similar-parity-write-',
+      );
+      addTearDown(() => writeRoot.delete(recursive: true));
+      final store = SimilarMediaCacheStore(rootDirectory: writeRoot);
+      try {
+        await store.writeDescription(
+          profileId: 'travel',
+          description: SimilarMediaCachedDescription(
+            path: path,
+            fingerprint: 'v1',
+            recipe: 'recipe1',
+            descriptor: descriptor,
+          ),
+        );
+        return true;
+      } on FormatException {
+        return false;
+      }
+    }
+
+    // Mirrors the persisted version-1 description row field for field; the
+    // record is written straight to its digest-derived file without going
+    // through the store, so the read path is exercised independently.
+    Future<bool> readAccepts(
+      SimilarMediaDescriptor descriptor,
+      String path, {
+      required bool nanJson,
+    }) async {
+      final readRoot = await Directory.systemTemp.createTemp(
+        'similar-parity-read-',
+      );
+      addTearDown(() => readRoot.delete(recursive: true));
+      final normalized = p.normalize(p.absolute(path));
+      final profileDigest = sha256.convert(utf8.encode('travel')).toString();
+      final selectionDigest =
+          sha256.convert(utf8.encode(jsonEncode([normalized, null]))).toString();
+      final file = File(
+        p.join(
+          readRoot.path,
+          'similar_media',
+          profileDigest,
+          '$selectionDigest.json',
+        ),
+      );
+      await file.parent.create(recursive: true);
+      var encoded = jsonEncode(<String, dynamic>{
+        'version': 1,
+        'kind': 'description',
+        'path': normalized,
+        'fingerprint': 'v1',
+        'recipe': 'recipe1',
+        'timestampMs': null,
+        'durationMs': descriptor.durationMs,
+        'visualDescriptors':
+            descriptor.visualDescriptors.map(base64Encode).toList(),
+        'frameTimestampsMs': descriptor.frameTimestampsMs,
+        'frameSubjects': descriptor.frameSubjects,
+        'subjects': nanJson ? <String, double>{'coast': 1.5} : descriptor.subjects,
+      });
+      if (nanJson) {
+        // JSON cannot represent NaN: a corrupted record carries a bare NaN
+        // token, which the read path must reject (decode failure -> null).
+        encoded = encoded.replaceFirst('"coast":1.5', '"coast":NaN');
+      }
+      await file.writeAsString(encoded, flush: true);
+      final probe = SimilarMediaCacheStore(rootDirectory: readRoot);
+      final hit = await probe.readDescription(
+        profileId: 'travel',
+        path: path,
+        fingerprint: 'v1',
+        recipe: 'recipe1',
+      );
+      return hit != null;
+    }
+
+    for (var index = 0; index < corpus.length; index++) {
+      final entry = corpus[index];
+      final path = '/corpus-$index.mp4';
+      final descriptor = entry.build();
+      final wrote = await writeAccepts(descriptor, path);
+      if (entry.name.startsWith('valid')) {
+        expect(wrote, isTrue, reason: '${entry.name} must be accepted.');
+      }
+      final read = await readAccepts(
+        descriptor,
+        path,
+        nanJson: entry.nanJson,
+      );
+      expect(
+        read,
+        wrote,
+        reason: 'parity for ${entry.name}: write=$wrote read=$read',
+      );
+    }
   });
 }
 
