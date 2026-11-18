@@ -62,9 +62,11 @@ class FakeFavoritesRepository implements FavoritesRepository {
   /// the gate, then returns the captured (potentially stale) snapshot.
   Completer<void>? gateMediaIds;
   Completer<void>? gateAddFavorites;
+  Completer<void>? gateRemoveFavorites;
   Exception? failAdd;
   Exception? failRemove;
   Exception? failMediaIds;
+  Exception? failDirectoryIds;
 
   void seedMedia(Iterable<String> ids) {
     for (final id in ids) {
@@ -107,6 +109,9 @@ class FakeFavoritesRepository implements FavoritesRepository {
   @override
   Future<List<String>> getFavoriteDirectoryIds() async {
     getFavoriteDirectoryIdsCalls++;
+    if (failDirectoryIds != null) {
+      throw failDirectoryIds!;
+    }
     return directoryIds.toList();
   }
 
@@ -149,6 +154,11 @@ class FakeFavoritesRepository implements FavoritesRepository {
   Future<void> removeFavorites(List<String> itemIds) async {
     removeFavoritesCalls++;
     removedBatches.add(List<String>.of(itemIds));
+    final gate = gateRemoveFavorites;
+    if (gate != null) {
+      gateRemoveFavorites = null;
+      await gate.future;
+    }
     if (failRemove != null) {
       throw failRemove!;
     }
@@ -721,17 +731,50 @@ void main() {
   });
 
   group('clearAllFavorites', () {
-    test('removes everything and publishes empty', () async {
+    test('removes union via typed id reads only, one typeless batch', () async {
       favoritesRepository.seedMedia(<String>['a']);
       favoritesRepository.seedDirectories(<String>['d']);
       mediaRepository.cache = [_media('a')];
       await viewModel.loadFavorites();
       expect(viewModel.state, isA<FavoritesLoaded>());
+      final mediaReadsAfterLoad =
+          favoritesRepository.getFavoriteMediaIdsCalls;
+      final directoryReadsAfterLoad =
+          favoritesRepository.getFavoriteDirectoryIdsCalls;
+      final favoritesReadsAfterLoad = favoritesRepository.getFavoritesCalls;
 
       await viewModel.clearAllFavorites();
 
       expect(favoritesRepository.store, isEmpty);
       expect(viewModel.state, isA<FavoritesEmpty>());
+      // No hydrated FavoriteEntity read; exactly one typed read per kind.
+      expect(favoritesRepository.getFavoritesCalls, favoritesReadsAfterLoad);
+      expect(
+        favoritesRepository.getFavoriteMediaIdsCalls,
+        mediaReadsAfterLoad + 1,
+      );
+      expect(
+        favoritesRepository.getFavoriteDirectoryIdsCalls,
+        directoryReadsAfterLoad + 1,
+      );
+      // One typeless removal carrying the union.
+      expect(favoritesRepository.removeFavoritesCalls, 1);
+      expect(
+        favoritesRepository.removedBatches.single.toSet(),
+        <String>{'a', 'd'},
+      );
+    });
+
+    test('empty store clears without writes', () async {
+      await viewModel.clearAllFavorites();
+
+      expect(viewModel.state, isA<FavoritesEmpty>());
+      // Typed reads discover emptiness; no hydrated read, no removal.
+      expect(favoritesRepository.getFavoritesCalls, 0);
+      expect(favoritesRepository.getFavoriteMediaIdsCalls, 1);
+      expect(favoritesRepository.getFavoriteDirectoryIdsCalls, 1);
+      expect(favoritesRepository.removeFavoritesCalls, 0);
+      expect(favoritesRepository.removedBatches, isEmpty);
     });
 
     test('failure publishes an error', () async {
@@ -741,7 +784,69 @@ void main() {
       await viewModel.clearAllFavorites();
 
       expect(viewModel.state, isA<FavoritesError>());
+      expect(
+        (viewModel.state as FavoritesError).message,
+        'Failed to clear favorites.',
+      );
       expect(favoritesRepository.mediaIds, <String>{'a'});
+      expect(favoritesRepository.getFavoritesCalls, 0);
+      expect(favoritesRepository.removeFavoritesCalls, 1);
+    });
+
+    test('read failure maps to FavoritesError without writes', () async {
+      favoritesRepository.seedMedia(<String>['a']);
+      favoritesRepository.failMediaIds = Exception('media ids boom');
+
+      await viewModel.clearAllFavorites();
+
+      expect(viewModel.state, isA<FavoritesError>());
+      expect(
+        (viewModel.state as FavoritesError).message,
+        'Failed to clear favorites.',
+      );
+      expect(favoritesRepository.removeFavoritesCalls, 0);
+      expect(favoritesRepository.getFavoritesCalls, 0);
+    });
+
+    test('tracks pending ids only for the duration of the clear', () async {
+      favoritesRepository.seedMedia(<String>['a']);
+      favoritesRepository.seedDirectories(<String>['d']);
+      final gate = Completer<void>();
+      favoritesRepository.gateRemoveFavorites = gate;
+
+      final clear = viewModel.clearAllFavorites();
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(lastPending, <String>{'a', 'd'});
+
+      gate.complete();
+      await clear;
+      expect(lastPending, isEmpty);
+      expect(viewModel.state, isA<FavoritesEmpty>());
+      expect(favoritesRepository.getFavoritesCalls, 0);
+    });
+
+    test('overlapping clear and toggle serialize without lost updates', () async {
+      favoritesRepository.seedMedia(<String>['a']);
+      mediaRepository.cache = [_media('a'), _media('b')];
+
+      final gate = Completer<void>();
+      favoritesRepository.gateRemoveFavorites = gate;
+      final clear = viewModel.clearAllFavorites();
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(lastPending, <String>{'a'});
+
+      // Queued behind the gated clear; snapshots only after clear commits.
+      final toggle = viewModel.toggleFavoritesForMedia(<MediaEntity>[
+        _media('b'),
+      ]);
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      gate.complete();
+      await clear;
+      final result = await toggle;
+
+      expect(result.added, 1);
+      expect(favoritesRepository.mediaIds, <String>{'b'});
+      expect(favoritesRepository.getFavoritesCalls, 0);
     });
   });
 
