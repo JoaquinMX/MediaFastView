@@ -1151,13 +1151,9 @@ void main() {
         tags: tags,
       )();
 
-      for (
-        var i = 0;
-        i < 20 && !(media.started && favorites.started && tags.started);
-        i++
-      ) {
-        await Future<void>.delayed(Duration.zero);
-      }
+      await _waitFor(
+        () => media.started && favorites.started && tags.started,
+      );
       expect(media.started, isTrue);
       expect(favorites.started, isTrue);
       expect(tags.started, isTrue);
@@ -1197,13 +1193,9 @@ void main() {
         tags: tags,
       )();
 
-      for (
-        var i = 0;
-        i < 20 && !(media.started && favorites.started && tags.started);
-        i++
-      ) {
-        await Future<void>.delayed(Duration.zero);
-      }
+      await _waitFor(
+        () => media.started && favorites.started && tags.started,
+      );
       expect(media.started, isTrue);
       expect(favorites.started, isTrue);
       expect(tags.started, isTrue);
@@ -1248,14 +1240,12 @@ void main() {
       ]);
       final tags = _LocalTagRepository([family]);
 
-      final stopwatch = Stopwatch()..start();
       final preparation = await makeUseCase(
         media: media,
         directories: directories,
         favorites: favorites,
         tags: tags,
       )();
-      stopwatch.stop();
 
       expect(preparation.result.rootsSaved, 1);
       expect(preparation.result.manifestsSaved, folderCount);

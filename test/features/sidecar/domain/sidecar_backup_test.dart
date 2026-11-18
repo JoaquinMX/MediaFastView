@@ -483,10 +483,16 @@ void main() {
         reason: 'runtime-generic root map decodes identically',
       );
       // The shared helper converts runtime-generic maps branch-for-branch
-      // with the old eager Map.from behavior.
+      // with the old eager Map.from behavior, and returns typed maps by
+      // reference (the zero-copy fast path).
       final converted = asStringKeyedMap(<dynamic, dynamic>{'k': 'v'});
       expect(converted, isA<Map<String, dynamic>>());
       expect(converted, <String, dynamic>{'k': 'v'});
+      final typed = <String, dynamic>{'k': 'v'};
+      expect(identical(asStringKeyedMap(typed), typed), isTrue,
+          reason: 'typed maps pass through by reference');
+      expect(identical(converted, typed), isFalse,
+          reason: 'generic maps are converted, not aliased');
     });
   });
 }

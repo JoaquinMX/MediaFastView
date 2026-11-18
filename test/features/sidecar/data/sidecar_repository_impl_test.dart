@@ -384,7 +384,10 @@ void main() {
       // With per-folder waves the ninth file waits for the full first wave;
       // with the rolling budget it launches as soon as any slot frees.
       await _waitFor(() => fileService.launched >= 9);
-      expect(fileService.completed, lessThan(8));
+      // Lower bound only: at f8's launch a slot had freed, so at least one
+      // stat settled while f0 stayed gated and the budget held. An upper
+      // bound here would race the 5ms instrumented delay against the poll.
+      expect(fileService.completed, greaterThanOrEqualTo(1));
       expect(fileService.gates['f0.jpg']!.isCompleted, isFalse);
       expect(fileService.maxInFlight, lessThanOrEqualTo(8));
       expect(fileService.scopeReleased, isFalse);
