@@ -11,7 +11,7 @@ import '../../domain/profile_validation.dart';
 /// Create, rename and delete profiles.
 ///
 /// Reached from "Manage profiles…" at the bottom of the app-bar switcher.
-class ProfileManagementDialog extends ConsumerWidget {
+class ProfileManagementDialog extends ConsumerStatefulWidget {
   const ProfileManagementDialog({super.key});
 
   static Future<void> show(BuildContext context) {
@@ -22,61 +22,80 @@ class ProfileManagementDialog extends ConsumerWidget {
   }
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    // The full-list watch stays where the whole list renders: loading/error
-    // scaffolding and the row set. Per-row selects isolate active switches
-    // and list-untouched refreshes from row/dialog rebuilds; list changes
-    // (rename/reorder/add/remove) rebuild the dialog and rows through this
-    // parent list watch.
-    final profiles = ref.watch(profilesProvider);
-
-    return AlertDialog(
-      title: const Text('Profiles'),
-      content: SizedBox(
-        width: 420,
-        child: profiles.when(
-          loading: () => const Center(child: CircularProgressIndicator()),
-          error: (error, _) => Text('Could not load profiles: $error'),
-          data: (list) => ListView(
-            shrinkWrap: true,
-            children: <Widget>[
-              for (final profile in list)
-                _ProfileRow(
-                  key: ValueKey(profile.id),
-                  profileId: profile.id,
-                ),
-            ],
-          ),
-        ),
-      ),
-      actions: <Widget>[
-        TextButton(
-          onPressed: () => createProfile(context, ref),
-          child: const Text('New profile'),
-        ),
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('Done'),
-        ),
-      ],
-    );
-  }
+  ConsumerState<ProfileManagementDialog> createState() =>
+      _ProfileManagementDialogState();
 
   static Future<void> createProfile(BuildContext context, WidgetRef ref) async {
+    final guard = _guardOf(context);
+    if (guard != null) {
+      if (!guard.tryAcquire()) {
+        return;
+      }
+      try {
+        await _createInner(context, guard.container);
+      } finally {
+        guard.release();
+      }
+      return;
+    }
+    if (!_staticAcquire()) {
+      return;
+    }
+    try {
+      final container = ProviderScope.containerOf(context, listen: false);
+      await _createInner(context, container);
+    } finally {
+      _staticRelease();
+    }
+  }
+
+  static Future<void> _createInner(
+    BuildContext context,
+    ProviderContainer container,
+  ) async {
     final name = await promptForName(context, title: 'New profile');
     if (name == null) {
       return;
     }
 
     await runGuarded(context, () async {
-      await ref.read(createProfileUseCaseProvider)(name);
-      ref.invalidate(profilesProvider);
+      await container.read(createProfileUseCaseProvider)(name);
+      container.invalidate(profilesProvider);
     });
   }
 
   static Future<void> renameProfile(
     BuildContext context,
     WidgetRef ref,
+    String profileId,
+    String currentName,
+  ) async {
+    final guard = _guardOf(context);
+    if (guard != null) {
+      if (!guard.tryAcquire()) {
+        return;
+      }
+      try {
+        await _renameInner(context, guard.container, profileId, currentName);
+      } finally {
+        guard.release();
+      }
+      return;
+    }
+    if (!_staticAcquire()) {
+      return;
+    }
+    try {
+      final container = ProviderScope.containerOf(context, listen: false);
+      await _renameInner(context, container, profileId, currentName);
+    } finally {
+      _staticRelease();
+    }
+  }
+
+  static Future<void> _renameInner(
+    BuildContext context,
+    ProviderContainer container,
     String profileId,
     String currentName,
   ) async {
@@ -90,14 +109,43 @@ class ProfileManagementDialog extends ConsumerWidget {
     }
 
     await runGuarded(context, () async {
-      await ref.read(renameProfileUseCaseProvider)(profileId, name);
-      ref.invalidate(profilesProvider);
+      await container.read(renameProfileUseCaseProvider)(profileId, name);
+      container.invalidate(profilesProvider);
     });
   }
 
   static Future<void> deleteProfile(
     BuildContext context,
     WidgetRef ref,
+    String profileId,
+    String profileName,
+  ) async {
+    final guard = _guardOf(context);
+    if (guard != null) {
+      if (!guard.tryAcquire()) {
+        return;
+      }
+      try {
+        await _deleteInner(context, guard.container, profileId, profileName);
+      } finally {
+        guard.release();
+      }
+      return;
+    }
+    if (!_staticAcquire()) {
+      return;
+    }
+    try {
+      final container = ProviderScope.containerOf(context, listen: false);
+      await _deleteInner(context, container, profileId, profileName);
+    } finally {
+      _staticRelease();
+    }
+  }
+
+  static Future<void> _deleteInner(
+    BuildContext context,
+    ProviderContainer container,
     String profileId,
     String profileName,
   ) async {
@@ -129,17 +177,25 @@ class ProfileManagementDialog extends ConsumerWidget {
     }
 
     await runGuarded(context, () async {
-      final report = await ref.read(deleteProfileUseCaseProvider)(profileId);
+      final report =
+          await container.read(deleteProfileUseCaseProvider)(profileId);
 
       // Deleting the active profile leaves nothing scoped, so move first, then
       // refresh the list the switcher reads.
-      if (ref.read(activeProfileIdProvider) == profileId) {
-        final remaining = await ref.read(getProfilesUseCaseProvider)();
-        await ref
-            .read(activeProfileIdProvider.notifier)
-            .switchTo(remaining.first.id);
+      if (container.read(activeProfileIdProvider) == profileId) {
+        final remaining = await container.read(getProfilesUseCaseProvider)();
+        if (remaining.isEmpty) {
+          LoggingService.instance.warning(
+            'Deleted active profile $profileId with no remaining profiles; '
+            'keeping the active id and refreshing the list',
+          );
+        } else {
+          await container
+              .read(activeProfileIdProvider.notifier)
+              .switchTo(remaining.first.id);
+        }
       }
-      ref.invalidate(profilesProvider);
+      container.invalidate(profilesProvider);
 
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -180,6 +236,15 @@ class ProfileManagementDialog extends ConsumerWidget {
           ),
         );
       }
+    } on StateError catch (error) {
+      LoggingService.instance.warning('Profile operation failed: $error');
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Could not save changes. Please try again.'),
+          ),
+        );
+      }
     }
   }
 
@@ -196,6 +261,104 @@ class ProfileManagementDialog extends ConsumerWidget {
       builder: (_) => _NamePromptDialog(title: title, initial: initial),
     );
   }
+
+  static bool _staticBusy = false;
+
+  static bool _staticAcquire() {
+    if (_staticBusy) {
+      return false;
+    }
+    _staticBusy = true;
+    return true;
+  }
+
+  static void _staticRelease() {
+    _staticBusy = false;
+  }
+
+  static _ProfileManagementDialogState? _guardOf(BuildContext context) {
+    return context
+        .findAncestorStateOfType<_ProfileManagementDialogState>();
+  }
+}
+
+class _ProfileManagementDialogState
+    extends ConsumerState<ProfileManagementDialog> {
+  bool _busy = false;
+
+  ProviderContainer get container =>
+      ProviderScope.containerOf(context, listen: false);
+
+  bool tryAcquire() {
+    if (_busy) {
+      return false;
+    }
+    _busy = true;
+    if (mounted) {
+      setState(() {});
+    }
+    return true;
+  }
+
+  void release() {
+    _busy = false;
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  Future<void> _create() async {
+    if (!tryAcquire()) {
+      return;
+    }
+    try {
+      await ProfileManagementDialog._createInner(context, container);
+    } finally {
+      release();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // The full-list watch stays where the whole list renders: loading/error
+    // scaffolding and the row set. Per-row selects isolate active switches
+    // and list-untouched refreshes from row/dialog rebuilds; list changes
+    // (rename/reorder/add/remove) rebuild the dialog and rows through this
+    // parent list watch.
+    final profiles = ref.watch(profilesProvider);
+
+    return AlertDialog(
+      title: const Text('Profiles'),
+      content: SizedBox(
+        width: 420,
+        child: profiles.when(
+          loading: () => const Center(child: CircularProgressIndicator()),
+          error: (error, _) => Text('Could not load profiles: $error'),
+          data: (list) => ListView(
+            shrinkWrap: true,
+            children: <Widget>[
+              for (final profile in list)
+                _ProfileRow(
+                  key: ValueKey(profile.id),
+                  profileId: profile.id,
+                  busy: _busy,
+                ),
+            ],
+          ),
+        ),
+      ),
+      actions: <Widget>[
+        TextButton(
+          onPressed: _busy ? null : () => _create(),
+          child: const Text('New profile'),
+        ),
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Done'),
+        ),
+      ],
+    );
+  }
 }
 
 /// One profile row.
@@ -207,9 +370,10 @@ class ProfileManagementDialog extends ConsumerWidget {
 /// rebuild this row. The dialog itself carries no active-state subscription,
 /// so switching profiles never rebuilds the dialog or the untouched rows.
 class _ProfileRow extends ConsumerWidget {
-  const _ProfileRow({super.key, required this.profileId});
+  const _ProfileRow({super.key, required this.profileId, this.busy = false});
 
   final String profileId;
+  final bool busy;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -242,34 +406,38 @@ class _ProfileRow extends ConsumerWidget {
         isActive ? Icons.radio_button_checked : Icons.radio_button_unchecked,
       ),
       title: Text(currentName),
-      onTap: () =>
-          ref.read(activeProfileIdProvider.notifier).switchTo(profileId),
+      onTap: busy
+          ? null
+          : () =>
+              ref.read(activeProfileIdProvider.notifier).switchTo(profileId),
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
           IconButton(
             icon: const Icon(Icons.edit_outlined),
             tooltip: 'Rename',
-            onPressed: () => ProfileManagementDialog.renameProfile(
-              context,
-              ref,
-              profileId,
-              currentName,
-            ),
+            onPressed: busy
+                ? null
+                : () => ProfileManagementDialog.renameProfile(
+                      context,
+                      ref,
+                      profileId,
+                      currentName,
+                    ),
           ),
           IconButton(
             icon: const Icon(Icons.delete_outline),
             tooltip: 'Delete',
             // The app always needs a profile to be scoped to, so the
             // last one cannot go.
-            onPressed: (profileCount.valueOrNull ?? 1) <= 1
+            onPressed: busy || (profileCount.valueOrNull ?? 1) <= 1
                 ? null
                 : () => ProfileManagementDialog.deleteProfile(
-                    context,
-                    ref,
-                    profileId,
-                    currentName,
-                  ),
+                      context,
+                      ref,
+                      profileId,
+                      currentName,
+                    ),
           ),
         ],
       ),

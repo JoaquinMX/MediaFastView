@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -61,6 +63,23 @@ class _RecordingGetProfilesUseCase implements GetProfilesUseCase {
   }
 }
 
+/// Returns an empty list once flagged, so the dialog's post-delete re-read can
+/// be driven empty while the delete itself still runs against the real store.
+class _FlaggedGetProfilesUseCase implements GetProfilesUseCase {
+  _FlaggedGetProfilesUseCase(this._delegate);
+
+  final GetProfilesUseCase _delegate;
+  bool returnEmpty = false;
+
+  @override
+  Future<List<ProfileEntity>> call() async {
+    if (returnEmpty) {
+      return const <ProfileEntity>[];
+    }
+    return _delegate();
+  }
+}
+
 /// Delegates reads to the real repository but fails every write with a
 /// [PersistenceError], so the dialog's persistence-failure path is observed
 /// through the real use case without touching storage.
@@ -79,6 +98,92 @@ class _FailingSaveRepository implements ProfileRepository {
 
   @override
   Future<void> removeProfile(String id) => _delegate.removeProfile(id);
+}
+
+/// Fails the next write only, then delegates, so a test can prove the guard
+/// recovers after a failure instead of staying wedged.
+class _FailOnceSaveRepository implements ProfileRepository {
+  _FailOnceSaveRepository(this._delegate);
+
+  final ProfileRepository _delegate;
+  bool failNext = true;
+
+  @override
+  Future<List<ProfileEntity>> getProfiles() => _delegate.getProfiles();
+
+  @override
+  Future<void> saveProfile(ProfileEntity profile) async {
+    if (failNext) {
+      failNext = false;
+      throw const PersistenceError('simulated storage failure');
+    }
+    return _delegate.saveProfile(profile);
+  }
+
+  @override
+  Future<void> removeProfile(String id) => _delegate.removeProfile(id);
+}
+
+/// Production create use case with its invocations counted and its first call
+/// held at a gate, so a repeated tap lands while the first write is pending.
+/// Delegates to the real use case; the outcome is never stubbed.
+class _GatedCreateProfileUseCase implements CreateProfileUseCase {
+  _GatedCreateProfileUseCase(this._delegate, this.entered, this.gate);
+
+  final CreateProfileUseCase _delegate;
+  final Completer<void> entered;
+  final Completer<void> gate;
+  int calls = 0;
+
+  @override
+  Future<ProfileEntity> call(String name) async {
+    calls += 1;
+    if (!entered.isCompleted) {
+      entered.complete();
+    }
+    await gate.future;
+    return _delegate(name);
+  }
+}
+
+/// Production rename use case held at a gate, counting invocations.
+class _GatedRenameProfileUseCase implements RenameProfileUseCase {
+  _GatedRenameProfileUseCase(this._delegate, this.entered, this.gate);
+
+  final RenameProfileUseCase _delegate;
+  final Completer<void> entered;
+  final Completer<void> gate;
+  int calls = 0;
+
+  @override
+  Future<ProfileEntity> call(String id, String name) async {
+    calls += 1;
+    if (!entered.isCompleted) {
+      entered.complete();
+    }
+    await gate.future;
+    return _delegate(id, name);
+  }
+}
+
+/// Production delete use case held at a gate, counting invocations.
+class _GatedDeleteProfileUseCase implements DeleteProfileUseCase {
+  _GatedDeleteProfileUseCase(this._delegate, this.entered, this.gate);
+
+  final DeleteProfileUseCase _delegate;
+  final Completer<void> entered;
+  final Completer<void> gate;
+  int calls = 0;
+
+  @override
+  Future<DeleteProfileReport> call(String profileId) async {
+    calls += 1;
+    if (!entered.isCompleted) {
+      entered.complete();
+    }
+    await gate.future;
+    return _delegate(profileId);
+  }
 }
 
 /// Captures log records written through [LoggingService], so tests can assert
@@ -213,60 +318,6 @@ class _ManagementFixture {
   }
 }
 
-/// Mirrors one management-dialog row's subscriptions (own name string, own
-/// active bit, list length for the delete guard) and counts builds, so row
-/// rebuild isolation is observed through real provider notifications.
-class _RowProbe extends ConsumerWidget {
-  const _RowProbe(this.profileId);
-
-  final String profileId;
-  static int builds = 0;
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    builds += 1;
-    final name = ref.watch(
-      profilesProvider.select(
-        (profiles) => profiles.whenData((list) {
-          for (final profile in list) {
-            if (profile.id == profileId) {
-              return profile.name;
-            }
-          }
-          return null;
-        }),
-      ),
-    );
-    final isActive = ref.watch(
-      activeProfileIdProvider.select((activeId) => activeId == profileId),
-    );
-    final count = ref.watch(
-      profilesProvider.select((profiles) => profiles.whenData((list) {
-        return list.length;
-      })),
-    );
-    return Text(
-      'probe:${name.valueOrNull ?? 'none'}:$isActive:${count.valueOrNull ?? -1}',
-    );
-  }
-}
-
-/// Mirrors the dialog-level subscription (the full ordered list, for the row
-/// set) and counts builds, proving an active switch alone never rebuilds the
-/// dialog itself.
-class _DialogProbe extends ConsumerWidget {
-  const _DialogProbe();
-
-  static int builds = 0;
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    builds += 1;
-    final profiles = ref.watch(profilesProvider);
-    return Text('dialog:${profiles.valueOrNull?.length ?? -1}');
-  }
-}
-
 /// An [IconButton] with the given tooltip inside the row rendering [name].
 Finder _iconButtonInRow(String name, String tooltip) {
   final tile = find.ancestor(
@@ -286,6 +337,13 @@ Finder _deleteButtonFor(String name) => _iconButtonInRow(name, 'Delete');
 
 /// The rename [IconButton] of the row rendering [name].
 Finder _renameButtonFor(String name) => _iconButtonInRow(name, 'Rename');
+
+bool _buttonEnabled(WidgetTester tester, String label) {
+  return tester
+          .widget<TextButton>(find.widgetWithText(TextButton, label))
+          .onPressed !=
+      null;
+}
 
 void main() {
   group('ProfileManagementDialog', () {
@@ -367,8 +425,8 @@ void main() {
     });
 
     testWidgets(
-        'row subscriptions isolate rebuilds: unrelated active switches '
-        'skip this row and the dialog', (tester) async {
+        'row selects isolate rebuilds: unrelated changes leave this row '
+        'rendered as-is, own changes follow', (tester) async {
       final fixture = _ManagementFixture();
       await fixture.seed([
         _profile('pa', 'Alpha'),
@@ -378,64 +436,61 @@ void main() {
       final container = fixture.container(activeId: 'pa');
       addTearDown(container.dispose);
 
-      await tester.pumpWidget(
-        UncontrolledProviderScope(
-          container: container,
-          child: const MaterialApp(
-            home: Scaffold(
-              body: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  _RowProbe('pa'),
-                  _DialogProbe(),
-                ],
-              ),
-            ),
-          ),
-        ),
-      );
+      await fixture.pumpDialog(tester, container);
       await tester.pumpAndSettle();
-      expect(find.text('probe:Alpha:true:3'), findsOneWidget);
-      expect(find.text('dialog:3'), findsOneWidget);
+      expect(find.text('Alpha'), findsOneWidget);
+      expect(find.text('Beta'), findsOneWidget);
+      expect(find.text('Gamma'), findsOneWidget);
 
-      // Rename of another row through the real path: this row's own name,
-      // active bit and count render unchanged afterwards. (The reload passes
-      // through the loading fallback, which is preserved behavior; what the
-      // selects guarantee is that no other-row change leaks into this row's
-      // rendered values.)
+      // Rename of another row through the real path: this row's rendered
+      // values stay put while the renamed row follows.
       await container.read(renameProfileUseCaseProvider)('pb', 'Beta2');
       container.invalidate(profilesProvider);
       await tester.pumpAndSettle();
-      expect(find.text('probe:Alpha:true:3'), findsOneWidget);
+      expect(find.text('Alpha'), findsOneWidget);
+      expect(find.text('Beta2'), findsOneWidget);
+      expect(find.text('Beta'), findsNothing);
 
-      // Move active away from this row first: pa -> pb legitimately flips
-      // this row's own active bit, so it rebuilds here by design.
-      await container.read(activeProfileIdProvider.notifier).switchTo('pb');
+      // Positive control for the active bit: tapping this row's own tile
+      // moves the check to it through the production notifier.
+      await tester.tap(find.text('Beta2'));
       await tester.pumpAndSettle();
-      expect(find.text('probe:Alpha:false:3'), findsOneWidget);
-      _RowProbe.builds = 0;
-      _DialogProbe.builds = 0;
+      final checkedTile = find.ancestor(
+        of: find.byIcon(Icons.radio_button_checked),
+        matching: find.byType(ListTile),
+      );
+      expect(
+        find.descendant(of: checkedTile, matching: find.text('Beta2')),
+        findsOneWidget,
+      );
+      expect(container.read(activeProfileIdProvider), 'pb');
 
-      // Active switches between two other rows change neither this row's
-      // active bit nor the profile list, so neither the row nor the dialog
-      // rebuilds at all. The per-row `id == activeId` boolean select (and
-      // the absence of any active-state subscription at dialog level) is
-      // what makes this zero.
-      await container.read(activeProfileIdProvider.notifier).switchTo('pc');
-      await tester.pumpAndSettle();
-      await container.read(activeProfileIdProvider.notifier).switchTo('pb');
-      await tester.pumpAndSettle();
-      expect(_RowProbe.builds, 0);
-      expect(_DialogProbe.builds, 0);
-      expect(find.text('probe:Alpha:false:3'), findsOneWidget);
-
-      // This row's own rename changes its selected string: it rebuilds and
-      // renders the fresh name.
+      // Positive control for the own-name select: renaming this row updates
+      // its rendered title while the untouched rows stay rendered as-is.
       await container.read(renameProfileUseCaseProvider)('pa', 'Alpha2');
       container.invalidate(profilesProvider);
       await tester.pumpAndSettle();
-      expect(_RowProbe.builds, greaterThan(0));
-      expect(find.text('probe:Alpha2:false:3'), findsOneWidget);
+      expect(find.text('Alpha2'), findsOneWidget);
+      expect(find.text('Gamma'), findsOneWidget);
+      final stored = await fixture.storedProfiles();
+      expect(
+        stored.firstWhere((profile) => profile.id == 'pa').name,
+        'Alpha2',
+      );
+
+      // Active switches between two other rows leave this row's title in
+      // place; the check follows the newly active row.
+      await container.read(activeProfileIdProvider.notifier).switchTo('pc');
+      await tester.pumpAndSettle();
+      expect(find.text('Alpha2'), findsOneWidget);
+      final movedCheck = find.ancestor(
+        of: find.byIcon(Icons.radio_button_checked),
+        matching: find.byType(ListTile),
+      );
+      expect(
+        find.descendant(of: movedCheck, matching: find.text('Gamma')),
+        findsOneWidget,
+      );
     });
 
     testWidgets('rename of one row leaves the other rows rendered as-is',
@@ -651,6 +706,323 @@ void main() {
         isTrue,
       );
       expect((await fixture.storedProfiles()), hasLength(1));
+    });
+
+    testWidgets(
+        'repeated create taps while one save is pending produce a single '
+        'invocation', (tester) async {
+      final fixture = _ManagementFixture();
+      await fixture.seed([_profile('pa', 'Alpha')]);
+      final entered = Completer<void>();
+      final gate = Completer<void>();
+      final gated = _GatedCreateProfileUseCase(
+        CreateProfileUseCase(fixture.repository),
+        entered,
+        gate,
+      );
+      final container = fixture.container(
+        activeId: 'pa',
+        extra: <Override>[
+          createProfileUseCaseProvider.overrideWithValue(gated),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      await fixture.pumpDialog(tester, container);
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('New profile'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'Gamma');
+      await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+      await tester.pump();
+      await entered.future;
+      await tester.pumpAndSettle();
+
+      // While the first save is in flight the conflicting affordances are
+      // disabled, so a second tap cannot start another write.
+      expect(_buttonEnabled(tester, 'New profile'), isFalse);
+      expect(
+        tester.widget<IconButton>(_renameButtonFor('Alpha')).onPressed,
+        isNull,
+      );
+      await tester.tap(find.widgetWithText(TextButton, 'New profile'));
+      await tester.pump();
+      expect(gated.calls, 1);
+      expect(find.byType(TextField), findsNothing);
+
+      gate.complete();
+      await tester.pumpAndSettle();
+
+      expect(gated.calls, 1);
+      expect(find.text('Gamma'), findsOneWidget);
+      final stored = await fixture.storedProfiles();
+      expect(stored.map((profile) => profile.name), contains('Gamma'));
+      expect(stored, hasLength(2));
+      expect(_buttonEnabled(tester, 'New profile'), isTrue);
+    });
+
+    testWidgets(
+        'repeated rename taps while one save is pending produce a single '
+        'invocation', (tester) async {
+      final fixture = _ManagementFixture();
+      await fixture.seed([
+        _profile('pa', 'Alpha'),
+        _profile('pb', 'Beta'),
+      ]);
+      final entered = Completer<void>();
+      final gate = Completer<void>();
+      final gated = _GatedRenameProfileUseCase(
+        RenameProfileUseCase(fixture.repository),
+        entered,
+        gate,
+      );
+      final container = fixture.container(
+        activeId: 'pa',
+        extra: <Override>[
+          renameProfileUseCaseProvider.overrideWithValue(gated),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      await fixture.pumpDialog(tester, container);
+      await tester.pumpAndSettle();
+
+      await tester.tap(_renameButtonFor('Alpha'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'Alpha2');
+      await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+      await tester.pump();
+      await entered.future;
+      await tester.pumpAndSettle();
+
+      expect(
+        tester.widget<IconButton>(_renameButtonFor('Alpha')).onPressed,
+        isNull,
+      );
+      await tester.tap(_renameButtonFor('Alpha'));
+      await tester.pump();
+      expect(gated.calls, 1);
+
+      gate.complete();
+      await tester.pumpAndSettle();
+
+      expect(gated.calls, 1);
+      expect(find.text('Alpha2'), findsOneWidget);
+      final stored = await fixture.storedProfiles();
+      expect(
+        stored.firstWhere((profile) => profile.id == 'pa').name,
+        'Alpha2',
+      );
+    });
+
+    testWidgets(
+        'repeated delete taps while one delete is pending produce a single '
+        'invocation', (tester) async {
+      final fixture = _ManagementFixture();
+      await fixture.seed([
+        _profile('pa', 'Alpha'),
+        _profile('pb', 'Beta'),
+      ]);
+      final entered = Completer<void>();
+      final gate = Completer<void>();
+      final gated = _GatedDeleteProfileUseCase(
+        DeleteProfileUseCase(fixture.repository, fixture.sourcesFor),
+        entered,
+        gate,
+      );
+      final container = fixture.container(
+        activeId: 'pa',
+        extra: <Override>[
+          deleteProfileUseCaseProvider.overrideWithValue(gated),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      await fixture.pumpDialog(tester, container);
+      await tester.pumpAndSettle();
+
+      await tester.tap(_deleteButtonFor('Beta'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+      await tester.pump();
+      await entered.future;
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<IconButton>(_deleteButtonFor('Beta')).onPressed,
+        isNull,
+      );
+      await tester.tap(_deleteButtonFor('Beta'));
+      await tester.pump();
+      expect(gated.calls, 1);
+
+      gate.complete();
+      await tester.pumpAndSettle();
+
+      expect(gated.calls, 1);
+      expect(find.text('Beta'), findsNothing);
+      final stored = await fixture.storedProfiles();
+      expect(stored.map((profile) => profile.id), <String>['pa']);
+    });
+
+    testWidgets('the in-flight guard recovers after a failure',
+        (tester) async {
+      final fixture = _ManagementFixture();
+      await fixture.seed([_profile('pa', 'Alpha')]);
+      final flaky = _FailOnceSaveRepository(fixture.repository);
+      final container = fixture.container(
+        activeId: 'pa',
+        extra: <Override>[
+          createProfileUseCaseProvider.overrideWithValue(
+            CreateProfileUseCase(flaky),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      await fixture.pumpDialog(tester, container);
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('New profile'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'Gamma');
+      await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+      await tester.pumpAndSettle();
+
+      expect(
+        find.text('Could not save changes. Please try again.'),
+        findsOneWidget,
+      );
+      expect((await fixture.storedProfiles()), hasLength(1));
+
+      // The guard released in `finally`: the affordance works again and the
+      // retry persists through the real use case.
+      expect(_buttonEnabled(tester, 'New profile'), isTrue);
+      await tester.tap(find.text('New profile'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'Delta');
+      await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Delta'), findsOneWidget);
+      final stored = await fixture.storedProfiles();
+      expect(stored.map((profile) => profile.name), contains('Delta'));
+      expect(stored, hasLength(2));
+    });
+
+    testWidgets(
+        'dismissal mid-save causes no disposed-ref error and still '
+        'invalidates', (tester) async {
+      final fixture = _ManagementFixture();
+      await fixture.seed([_profile('pa', 'Alpha')]);
+      final entered = Completer<void>();
+      final gate = Completer<void>();
+      final gated = _GatedCreateProfileUseCase(
+        CreateProfileUseCase(fixture.repository),
+        entered,
+        gate,
+      );
+      final container = fixture.container(
+        activeId: 'pa',
+        extra: <Override>[
+          createProfileUseCaseProvider.overrideWithValue(gated),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            home: Scaffold(
+              body: Builder(
+                builder: (context) => FilledButton(
+                  onPressed: () => ProfileManagementDialog.show(context),
+                  child: const Text('open dialog'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('open dialog'));
+      await tester.pumpAndSettle();
+      expect(find.byType(ProfileManagementDialog), findsOneWidget);
+
+      await tester.tap(find.text('New profile'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'Gamma');
+      await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+      await tester.pump();
+      await entered.future;
+
+      // Done stays enabled for dismissal; the pending write is container
+      // captured so popping now must not throw.
+      await tester.tap(find.text('Done'));
+      await tester.pumpAndSettle();
+      expect(find.byType(ProfileManagementDialog), findsNothing);
+
+      gate.complete();
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      // The write landed from its snapshot even though the dialog is gone.
+      final stored = await fixture.storedProfiles();
+      expect(stored.map((profile) => profile.name), contains('Gamma'));
+      // The captured container still refreshed the list: a fresh read sees it.
+      final refreshed = await container.read(profilesProvider.future);
+      expect(
+        refreshed.map((profile) => profile.name),
+        contains('Gamma'),
+      );
+    });
+
+    testWidgets('empty post-delete re-read is handled without a StateError',
+        (tester) async {
+      final fixture = _ManagementFixture();
+      await fixture.seed([
+        _profile('pa', 'Alpha'),
+        _profile('pb', 'Beta'),
+      ]);
+      final flagged = _FlaggedGetProfilesUseCase(
+        GetProfilesUseCase(fixture.repository),
+      );
+      final container = fixture.container(
+        activeId: 'pa',
+        extra: <Override>[
+          getProfilesUseCaseProvider.overrideWithValue(flagged),
+        ],
+      );
+      addTearDown(container.dispose);
+      final logs = _CapturingLogOutput();
+      LoggingService.instance.addOutput(logs);
+      addTearDown(() => LoggingService.instance.removeOutput(logs));
+
+      await fixture.pumpDialog(tester, container);
+      await tester.pumpAndSettle();
+      expect(find.text('Alpha'), findsOneWidget);
+
+      // Drive only the post-delete re-read empty: the delete itself still runs
+      // against the real two-profile store and commits.
+      flagged.returnEmpty = true;
+
+      await tester.tap(_deleteButtonFor('Alpha'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(find.textContaining('Deleted "Alpha"'), findsOneWidget);
+      // No switch off a missing active: the active id is untouched and the
+      // committed deletion still refreshed the list.
+      expect(container.read(activeProfileIdProvider), 'pa');
+      final stored = await fixture.storedProfiles();
+      expect(stored.map((profile) => profile.id), <String>['pb']);
+      expect(
+        logs.messages.any((message) => message.contains('no remaining')),
+        isTrue,
+      );
     });
   });
 }

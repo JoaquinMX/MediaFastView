@@ -39,10 +39,10 @@ class ProfileSwitcher extends ConsumerWidget {
 
     return activeName.when(
       loading: () => Text(fallbackTitle),
-      error: (_, __) => Text(fallbackTitle),
+      error: (_, __) => _unavailable(fallbackTitle),
       data: (name) {
         if (name == null) {
-          return Text(fallbackTitle);
+          return _unavailable(fallbackTitle);
         }
 
         return PopupMenuButton<_SwitcherAction>(
@@ -104,6 +104,36 @@ class ProfileSwitcher extends ConsumerWidget {
 
 sealed class _SwitcherAction {
   const _SwitcherAction();
+}
+
+/// Fallback with an accessible unavailable signal.
+///
+/// Keeps the fallback text verbatim (loading/error/missing-active all show it)
+/// while exposing that profiles could not be resolved: a non-tappable
+/// indicator with a semantic label, so screen readers announce the outage
+/// instead of reading a plain title. Loading keeps the bare text; only error
+/// and missing-active states use this.
+Widget _unavailable(String fallbackTitle) {
+  return Semantics(
+    label: '$fallbackTitle (profiles unavailable)',
+    button: false,
+    enabled: false,
+    excludeSemantics: false,
+    child: Row(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        Flexible(
+          child: Text(fallbackTitle, overflow: TextOverflow.ellipsis),
+        ),
+        const SizedBox(width: 4),
+        const Icon(
+          Icons.cloud_off_outlined,
+          size: 16,
+          semanticLabel: 'Profiles unavailable',
+        ),
+      ],
+    ),
+  );
 }
 
 class _Switch extends _SwitcherAction {

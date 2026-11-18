@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../../core/error/app_error.dart';
+import '../../../../core/services/logging_service.dart';
 import '../../../../shared/providers/profile_providers.dart';
 import '../../../../shared/providers/repository_providers.dart';
 import '../../../media_library/domain/entities/directory_entity.dart';
@@ -78,7 +79,7 @@ class _DirectoryProfileDialogState
       ),
       actions: <Widget>[
         TextButton(
-          onPressed: () => Navigator.of(context).pop(),
+          onPressed: _saving ? null : () => Navigator.of(context).pop(),
           child: const Text('Cancel'),
         ),
         FilledButton(
@@ -123,6 +124,9 @@ class _DirectoryProfileDialogState
         submitted,
       );
     } on ProfileValidationException catch (error) {
+      LoggingService.instance.warning(
+        'Directory profiles validation failed: $error',
+      );
       // The dialog may have been dismissed mid-save, which disposes ref:
       // never touch ref (or setState) once unmounted.
       if (!mounted) {
@@ -132,7 +136,10 @@ class _DirectoryProfileDialogState
         context,
       ).showSnackBar(SnackBar(content: Text(error.message)));
       return;
-    } on PersistenceError {
+    } on PersistenceError catch (error) {
+      LoggingService.instance.warning(
+        'Directory profiles save failed: $error',
+      );
       if (!mounted) {
         return;
       }
