@@ -1,5 +1,6 @@
 import 'package:path/path.dart' as p;
 
+import '../../../../core/services/logging_service.dart';
 import '../../../favorites/domain/entities/favorite_entity.dart';
 import '../../../favorites/domain/entities/favorite_item_type.dart';
 import '../../../favorites/domain/repositories/favorites_repository.dart';
@@ -190,7 +191,14 @@ class ExportSidecarsUseCase {
         // from it, so no per-record counting is needed here. Same folder
         // + same basename implies the same file, so last-writer-wins is
         // by design (mirrors import, where same-run duplicate ids are
-        // counted via duplicateMediaIds).
+        // counted via duplicateMediaIds). The overwrite is logged so it
+        // is not silent.
+        if (files.containsKey(media.name)) {
+          LoggingService.instance.warning(
+            '[Sidecar] Duplicate file name "${media.name}" in folder '
+            '"$folder": later entry overwrites the earlier one.',
+          );
+        }
         files[media.name] = SidecarFileEntry(
           size: media.size,
           mtimeMs: media.lastModified.millisecondsSinceEpoch,

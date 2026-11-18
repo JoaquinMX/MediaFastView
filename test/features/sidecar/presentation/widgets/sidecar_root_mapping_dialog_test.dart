@@ -695,6 +695,38 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('fits a very short landscape surface without overflow',
+      (tester) async {
+    // 800x300 exercises the clamp floor: the dialog itself must fit
+    // without overflow. (Opening a dropdown menu on a surface this
+    // short can overflow the framework menu overlay itself; menu
+    // interaction on short screens is covered by the 800x360 test.)
+    await tester.binding.setSurfaceSize(const Size(800, 300));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    final unmatched = <SidecarBackupRoot>[
+      _savedRoot('/old/a', 'Folder A'),
+      _savedRoot('/old/b', 'Folder B'),
+    ];
+    final currents = <DirectoryEntity>[
+      _trackedRoot('c-0', '/cur/0', 'Zero'),
+    ];
+    final preparation = _multiPreparation(
+      unmatched: unmatched,
+      currents: currents,
+    );
+    Map<String, String?>? result;
+    await _pumpDialog(tester, preparation, (value) => result = value);
+    expect(tester.takeException(), isNull);
+
+    // Load with default skips: no dropdown interaction needed.
+    await tester.tap(find.widgetWithText(FilledButton, 'Load'));
+    await _settle(tester);
+    expect(result?['/old/a'], isNull);
+    expect(result?['/old/b'], isNull);
+    expect(tester.takeException(), isNull);
+  });
+
   test('reconcileRootSelections keeps only live, unreserved selections',
       () {
     final currents = <DirectoryEntity>[
