@@ -36,7 +36,11 @@ void main() {
   test(
     'person summary with 256 suggestions uses at most 9 storage reads',
     () async {
-      await _expectBoundedPendingReads(distinctAssets: 256, readCap: 9);
+      await _expectBoundedPendingReads(
+        distinctAssets: 256,
+        readCap: 9,
+        literalCap: 9,
+      );
     },
     skip: canRun ? false : 'Requires the bundled macOS Isar core.',
   );
@@ -44,7 +48,23 @@ void main() {
   test(
     'person summary with 1024 suggestions uses at most 27 storage reads',
     () async {
-      await _expectBoundedPendingReads(distinctAssets: 1024, readCap: 27);
+      await _expectBoundedPendingReads(
+        distinctAssets: 1024,
+        readCap: 27,
+        literalCap: 27,
+      );
+    },
+    skip: canRun ? false : 'Requires the bundled macOS Isar core.',
+  );
+
+  test(
+    'person summary with 300 projections on one asset counts once',
+    () async {
+      await _expectBoundedSingleAssetReads(
+        projections: 300,
+        readCap: 15,
+        literalCap: 15,
+      );
     },
     skip: canRun ? false : 'Requires the bundled macOS Isar core.',
   );
@@ -61,6 +81,7 @@ void main() {
 Future<void> _expectBoundedPendingReads({
   required int distinctAssets,
   required int readCap,
+  required int literalCap,
 }) async {
   final Directory directory = await Directory.systemTemp.createTemp(
     'collections-summary-query-count-',
@@ -175,6 +196,130 @@ Future<void> _expectBoundedPendingReads({
   expect(repository.memberCountReads, 2);
   expect(repository.totalStorageReads, lessThanOrEqualTo(readCap));
   expect(readCap, 3 + 6 * pages);
+  // Hard-coded literal budgets alongside the formula-derived cap so the
+  // budget cannot drift silently with the page arithmetic.
+  expect(repository.totalStorageReads, lessThanOrEqualTo(literalCap));
+  expect(literalCap, 3 + 6 * pages);
+}
+
+/// Seeds one person asset with [projections] suggestion rows on that single
+/// asset, then asserts the pending count is exactly one under the same
+/// per-page read budget.
+///
+/// A giant single-asset group spans projection pages; the validator folds
+/// each chunk incrementally and carries only the asset identity plus its
+/// pending verdict, so rows never accumulate across pages.
+Future<void> _expectBoundedSingleAssetReads({
+  required int projections,
+  required int readCap,
+  required int literalCap,
+}) async {
+  final Directory directory = await Directory.systemTemp.createTemp(
+    'collections-summary-single-asset-',
+  );
+  final IsarDatabase database = await _openDatabase(directory);
+  addTearDown(() async {
+    await database.close();
+    await directory.delete(recursive: true);
+  });
+  final IsarCollectionsRepository repository = IsarCollectionsRepository(
+    database,
+  );
+  final CollectionEntity person = await repository.createCollection(
+    profileId: 'profile-a',
+    name: 'Alex',
+    kind: CollectionKind.person,
+  );
+
+  final CollectionAssetRef asset = await repository.ensureAsset(
+    profileId: 'profile-a',
+    asset: CollectionAsset(
+      mediaId: 'query-media-single',
+      path: '/library/query-single.jpg',
+      revision: 'r1',
+      type: MediaType.image,
+      size: 1024,
+      lastModified: DateTime.utc(2026, 1, 1),
+      directoryId: 'root-a',
+    ),
+  );
+  final List<FaceAnchor> anchors = await repository.reconcileFaceAnchors(
+    profileId: 'profile-a',
+    assetId: asset.assetId,
+    mediaId: asset.mediaId,
+    path: asset.path,
+    revision: asset.revision,
+    modelVersion: 'model-1',
+    detectedAnchors: <FaceAnchor>[
+      for (var index = 0; index < projections; index += 1)
+        FaceAnchor(
+          id: 'query-anchor-single-${index.toString().padLeft(4, '0')}',
+          profileId: 'profile-a',
+          assetId: asset.assetId,
+          mediaId: asset.mediaId,
+          path: asset.path,
+          revision: asset.revision,
+          modelVersion: 'model-1',
+          left: 0.01 + (index % 30) * 0.03,
+          top: 0.01 + (index ~/ 30) * 0.04,
+          width: 0.02,
+          height: 0.02,
+          createdAt: DateTime.utc(2026, 1, 1),
+        ),
+    ],
+  );
+  await database.instance.writeTxn(() async {
+    await database.instance.collection<CollectionProjectionRecord>().putAll(
+      <CollectionProjectionRecord>[
+        for (final anchor in anchors)
+          CollectionProjectionRecord(
+            projectionId: 'query-projection-${anchor.id}',
+            profileId: 'profile-a',
+            kind: CollectionProjectionKind.personSuggestion,
+            key: 'query-${anchor.id}',
+            recipe: 'people-v1',
+            payload: jsonEncode(<String, Object?>{
+              'kind': 'namedPersonMatch',
+              'anchorId': anchor.id,
+              'assetId': asset.assetId,
+              'revision': asset.revision,
+            }),
+            assetId: asset.assetId,
+            revision: asset.revision,
+            collectionId: person.id,
+            updatedAt: DateTime.utc(2026, 1, 4),
+          ),
+      ],
+    );
+  });
+
+  repository.resetQueryCounts();
+  final CollectionSummaryPage page = await repository.pageCollections(
+    profileId: 'profile-a',
+    kind: CollectionKind.person,
+  );
+
+  expect(page.collections, hasLength(1));
+  final CollectionSummary summary = page.collections.single;
+  expect(summary.memberCount, 0);
+  expect(summary.availableCount, 0);
+  expect(summary.collection.coverAssetId, isNull);
+  // All rows belong to one asset: exactly one pending suggestion.
+  expect(summary.pendingCount, 1);
+
+  final int pages = (projections + 255) ~/ 256;
+  expect(repository.projectionPageReads, pages);
+  expect(repository.assetSingleReads, 0);
+  expect(repository.anchorSingleReads, 0);
+  expect(repository.assignmentSingleReads, 0);
+  expect(repository.decisionSingleReads, 0);
+  expect(repository.memberPageReads, 0);
+  expect(repository.collectionReads, 1);
+  expect(repository.memberCountReads, 2);
+  expect(repository.totalStorageReads, lessThanOrEqualTo(readCap));
+  expect(readCap, 3 + 6 * pages);
+  expect(repository.totalStorageReads, lessThanOrEqualTo(literalCap));
+  expect(literalCap, 3 + 6 * pages);
 }
 
 Future<IsarDatabase> _openDatabase(Directory directory) async {

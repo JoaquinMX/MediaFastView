@@ -256,6 +256,10 @@ void main() {
           collectionCoverCatalogGenerationProvider.overrideWith(
             (ref) => Stream<int>.value(0),
           ),
+          peopleOrganizationRepositoryProvider.overrideWithValue(
+            _MappingPeople(),
+          ),
+          peopleGroupingServiceProvider.overrideWithValue(_AnchorGrouping()),
           thumbnailDiskCacheEnabledProvider.overrideWithValue(false),
           thumbnailProvider.overrideWith(
             (ref, request) async => throw StateError('No decoder in test'),
@@ -323,6 +327,10 @@ void main() {
             collectionCoverCatalogGenerationProvider.overrideWith(
               (ref) => generation.stream,
             ),
+            peopleOrganizationRepositoryProvider.overrideWithValue(
+              _MappingPeople(),
+            ),
+            peopleGroupingServiceProvider.overrideWithValue(_AnchorGrouping()),
             thumbnailDiskCacheEnabledProvider.overrideWithValue(false),
             thumbnailProvider.overrideWith(
               (ref, request) async => throw StateError('No decoder in test'),
@@ -395,6 +403,10 @@ void main() {
           collectionCoverCatalogGenerationProvider.overrideWith(
             (ref) => Stream<int>.value(0),
           ),
+          peopleOrganizationRepositoryProvider.overrideWithValue(
+            _MappingPeople(),
+          ),
+          peopleGroupingServiceProvider.overrideWithValue(_AnchorGrouping()),
           thumbnailDiskCacheEnabledProvider.overrideWithValue(false),
           thumbnailProvider.overrideWith(
             (ref, request) async => throw StateError('No decoder in test'),
@@ -489,6 +501,10 @@ void main() {
             collectionCoverCatalogGenerationProvider.overrideWith(
               (ref) => generation.stream,
             ),
+            peopleOrganizationRepositoryProvider.overrideWithValue(
+              _MappingPeople(),
+            ),
+            peopleGroupingServiceProvider.overrideWithValue(_AnchorGrouping()),
             thumbnailDiskCacheEnabledProvider.overrideWithValue(false),
             thumbnailProvider.overrideWith(
               (ref, request) async => throw StateError('No decoder in test'),
@@ -545,6 +561,75 @@ void main() {
       await _pumpFixedFrames(tester);
       expect(generationCancelCount, 1);
       expect(catalog.resolveCalls, 1);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'shared cover error shows fallback without stale media, then recovers',
+    (tester) async {
+      final members = _CountingMembers();
+      final catalog = _FlakyCoverCatalog();
+      final generation = StreamController<int>();
+      addTearDown(() => unawaited(generation.close()));
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: <Override>[
+            collectionsRepositoryProvider.overrideWithValue(members),
+            libraryMediaCatalogProvider.overrideWithValue(catalog),
+            collectionCoverCatalogGenerationProvider.overrideWith(
+              (ref) => generation.stream,
+            ),
+            peopleOrganizationRepositoryProvider.overrideWithValue(
+              _MappingPeople(),
+            ),
+            peopleGroupingServiceProvider.overrideWithValue(_AnchorGrouping()),
+            thumbnailDiskCacheEnabledProvider.overrideWithValue(false),
+            thumbnailProvider.overrideWith(
+              (ref, request) async => throw StateError('No decoder in test'),
+            ),
+          ],
+          child: MaterialApp(
+            home: Scaffold(
+              body: Center(
+                child: SizedBox(
+                  width: 320,
+                  height: 246,
+                  child: CollectionSummaryCard(
+                    profileId: 'profile-1',
+                    summary: _manualCover(id: 'card-a', assetId: 'asset-1'),
+                    onTap: () {},
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      generation.add(0);
+      await tester.pump(const Duration(milliseconds: 200));
+      await _pumpFixedFrames(tester);
+
+      // Settled shared resolution displays the cover media.
+      expect(find.byKey(const Key('collection-cover-media')), findsOneWidget);
+      expect(catalog.resolveCalls, 1);
+
+      // A failed shared resolution must fall back, not retain stale media.
+      catalog.shouldThrow = true;
+      generation.add(1);
+      await tester.pump(const Duration(milliseconds: 200));
+      await _pumpFixedFrames(tester);
+
+      expect(find.byKey(const Key('collection-cover-media')), findsNothing);
+      expect(find.byIcon(Icons.collections_bookmark_outlined), findsOneWidget);
+
+      // Recovery on the next generation resolves and displays again.
+      catalog.shouldThrow = false;
+      generation.add(2);
+      await tester.pump(const Duration(milliseconds: 200));
+      await _pumpFixedFrames(tester);
+
+      expect(find.byKey(const Key('collection-cover-media')), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );
@@ -1117,6 +1202,42 @@ final class _MappingPeople extends Fake
 }
 
 /// Profile-gated catalog: only `profile-1` sees the shared photo.
+/// Flaky catalog for the error-recovery cover test: resolves normally until
+/// [shouldThrow] flips, then fails every resolution until cleared.
+final class _FlakyCoverCatalog extends Fake implements LibraryMediaCatalog {
+  int resolveCalls = 0;
+  bool shouldThrow = false;
+
+  @override
+  int get generation => 1;
+
+  @override
+  Future<Map<String, LibraryCatalogAsset>> resolvePaths({
+    required String profileId,
+    required Iterable<String> paths,
+    List<String> rootDirectoryIds = const <String>[],
+  }) async {
+    resolveCalls++;
+    if (shouldThrow) {
+      throw StateError('Cover catalog unavailable.');
+    }
+    return <String, LibraryCatalogAsset>{
+      for (final path in paths)
+        path: LibraryCatalogAsset(
+          mediaId: 'current-$path',
+          path: path,
+          name: path.split('/').last,
+          revision: 'r1',
+          type: MediaType.image,
+          size: 120,
+          lastModified: DateTime.utc(2026, 2),
+          directoryId: 'root-a',
+          bookmarkData: 'fresh-profile-bookmark',
+        ),
+    };
+  }
+}
+
 final class _ProfileCatalog extends Fake implements LibraryMediaCatalog {
   int resolveCalls = 0;
 

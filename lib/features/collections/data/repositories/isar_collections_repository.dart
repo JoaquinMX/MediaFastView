@@ -4400,12 +4400,16 @@ class IsarCollectionsRepository
   /// directory-filtered people summaries.
   ///
   /// Projections are traversed in `(assetId, projectionId)` order with at
-  /// most 256 work rows plus one lookahead row per fetch. Asset groups that
-  /// straddle a page boundary are carried forward so an asset is evaluated
-  /// exactly once with its complete row set. All reference data (assets,
-  /// anchors, assignments, face rejections, photo removals) resolves through
-  /// `getAll` batches of at most 256 keys; this path issues no point reads
-  /// and no per-asset projection rescans.
+  /// most 256 work rows plus one lookahead row per fetch. An asset group that
+  /// straddles a page boundary is validated incrementally per chunk and only
+  /// its identity plus whether an eligible suggestion was already found is
+  /// carried forward, so a giant single-asset group never retains unbounded
+  /// rows. Eligibility is per asset (at least one live unassigned unrejected
+  /// row with no photo removal), so OR-ing per-chunk verdicts matches the
+  /// whole-group verdict exactly. All reference data (assets, anchors,
+  /// assignments, face rejections, photo removals) resolves through `getAll`
+  /// batches of at most 256 keys; this path issues no point reads and no
+  /// per-asset projection rescans.
   Future<int> _countPendingPeopleSuggestions(
     CollectionRecord collection, {
     List<String> directoryPaths = const <String>[],
@@ -4416,10 +4420,12 @@ class IsarCollectionsRepository
     var count = 0;
     String? afterAssetId;
     String? afterProjectionId;
-    // Rows of the trailing asset group carried forward while its completeness
-    // is undecided (the lookahead row belonged to the same asset).
+    // Identity of the trailing asset group carried forward while its
+    // completeness is undecided (the lookahead row belonged to the same
+    // asset), plus whether any chunk validated so far was already eligible.
+    // Stored rows are dropped once the chunk verdict is folded in.
     String? carriedAssetId;
-    var carriedRows = <CollectionProjectionRecord>[];
+    var carriedEligible = false;
     while (true) {
       var query = _projections
           .where()
@@ -4451,29 +4457,17 @@ class IsarCollectionsRepository
           .findAll();
       projectionPageReads += 1;
       if (fetched.isEmpty) {
-        if (carriedRows.isNotEmpty) {
-          count += await _countEligiblePendingGroups(
-            <String, List<CollectionProjectionRecord>>{
-              carriedAssetId!: carriedRows,
-            },
-            collection: collection,
-            canonicalDirectories: canonicalDirectories,
-          );
+        if (carriedAssetId != null && carriedEligible) {
+          count += 1;
         }
         break;
       }
       final hasMore = fetched.length > 256;
       final workRows = fetched.take(256).toList(growable: false);
       final lookahead = hasMore ? fetched[256] : null;
-      // The ordered scan keeps each asset's rows contiguous, so the carried
-      // prefix (if any) extends the first work asset.
-      final combined = <CollectionProjectionRecord>[
-        ...carriedRows,
-        ...workRows,
-      ];
       final groups = <String, List<CollectionProjectionRecord>>{};
       final groupOrder = <String>[];
-      for (final row in combined) {
+      for (final row in workRows) {
         final assetId = row.assetId;
         if (assetId == null) {
           continue;
@@ -4491,9 +4485,84 @@ class IsarCollectionsRepository
           lookahead?.assetId != null &&
           groupOrder.isNotEmpty &&
           groupOrder.last == lookahead!.assetId;
-      final completeOrder = trailingIncomplete && groupOrder.isNotEmpty
+      final trailingAssetId = trailingIncomplete ? groupOrder.last : null;
+      final headContinues =
+          carriedAssetId != null &&
+          groupOrder.isNotEmpty &&
+          groupOrder.first == carriedAssetId;
+      if (carriedAssetId != null && !headContinues) {
+        // Defensive: the carried asset did not continue, so its verdict is
+        // final.
+        if (carriedEligible) {
+          count += 1;
+        }
+        carriedAssetId = null;
+        carriedEligible = false;
+      }
+      var completeOrder = trailingIncomplete && groupOrder.isNotEmpty
           ? groupOrder.sublist(0, groupOrder.length - 1)
           : groupOrder;
+      if (headContinues) {
+        final headAssetId = groupOrder.first;
+        if (trailingAssetId == headAssetId) {
+          // The whole page belongs to the carried asset: fold this chunk's
+          // verdict in and carry only the flag.
+          if (!carriedEligible) {
+            carriedEligible =
+                await _countEligiblePendingGroups(
+                  <String, List<CollectionProjectionRecord>>{
+                    headAssetId: groups[headAssetId]!,
+                  },
+                  collection: collection,
+                  canonicalDirectories: canonicalDirectories,
+                ) >
+                0;
+          }
+          carriedAssetId = headAssetId;
+          completeOrder = const <String>[];
+        } else {
+          // The carried asset completes in this page: fold the head chunk in.
+          var headEligible = carriedEligible;
+          if (!headEligible) {
+            headEligible =
+                await _countEligiblePendingGroups(
+                  <String, List<CollectionProjectionRecord>>{
+                    headAssetId: groups[headAssetId]!,
+                  },
+                  collection: collection,
+                  canonicalDirectories: canonicalDirectories,
+                ) >
+                0;
+          }
+          if (headEligible) {
+            count += 1;
+          }
+          carriedAssetId = null;
+          carriedEligible = false;
+          completeOrder = completeOrder
+              .where((assetId) => assetId != headAssetId)
+              .toList(growable: false);
+        }
+      }
+      if (trailingAssetId != null && trailingAssetId != carriedAssetId) {
+        // A new trailing asset starts here: validate its first chunk now and
+        // carry only the verdict flag.
+        if (!carriedEligible) {
+          carriedEligible =
+              await _countEligiblePendingGroups(
+                <String, List<CollectionProjectionRecord>>{
+                  trailingAssetId: groups[trailingAssetId]!,
+                },
+                collection: collection,
+                canonicalDirectories: canonicalDirectories,
+              ) >
+              0;
+        }
+        carriedAssetId = trailingAssetId;
+        completeOrder = completeOrder
+            .where((assetId) => assetId != trailingAssetId)
+            .toList(growable: false);
+      }
       if (completeOrder.isNotEmpty) {
         count += await _countEligiblePendingGroups(
           <String, List<CollectionProjectionRecord>>{
@@ -4506,12 +4575,9 @@ class IsarCollectionsRepository
       if (!hasMore) {
         break;
       }
-      if (trailingIncomplete) {
-        carriedAssetId = groupOrder.last;
-        carriedRows = groups[groupOrder.last]!;
-      } else {
+      if (trailingAssetId == null) {
         carriedAssetId = null;
-        carriedRows = <CollectionProjectionRecord>[];
+        carriedEligible = false;
       }
       final lastWork = workRows.last;
       final lastAssetId = lastWork.assetId;

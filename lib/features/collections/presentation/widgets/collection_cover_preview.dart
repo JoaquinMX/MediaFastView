@@ -78,6 +78,14 @@ final collectionCoverMediaProvider = FutureProvider.autoDispose
       );
       final organization = ref.watch(peopleOrganizationRepositoryProvider);
       final grouping = ref.watch(peopleGroupingServiceProvider);
+      // Riverpod 2.x `Ref` exposes no `mounted` getter, so track disposal
+      // explicitly: face-service bodies are not auto-cancelled, and without
+      // this guard a post-dispose continuation would still launch the second
+      // face read and complete with stale data.
+      var disposed = false;
+      ref.onDispose(() {
+        disposed = true;
+      });
       // Pure watch + early-return: the AsyncValue watch alone retriggers on
       // change, so never also await `.future` here (that double-executes the
       // body: the resumed await and the watch invalidation each drive one
@@ -90,13 +98,30 @@ final collectionCoverMediaProvider = FutureProvider.autoDispose
       // Shared catalog resolution: cards from different collections that
       // point at the same photo reuse one in-flight or mounted read.
       // Membership (above) and face assignment (below) stay per card.
+      // The scope is intentionally profile-plus-path only:
+      // [CollectionCoverQuery] carries no root-directory ids, so the shared
+      // family key must never gain a root dimension silently. Any future
+      // root-scoped cover MUST extend the family key (fail loud here rather
+      // than sharing one resolution across scopes).
       final sharedScope = (
         profileId: query.profileId,
         path: reference.path,
         rootDirectoryIdsKey: '',
       );
+      assert(
+        sharedScope.rootDirectoryIdsKey.isEmpty,
+        'Shared cover scope is profile-plus-path only; extend the family '
+        'key before adding root scoping.',
+      );
       final shared = ref.watch(collectionCoverAssetProvider(sharedScope));
-      final current = shared.valueOrNull;
+      // Consume the shared resolution only when it completed for the current
+      // generation. `valueOrNull` also returns retained data while reloading
+      // or on error; persisting that stale cover on error is wrong. A brief
+      // fallback flash during reload is acceptable.
+      final current = switch (shared) {
+        AsyncData(:final value) => value,
+        _ => null,
+      };
       if (current == null) {
         return null;
       }
@@ -122,6 +147,9 @@ final collectionCoverMediaProvider = FutureProvider.autoDispose
         profileId: query.profileId,
         anchorId: anchorId,
       );
+      if (disposed) {
+        return null;
+      }
       if (assignment == null ||
           assignment.profileId != query.profileId ||
           assignment.personCollectionId != query.collectionId) {
@@ -132,6 +160,9 @@ final collectionCoverMediaProvider = FutureProvider.autoDispose
         anchorId: anchorId,
         rootDirectoryIds: const <String>[],
       );
+      if (disposed) {
+        return null;
+      }
       if (face == null ||
           face.anchorId != anchorId ||
           face.assetId != query.assetId ||

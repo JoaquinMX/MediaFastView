@@ -86,6 +86,7 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
   static const int _maximumExemplarsPerPerson = 5;
   static const int _maximumCachedFaceLookups =
       _maximumQueries * _maximumNeighbors;
+  static const int _maximumRequestCacheEntries = 512;
   static const int _namedIndexFormatVersion = 3;
   static const int _unnamedIndexFormatVersion = 1;
   static const double peopleGroupStrongThreshold = 0.55;
@@ -457,6 +458,9 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
       return cache[key]!;
     }
     final matches = await _matchesCurrentFileRevision(source);
+    if (cache.length >= _maximumRequestCacheEntries) {
+      cache.remove(cache.keys.first);
+    }
     cache[key] = matches;
     return matches;
   }
@@ -677,6 +681,11 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
               }
             }
             if (overflow) {
+              _requireProfileAvailable(profileId);
+              if (current.generation != _catalog.generation) {
+                generationChanged = true;
+                continue;
+              }
               break;
             }
             _requireProfileAvailable(profileId);
@@ -825,6 +834,7 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
           for (var attempt = 0; attempt < 2; attempt++) {
             if (attempt > 0) {
               sourceValidationCache.clear();
+              assignmentCache.clear();
               resolution = await _resolveVisibleMediaIdsInBatches(
                 profileId: profileId,
                 rootDirectoryIds: roots,
@@ -926,12 +936,20 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
               );
             }
             if (overflow) {
+              _requireProfileAvailable(profileId);
+              if (current.generation != _catalog.generation) {
+                suggestions.removeRange(beforePage, suggestions.length);
+                sourceValidationCache.clear();
+                assignmentCache.clear();
+                continue;
+              }
               break;
             }
             _requireProfileAvailable(profileId);
             if (current.generation != _catalog.generation) {
               suggestions.removeRange(beforePage, suggestions.length);
               sourceValidationCache.clear();
+              assignmentCache.clear();
               continue;
             }
             break;
@@ -3250,8 +3268,8 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
     if (cache.containsKey(anchorId)) {
       return cache[anchorId];
     }
-    if (cache.length >= _maximumCachedFaceLookups) {
-      cache.clear();
+    if (cache.length >= _maximumRequestCacheEntries) {
+      cache.remove(cache.keys.first);
     }
     final assignment = await _peopleRepository.getFaceAssignment(
       profileId: profileId,
