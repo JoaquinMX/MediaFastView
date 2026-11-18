@@ -119,9 +119,12 @@ class _FullScreenMetadataBar extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    // Narrow selection: identity (id/path/type/tag list), favorite, counter,
-    // and tag-list identities — NOT position/duration/playback settings.
-    // Same-id path or tag changes still rebuild via path and the tag key.
+    // Narrow selection: identity (id/path/type/tag-list instance),
+    // favorite, counter, and tag-list identities — NOT position/duration/
+    // playback settings. Same-id path or tag changes still rebuild: path
+    // swaps the value and every tag mutation installs a new tagIds list
+    // instance, while position-only updates reuse the identical list via
+    // copyWith (identity equality), so no per-tick join allocation.
     final selection = ref.watch(
       fullScreenViewModelProvider.select(
         (state) => state is FullScreenLoaded
@@ -131,7 +134,7 @@ class _FullScreenMetadataBar extends ConsumerWidget {
                 id: state.currentMedia.id,
                 path: state.currentMedia.path,
                 type: state.currentMedia.type,
-                tagKey: state.currentMedia.tagIds.join('\x1f'),
+                tagIds: state.currentMedia.tagIds,
                 isFavorite: state.isFavorite,
                 allTags: state.allTags,
                 currentTags: state.currentMediaTags,
