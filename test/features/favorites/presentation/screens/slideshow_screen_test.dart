@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -180,6 +182,7 @@ void main() {
     WidgetTester tester, {
     TagRepository? tagRepository,
     TagMutationService? tagMutationService,
+    Duration hideDelay = const Duration(minutes: 10),
   }) {
     final mediaRepo = _ThrowingMedia();
     return tester.pumpWidget(
@@ -195,7 +198,7 @@ void main() {
             const PlaybackSettings.initial(),
           ),
           slideshowControlsHideDelayProvider.overrideWithValue(
-            const Duration(minutes: 10),
+            hideDelay,
           ),
           favoritesRepositoryProvider.overrideWith(
             (ref) => FavoritesRepositoryNotifier(_EmptyFavorites()),
@@ -432,5 +435,133 @@ void main() {
       SlideshowImagePolicy.resolveCacheWidth(const Size(100, 100), 1.0),
       equals(SlideshowImagePolicy.minDecodeWidth),
     );
+  });
+
+  test('SlideshowControlsHidePolicy remaining delay floors at zero', () {
+    final lastActivity = DateTime(2026, 1, 1);
+    const hideDelay = Duration(seconds: 3);
+    expect(
+      SlideshowControlsHidePolicy.remainingDelay(
+        now: lastActivity,
+        lastActivity: lastActivity,
+        hideDelay: hideDelay,
+      ),
+      equals(const Duration(seconds: 3)),
+    );
+    expect(
+      SlideshowControlsHidePolicy.remainingDelay(
+        now: lastActivity.add(const Duration(seconds: 1)),
+        lastActivity: lastActivity,
+        hideDelay: hideDelay,
+      ),
+      equals(const Duration(seconds: 2)),
+    );
+    // Past the deadline: floored, never negative (Timer never gets a
+    // negative duration from the re-arm path).
+    expect(
+      SlideshowControlsHidePolicy.remainingDelay(
+        now: lastActivity.add(const Duration(seconds: 5)),
+        lastActivity: lastActivity,
+        hideDelay: hideDelay,
+      ),
+      equals(Duration.zero),
+    );
+  });
+
+  testWidgets(
+      'rapid hovers arm O(1) timers and hide at last-activity + delay',
+      (tester) async {
+    // Steppable clock: tester.pump advances the fake-async timer queue
+    // without advancing DateTime.now, so the deadline arithmetic is driven
+    // by this fake clock in lockstep with pumped durations.
+    var fakeNow = DateTime(2026, 1, 1);
+    final defaultClock = slideshowControlsHideNow;
+    slideshowControlsHideNow = () => fakeNow;
+    addTearDown(() {
+      slideshowControlsHideNow = defaultClock;
+    });
+
+    const hideDelay = Duration(seconds: 3);
+    await pumpScreen(tester, hideDelay: hideDelay);
+    await tester.pump();
+    expect(find.byType(SlideshowOverlay), findsOneWidget);
+
+    final gesture = await tester.createGesture(
+      kind: PointerDeviceKind.mouse,
+    );
+    addTearDown(gesture.removePointer);
+    await gesture.addPointer(location: Offset.zero);
+
+    // N hover+pump rounds in lockstep (fake clock tracks fake-async elapse):
+    // every hover refreshes the deadline while the armed timer is still
+    // outstanding, so hover handling must not allocate per-event timers. The
+    // early-firing timer re-arms for the remainder, converging on
+    // last-activity + delay.
+    var timerCreations = 0;
+    const hoverCount = 40;
+    for (var i = 0; i < hoverCount; i++) {
+      await runZoned(
+        () async {
+          await gesture.moveTo(Offset(100 + (i % 50).toDouble(), 100));
+        },
+        zoneSpecification: ZoneSpecification(
+          createTimer: (self, parent, zone, duration, callback) {
+            timerCreations++;
+            return parent.createTimer(zone, duration, callback);
+          },
+        ),
+      );
+      fakeNow = fakeNow.add(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(find.byType(SlideshowOverlay), findsOneWidget);
+    // O(1): 40 pointer events allocate at most one timer (a re-arm racing
+    // the final hover), versus 40 under cancel-and-restart-per-event.
+    expect(timerCreations, lessThanOrEqualTo(1));
+
+    // Last activity was the final hover; hide lands on last-activity +
+    // delay (40 x 100ms of activity + 3s delay = 6.9s after init). A naive
+    // single timer re-arming the full window on every early fire would drift
+    // hide to ~9s here, so these bounds pin the remainder re-arm.
+    Future<void> advanceInLockstep(Duration total) async {
+      var remaining = total;
+      while (remaining > Duration.zero) {
+        final step = remaining >= const Duration(milliseconds: 100)
+            ? const Duration(milliseconds: 100)
+            : remaining;
+        fakeNow = fakeNow.add(step);
+        await tester.pump(step);
+        remaining -= step;
+      }
+    }
+
+    await advanceInLockstep(const Duration(milliseconds: 2600));
+    // 300ms before the deadline: still visible.
+    expect(find.byType(SlideshowOverlay), findsOneWidget);
+
+    await advanceInLockstep(const Duration(milliseconds: 600));
+    expect(find.byType(SlideshowOverlay), findsNothing);
+  });
+
+  testWidgets('dispose cancels the outstanding hide timer', (tester) async {
+    var fakeNow = DateTime(2026, 1, 1);
+    final defaultClock = slideshowControlsHideNow;
+    slideshowControlsHideNow = () => fakeNow;
+    addTearDown(() {
+      slideshowControlsHideNow = defaultClock;
+    });
+
+    await pumpScreen(tester, hideDelay: const Duration(seconds: 2));
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(find.byType(SlideshowOverlay), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox());
+    // Past the hide deadline on a disposed screen: no timer may fire into
+    // dead state (no setState-after-dispose crash).
+    fakeNow = fakeNow.add(const Duration(seconds: 10));
+    await tester.pump(const Duration(seconds: 10));
+    expect(tester.takeException(), isNull);
   });
 }

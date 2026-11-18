@@ -37,6 +37,11 @@ class _ControllableVideoPlatform extends VideoPlayerPlatform {
   /// decrements. Lets tests distinguish a rejected speed (fallback + retry
   /// succeeds) from a genuine playback failure (retry fails -> rethrow).
   int failPlayTimes = 0;
+
+  /// Scripted init failure: when true, controller creation throws, so
+  /// `initialize()` fails and the widget must enter its terminal failure
+  /// state (static error affordance, no spinner, no further emissions).
+  bool failCreate = false;
   int _nextId = 0;
   bool gateInit = false;
 
@@ -59,6 +64,9 @@ class _ControllableVideoPlatform extends VideoPlayerPlatform {
 
   Future<int?> _create(DataSource dataSource) async {
     calls.add('create');
+    if (failCreate) {
+      throw PlatformException(code: 'init-failed', message: 'nope');
+    }
     final id = _nextId++;
     dataSources.add(dataSource);
     streams[id] = StreamController<VideoEvent>();
@@ -544,6 +552,90 @@ void main() {
 
     expect(find.byIcon(Icons.music_note), findsOneWidget);
     expect(progress.first, equals(0.0));
+  });
+
+  // NOTE (round-2): init failure previously fell through to the loading
+  // branch (controller null / uninitialized), rendering an endless
+  // CircularProgressIndicator for a dead player. The terminal failure state
+  // now renders a static error affordance instead; these tests pin the icon,
+  // the absence of the spinner, listener detachment, and clean disposal.
+
+  testWidgets('init failure renders a static error, never a spinner',
+      (tester) async {
+    fake.failCreate = true;
+    final progress = <double>[];
+    final positions = <Duration>[];
+    final completed = <Duration>[];
+    await _pumpPlayer(
+      tester,
+      media: _media('a.mp4', MediaType.video),
+      progress: progress,
+      positions: positions,
+      completed: completed,
+    );
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+
+    expect(find.byIcon(Icons.error_outline), findsOneWidget);
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+    expect(find.byType(AspectRatio), findsNothing);
+    expect(progress, isEmpty);
+    expect(positions, isEmpty);
+    expect(completed, isEmpty);
+
+    // No listener was ever attached: further pumps emit nothing ...
+    for (var i = 0; i < 5; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    expect(progress, isEmpty);
+    expect(positions, isEmpty);
+    expect(completed, isEmpty);
+
+    // ... and the failed widget still disposes cleanly.
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('play failure detaches the listener: no emissions after init',
+      (tester) async {
+    fake.failPlayTimes = 99;
+    final progress = <double>[];
+    final positions = <Duration>[];
+    final completed = <Duration>[];
+    await _pumpPlayer(
+      tester,
+      media: _media('a.mp4', MediaType.video),
+      progress: progress,
+      positions: positions,
+      completed: completed,
+    );
+    for (var i = 0; i < 10; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+
+    // Terminal failure affordance, not an endless spinner. The init-event
+    // sample (0.0) published before the play failure is preserved.
+    expect(find.byIcon(Icons.error_outline), findsOneWidget);
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+    expect(progress, equals([0.0]));
+
+    // Events arriving on the abandoned stream no longer reach the widget:
+    // no further progress, no completion.
+    final staleId = fake.lastId;
+    final positionCalls = positions.length;
+    fake.emitCompleted(staleId);
+    await tester.pump();
+    fake.emitPlaying(staleId, true);
+    await tester.pump();
+    expect(progress, equals([0.0]));
+    expect(positions.length, equals(positionCalls));
+    expect(completed, isEmpty);
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(tester.takeException(), isNull);
   });
 
 
