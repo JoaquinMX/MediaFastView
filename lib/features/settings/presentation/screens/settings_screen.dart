@@ -10,26 +10,33 @@ import '../widgets/settings_preference_tiles.dart';
 
 /// Screen for displaying application settings.
 ///
-/// The shell subscribes only to the loading and error signals, so ordinary
-/// preference changes never rebuild it: the loaded subtree below stays stable
-/// and each preference row rebuilds itself through its own `select`.
+/// The shell subscribes once to the loading, value-presence, and error
+/// signals, so ordinary preference changes never rebuild it: the loaded
+/// subtree below stays stable and each preference row rebuilds itself
+/// through its own `select`. A background refresh keeps the loaded list
+/// (and its scroll position) instead of tearing the whole subtree down;
+/// the spinner only covers the initial load, when there is nothing to show.
 class SettingsScreen extends ConsumerWidget {
   const SettingsScreen({super.key});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final isLoading = ref.watch(
-      settingsViewModelProvider.select((settings) => settings.isLoading),
+    final snapshot = ref.watch(
+      settingsViewModelProvider.select(
+        (settings) => (
+          isLoading: settings.isLoading,
+          hasValue: settings.hasValue,
+          loadError: settings.error,
+        ),
+      ),
     );
-    if (isLoading) {
+    if (snapshot.isLoading && !snapshot.hasValue) {
       return const Scaffold(
         appBar: CustomAppBar(title: 'Settings'),
         body: Center(child: CircularProgressIndicator()),
       );
     }
-    final loadError = ref.watch(
-      settingsViewModelProvider.select((settings) => settings.error),
-    );
+    final loadError = snapshot.loadError;
     if (loadError != null) {
       return Scaffold(
         appBar: const CustomAppBar(title: 'Settings'),

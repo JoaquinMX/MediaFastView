@@ -593,4 +593,35 @@ void main() {
     );
     expect(find.text(initialText), findsOneWidget);
   });
+
+  testWidgets('a background refresh keeps the loaded list visible', (
+    tester,
+  ) async {
+    _registerTearDown();
+    final harness = await _pumpSettingsScreen(tester);
+    expect(find.widgetWithText(ListTile, 'Theme'), findsOneWidget);
+
+    // Gate the reload's load so the loading-with-value state is observable.
+    final gate = Completer<AppSettings>();
+    harness.repository.gatedLoad = gate.future;
+    final container = ProviderScope.containerOf(
+      tester.element(find.byType(SettingsScreen)),
+    );
+    final refresh = container
+        .read(settingsViewModelProvider.notifier)
+        .refreshSettings();
+    await tester.pump();
+
+    // The spinner must not replace the list while the reload is in flight:
+    // tearing the subtree down would lose the scroll position and rebuild
+    // every row for no visible change.
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+    expect(find.widgetWithText(ListTile, 'Theme'), findsOneWidget);
+
+    gate.complete(const AppSettings.initial());
+    await refresh;
+    await tester.pumpAndSettle();
+    expect(find.widgetWithText(ListTile, 'Theme'), findsOneWidget);
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+  });
 }
