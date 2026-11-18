@@ -28,10 +28,10 @@ import '../view_models/full_screen_view_model.dart';
 ///   controls. Selects timeline + playback-setting fields only, so
 ///   position-only updates rebuild just this subtree.
 ///
-/// P3 contract: [activeMediaId] is the optional active-player input. `null`
-/// (the default) is a no-op that preserves today's behavior; a non-null
-/// value gates only the playing indicator to the active item, so an
-/// off-screen player's state never renders as playing here. All other
+/// [activeMediaId] names the media item the shared player should currently
+/// drive. `null` (the default) is a no-op that drives the on-screen media;
+/// a non-null value gates only the playing indicator to the active item, so
+/// an off-screen player's state never renders as playing here. All other
 /// timeline affordances still reflect the on-screen media.
 class FullScreenControlsOverlay extends StatelessWidget {
   const FullScreenControlsOverlay({
@@ -64,7 +64,7 @@ class FullScreenControlsOverlay extends StatelessWidget {
   final ValueChanged<Duration> onSeek;
   final bool removingMembership;
 
-  /// P3 active-player input. Optional; `null` drives the on-screen media.
+  /// Active-player input. Optional; `null` drives the on-screen media.
   final String? activeMediaId;
 
   @override
@@ -279,7 +279,7 @@ class _FullScreenTimelineBar extends ConsumerWidget {
   final VoidCallback onPrevious;
   final ValueChanged<Duration> onSeek;
 
-  /// P3 active-player input. Optional; `null` drives the on-screen media.
+  /// Active-player input. Optional; `null` drives the on-screen media.
   final String? activeMediaId;
 
   @override

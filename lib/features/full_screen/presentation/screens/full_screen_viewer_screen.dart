@@ -81,20 +81,14 @@ class FullScreenViewerScreen extends ConsumerStatefulWidget {
   final List<DirectoryNavigationTarget>? siblingDirectories;
   final int? currentDirectoryIndex;
 
-  /// P2 contract — neighbor getter (consumption side, optional).
-  ///
-  /// When P2 lands a dedicated `FullScreenViewModel.adjacentMedia(offset)`
-  /// getter, callers may inject it here as `((offset) => ...)`; while the
-  /// input is deferred, null falls back to reading the loaded media list
-  /// directly (see [resolveFullScreenNeighbor]). Never required for this
-  /// partition to compile or behave sanely.
+  /// Optional neighbor getter for precaching (usually
+  /// `viewModel.neighborMediaGetter`). Null falls back to reading the
+  /// loaded media list directly (see [resolveFullScreenNeighbor]).
   final MediaEntity? Function(int offset)? neighborMediaGetter;
 
-  /// P3 contract — active-player input (consumption side, optional).
-  ///
   /// Names the media item the shared player should currently drive. Null
-  /// (the default while P3's input is deferred) is a no-op that drives the
-  /// on-screen media (see [shouldDriveFullScreenPlayer]).
+  /// (the default) is a no-op that drives the on-screen media (see
+  /// [shouldDriveFullScreenPlayer]).
   final String? activePlayerMediaId;
 
   @override
@@ -857,8 +851,8 @@ class _FullScreenViewerScreenState
             child: CircularProgressIndicator(color: Colors.white),
           );
         }
-        // P3 consumption: only drive the player for the active item; the
-        // default null input keeps driving the on-screen media.
+        // Only drive the player for the active item; the default null
+        // input keeps driving the on-screen media.
         final drivePlayer = shouldDriveFullScreenPlayer(
           currentMediaId: media.id,
           activeMediaId: widget.activePlayerMediaId,

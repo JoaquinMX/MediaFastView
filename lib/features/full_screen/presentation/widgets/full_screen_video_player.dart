@@ -42,7 +42,7 @@ class FullScreenVideoPlayer extends StatefulWidget {
   final ValueChanged<bool> onPlayingStateUpdate;
   final PlaybackSpeedRejectedCallback? onPlaybackSpeedRejected;
 
-  /// P1 contract — active-player input (optional).
+  /// Optional active-player input.
   ///
   /// Names the media item the shared player should currently drive. Null
   /// (the default) means "drive the on-screen media" (see
