@@ -1060,6 +1060,206 @@ void main() {
       expect(native.describeCount, 1);
     },
   );
+
+  test('source change during inference fails preparation without caching', () async {
+    final root = await Directory.systemTemp.createTemp(
+      'media-analysis-source-during-',
+    );
+    addTearDown(() => root.delete(recursive: true));
+    final file = File('${root.path}/image.jpg');
+    await file.writeAsBytes(<int>[1, 2, 3]);
+    final native = _FakeNativeBridge()..holdDescription = true;
+    final repository = _repository(root, native);
+
+    final future = repository.prepare(_request(file.path));
+    await native.started.future.timeout(const Duration(seconds: 15));
+    await file.writeAsBytes(<int>[9, 9, 9, 9]);
+    native.completeDescription();
+
+    await expectLater(
+      future,
+      throwsA(isA<MediaAnalysisFileUnavailableException>()),
+    );
+    expect(native.describeCount, 1);
+  });
+
+  test('source change between cache write and projection skips upsert', () async {
+    final root = await Directory.systemTemp.createTemp(
+      'media-analysis-source-before-projection-',
+    );
+    addTearDown(() => root.delete(recursive: true));
+    final file = File('${root.path}/image.jpg');
+    await file.writeAsBytes(<int>[1, 2, 3]);
+    final native = _FakeNativeBridge();
+    final changing = _SourceChangingMetadataReader(
+      const LocalSimilarMediaFileMetadataReader(),
+    );
+    final sink = _FakeProjectionSink();
+    final repository = _repository(
+      root,
+      native,
+      metadataReader: changing,
+      projectionSink: sink,
+    );
+
+    final preparation = await repository.prepare(_request(file.path));
+
+    expect(preparation.wasCached, isFalse);
+    expect(changing.reads, 3);
+    expect(sink.upsertAttempts, 0);
+    expect(sink.projections, isEmpty);
+    expect(native.describeCount, 1);
+  });
+
+  test(
+    'concurrent subscribers keep distinct identities and exact requests',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'media-analysis-distinct-subscribers-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final file = File('${root.path}/image.jpg');
+      await file.writeAsBytes(<int>[1, 2, 3]);
+      final native = _FakeNativeBridge()..holdDescription = true;
+      final sink = _FakeProjectionSink();
+      final repository = _repository(root, native, projectionSink: sink);
+      final requestA = _requestFull(
+        file.path,
+        assetId: 'asset-a',
+        mediaId: 'media-a',
+      );
+      final requestB = _requestFull(
+        file.path,
+        assetId: 'asset-b',
+        mediaId: 'media-b',
+      );
+
+      final futureA1 = repository.prepare(requestA);
+      await native.started.future.timeout(const Duration(seconds: 15));
+      final futureA2 = repository.prepare(requestA);
+      final futureB = repository.prepare(requestB);
+      native.completeDescription();
+      final results = await Future.wait(<Future<MediaAnalysisPreparation>>[
+        futureA1,
+        futureA2,
+        futureB,
+      ]);
+
+      expect(native.describeCount, 1);
+      expect(identical(results[0].request, requestA), isTrue);
+      expect(identical(results[1].request, requestA), isTrue);
+      expect(identical(results[2].request, requestB), isTrue);
+      expect(sink.upsertAttempts, 3);
+      expect(sink.projections, hasLength(3));
+      expect(
+        sink.projections.map((projection) => projection.assetId),
+        containsAll(<String>['asset-a', 'asset-b']),
+      );
+    },
+  );
+
+  test('resolver sees a cancellation-aware request and preparation', () async {
+    final root = await Directory.systemTemp.createTemp(
+      'media-analysis-resolver-guard-',
+    );
+    addTearDown(() => root.delete(recursive: true));
+    final file = File('${root.path}/image.jpg');
+    await file.writeAsBytes(<int>[1, 2, 3]);
+    final native = _FakeNativeBridge();
+    final sink = _FakeProjectionSink();
+    MediaAnalysisRequest? seenRequest;
+    MediaAnalysisPreparation? seenPreparation;
+    final entered = Completer<void>();
+    final gate = Completer<void>();
+    final repository = _repository(
+      root,
+      native,
+      projectionSink: sink,
+      projectionIdentityResolver: (request, preparation) async {
+        seenRequest = request;
+        seenPreparation = preparation;
+        if (!entered.isCompleted) {
+          entered.complete();
+        }
+        await gate.future;
+        return MediaAnalysisProjectionIdentity(
+          assetId: 'asset-1',
+          mediaId: 'media-1',
+          revision: 'revision-1',
+          path: request.path,
+          isStillCurrent: () => true,
+        );
+      },
+    );
+    final cancellation = _TestCancellation();
+    final future = repository.prepare(
+      _request(file.path),
+      cancellation: cancellation,
+    );
+    await entered.future.timeout(const Duration(seconds: 15));
+    cancellation.cancel();
+    gate.complete();
+
+    await expectLater(future, throwsA(isA<MediaAnalysisCancelledException>()));
+    expect(seenRequest, isNotNull);
+    expect(seenPreparation, isNotNull);
+    expect(identical(seenPreparation!.request, seenRequest), isTrue);
+    expect(seenRequest!.isStillCurrent!(), isFalse);
+    expect(seenPreparation!.request.isStillCurrent!(), isFalse);
+    expect(sink.upsertAttempts, 0);
+    expect(sink.projections, isEmpty);
+  });
+
+  test('resolver identity with equivalent normalized path still persists', () async {
+    final root = await Directory.systemTemp.createTemp(
+      'media-analysis-equivalent-identity-',
+    );
+    addTearDown(() => root.delete(recursive: true));
+    final file = File('${root.path}/image.jpg');
+    await file.writeAsBytes(<int>[1, 2, 3]);
+    final native = _FakeNativeBridge();
+    final sink = _FakeProjectionSink();
+    final repository = _repository(
+      root,
+      native,
+      projectionSink: sink,
+      projectionIdentityResolver: (request, preparation) async =>
+          MediaAnalysisProjectionIdentity(
+            assetId: 'asset-1',
+            mediaId: 'media-1',
+            revision: 'revision-1',
+            path: '${root.path}/./image.jpg',
+            isStillCurrent: () => true,
+          ),
+    );
+
+    final preparation = await repository.prepare(_request(file.path));
+
+    expect(preparation.wasCached, isFalse);
+    expect(sink.projections, hasLength(1));
+    expect(sink.projections.single.assetId, 'asset-1');
+
+    final mismatchedSink = _FakeProjectionSink();
+    final mismatchedRepository = _repository(
+      root,
+      native,
+      projectionSink: mismatchedSink,
+      projectionIdentityResolver: (request, preparation) async =>
+          MediaAnalysisProjectionIdentity(
+            assetId: 'asset-1',
+            mediaId: 'media-1',
+            revision: 'revision-1',
+            path: '/elsewhere/other.jpg',
+            isStillCurrent: () => true,
+          ),
+    );
+    final cached = await mismatchedRepository.prepare(_request(file.path));
+
+    expect(cached.wasCached, isTrue);
+    expect(mismatchedSink.upsertAttempts, 0);
+    expect(mismatchedSink.projections, isEmpty);
+    expect(native.describeCount, 1);
+  });
 }
 
 MediaAnalysisRepositoryImpl _repository(
@@ -1142,6 +1342,38 @@ class _CountingMetadataReader implements MediaAnalysisFileMetadataReader {
   }) {
     reads++;
     return delegate.read(path: path, bookmarkData: bookmarkData);
+  }
+}
+
+/// Returns mutated metadata once the projection source revalidation runs.
+///
+/// Reads 1-2 (initial read plus pre-write source check) see the real file;
+/// read 3+ (the projection source check) reports a larger size so the
+/// preparation still succeeds but the projection upsert is skipped.
+class _SourceChangingMetadataReader
+    implements MediaAnalysisFileMetadataReader {
+  _SourceChangingMetadataReader(this.delegate);
+
+  final MediaAnalysisFileMetadataReader delegate;
+  int reads = 0;
+
+  @override
+  Future<MediaAnalysisFileMetadata?> read({
+    required String path,
+    String? bookmarkData,
+  }) async {
+    reads++;
+    final metadata = await delegate.read(
+      path: path,
+      bookmarkData: bookmarkData,
+    );
+    if (metadata != null && reads >= 3) {
+      return MediaAnalysisFileMetadata(
+        size: metadata.size + 1,
+        lastModified: metadata.lastModified,
+      );
+    }
+    return metadata;
   }
 }
 

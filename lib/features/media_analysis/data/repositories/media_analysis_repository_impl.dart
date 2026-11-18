@@ -153,16 +153,62 @@ class MediaAnalysisRepositoryImpl implements MediaAnalysisRepository {
           !_isCurrent(request.isStillCurrent)) {
         throw const MediaAnalysisCancelledException();
       }
-      final preparation = MediaAnalysisPreparation(
-        request: request,
-        description: result.description,
-        metadata: result.metadata,
-        fingerprint: result.fingerprint,
-        wasCached: result.wasCached,
-      );
+      // Reuse the shared preparation when this subscriber passed the exact
+      // request instance that produced it; otherwise re-key the result to
+      // this subscriber's request without copying description/metadata.
+      final MediaAnalysisPreparation preparation;
+      if (identical(result.request, request)) {
+        preparation = result;
+      } else {
+        preparation = MediaAnalysisPreparation(
+          request: request,
+          description: result.description,
+          metadata: result.metadata,
+          fingerprint: result.fingerprint,
+          wasCached: result.wasCached,
+        );
+      }
       bool isSubscriberCurrent() =>
           !(cancellation?.isCancelled ?? false) &&
           _isCurrent(request.isStillCurrent);
+      // Frame queries never persist projections: skip projection-only
+      // wrappers entirely.
+      if (request.timestampMs != null) {
+        if (!isSubscriberCurrent()) {
+          throw const MediaAnalysisCancelledException();
+        }
+        return preparation;
+      }
+      final sink = _projectionSink;
+      if (sink == null) {
+        // Matches _deliverProjection's absent-sink behavior without building
+        // guarded resolver views or touching the source again.
+        if (request.requireProjectionPersistence &&
+            _hasStableProjectionIdentity(request)) {
+          throw const MediaAnalysisProjectionPersistenceException(
+            'No subject projection store is available.',
+          );
+        }
+        if (!isSubscriberCurrent()) {
+          throw const MediaAnalysisCancelledException();
+        }
+        return preparation;
+      }
+      final resolver = _projectionIdentityResolver;
+      if (resolver == null) {
+        // Request-derived identity path: no guarded request/preparation
+        // copies needed; the shared normalized path already covers the
+        // identity path check inside the helper.
+        await _deliverRequestDerivedProjection(
+          preparation,
+          normalizedPath,
+          isSubscriberCurrent,
+        );
+        if (!isSubscriberCurrent()) {
+          throw const MediaAnalysisCancelledException();
+        }
+        return preparation;
+      }
       final projectionRequest = request.copyWith(
         isStillCurrent: isSubscriberCurrent,
       );
@@ -525,13 +571,111 @@ class MediaAnalysisRepositoryImpl implements MediaAnalysisRepository {
         identity.assetId.isEmpty ||
         identity.mediaId.isEmpty ||
         identity.revision.isEmpty ||
-        p.normalize(p.absolute(identity.path)) != normalizedRequestPath ||
-        (request.revision != null && request.revision != identity.revision)) {
+        (request.revision != null && request.revision != identity.revision) ||
+        (identity.path != request.path &&
+            p.normalize(p.absolute(identity.path)) != normalizedRequestPath)) {
       return;
     }
     bool isStillCurrent() =>
         _isCurrent(request.isStillCurrent) &&
         _isCurrent(identity!.isStillCurrent);
+    if (!isStillCurrent()) {
+      return;
+    }
+    final projection = MediaAnalysisProjection(
+      profileId: request.profileId,
+      assetId: identity.assetId,
+      mediaId: identity.mediaId,
+      revision: identity.revision,
+      path: request.path,
+      fingerprint: preparation.fingerprint,
+      recipe: request.recipe,
+      description: preparation.description,
+    );
+    final key = projection.idempotencyKey;
+    final previous = _pendingProjections[key];
+    Object? persistenceError;
+    final persistenceAttempts = requiresPersistence
+        ? _requiredProjectionDeliveryAttempts
+        : 1;
+    for (var attempt = 0; attempt < persistenceAttempts; attempt++) {
+      if (!isStillCurrent() ||
+          !await _sourceStillMatches(
+            preparation,
+            isStillCurrent,
+            normalizedRequestPath,
+          )) {
+        return;
+      }
+      try {
+        await sink.upsert(projection);
+        // The fresh projection supersedes a pre-existing stale entry.
+        // Drop it only when it has not been replaced concurrently.
+        if (previous != null && identical(_pendingProjections[key], previous)) {
+          _pendingProjections.remove(key);
+        }
+        return;
+      } catch (error) {
+        persistenceError = error;
+        if (attempt + 1 < persistenceAttempts && isStillCurrent()) {
+          await Future<void>.delayed(_projectionRetryDelay);
+        }
+      }
+    }
+    if (requiresPersistence) {
+      // Required mode must throw, never silently populate-or-drop via the
+      // pending map: the throw precedes the stale-scope early return below.
+      throw MediaAnalysisProjectionPersistenceException(
+        'Could not persist the indexed subject projection after '
+        '$persistenceAttempts attempts: $persistenceError',
+      );
+    }
+    if (!isStillCurrent()) {
+      return;
+    }
+    _pendingProjections[key] = _PendingProjection(
+      projection: projection,
+      isStillCurrent: isStillCurrent,
+    );
+  }
+
+  /// Request-derived projection path for the common no-resolver case.
+  ///
+  /// Mirrors [_deliverProjection]'s resolver-null behavior without guarded
+  /// request/preparation copies and without re-normalizing the identity
+  /// path: [_identityFromRequest] reuses `request.path` by construction, so
+  /// the shared [normalizedRequestPath] already covers the path check.
+  /// The subscriber [isStillCurrent] guard already implies the
+  /// request-derived identity guard (same callback plus cancellation).
+  Future<void> _deliverRequestDerivedProjection(
+    MediaAnalysisPreparation preparation,
+    String normalizedRequestPath,
+    bool Function() isStillCurrent,
+  ) async {
+    final request = preparation.request;
+    final requiresPersistence =
+        request.requireProjectionPersistence &&
+        _hasStableProjectionIdentity(request);
+    final sink = _projectionSink;
+    if (sink == null) {
+      if (requiresPersistence) {
+        throw const MediaAnalysisProjectionPersistenceException(
+          'No subject projection store is available.',
+        );
+      }
+      return;
+    }
+    if (!isStillCurrent()) {
+      return;
+    }
+    final identity = _identityFromRequest(request);
+    if (identity == null ||
+        identity.assetId.isEmpty ||
+        identity.mediaId.isEmpty ||
+        identity.revision.isEmpty ||
+        (request.revision != null && request.revision != identity.revision)) {
+      return;
+    }
     if (!isStillCurrent()) {
       return;
     }
@@ -658,12 +802,6 @@ class MediaAnalysisRepositoryImpl implements MediaAnalysisRepository {
       return current != null &&
           current.size == preparation.metadata.size &&
           current.lastModified == preparation.metadata.lastModified &&
-          mediaAnalysisFingerprint(
-                size: current.size,
-                lastModified: current.lastModified,
-                timestampMs: request.timestampMs,
-              ) ==
-              preparation.fingerprint &&
           isStillCurrent();
     } catch (_) {
       return false;
