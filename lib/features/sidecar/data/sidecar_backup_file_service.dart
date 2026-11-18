@@ -1,8 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/foundation.dart';
 
 /// Opens native macOS/iOS pickers for portable sidecar backup files.
 abstract interface class SidecarBackupFileService {
@@ -21,11 +21,11 @@ abstract interface class SidecarBackupFileService {
 class FilePickerSidecarBackupFileService implements SidecarBackupFileService {
   const FilePickerSidecarBackupFileService() : _encodeUtf8 = null;
 
-  /// Test seam for the UTF-8 encoding step: lets tests count or stub
-  /// encoding so deferral-until-selection is provable without timing.
-  /// Production behavior is unchanged (defaults to [utf8.encode]).
-  /// (Test-only constructor; the default constructor stays const.)
-  @visibleForTesting
+  /// Test seam: selects the UTF-8 encoder so tests can count or stub
+  /// encoding and prove deferral-until-selection without timing.
+  /// Production code always uses the default constructor ([utf8.encode]);
+  /// the seam changes no validation and hands no extra capability to
+  /// callers, so it is safe to keep alongside the const constructor.
   FilePickerSidecarBackupFileService.withEncoder(
     List<int> Function(String contents) encodeUtf8,
   ) : _encodeUtf8 = encodeUtf8;

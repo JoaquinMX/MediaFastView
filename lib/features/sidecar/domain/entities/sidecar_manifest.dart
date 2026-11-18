@@ -83,6 +83,12 @@ class SidecarManifest {
   /// throwing — a manifest hand-edited or written by an older version should
   /// still yield whatever it validly contains.
   ///
+  /// Contract: file-name keys are NOT validated here (standalone manifests
+  /// stay permissive). Any caller that turns keys into filesystem paths
+  /// must re-validate each name with the backup root's isSafeFileName
+  /// gate first — the portable-backup decoder and the repository do, so
+  /// hostile standalone keys never reach IO through them.
+  ///
   /// Returns `null` when [json] is not a Media Fast View manifest at all (wrong
   /// or absent [schema]), so a stray JSON file in a library folder is ignored.
   static SidecarManifest? fromJson(Map<String, dynamic> json) {

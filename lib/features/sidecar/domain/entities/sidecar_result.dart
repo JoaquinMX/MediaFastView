@@ -78,6 +78,7 @@ class SidecarImportResult {
     this.tagsCreated = 0,
     this.favoritesApplied = 0,
     this.tagsSkipped = 0,
+    this.duplicateMediaIds = 0,
     this.filesNotFound = 0,
     this.rootsSkipped = 0,
     this.failures = const <String>[],
@@ -96,10 +97,16 @@ class SidecarImportResult {
   /// Number of favorite entries applied (media + folder).
   final int favoritesApplied;
 
-  /// Number of distinct tags that could not be restored because creation
-  /// failed on every reference (files still link; the loss is reported
-  /// here instead of reading as success).
+  /// Number of (file/folder, tag) references that failed to resolve because
+  /// tag creation failed. Monotonic within a run: a later retry that
+  /// succeeds does not erase the earlier loss (the earlier upsert already
+  /// went out untagged), so partial imports never read as fully successful.
   final int tagsSkipped;
+
+  /// Number of same-run files sharing metadata-derived ids with an earlier
+  /// entry: every occurrence links, but only the last entry's tags survive
+  /// the upsert, so the overwrite is counted instead of silent.
+  final int duplicateMediaIds;
 
   /// Number of file entries whose file was not found on disk (renamed, moved
   /// away, or its metadata changed) and were skipped.
@@ -142,6 +149,12 @@ class SidecarImportResult {
       buffer.write(
         ' $tagsSkipped tag${tagsSkipped == 1 ? '' : 's'} '
         'could not be restored.',
+      );
+    }
+    if (duplicateMediaIds > 0) {
+      buffer.write(
+        ' $duplicateMediaIds duplicate file${duplicateMediaIds == 1 ? '' : 's'} '
+        'overwritten by a later entry.',
       );
     }
     if (filesNotFound > 0) {

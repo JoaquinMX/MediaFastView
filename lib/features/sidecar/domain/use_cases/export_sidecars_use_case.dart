@@ -1,6 +1,5 @@
 import 'package:path/path.dart' as p;
 
-import '../../../../core/services/logging_service.dart';
 import '../../../favorites/domain/entities/favorite_entity.dart';
 import '../../../favorites/domain/entities/favorite_item_type.dart';
 import '../../../favorites/domain/repositories/favorites_repository.dart';
@@ -158,10 +157,6 @@ class ExportSidecarsUseCase {
 
     final generatedAt = DateTime.now();
     final manifestsByFolder = <String, SidecarManifest>{};
-    // Final favorite totals per manifest folder (favorited files plus one
-    // when the folder itself is favorited), recorded at build time so the
-    // summary below never rescans accepted file entries.
-    final favoritesByFolder = <String, int>{};
     final sortedCandidateFolders = candidateFolders.toList()..sort();
     var processed = 0;
     // Folders that lost at least one file entry to an unsafe file name. The
@@ -173,12 +168,6 @@ class ExportSidecarsUseCase {
     for (final folder in sortedCandidateFolders) {
       final vocab = <String, SidecarTagDef>{};
       final files = <String, SidecarFileEntry>{};
-      // Collision-aware count of favorited entries in [files]: duplicate
-      // basenames overwrite with later entries winning, so the count tracks
-      // the current map (delta on replace) instead of incrementing per
-      // media record. A naive per-media counter would drift whenever an
-      // overwrite changes favorite status.
-      var fileFavorites = 0;
 
       for (final retained in mediaByFolder[folder] ??
           const <_RetainedMedia>[]) {
@@ -196,16 +185,9 @@ class ExportSidecarsUseCase {
         if (tagNames.isEmpty && !isFavorite) {
           continue;
         }
-        final previous = files[media.name];
-        if (previous != null) {
-          if (previous.favorite && !isFavorite) {
-            fileFavorites--;
-          } else if (!previous.favorite && isFavorite) {
-            fileFavorites++;
-          }
-        } else if (isFavorite) {
-          fileFavorites++;
-        }
+        // Later entries overwrite earlier ones sharing a basename; the
+        // final map is authoritative and the summary below aggregates
+        // from it, so no per-record counting is needed here.
         files[media.name] = SidecarFileEntry(
           size: media.size,
           mtimeMs: media.lastModified.millisecondsSinceEpoch,
@@ -242,8 +224,6 @@ class ExportSidecarsUseCase {
         continue;
       }
       manifestsByFolder[folder] = manifest;
-      favoritesByFolder[folder] =
-          fileFavorites + (folderFavorite ? 1 : 0);
       processed++;
       onProgress?.call(processed, sortedCandidateFolders.length);
     }
@@ -252,10 +232,6 @@ class ExportSidecarsUseCase {
     // root-relative path. No media-root filesystem access is needed to create a
     // metadata-only backup, so stale cached entries remain recoverable.
     final manifestsByRootId = <String, Map<String, SidecarManifest>>{};
-    // Favorite totals keyed exactly like [manifestsByRootId], so a duplicate
-    // relative-folder key replacing its manifest also replaces its total and
-    // the summary below only ever aggregates final accepted output.
-    final favoritesByRootRelative = <String, Map<String, int>>{};
     final rootsById = <String, DirectoryEntity>{};
     final failures = <String>{};
     for (final entry in manifestsByFolder.entries) {
@@ -273,19 +249,6 @@ class ExportSidecarsUseCase {
         root.id,
         () => <String, SidecarManifest>{},
       )[portableRelativeFolder] = entry.value;
-      // The lockstep side table is written together with the manifest map
-      // above, but a missing total must never abort the whole export: count
-      // zero and log loudly instead.
-      final folderFavorites = favoritesByFolder[entry.key];
-      if (folderFavorites == null) {
-        LoggingService.instance.warning(
-          '[Sidecar] Missing favorite total for folder "${entry.key}".',
-        );
-      }
-      favoritesByRootRelative.putIfAbsent(
-        root.id,
-        () => <String, int>{},
-      )[portableRelativeFolder] = folderFavorites ?? 0;
     }
 
     // Folders rejected for unsafe file names are reported even when their
@@ -309,29 +272,26 @@ class ExportSidecarsUseCase {
         ),
     ];
 
-    // Count only manifests that made it into a saved-root record, reading
-    // the per-manifest favorite totals recorded at build time instead of
-    // rescanning every accepted file entry. files.length is O(1) on the
-    // final map, and the stored favorite totals already account for
-    // basename/relative-key overwrites, so the summary cannot drift from
-    // the shipped output.
+    // Aggregate over the final accepted output only: one linear pass over
+    // the shipped maps counts manifests, files (O(1) length each), and
+    // favorites. Totals derive from the same maps that are serialized, so
+    // the summary cannot drift — and no parallel side table exists that
+    // could desynchronise.
     var manifestsSaved = 0;
     var filesCovered = 0;
     var favoritesCovered = 0;
-    for (final entry in manifestsByRootId.entries) {
-      final favoritesByRelative =
-          favoritesByRootRelative[entry.key] ?? const <String, int>{};
-      for (final relativeEntry in entry.value.entries) {
+    for (final rootManifests in manifestsByRootId.values) {
+      for (final manifest in rootManifests.values) {
         manifestsSaved++;
-        filesCovered += relativeEntry.value.files.length;
-        final relativeFavorites = favoritesByRelative[relativeEntry.key];
-        if (relativeFavorites == null) {
-          LoggingService.instance.warning(
-            '[Sidecar] Missing favorite total for "'
-            '${entry.key}/${relativeEntry.key}".',
-          );
+        filesCovered += manifest.files.length;
+        if (manifest.folderFavorite) {
+          favoritesCovered++;
         }
-        favoritesCovered += relativeFavorites ?? 0;
+        for (final file in manifest.files.values) {
+          if (file.favorite) {
+            favoritesCovered++;
+          }
+        }
       }
     }
 

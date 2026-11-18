@@ -238,10 +238,17 @@ class ImportSidecarsUseCase {
 
     final now = DateTime.now();
     var tagsCreated = 0;
-    // Canonical keys of tags whose creation failed and which no later
-    // reference recovered: reported via tagsSkipped so a partial import
-    // never reads as fully successful.
-    final unrestoredTagKeys = <String>{};
+    // Monotonic per-reference loss count: a creation failure marks one
+    // (file/folder, tag) assignment lost. Later retries that succeed do NOT
+    // decrement — the earlier upsert already went out untagged and is never
+    // revisited — so the result stays honest about partial imports.
+    var tagsSkipped = 0;
+    // Same-run duplicate media ids: the id derives from file metadata, so
+    // two folders can carry the same file. Both link, but only the last
+    // entry's tags survive the upsert; count the collisions so the
+    // overwrite is visible instead of silent.
+    var duplicateMediaIds = 0;
+    final seenMediaIds = <String>{};
     var filesLinked = 0;
     var filesNotFound = 0;
     var favoritesApplied = 0;
@@ -266,7 +273,6 @@ class ImportSidecarsUseCase {
       }
       final hit = tagIdByKey[key];
       if (hit != null) {
-        unrestoredTagKeys.remove(key);
         return hit;
       }
       try {
@@ -275,14 +281,13 @@ class ImportSidecarsUseCase {
           color: color,
         );
         tagIdByKey[key] = created.id;
-        unrestoredTagKeys.remove(key);
         tagsCreated++;
         return created.id;
       } catch (error) {
         LoggingService.instance.warning(
           '[Sidecar] Skipping tag "$name": $error',
         );
-        unrestoredTagKeys.add(key);
+        tagsSkipped++;
         return null;
       }
     }
@@ -337,6 +342,12 @@ class ImportSidecarsUseCase {
             bookmarkData: existing?.bookmarkData,
           ),
         );
+        // Same-run repeats share the metadata-derived id: each repeat
+        // overwrites the previous pending upsert, so only the last
+        // entry's tags survive. Linked either way; counted for honesty.
+        if (!seenMediaIds.add(mediaId)) {
+          duplicateMediaIds++;
+        }
         filesLinked++;
 
         if (fileEntry.favorite) {
@@ -426,7 +437,8 @@ class ImportSidecarsUseCase {
             filesLinked: filesLinked,
             tagsCreated: tagsCreated,
             favoritesApplied: 0,
-            tagsSkipped: unrestoredTagKeys.length,
+            tagsSkipped: tagsSkipped,
+            duplicateMediaIds: duplicateMediaIds,
             filesNotFound: filesNotFound,
             rootsSkipped: rootsSkipped,
             failures: failures,
@@ -444,7 +456,8 @@ class ImportSidecarsUseCase {
       filesLinked: filesLinked,
       tagsCreated: tagsCreated,
       favoritesApplied: favoritesApplied,
-      tagsSkipped: unrestoredTagKeys.length,
+      tagsSkipped: tagsSkipped,
+      duplicateMediaIds: duplicateMediaIds,
       filesNotFound: filesNotFound,
       rootsSkipped: rootsSkipped,
       failures: failures,

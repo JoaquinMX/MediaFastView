@@ -1601,8 +1601,14 @@ void main() {
       expect(mediaRepository.upserted[2].tagIds, <String>['t-retry']);
       expect(result.filesLinked, 3);
       expect(result.failures, isEmpty);
-      // Every reference eventually resolved, so nothing stays unrestored.
-      expect(result.tagsSkipped, 0);
+      // F1's reference failed before the retry succeeded and F1 was never
+      // revisited, so one assignment stays lost even though the tag now
+      // exists: the counter is monotonic per reference, not per tag name.
+      expect(result.tagsSkipped, 1);
+      expect(
+        result.describe(),
+        contains('1 tag could not be restored.'),
+      );
     },
   );
 
@@ -1977,6 +1983,13 @@ void main() {
       // Each occurrence unions only the snapshot plus its own entry's tags.
       expect(first.tagIds, <String>[tagAId]);
       expect(second.tagIds, <String>[tagBId]);
+      // Both linked, but the second upsert overwrote the first: counted
+      // and described instead of silent.
+      expect(result.duplicateMediaIds, 1);
+      expect(
+        result.describe(),
+        contains('1 duplicate file overwritten by a later entry.'),
+      );
     },
   );
 
