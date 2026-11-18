@@ -254,7 +254,8 @@ class ProfileManagementDialog extends ConsumerStatefulWidget {
           }
         } catch (error) {
           LoggingService.instance.warning(
-            'Profile switch after delete failed: $error',
+            'Profile switch after delete failed (${error.runtimeType}): '
+            '${_redactPaths('$error')}',
           );
           if (context.mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
@@ -345,15 +346,24 @@ class ProfileManagementDialog extends ConsumerStatefulWidget {
           ),
         );
       }
-    } on StateError catch (error) {
-      // StateError here means post-dispose provider use: the dialog was
-      // dismissed mid-save and the write touched a disposed container/scope.
-      // Anything else (a genuine programming error) is rethrown to stay loud.
+    } on StateError catch (error, stackTrace) {
+      // StateError here usually means post-dispose provider use: the dialog
+      // was dismissed mid-save and the write touched a disposed
+      // container/scope. Anything else (a genuine programming error) is
+      // rethrown to stay loud — but only after an error-level log, since the
+      // rethrow exits into the unawaited onPressed future where it would
+      // otherwise die as console noise with zero signal.
       if (!error.message.contains('dispos')) {
+        LoggingService.instance.error(
+          'Profile operation failed (code=profile-state-error, '
+          'error=${error.runtimeType}): ${_redactPaths('$error')}',
+          <String, dynamic>{'stackTrace': _redactPaths('$stackTrace')},
+        );
         rethrow;
       }
       LoggingService.instance.warning(
-        'Profile operation failed: ${_redactPaths('$error')}',
+        'Profile operation failed (code=profile-state-error, '
+        'error=${error.runtimeType}): ${_redactPaths('$error')}',
       );
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(

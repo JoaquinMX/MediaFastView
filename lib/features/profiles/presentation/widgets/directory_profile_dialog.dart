@@ -170,6 +170,9 @@ class _DirectoryProfileDialogState
         'Directory profiles validation failed: '
         '${_redactPaths('$error')}',
       );
+      // Refresh even though nothing committed: the row may have been removed
+      // concurrently, so converge the library instead of leaving it stale.
+      container.invalidate(trackedDirectoriesProvider);
       // The dialog may have been dismissed mid-save, which disposes ref:
       // never touch ref (or setState) once unmounted.
       if (!mounted) {
@@ -183,6 +186,30 @@ class _DirectoryProfileDialogState
       LoggingService.instance.warning(
         'Directory profiles save failed: ${_redactPaths('$error')}',
       );
+      // The membership may already be committed below the storage failure, so
+      // refresh through the captured container even on this path.
+      container.invalidate(trackedDirectoriesProvider);
+      if (!mounted) {
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Could not save changes. Please try again.'),
+        ),
+      );
+      return;
+    } catch (error, stackTrace) {
+      // Any other throw (a raw Isar open error from `_ensureReady()` before
+      // the data-source try, or a scope notification after the committed
+      // write): an unawaited onPressed future must not die as an unhandled
+      // zone error with zero feedback. The membership may already be
+      // committed, so refresh through the captured container even here.
+      LoggingService.instance.error(
+        'Directory profiles save failed (${error.runtimeType}): '
+        '${_redactPaths('$error')}',
+        <String, dynamic>{'stackTrace': _redactPaths('$stackTrace')},
+      );
+      container.invalidate(trackedDirectoriesProvider);
       if (!mounted) {
         return;
       }

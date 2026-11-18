@@ -129,6 +129,24 @@ class _FailingGetDirectoryStore extends InMemoryDirectoryCollectionStore {
   }
 }
 
+/// Commits the membership through the real use case, then throws a
+/// path-bearing non-AppError (like a scope notification failing after the
+/// committed write), so the dialog's catch-all arm is observed through a real
+/// commit rather than a stubbed outcome.
+class _CommittedThenFailingSetDirectoryProfiles
+    implements SetDirectoryProfilesUseCase {
+  _CommittedThenFailingSetDirectoryProfiles(this._delegate, this.absPath);
+
+  final SetDirectoryProfilesUseCase _delegate;
+  final String absPath;
+
+  @override
+  Future<void> call(String directoryPath, Set<String> profileIds) async {
+    await _delegate(directoryPath, profileIds);
+    throw StateError('scope notification failed for $absPath');
+  }
+}
+
 /// Blocks the unscoped path lookup at a gate and then reports the row
 /// missing, so a validation failure can land after dismissal.
 class _GatedNullDirectoryStore extends InMemoryDirectoryCollectionStore {
@@ -1058,6 +1076,94 @@ void main() {
         ),
         isFalse,
       );
+    });
+
+    testWidgets(
+        'a non-AppError after a committed write logs at error, shows a '
+        'retry snackbar, and still invalidates', (tester) async {
+      final fixture = _DirectoryFixture();
+      await fixture.seedProfiles([
+        _profile('pa', 'Alpha'),
+        _profile('pb', 'Beta'),
+      ]);
+      await fixture.seedDirectory(
+        path: '/library/dir1',
+        profileIds: <String>['pa'],
+      );
+      const absPath = '/Users/me/My Photos/dir1';
+      _DirectoryHost.trackedBuilds = 0;
+      final container = fixture.container(
+        activeId: 'pa',
+        extra: <Override>[
+          setDirectoryProfilesUseCaseProvider.overrideWithValue(
+            _CommittedThenFailingSetDirectoryProfiles(
+              fixture.setProfiles,
+              absPath,
+            ),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      final logs = _CapturingLogOutput();
+      LoggingService.instance.addOutput(logs);
+      addTearDown(() => LoggingService.instance.removeOutput(logs));
+
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            home: _DirectoryHost(directory: _directory(<String>['pa'])),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      _DirectoryHost.trackedBuilds = 0;
+
+      await tester.tap(find.text('open dialog'));
+      await tester.pumpAndSettle();
+
+      // CHANGED membership so the write path commits before the late throw.
+      await tester.tap(find.text('Beta'));
+      await tester.pump();
+
+      await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+      await tester.pumpAndSettle();
+
+      // The membership committed before the late non-AppError ...
+      expect(await fixture.storedMembership(), <String>{'pa', 'pb'});
+      expect(fixture.setProfiles.calls, 1);
+      // ... so the dialog reports generically and stays open with Save live.
+      expect(tester.takeException(), isNull);
+      expect(
+        find.text('Could not save changes. Please try again.'),
+        findsOneWidget,
+      );
+      expect(find.byType(DirectoryProfileDialog), findsOneWidget);
+      expect(_saveEnabled(tester), isTrue);
+      expect(_cancelEnabled(tester), isTrue);
+      // The catch-all logs at error with the runtime type and only the
+      // basename, never the absolute path.
+      expect(
+        logs.messages.any(
+          (message) =>
+              message.startsWith('LogLevel.error') &&
+              message.contains('Directory profiles save failed') &&
+              message.contains('StateError') &&
+              message.contains('dir1'),
+        ),
+        isTrue,
+      );
+      expect(
+        logs.messages.any((message) => message.contains(absPath)),
+        isFalse,
+      );
+      // ... and still refreshes the tracked list through the captured
+      // container even though the save reported failure: a fresh read sees
+      // the committed membership instead of the stale cached list.
+      expect(_DirectoryHost.trackedBuilds, greaterThan(0));
+      final refreshed = await container.read(trackedDirectoriesProvider.future);
+      expect(refreshed, hasLength(1));
+      expect(refreshed.first.profileIds, contains('pb'));
     });
   });
 }

@@ -8,6 +8,51 @@ import '../../../../shared/providers/profile_providers.dart';
 import '../../domain/entities/profile_entity.dart';
 import 'profile_management_dialog.dart';
 
+/// Basename of [path] (the last non-empty `/`- or `\`-separated segment).
+String _basenameOf(String path) {
+  final parts = path
+      .split(RegExp(r'[/\\]'))
+      .where((segment) => segment.isNotEmpty)
+      .toList(growable: false);
+  return parts.isEmpty ? path : parts.last;
+}
+
+/// One path segment: no separators, whitespace limited to interior single
+/// spaces, and no `:;,()[]` or quotes, so a trailing `: cause` or
+/// `, path = '...'` never merges into the redacted span while
+/// `My Photos`-style interior spaces stay one segment.
+const String _pathSegment =
+    "[^/\\\\\\s:'\";,\\[\\]()]+(?: +[^/\\\\\\s:'\";,\\[\\]()]+)*";
+
+/// Matches `C:\...`, `C:/...`, `\\server\share\...` and `\rooted\...` forms.
+final RegExp _windowsAbsolutePattern = RegExp(
+  "(?:[A-Za-z]:[\\\\/]|\\\\\\\\|\\\\)"
+  "(?:$_pathSegment)"
+  "(?:[\\\\/](?:$_pathSegment))*",
+);
+
+/// Matches `/`-rooted runs, including segments with interior spaces.
+final RegExp _unixAbsolutePattern = RegExp(
+  "/(?:$_pathSegment)(?:/(?:$_pathSegment))*",
+);
+
+/// Redacts absolute paths in [message] down to their basenames. Log lines
+/// stay greppable without carrying the home directory (and username) into
+/// device logs. The user-facing snackbar keeps the full message.
+///
+/// Intentionally duplicated verbatim from the profile dialogs (no shared
+/// helper): every widget file owns its redaction locally.
+String _redactPaths(String message) {
+  final withoutWindows = message.replaceAllMapped(
+    _windowsAbsolutePattern,
+    (match) => _basenameOf(match.group(0)!),
+  );
+  return withoutWindows.replaceAllMapped(
+    _unixAbsolutePattern,
+    (match) => _basenameOf(match.group(0)!),
+  );
+}
+
 /// The app-bar profile selector.
 ///
 /// Sits in the `title` slot of the Library and Tags app bars — the two tabs whose
@@ -99,7 +144,9 @@ class ProfileSwitcher extends ConsumerWidget {
               .read(activeProfileIdProvider.notifier)
               .switchTo(profileId);
         } catch (error) {
-          LoggingService.instance.warning('Profile switch failed: $error');
+          LoggingService.instance.warning(
+            'Profile switch failed: ${_redactPaths('$error')}',
+          );
           if (context.mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(

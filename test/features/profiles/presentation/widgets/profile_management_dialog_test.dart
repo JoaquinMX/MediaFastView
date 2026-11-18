@@ -62,6 +62,22 @@ class _FailingWriteActiveProfileStore extends ActiveProfileStore {
   }
 }
 
+/// Fails every active write with a path-bearing error, so the row/menu
+/// switch failure paths are observed redacting storage paths from logs while
+/// the writes above them still run against the real stores.
+class _PathFailingWriteActiveProfileStore extends ActiveProfileStore {
+  @override
+  Future<String?> read() async => null;
+
+  @override
+  Future<void> write(String profileId) async {
+    throw FileSystemException(
+      'cannot write active profile',
+      '/Users/me/Library/prefs/active_profile',
+    );
+  }
+}
+
 /// The real get-profiles use case with its invocations recorded, so tests can
 /// order provider refreshes against the active switch without spying on
 /// outcomes. Delegates to the production use case; only the call is observed.
@@ -90,6 +106,27 @@ class _FlaggedGetProfilesUseCase implements GetProfilesUseCase {
   Future<List<ProfileEntity>> call() async {
     if (returnEmpty) {
       return const <ProfileEntity>[];
+    }
+    return _delegate();
+  }
+}
+
+/// Delegates to the real re-read until flagged, then throws a path-bearing
+/// error, so only the dialog's post-delete re-read fails while the delete
+/// itself still commits against the real store.
+class _FlaggedFailingGetProfilesUseCase implements GetProfilesUseCase {
+  _FlaggedFailingGetProfilesUseCase(this._delegate);
+
+  final GetProfilesUseCase _delegate;
+  bool failNext = false;
+
+  @override
+  Future<List<ProfileEntity>> call() async {
+    if (failNext) {
+      throw FileSystemException(
+        'cannot open store',
+        '/Users/me/Library/isar/profiles.mdb',
+      );
     }
     return _delegate();
   }
@@ -1606,6 +1643,217 @@ void main() {
       expect(tester.takeException(), isNull);
       expect(gatedStore.writes, 1);
       expect(container.read(activeProfileIdProvider), 'pb');
+    });
+
+    testWidgets(
+        'a path-bearing post-delete re-read failure is redacted from logs',
+        (tester) async {
+      const absPath = '/Users/me/Library/isar/profiles.mdb';
+      final fixture = _ManagementFixture();
+      await fixture.seed([
+        _profile('pa', 'Alpha'),
+        _profile('pb', 'Beta'),
+      ]);
+      final flagged = _FlaggedFailingGetProfilesUseCase(
+        GetProfilesUseCase(fixture.repository),
+      );
+      final container = fixture.container(
+        activeId: 'pa',
+        extra: <Override>[
+          getProfilesUseCaseProvider.overrideWithValue(flagged),
+        ],
+      );
+      addTearDown(container.dispose);
+      final logs = _CapturingLogOutput();
+      LoggingService.instance.addOutput(logs);
+      addTearDown(() => LoggingService.instance.removeOutput(logs));
+
+      await fixture.pumpDialog(tester, container);
+      await tester.pumpAndSettle();
+      expect(find.text('Alpha'), findsOneWidget);
+
+      // Drive only the post-delete re-read into failure: the delete itself
+      // still runs against the real two-profile store and commits.
+      flagged.failNext = true;
+
+      await tester.tap(_deleteButtonFor('Alpha'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+      await tester.pumpAndSettle();
+
+      // The committed delete is still reported: the switch failure is
+      // contained and the deletion landed in the real store.
+      expect(tester.takeException(), isNull);
+      expect(find.textContaining('Deleted "Alpha"'), findsOneWidget);
+      final stored = await fixture.storedProfiles();
+      expect(stored.map((profile) => profile.id), <String>['pb']);
+      // The switch failure logs the runtime type with only the basename: the
+      // absolute Isar path never reaches device logs.
+      expect(
+        logs.messages.any(
+          (message) =>
+              message.contains('switch after delete failed') &&
+              message.contains('FileSystemException') &&
+              message.contains('profiles.mdb'),
+        ),
+        isTrue,
+      );
+      expect(
+        logs.messages.any((message) => message.contains(absPath)),
+        isFalse,
+      );
+
+      // The queued generic retry follows once the delete report dismisses.
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Could not save changes. Please try again.'),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets(
+        'a switcher menu switch failure with a path-bearing error is '
+        'redacted from logs', (tester) async {
+      const absPath = '/Users/me/Library/prefs/active_profile';
+      final fixture = _ManagementFixture();
+      await fixture.seed([
+        _profile('pa', 'Alpha'),
+        _profile('pb', 'Beta'),
+      ]);
+      final container = fixture.container(
+        activeId: 'pa',
+        extra: <Override>[
+          activeProfileStoreProvider.overrideWithValue(
+            _PathFailingWriteActiveProfileStore(),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      final logs = _CapturingLogOutput();
+      LoggingService.instance.addOutput(logs);
+      addTearDown(() => LoggingService.instance.removeOutput(logs));
+
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: const MaterialApp(
+            home: Scaffold(
+              body: Center(
+                child: ProfileSwitcher(fallbackTitle: 'Library'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Alpha'), findsOneWidget);
+
+      await tester.tap(find.byType(ProfileSwitcher));
+      await tester.pumpAndSettle();
+      // The tap lands on the menu item backing the text; silence the
+      // hit-test warning for the inner Text span.
+      await tester.tap(find.text('Beta'), warnIfMissed: false);
+      await tester.pumpAndSettle();
+
+      // The path-bearing write failure surfaces as the generic retry while
+      // the log carries only the basename, never the absolute path.
+      expect(tester.takeException(), isNull);
+      expect(
+        find.text('Could not switch profile. Please try again.'),
+        findsOneWidget,
+      );
+      expect(
+        logs.messages.any(
+          (message) =>
+              message.contains('Profile switch failed') &&
+              message.contains('active_profile'),
+        ),
+        isTrue,
+      );
+      expect(
+        logs.messages.any((message) => message.contains(absPath)),
+        isFalse,
+      );
+      expect(container.read(activeProfileIdProvider), 'pa');
+    });
+
+    testWidgets(
+        'a disposal StateError logs an op code with its type and shows a '
+        'retry snackbar', (tester) async {
+      final fixture = _ManagementFixture();
+      await fixture.seed([_profile('pa', 'Alpha')]);
+      final container = fixture.container(activeId: 'pa');
+      addTearDown(container.dispose);
+      final logs = _CapturingLogOutput();
+      LoggingService.instance.addOutput(logs);
+      addTearDown(() => LoggingService.instance.removeOutput(logs));
+
+      await fixture.pumpDialog(tester, container);
+      await tester.pumpAndSettle();
+
+      final context = tester.element(find.byType(ProfileManagementDialog));
+      await ProfileManagementDialog.runGuarded(context, () async {
+        throw StateError('Bad state: used Ref after dispose');
+      });
+      await tester.pumpAndSettle();
+
+      // The disposal path stays contained: no rethrow, generic retry shown.
+      expect(tester.takeException(), isNull);
+      expect(
+        find.text('Could not save changes. Please try again.'),
+        findsOneWidget,
+      );
+      expect(
+        logs.messages.any(
+          (message) =>
+              message.startsWith('LogLevel.warning') &&
+              message.contains('Profile operation failed') &&
+              message.contains('profile-state-error') &&
+              message.contains('StateError'),
+        ),
+        isTrue,
+      );
+    });
+
+    testWidgets(
+        'a non-disposal StateError logs at error with an op code and '
+        'rethrows', (tester) async {
+      final fixture = _ManagementFixture();
+      await fixture.seed([_profile('pa', 'Alpha')]);
+      final container = fixture.container(activeId: 'pa');
+      addTearDown(container.dispose);
+      final logs = _CapturingLogOutput();
+      LoggingService.instance.addOutput(logs);
+      addTearDown(() => LoggingService.instance.removeOutput(logs));
+
+      await fixture.pumpDialog(tester, container);
+      await tester.pumpAndSettle();
+
+      final context = tester.element(find.byType(ProfileManagementDialog));
+      await expectLater(
+        ProfileManagementDialog.runGuarded(context, () async {
+          throw StateError('simulated programming failure');
+        }),
+        throwsA(isA<StateError>()),
+      );
+
+      // The error-level log lands before the rethrow, and the loud path never
+      // masquerades as a handled retry.
+      expect(
+        logs.messages.any(
+          (message) =>
+              message.startsWith('LogLevel.error') &&
+              message.contains('Profile operation failed') &&
+              message.contains('profile-state-error') &&
+              message.contains('StateError'),
+        ),
+        isTrue,
+      );
+      expect(
+        find.text('Could not save changes. Please try again.'),
+        findsNothing,
+      );
     });
   });
 }
