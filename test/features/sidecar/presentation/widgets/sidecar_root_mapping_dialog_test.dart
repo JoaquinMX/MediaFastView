@@ -150,6 +150,19 @@ Future<void> _pumpDialog(
   await _settle(tester);
 }
 
+/// Sets a real logical surface size for the test view.
+/// (WidgetTesterBinding.setSurfaceSize is a no-op in this Flutter version:
+/// it only affects the implicit view, which the tester does not use —
+/// verified empirically. Setting physicalSize directly takes effect.)
+void _setSurfaceSize(WidgetTester tester, Size logical) {
+  final dpr = tester.view.devicePixelRatio;
+  tester.view.physicalSize = Size(
+    logical.width * dpr,
+    logical.height * dpr,
+  );
+  addTearDown(tester.view.resetPhysicalSize);
+}
+
 void main() {
   late Duration previousInterval;
   setUp(() {
@@ -623,8 +636,7 @@ void main() {
   );
 
   testWidgets('fits hundreds of lazy rows on a small screen', (tester) async {
-    await tester.binding.setSurfaceSize(const Size(360, 520));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
+    _setSurfaceSize(tester, const Size(360, 520));
 
     final unmatched = <SidecarBackupRoot>[
       for (var i = 0; i < 100; i++) _savedRoot('/old/$i', 'Folder $i'),
@@ -660,8 +672,7 @@ void main() {
       (tester) async {
     // 800x360: 60% of the height alone would overflow once title, actions,
     // and dialog padding are added, so the viewport reserves chrome space.
-    await tester.binding.setSurfaceSize(const Size(800, 360));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
+    _setSurfaceSize(tester, const Size(800, 360));
 
     final unmatched = <SidecarBackupRoot>[
       _savedRoot('/old/a', 'Folder A'),
@@ -701,8 +712,7 @@ void main() {
     // without overflow. (Opening a dropdown menu on a surface this
     // short can overflow the framework menu overlay itself; menu
     // interaction on short screens is covered by the 800x360 test.)
-    await tester.binding.setSurfaceSize(const Size(800, 300));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
+    _setSurfaceSize(tester, const Size(800, 300));
 
     final unmatched = <SidecarBackupRoot>[
       _savedRoot('/old/a', 'Folder A'),
@@ -738,8 +748,7 @@ void main() {
     addTearDown(
       () => tester.platformDispatcher.clearTextScaleFactorTestValue(),
     );
-    await tester.binding.setSurfaceSize(const Size(800, 800));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
+    _setSurfaceSize(tester, const Size(800, 800));
 
     final unmatched = <SidecarBackupRoot>[
       _savedRoot('/old/a', 'Folder A'),
