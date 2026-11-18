@@ -346,6 +346,18 @@ class MediaViewModel extends StateNotifier<MediaState> {
   final Map<int, List<MediaEntity>> _residentPages = <int, List<MediaEntity>>{};
   final Map<String, MediaEntity> _residentById = <String, MediaEntity>{};
   final List<int> _lru = <int>[];
+  // Coalesces overlapping missing-page fetches (identical ensurePage calls
+  // and overlapping ensureVisibleRange walks). Instance-local and bounded:
+  // keyed by query/request epoch, generation and page so different filters
+  // or generations never share stale work. Cleaned up on all exits; at
+  // capacity coalescing is bypassed (direct fetch) rather than dropping
+  // requests or queueing without bound.
+  final Map<String, Future<MediaPage>> _inflightPageFetches =
+      <String, Future<MediaPage>>{};
+
+  /// Maximum coalesced page fetches tracked at once. Past this the VM
+  /// bypasses the registry with a direct fetch.
+  static const int maxInflightPageFetches = 8;
 
   MediaSortOption get currentSortOption => _currentSortOption;
   Set<String> get selectedMediaIds =>
@@ -519,8 +531,11 @@ class MediaViewModel extends StateNotifier<MediaState> {
     _requestGen++;
     _queryEpoch++;
     // A disposed grid never drains: drop pending deltas so a late bus event
-    // cannot apply to a dead window.
+    // cannot apply to a dead window. In-flight coalesced fetches are
+    // dropped from the registry; their completions observe the mounted and
+    // request guards and publish nothing.
     _deferredMutations.clear();
+    _inflightPageFetches.clear();
     _gridColumnsSubscription.close();
     _favoritesSubscription.close();
     _mutationSubscription.close();
@@ -550,14 +565,13 @@ class MediaViewModel extends StateNotifier<MediaState> {
 
   /// Selects the whole result without loading every entity into residence.
   ///
-  /// Collects matching ids page by page (each fetch bounded); resident
-  /// entities stay bounded via eviction while the selection holds the full
-  /// id set. The walk is work-bounded to [viewerWorkPageCap] pages: when the
-  /// result is larger, the walk stops early, [lastSelectAllTruncated] is set,
-  /// and a warning names the partial selection instead of silently
-  /// under-selecting. The resident window visible before the call is restored
-  /// afterwards (same generation), so select-all never changes what the grid
-  /// shows.
+  /// Collects matching ids page by page (each fetch bounded) without storing
+  /// the walked pages: the resident window and its LRU order are untouched,
+  /// so the walk neither evicts nor re-anchors what the grid shows and the
+  /// selection holds the full id set. The walk is work-bounded to
+  /// [viewerWorkPageCap] pages: when the result is larger, the walk stops
+  /// early, [lastSelectAllTruncated] is set, and a warning names the partial
+  /// selection instead of silently under-selecting.
   Future<void> selectAll() async {
     _lastSelectAllTruncated = false;
     if (_legacyMode) {
@@ -567,13 +581,6 @@ class MediaViewModel extends StateNotifier<MediaState> {
       _applySelectionUpdate(Set<String>.from(ids));
       return;
     }
-    // Snapshot the resident window so the whole-result walk below cannot
-    // shift what the grid renders (LRU eviction would otherwise leave the
-    // tail pages resident).
-    final pagesBefore = Map<int, List<MediaEntity>>.of(_residentPages);
-    final lruBefore = List<int>.of(_lru);
-    final generationBefore = _generation;
-    final totalBefore = _totalCount;
     final myRequest = _requestGen;
     final epoch = _queryEpoch;
     // Immutable filter snapshot (sans pageIndex): every page fetch threads
@@ -602,12 +609,6 @@ class MediaViewModel extends StateNotifier<MediaState> {
         return;
       } catch (e) {
         LoggingService.instance.error('selectAll failed: $e');
-        _restoreResidentWindow(
-          pagesBefore,
-          lruBefore,
-          generationBefore,
-          totalBefore,
-        );
         return;
       }
       if (!mounted || myRequest != _requestGen || epoch != _queryEpoch) {
@@ -618,6 +619,8 @@ class MediaViewModel extends StateNotifier<MediaState> {
         // Cache moved mid-walk (or since the grid loaded): the ids collected
         // so far belong to a different ordering and must not be mixed with
         // this page. Apply the partial selection and report it instead.
+        // The resident window was never touched, so there is nothing to
+        // restore.
         truncated = true;
         _lastSelectAllTruncated = true;
         LoggingService.instance.warning(
@@ -626,12 +629,6 @@ class MediaViewModel extends StateNotifier<MediaState> {
           '$_generation); selection holds ${ids.length} ids (partial)',
         );
         _applySelectionUpdate(ids);
-        _restoreResidentWindow(
-          pagesBefore,
-          lruBefore,
-          generationBefore,
-          totalBefore,
-        );
         return;
       }
       if (page.isTruncated) {
@@ -642,7 +639,6 @@ class MediaViewModel extends StateNotifier<MediaState> {
       for (final item in page.items) {
         ids.add(item.id);
       }
-      _storePage(pageIndex, page.items, page.generation);
       if (!page.hasNext || page.items.isEmpty) {
         break;
       }
@@ -666,41 +662,6 @@ class MediaViewModel extends StateNotifier<MediaState> {
       );
     }
     _applySelectionUpdate(ids);
-    // Re-anchor to the pre-selectAll window ([_restoreResidentWindow] keeps
-    // the current window when the generation moved on mid-walk) so the grid
-    // contents are unchanged by the selection walk.
-    _restoreResidentWindow(
-      pagesBefore,
-      lruBefore,
-      generationBefore,
-      totalBefore,
-    );
-  }
-
-  /// Restores a previously snapshotted resident window without touching the
-  /// selection, then re-emits the loaded state from it. When the cache
-  /// generation moved on mid-walk, the snapshot is stale and the current
-  /// resident window is kept instead.
-  void _restoreResidentWindow(
-    Map<int, List<MediaEntity>> pages,
-    List<int> lru,
-    int generation,
-    int totalCount,
-  ) {
-    if (_generation != generation) {
-      _emitLoadedFromResident();
-      return;
-    }
-    _residentPages
-      ..clear()
-      ..addAll(pages);
-    _lru
-      ..clear()
-      ..addAll(lru.where(_residentPages.containsKey));
-    _generation = generation;
-    _totalCount = totalCount;
-    _rebuildResidentById();
-    _emitLoadedFromResident();
   }
 
   /// Enables selection mode without altering the current selection.
@@ -744,8 +705,17 @@ class MediaViewModel extends StateNotifier<MediaState> {
     if (result.successfulIds.isNotEmpty) {
       final updatedIds = result.successfulIds.toSet();
       _applyTagUpdateToResident(sanitizedTags, updatedIds);
+      // Badge tiles read through [directoryMediaCountsProvider]; invalidate
+      // it so they refresh. The VM's own eager aggregation is avoided: the
+      // counts map is only consumed by the tagged-percentage comparisons,
+      // so refresh it only when that sort is active.
       _ref.invalidate(directoryMediaCountsProvider);
-      await _refreshDirectoryMediaCounts();
+      if (_sortDependsOnDirectoryCounts) {
+        await _refreshDirectoryMediaCounts();
+        if (!mounted) {
+          return;
+        }
+      }
       if (!mounted) {
         return;
       }
@@ -804,7 +774,12 @@ class MediaViewModel extends StateNotifier<MediaState> {
     }
 
     _ref.invalidate(directoryMediaCountsProvider);
-    await _refreshDirectoryMediaCounts();
+    if (_sortDependsOnDirectoryCounts) {
+      await _refreshDirectoryMediaCounts();
+      if (!mounted) {
+        return;
+      }
+    }
     if (!mounted) {
       return;
     }
@@ -887,12 +862,18 @@ class MediaViewModel extends StateNotifier<MediaState> {
         return;
       }
 
-      // Repository refresh owns the one persistence pass; the VM only
-      // refreshes derived counts.
+      // Repository refresh owns the one persistence pass. Badge tiles read
+      // through [directoryMediaCountsProvider], so invalidate it for them.
+      // The VM's own counts map is only consumed by the tagged-percentage
+      // comparisons: fetch it before tagged loads and before the nonpaged
+      // fallback completes, while ordinary paged loads avoid the eager
+      // aggregation.
       _ref.invalidate(directoryMediaCountsProvider);
-      await _refreshDirectoryMediaCounts();
-      if (!mounted || myRequest != _requestGen) {
-        return;
+      if (_isTaggedSort) {
+        await _refreshDirectoryMediaCounts();
+        if (!mounted || myRequest != _requestGen) {
+          return;
+        }
       }
 
       final totalTime = DateTime.now().difference(loadStartTime);
@@ -958,7 +939,15 @@ class MediaViewModel extends StateNotifier<MediaState> {
             _emitLoadedFromResident();
           }
         } on UnsupportedError {
-          // Legacy compatibility: repository without paged support.
+          // Legacy compatibility: repository without paged support. Counts
+          // back the tagged comparisons, so fetch them before the fallback
+          // completes (already fresh when this load is itself a tagged load).
+          if (!_isTaggedSort) {
+            await _refreshDirectoryMediaCounts();
+            if (!mounted || myRequest != _requestGen) {
+              return;
+            }
+          }
           _legacyMode = true;
           _legacyCache = _sortMedia(refreshed, _currentSortOption);
           _totalCount = _legacyCache.length;
@@ -1089,6 +1078,21 @@ class MediaViewModel extends StateNotifier<MediaState> {
         if (!mounted || myRequest != _requestGen || epoch != _queryEpoch) {
           return;
         }
+        // The paged-to-tagged transition runs inside this already-asynchronous
+        // reload: fetch fresh counts before sorting and consistently enter
+        // the existing full-retention tagged mode (matching loadMedia's
+        // tagged setup) instead of populating legacy data while leaving the
+        // paged residency in place. Badge tiles are invalidated alongside.
+        _ref.invalidate(directoryMediaCountsProvider);
+        await _refreshDirectoryMediaCounts();
+        if (!mounted || myRequest != _requestGen || epoch != _queryEpoch) {
+          return;
+        }
+        _legacyMode = true;
+        _residentPages.clear();
+        _residentById.clear();
+        _lru.clear();
+        _isTruncated = false;
         _legacyCache = _sortMedia(refreshed, _currentSortOption);
         _totalCount = _applySearchFilters(
           _legacyCache,
@@ -1225,6 +1229,13 @@ class MediaViewModel extends StateNotifier<MediaState> {
   /// Same non-destructive generation policy as [loadMore]: a live-generation
   /// mismatch re-fetches the resident window atomically instead of dropping
   /// it down to the single requested page.
+  ///
+  /// Overlapping fetches for the same page coalesce through a bounded
+  /// instance-local registry keyed by query/request epoch, generation and
+  /// page: identical concurrent calls share one fetch. Failures clear the
+  /// entry so retries fetch again; different epochs/generations never share
+  /// stale work; at capacity the registry is bypassed with a direct fetch
+  /// rather than dropping the request.
   Future<void> ensurePage(int pageIndex) async {
     if (_legacyMode || pageIndex < 0) {
       return;
@@ -1238,10 +1249,48 @@ class MediaViewModel extends StateNotifier<MediaState> {
     }
     final epoch = _queryEpoch;
     final request = _requestGen;
+    final generationAtStart = _generation;
+    final query = _buildQuery(pageIndex: pageIndex);
+    final key =
+        '$epoch|$request|$generationAtStart|$pageIndex|${query.hashCode}';
+    Future<MediaPage>? shared;
+    var isOwner = false;
+    var bypassed = false;
+    if (_inflightPageFetches.containsKey(key)) {
+      shared = _inflightPageFetches[key];
+    } else if (_inflightPageFetches.length >= maxInflightPageFetches) {
+      // At capacity: bypass coalescing with a direct fetch. The request
+      // still completes; it simply does not join or populate the registry.
+      bypassed = true;
+    } else {
+      final fetched = _getMediaUseCase.page(query);
+      _inflightPageFetches[key] = fetched;
+      shared = fetched;
+      isOwner = true;
+    }
     try {
-      final page = await _getMediaUseCase.page(
-        _buildQuery(pageIndex: pageIndex),
-      );
+      final MediaPage page;
+      if (bypassed) {
+        try {
+          page = await _getMediaUseCase.page(query);
+        } on UnsupportedError {
+          return;
+        } catch (e) {
+          LoggingService.instance.error('ensurePage($pageIndex) failed: $e');
+          return;
+        }
+      } else {
+        try {
+          page = await shared!;
+        } on UnsupportedError {
+          // Failures permit retries: drop the entry so the next call
+          // fetches again instead of replaying the error.
+          rethrow;
+        } catch (e) {
+          LoggingService.instance.error('ensurePage($pageIndex) failed: $e');
+          return;
+        }
+      }
       if (!mounted || epoch != _queryEpoch || request != _requestGen) {
         return;
       }
@@ -1262,12 +1311,10 @@ class MediaViewModel extends StateNotifier<MediaState> {
       _emitLoadedFromResident();
     } on UnsupportedError {
       return;
-    } catch (e) {
-      // Persistence/io failures must not escape through the unawaited call
-      // sites (scroll reveal, Cmd+A helpers): log and keep the current
-      // window instead of surfacing an async error.
-      LoggingService.instance.error('ensurePage($pageIndex) failed: $e');
-      return;
+    } finally {
+      if (isOwner) {
+        _inflightPageFetches.remove(key);
+      }
     }
   }
 
