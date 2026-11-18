@@ -43,11 +43,17 @@ class LocalSimilarMediaFileMetadataReader
   }
 
   Future<SimilarMediaFileMetadata?> _stat(String path) async {
-    final file = File(path);
-    if (!await file.exists()) {
+    // Single stat: FileStat reports missing targets (including broken
+    // symlinks) as [FileSystemEntityType.notFound] instead of throwing, so
+    // one call both probes existence and validates the file type. Valid
+    // symlinks resolve to their target's type and are accepted when the
+    // target is a regular file.
+    final FileStat stat;
+    try {
+      stat = await File(path).stat();
+    } on FileSystemException {
       return null;
     }
-    final stat = await file.stat();
     if (stat.type != FileSystemEntityType.file) {
       return null;
     }

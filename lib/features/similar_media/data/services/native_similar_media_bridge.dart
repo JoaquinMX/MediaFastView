@@ -211,7 +211,13 @@ class NativeSimilarMediaBridge implements SimilarMediaNativeBridge {
     if (recipe is! String || recipe.isEmpty || rawFrames is! List) {
       throw const FormatException('Native media description was incomplete.');
     }
-    final frames = <SimilarMediaDescriptorFrame>[];
+    // Single pass: assemble the validated output lists and the aggregate
+    // subject maxima directly instead of materializing transient frame
+    // objects and rebuilding each list (plus a second merge traversal).
+    final visualDescriptors = <Uint8List>[];
+    final frameTimestampsMs = <int?>[];
+    final frameSubjects = <Map<String, double>>[];
+    final subjects = <String, double>{};
     for (final rawFrame in rawFrames) {
       if (rawFrame is! Map) {
         throw const FormatException(
@@ -226,7 +232,7 @@ class NativeSimilarMediaBridge implements SimilarMediaNativeBridge {
           'Native media description frame was incomplete.',
         );
       }
-      final subjects = <String, double>{};
+      final frameSubject = <String, double>{};
       for (final entry in rawSubjects.entries) {
         if (entry.key is! String || entry.value is! num) {
           throw const FormatException('Native subject vector was malformed.');
@@ -235,21 +241,23 @@ class NativeSimilarMediaBridge implements SimilarMediaNativeBridge {
         if (!value.isFinite || value < 0 || value > 1) {
           throw const FormatException('Native subject vector was invalid.');
         }
-        subjects[entry.key as String] = value;
+        final key = entry.key as String;
+        frameSubject[key] = value;
+        final current = subjects[key];
+        if (current == null || value > current) {
+          subjects[key] = value;
+        }
       }
       final rawTimestamp = rawFrame['timestampMs'];
       if (rawTimestamp != null && rawTimestamp is! int) {
         throw const FormatException('Native media timestamp was malformed.');
       }
-      frames.add(
-        SimilarMediaDescriptorFrame(
-          timestampMs: rawTimestamp as int?,
-          visualDescriptor: descriptor,
-          subjects: subjects,
-        ),
-      );
+      final timestampMs = rawTimestamp as int?;
+      visualDescriptors.add(descriptor);
+      frameTimestampsMs.add(timestampMs);
+      frameSubjects.add(frameSubject);
     }
-    if (frames.isEmpty) {
+    if (visualDescriptors.isEmpty) {
       throw const FormatException('Native media description had no frames.');
     }
     final rawDuration = response?['durationMs'];
@@ -258,42 +266,34 @@ class NativeSimilarMediaBridge implements SimilarMediaNativeBridge {
     }
     return SimilarMediaDescriptor(
       recipe: recipe,
-      visualDescriptors: frames
-          .map((frame) => frame.visualDescriptor)
-          .toList(growable: false),
-      subjects: _mergeSubjects(frames),
-      frameTimestampsMs: frames
-          .map((frame) => frame.timestampMs)
-          .toList(growable: false),
-      frameSubjects: frames
-          .map((frame) => frame.subjects)
-          .toList(growable: false),
+      visualDescriptors: visualDescriptors,
+      subjects: subjects,
+      frameTimestampsMs: frameTimestampsMs,
+      frameSubjects: frameSubjects,
       durationMs: rawDuration as int?,
-      timestampMs: frames.length == 1 ? frames.single.timestampMs : null,
+      timestampMs: visualDescriptors.length == 1
+          ? frameTimestampsMs.single
+          : null,
     );
   }
 
-  Map<String, double> _mergeSubjects(List<SimilarMediaDescriptorFrame> frames) {
-    final merged = <String, double>{};
-    for (final frame in frames) {
-      for (final entry in frame.subjects.entries) {
-        final current = merged[entry.key] ?? 0;
-        if (entry.value > current) {
-          merged[entry.key] = entry.value;
-        }
-      }
-    }
-    return merged;
-  }
-
   Uint8List? _bytes(Object? value) {
-    if (value is Uint8List && value.isNotEmpty) {
-      return Uint8List.fromList(value);
+    if (value is Uint8List) {
+      // No copy here: [MediaAnalysisDescription] defensively copies every
+      // descriptor, so copying again would duplicate the allocation.
+      return value.isEmpty ? null : value;
     }
-    if (value is List &&
-        value.isNotEmpty &&
-        value.every((item) => item is int)) {
-      return Uint8List.fromList(value.cast<int>());
+    if (value is List && value.isNotEmpty) {
+      // Validate and copy generic integer lists in a single traversal.
+      final bytes = Uint8List(value.length);
+      for (var i = 0; i < value.length; i++) {
+        final item = value[i];
+        if (item is! int) {
+          return null;
+        }
+        bytes[i] = item;
+      }
+      return bytes;
     }
     return null;
   }
