@@ -354,6 +354,214 @@ void main() {
     ]);
     await gateFuture;
   });
+
+  test('all-foreground burst evaluates once per task', () async {
+    const taskCount = 16;
+    final scheduler = MediaAnalysisInferenceScheduler();
+    final gate = Completer<void>();
+    var evaluations = 0;
+    final order = <int>[];
+    final gateFuture = scheduler.run<int>(
+      priority: () => MediaAnalysisPriority.background,
+      cancellation: _FakeCancellation(),
+      action: () async {
+        await gate.future;
+        return -1;
+      },
+    );
+    final futures = <Future<int>>[
+      for (var i = 0; i < taskCount; i++)
+        scheduler.run<int>(
+          priority: () {
+            evaluations++;
+            return MediaAnalysisPriority.foreground;
+          },
+          cancellation: _FakeCancellation(),
+          action: () async {
+            order.add(i);
+            return i;
+          },
+        ),
+    ];
+    gate.complete();
+    final results = await Future.wait(<Future<int>>[gateFuture, ...futures]);
+
+    expect(results.first, -1);
+    expect(results.sublist(1), <int>[for (var i = 0; i < taskCount; i++) i]);
+    expect(order, <int>[for (var i = 0; i < taskCount; i++) i]);
+    // Early stop: the first foreground in insertion order wins each
+    // dispatch, so each dispatch evaluates exactly one callback.
+    expect(evaluations, taskCount);
+  });
+
+  test('alternating burst stops at first foreground', () async {
+    const shapes = <int, int>{16: 72, 64: 1056, 256: 16512};
+    const fullScan = <int, int>{16: 136, 64: 2080, 256: 32896};
+    for (final entry in shapes.entries) {
+      final taskCount = entry.key;
+      final bound = entry.value;
+      final scheduler = MediaAnalysisInferenceScheduler();
+      final gate = Completer<void>();
+      var evaluations = 0;
+      final order = <int>[];
+      final gateFuture = scheduler.run<int>(
+        priority: () => MediaAnalysisPriority.background,
+        cancellation: _FakeCancellation(),
+        action: () async {
+          await gate.future;
+          return -1;
+        },
+      );
+      final futures = <Future<int>>[
+        for (var i = 0; i < taskCount; i++)
+          scheduler.run<int>(
+            priority: () {
+              evaluations++;
+              return i.isEven
+                  ? MediaAnalysisPriority.foreground
+                  : MediaAnalysisPriority.background;
+            },
+            cancellation: _FakeCancellation(),
+            action: () async {
+              await Future<void>.delayed(Duration.zero);
+              order.add(i);
+              return i;
+            },
+          ),
+      ];
+      gate.complete();
+      final results = await Future.wait(<Future<int>>[gateFuture, ...futures]);
+
+      expect(results.first, -1);
+      for (var i = 0; i < taskCount; i++) {
+        expect(results[i + 1], i);
+      }
+      // Every foreground index dispatches before any background index.
+      var lastForegroundPosition = -1;
+      var firstBackgroundPosition = order.length;
+      for (var position = 0; position < order.length; position++) {
+        if (order[position].isEven) {
+          lastForegroundPosition = position;
+        } else if (firstBackgroundPosition == order.length) {
+          firstBackgroundPosition = position;
+        }
+      }
+      expect(lastForegroundPosition, greaterThanOrEqualTo(0));
+      expect(firstBackgroundPosition, greaterThanOrEqualTo(0));
+      expect(lastForegroundPosition, lessThan(firstBackgroundPosition));
+      expect(evaluations, lessThanOrEqualTo(bound));
+      expect(evaluations, lessThan(fullScan[taskCount]!));
+      expect(evaluations, greaterThanOrEqualTo(taskCount));
+    }
+  });
+
+  test('later queued task becoming foreground wins over earlier background',
+      () async {
+    final scheduler = MediaAnalysisInferenceScheduler();
+    final gate = Completer<void>();
+    final order = <String>[];
+    var evaluations = 0;
+    final gateFuture = scheduler.run<int>(
+      priority: () => MediaAnalysisPriority.background,
+      cancellation: _FakeCancellation(),
+      action: () async {
+        await gate.future;
+        return -1;
+      },
+    );
+    final earlyFuture = scheduler.run<int>(
+      priority: () {
+        evaluations++;
+        return MediaAnalysisPriority.background;
+      },
+      cancellation: _FakeCancellation(),
+      action: () async {
+        order.add('early-background');
+        return 0;
+      },
+    );
+    final lateFuture = scheduler.run<int>(
+      priority: () {
+        evaluations++;
+        return MediaAnalysisPriority.foreground;
+      },
+      cancellation: _FakeCancellation(),
+      action: () async {
+        order.add('late-foreground');
+        return 1;
+      },
+    );
+    gate.complete();
+    await Future.wait(<Future<int>>[gateFuture, earlyFuture, lateFuture]);
+
+    // The scan must look past the earlier background to find the later
+    // foreground: first dispatch visits both, second visits the survivor.
+    expect(order, <String>['late-foreground', 'early-background']);
+    expect(evaluations, 3);
+  });
+
+  test('promotion after an earlier dispatch promotes a later queued task',
+      () async {
+    final scheduler = MediaAnalysisInferenceScheduler();
+    final gate = Completer<void>();
+    final order = <String>[];
+    var evaluations = 0;
+    var mutablePriority = MediaAnalysisPriority.background;
+    final gateFuture = scheduler.run<int>(
+      priority: () => MediaAnalysisPriority.background,
+      cancellation: _FakeCancellation(),
+      action: () async {
+        await gate.future;
+        return -1;
+      },
+    );
+    final firstFuture = scheduler.run<int>(
+      priority: () {
+        evaluations++;
+        return MediaAnalysisPriority.foreground;
+      },
+      cancellation: _FakeCancellation(),
+      action: () async {
+        order.add('first-foreground');
+        // Promote the later queued task while this foreground task runs;
+        // the next dispatch must reevaluate and observe it.
+        mutablePriority = MediaAnalysisPriority.foreground;
+        return 0;
+      },
+    );
+    final backgroundFuture = scheduler.run<int>(
+      priority: () {
+        evaluations++;
+        return MediaAnalysisPriority.background;
+      },
+      cancellation: _FakeCancellation(),
+      action: () async {
+        order.add('background');
+        return 1;
+      },
+    );
+    final mutableFuture = scheduler.run<int>(
+      priority: () {
+        evaluations++;
+        return mutablePriority;
+      },
+      cancellation: _FakeCancellation(),
+      action: () async {
+        order.add('promoted');
+        return 2;
+      },
+    );
+    gate.complete();
+    await Future.wait(
+      <Future<int>>[gateFuture, firstFuture, backgroundFuture, mutableFuture],
+    );
+
+    expect(order, <String>['first-foreground', 'promoted', 'background']);
+    // Dispatch 1 visits only the first foreground; dispatch 2 visits the
+    // earlier background then stops at the promoted foreground; dispatch 3
+    // visits the survivor.
+    expect(evaluations, 4);
+  });
 }
 
 class _FakeCancellation implements MediaAnalysisCancellation {
