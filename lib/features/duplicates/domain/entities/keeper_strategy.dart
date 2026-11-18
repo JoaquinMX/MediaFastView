@@ -20,8 +20,18 @@ extension KeeperStrategyX on KeeperStrategy {
   /// then the id itself as a final tiebreak.
   String selectKeeperId(List<DuplicateCandidate> candidates) {
     assert(candidates.isNotEmpty, 'A group always has at least one candidate');
-    final ranked = [...candidates]..sort((a, b) => _compare(b, a));
-    return ranked.first.id;
+    // Single-pass maximum under [_compare]: identical winner to the former
+    // copy-and-sort, without the O(k log k) sort or the copied list.
+    // Strict `> 0` keeps the earliest candidate on full ties, matching the
+    // stable sort's first-element win.
+    var best = candidates[0];
+    for (var i = 1; i < candidates.length; i++) {
+      final candidate = candidates[i];
+      if (_compare(candidate, best) > 0) {
+        best = candidate;
+      }
+    }
+    return best.id;
   }
 
   int _compare(DuplicateCandidate a, DuplicateCandidate b) {
