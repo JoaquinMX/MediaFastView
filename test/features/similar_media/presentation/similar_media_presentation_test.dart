@@ -1184,6 +1184,254 @@ void main() {
   );
 
   testWidgets(
+    'closest-first reorder keeps result-card elements with selection attached',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1000, 1200));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final repository = _StagedSimilarMediaRepository();
+      addTearDown(repository.releaseFirstStage);
+      addTearDown(repository.releaseCompletion);
+      final viewModel = SimilarMediaViewModel(
+        profileId: 'profile-1',
+        findSimilarMedia: FindSimilarMediaUseCase(repository),
+        repository: repository,
+        historyEnabled: false,
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            similarMediaViewModelProvider.overrideWith((ref) => viewModel),
+          ],
+          child: MaterialApp(
+            home: SimilarMediaScreen(
+              initialSource: SimilarMediaSource(
+                media: _source('/tmp/source.jpg'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await _pumpUntilText(tester, 'match-a.jpg');
+      Element cardFor(String name) => tester.element(
+        find.ancestor(
+          of: find.text(name),
+          matching: find.byType(SimilarMediaResultCard),
+        ),
+      );
+      final beforeA = cardFor('match-a.jpg');
+
+      // Progressive insertion of match-b retains the match-a element.
+      repository.releaseFirstStage();
+      await _pumpUntilText(tester, 'match-b.jpg');
+      _expectDisplayedOrder(tester, 'match-a.jpg', 'match-b.jpg');
+      expect(identical(cardFor('match-a.jpg'), beforeA), isTrue);
+      final beforeB = cardFor('match-b.jpg');
+
+      // Attach selection to match-a before the reorder.
+      Finder checkFor(String name) => find.byWidgetPredicate(
+        (widget) =>
+            widget is Checkbox &&
+            widget.semanticLabel == 'Select $name for collection',
+      );
+      await tester.tap(checkFor('match-a.jpg'));
+      await tester.pump();
+      expect(
+        tester.widget<Checkbox>(checkFor('match-a.jpg')).value,
+        isTrue,
+      );
+      expect(
+        find.byTooltip('Save to collection (1 selected)'),
+        findsOneWidget,
+      );
+
+      // Closest-first reorder swaps display order but keeps elements.
+      repository.releaseCompletion();
+      await _pumpUntilText(tester, 'Search complete');
+      _expectDisplayedOrder(tester, 'match-a.jpg', 'match-b.jpg');
+      expect(identical(cardFor('match-a.jpg'), beforeA), isTrue);
+      expect(identical(cardFor('match-b.jpg'), beforeB), isTrue);
+      await tester.tap(find.text('Sort closest first'));
+      await tester.pump();
+      _expectDisplayedOrder(tester, 'match-b.jpg', 'match-a.jpg');
+      expect(identical(cardFor('match-a.jpg'), beforeA), isTrue);
+      expect(identical(cardFor('match-b.jpg'), beforeB), isTrue);
+      // Selection stays attached to match-a, not to the index.
+      expect(
+        tester.widget<Checkbox>(checkFor('match-a.jpg')).value,
+        isTrue,
+      );
+      expect(
+        tester.widget<Checkbox>(checkFor('match-b.jpg')).value,
+        isFalse,
+      );
+      expect(
+        find.byTooltip('Save to collection (1 selected)'),
+        findsOneWidget,
+      );
+
+      _expectDisplayedOrder(tester, 'match-b.jpg', 'match-a.jpg');
+      expect(identical(cardFor('match-a.jpg'), beforeA), isTrue);
+      expect(identical(cardFor('match-b.jpg'), beforeB), isTrue);
+      expect(
+        tester.widget<Checkbox>(checkFor('match-a.jpg')).value,
+        isTrue,
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'top-K replacement keeps surviving card element and selection identity',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1000, 1200));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final repository = _TopKReplacementRepository();
+      addTearDown(repository.releaseSecondStage);
+      addTearDown(repository.releaseCompletion);
+      final viewModel = SimilarMediaViewModel(
+        profileId: 'profile-1',
+        findSimilarMedia: FindSimilarMediaUseCase(repository),
+        repository: repository,
+        historyEnabled: false,
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            similarMediaViewModelProvider.overrideWith((ref) => viewModel),
+          ],
+          child: MaterialApp(
+            home: SimilarMediaScreen(
+              initialSource: SimilarMediaSource(
+                media: _source('/tmp/source.jpg'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await _pumpUntilText(tester, 'match-a.jpg');
+      await _pumpUntilText(tester, 'match-b.jpg');
+      Element cardFor(String name) => tester.element(
+        find.ancestor(
+          of: find.text(name),
+          matching: find.byType(SimilarMediaResultCard),
+        ),
+      );
+      final beforeA = cardFor('match-a.jpg');
+      Finder checkFor(String name) => find.byWidgetPredicate(
+        (widget) =>
+            widget is Checkbox &&
+            widget.semanticLabel == 'Select $name for collection',
+      );
+      await tester.tap(checkFor('match-a.jpg'));
+      await tester.pump();
+      expect(
+        tester.widget<Checkbox>(checkFor('match-a.jpg')).value,
+        isTrue,
+      );
+
+      // Evict match-b, insert match-c: surviving match-a keeps its element.
+      repository.releaseSecondStage();
+      await _pumpUntilText(tester, 'match-c.jpg');
+      expect(find.text('match-b.jpg'), findsNothing);
+      expect(identical(cardFor('match-a.jpg'), beforeA), isTrue);
+      expect(
+        tester.widget<Checkbox>(checkFor('match-a.jpg')).value,
+        isTrue,
+      );
+      expect(
+        tester.widget<Checkbox>(checkFor('match-c.jpg')).value,
+        isFalse,
+      );
+      expect(
+        find.byTooltip('Save to collection (1 selected)'),
+        findsOneWidget,
+      );
+
+      repository.releaseCompletion();
+      await _pumpUntilText(tester, 'Search complete');
+      expect(identical(cardFor('match-a.jpg'), beforeA), isTrue);
+      expect(find.text('match-c.jpg'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'multiple progress-only current-media ticks keep header and cards stable',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1000, 1200));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final repository = _MultiCurrentMediaRepository();
+      addTearDown(repository.releaseFirstTick);
+      addTearDown(repository.releaseSecondTick);
+      addTearDown(repository.releaseCompletion);
+      final viewModel = SimilarMediaViewModel(
+        profileId: 'profile-1',
+        findSimilarMedia: FindSimilarMediaUseCase(repository),
+        repository: repository,
+        historyEnabled: false,
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            similarMediaViewModelProvider.overrideWith((ref) => viewModel),
+          ],
+          child: MaterialApp(
+            home: SimilarMediaScreen(
+              initialSource: SimilarMediaSource(
+                media: _source('/tmp/source.jpg'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await _pumpUntilText(tester, 'match-a.jpg');
+      expect(find.textContaining('1 of 4 media checked'), findsOneWidget);
+      expect(find.text('Checking: current-a.jpg'), findsOneWidget);
+
+      final rebuilds = <String, int>{};
+      debugOnRebuildDirtyWidget = (Element element, bool builtOnce) {
+        if (!builtOnce) {
+          return;
+        }
+        final name = element.widget.runtimeType.toString();
+        if (name == 'SimilarMediaSourceHeader' ||
+            name == 'SimilarMediaResultCard') {
+          rebuilds[name] = (rebuilds[name] ?? 0) + 1;
+        }
+      };
+      addTearDown(() => debugOnRebuildDirtyWidget = null);
+
+      repository.releaseFirstTick();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(find.textContaining('2 of 4 media checked'), findsOneWidget);
+      expect(find.text('Checking: current-b.jpg'), findsOneWidget);
+      expect(find.text('Checking: current-a.jpg'), findsNothing);
+      expect(rebuilds['SimilarMediaSourceHeader'] ?? 0, 0);
+      expect(rebuilds['SimilarMediaResultCard'] ?? 0, 0);
+
+      repository.releaseSecondTick();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(find.textContaining('3 of 4 media checked'), findsOneWidget);
+      expect(find.text('Checking: current-c.jpg'), findsOneWidget);
+      expect(find.text('Checking: current-b.jpg'), findsNothing);
+      expect(rebuilds['SimilarMediaSourceHeader'] ?? 0, 0);
+      expect(rebuilds['SimilarMediaResultCard'] ?? 0, 0);
+
+      repository.releaseCompletion();
+      await _pumpUntilText(tester, 'Search complete');
+      expect(find.text('match-a.jpg'), findsOneWidget);
+      expect(rebuilds['SimilarMediaSourceHeader'] ?? 0, 0);
+      expect(rebuilds['SimilarMediaResultCard'] ?? 0, 0);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
     'changed matches, filtering, sorting, selection and navigation update visible behavior',
     (tester) async {
       await tester.binding.setSurfaceSize(const Size(1000, 1200));
@@ -1675,6 +1923,197 @@ class _StagedSimilarMediaRepository implements SimilarMediaRepository {
   void releaseFirstStage() {
     if (!_firstStageGate.isCompleted) {
       _firstStageGate.complete();
+    }
+  }
+
+  void releaseCompletion() {
+    if (!_completionGate.isCompleted) {
+      _completionGate.complete();
+    }
+  }
+
+  @override
+  Future<List<SimilarMediaHistorySnapshot>> loadHistory(
+    String profileId,
+  ) async => const <SimilarMediaHistorySnapshot>[];
+
+  @override
+  Future<void> saveHistory(
+    SimilarMediaHistorySnapshot snapshot, {
+    int limit = 20,
+  }) async {}
+
+  @override
+  Future<void> clearHistory(String profileId) async {}
+
+  @override
+  Future<SimilarMediaMode?> loadLastMode(String profileId) async => null;
+
+  @override
+  Future<void> saveLastMode(String profileId, SimilarMediaMode mode) async {}
+}
+
+class _TopKReplacementRepository implements SimilarMediaRepository {
+  final Completer<void> _secondStageGate = Completer<void>();
+  final Completer<void> _completionGate = Completer<void>();
+
+  @override
+  String? get storageWarning => null;
+
+  @override
+  Future<SimilarMediaSearchResult> search(
+    SimilarMediaQuery query, {
+    List<MediaEntity>? candidates,
+    bool retryFailed = false,
+    DuplicateScanCancellation? cancellation,
+    void Function(SimilarMediaUpdate update)? onUpdate,
+  }) async {
+    final matchA = SimilarMediaMatch(media: _media('match-a'), distance: 0.8);
+    final matchB = SimilarMediaMatch(media: _media('match-b'), distance: 0.5);
+    final matchC = SimilarMediaMatch(media: _media('match-c'), distance: 0.2);
+    onUpdate?.call(
+      SimilarMediaUpdate(
+        progress: const SimilarMediaProgress(processed: 1, total: 3),
+        matches: <SimilarMediaMatch>[matchA, matchB],
+        issues: const <SimilarMediaIssue>[],
+        match: matchB,
+      ),
+    );
+    await _secondStageGate.future;
+    onUpdate?.call(
+      SimilarMediaUpdate(
+        progress: const SimilarMediaProgress(processed: 2, total: 3),
+        matches: <SimilarMediaMatch>[matchA, matchC],
+        issues: const <SimilarMediaIssue>[],
+        match: matchC,
+      ),
+    );
+    await _completionGate.future;
+    return SimilarMediaSearchResult(
+      query: query,
+      matches: <SimilarMediaMatch>[matchA, matchC],
+      issues: const <SimilarMediaIssue>[],
+      progress: const SimilarMediaProgress(
+        processed: 3,
+        total: 3,
+        isComplete: true,
+      ),
+    );
+  }
+
+  void releaseSecondStage() {
+    if (!_secondStageGate.isCompleted) {
+      _secondStageGate.complete();
+    }
+  }
+
+  void releaseCompletion() {
+    if (!_completionGate.isCompleted) {
+      _completionGate.complete();
+    }
+  }
+
+  @override
+  Future<List<SimilarMediaHistorySnapshot>> loadHistory(
+    String profileId,
+  ) async => const <SimilarMediaHistorySnapshot>[];
+
+  @override
+  Future<void> saveHistory(
+    SimilarMediaHistorySnapshot snapshot, {
+    int limit = 20,
+  }) async {}
+
+  @override
+  Future<void> clearHistory(String profileId) async {}
+
+  @override
+  Future<SimilarMediaMode?> loadLastMode(String profileId) async => null;
+
+  @override
+  Future<void> saveLastMode(String profileId, SimilarMediaMode mode) async {}
+}
+
+class _MultiCurrentMediaRepository implements SimilarMediaRepository {
+  final Completer<void> _firstTickGate = Completer<void>();
+  final Completer<void> _secondTickGate = Completer<void>();
+  final Completer<void> _completionGate = Completer<void>();
+
+  @override
+  String? get storageWarning => null;
+
+  @override
+  Future<SimilarMediaSearchResult> search(
+    SimilarMediaQuery query, {
+    List<MediaEntity>? candidates,
+    bool retryFailed = false,
+    DuplicateScanCancellation? cancellation,
+    void Function(SimilarMediaUpdate update)? onUpdate,
+  }) async {
+    final match = SimilarMediaMatch(media: _media('match-a'), distance: 0.2);
+    onUpdate?.call(
+      SimilarMediaUpdate(
+        progress: const SimilarMediaProgress(
+          processed: 1,
+          total: 4,
+          currentMediaId: 'current-a',
+          currentMediaName: 'current-a.jpg',
+          currentMediaPath: '/tmp/current-a.jpg',
+        ),
+        matches: <SimilarMediaMatch>[match],
+        issues: const <SimilarMediaIssue>[],
+      ),
+    );
+    await _firstTickGate.future;
+    onUpdate?.call(
+      SimilarMediaUpdate(
+        progress: const SimilarMediaProgress(
+          processed: 2,
+          total: 4,
+          currentMediaId: 'current-b',
+          currentMediaName: 'current-b.jpg',
+          currentMediaPath: '/tmp/current-b.jpg',
+        ),
+        matches: <SimilarMediaMatch>[match],
+        issues: const <SimilarMediaIssue>[],
+      ),
+    );
+    await _secondTickGate.future;
+    onUpdate?.call(
+      SimilarMediaUpdate(
+        progress: const SimilarMediaProgress(
+          processed: 3,
+          total: 4,
+          currentMediaId: 'current-c',
+          currentMediaName: 'current-c.jpg',
+          currentMediaPath: '/tmp/current-c.jpg',
+        ),
+        matches: <SimilarMediaMatch>[match],
+        issues: const <SimilarMediaIssue>[],
+      ),
+    );
+    await _completionGate.future;
+    return SimilarMediaSearchResult(
+      query: query,
+      matches: <SimilarMediaMatch>[match],
+      issues: const <SimilarMediaIssue>[],
+      progress: const SimilarMediaProgress(
+        processed: 4,
+        total: 4,
+        isComplete: true,
+      ),
+    );
+  }
+
+  void releaseFirstTick() {
+    if (!_firstTickGate.isCompleted) {
+      _firstTickGate.complete();
+    }
+  }
+
+  void releaseSecondTick() {
+    if (!_secondTickGate.isCompleted) {
+      _secondTickGate.complete();
     }
   }
 

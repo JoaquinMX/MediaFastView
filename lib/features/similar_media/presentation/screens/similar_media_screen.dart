@@ -40,7 +40,7 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
   bool _didStartInitialSource = false;
   final ValueNotifier<Set<String>> _selection =
       ValueNotifier<Set<String>>(<String>{});
-  String? _selectionQueryKey;
+  (String?, SimilarMediaMode, int?)? _selectionQueryKey;
 
   List<SimilarMediaMatch>? _cachedMatches;
   List<String>? _cachedStableIds;
@@ -52,6 +52,7 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
   int? _cachedRunId;
   List<SimilarMediaMatch> _cachedDisplayed =
       const <SimilarMediaMatch>[];
+  Map<String, int>? _cachedIndexById;
 
   SimilarMediaViewModel get _viewModel =>
       ref.read(similarMediaViewModelProvider.notifier);
@@ -353,8 +354,8 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
         ordered.add(match);
       }
     }
-    final visible = filter == null
-        ? <SimilarMediaMatch>[...ordered]
+    final List<SimilarMediaMatch> visible = filter == null
+        ? ordered
         : ordered.where((match) => match.media.type == filter).toList();
     if (sortClosestFirst) {
       // Dart List.sort is not stable: pre-sort positions break equal-distance
@@ -384,17 +385,37 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
     _cachedSourcePath = sourcePath;
     _cachedRunId = runId;
     _cachedDisplayed = result;
+    _cachedIndexById = <String, int>{
+      for (var index = 0; index < result.length; index++)
+        result[index].media.id: index,
+    };
     return result;
+  }
+
+  Map<String, int> _indexByIdFor(List<SimilarMediaMatch> displayed) {
+    final cached = _cachedIndexById;
+    if (identical(displayed, _cachedDisplayed) && cached != null) {
+      return cached;
+    }
+    final fresh = <String, int>{
+      for (var index = 0; index < displayed.length; index++)
+        displayed[index].media.id: index,
+    };
+    if (identical(displayed, _cachedDisplayed)) {
+      _cachedIndexById = fresh;
+    }
+    return fresh;
   }
 
   @override
   Widget build(BuildContext context) {
     final queryKey = ref.watch(
-      similarMediaViewModelProvider.select((state) {
-        final modeState = state.modes[state.selectedMode];
-        return '${modeState?.query?.source.path}|'
-            '${state.selectedMode.name}|${modeState?.runId}';
-      }),
+      similarMediaViewModelProvider.select(
+        (state) =>
+            (state.modes[state.selectedMode]?.query?.source.path,
+            state.selectedMode,
+            state.modes[state.selectedMode]?.runId),
+      ),
     );
     if (_selectionQueryKey != queryKey) {
       _selectionQueryKey = queryKey;
@@ -1036,11 +1057,13 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
     final columns = (width / 240).floor().clamp(1, 4);
     final tileWidth = (width - (padding * 2) - (columns - 1) * 12) / columns;
     final tileHeight = tileWidth / 1.55 + 250;
+    final indexById = _indexByIdFor(matches);
     return SliverPadding(
       padding: EdgeInsets.fromLTRB(padding, 14, padding, 0),
       sliver: SliverGrid(
         delegate: SliverChildBuilderDelegate(
           (context, index) => _SelectableResultTile(
+            key: ValueKey<String>(matches[index].media.id),
             match: matches[index],
             source: source,
             selection: _selection,
@@ -1048,6 +1071,10 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
             onSearchSimilar: (match) => unawaited(_searchSimilarTo(match)),
           ),
           childCount: matches.length,
+          findChildIndexCallback: (Key key) {
+            final valueKey = key as ValueKey<String>;
+            return indexById[valueKey.value];
+          },
         ),
         gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
           crossAxisCount: columns,
@@ -1081,6 +1108,7 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
 
 class _SelectableResultTile extends StatefulWidget {
   const _SelectableResultTile({
+    super.key,
     required this.match,
     required this.source,
     required this.selection,
