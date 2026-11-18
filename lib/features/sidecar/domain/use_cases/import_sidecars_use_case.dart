@@ -1,5 +1,3 @@
-import 'dart:collection';
-
 import 'package:path/path.dart' as p;
 
 import '../../../../core/services/file_service.dart';
@@ -209,13 +207,27 @@ class ImportSidecarsUseCase {
     }
     final existingTags = snapshots[0] as List<TagEntity>;
     final allMedia = snapshots[1] as List<MediaEntity>;
-    final tagByName = <String, TagEntity>{
-      for (final tag in existingTags) tag.name.trim().toLowerCase(): tag,
+    // Per-invocation canonical cache: each distinct raw reference is
+    // trimmed/lower-cased once; later aliases hit the cached key instead of
+    // paying trim().toLowerCase() again.
+    final canonicalByRaw = <String, String>{};
+    String canonicalKey(String name) {
+      final cached = canonicalByRaw[name];
+      if (cached != null) {
+        return cached;
+      }
+      final key = name.trim().toLowerCase();
+      canonicalByRaw[name] = key;
+      return key;
+    }
+
+    // Successful tag ids resolve with a synchronous map lookup. Only misses
+    // await createTagUseCase; failures are never cached so a later reference
+    // to the same name retries creation.
+    final tagIdByKey = <String, String>{
+      for (final tag in existingTags) tag.name.trim().toLowerCase(): tag.id,
     };
 
-    final currentTagIdsByMedia = <String, Set<String>>{
-      for (final media in allMedia) media.id: media.tagIds.toSet(),
-    };
     final existingMediaById = <String, MediaEntity>{
       for (final media in allMedia) media.id: media,
     };
@@ -244,20 +256,20 @@ class ImportSidecarsUseCase {
     }
 
     Future<String?> resolveTagId(String name, int color) async {
-      final key = name.trim().toLowerCase();
+      final key = canonicalKey(name);
       if (key.isEmpty) {
         return null;
       }
-      final existing = tagByName[key];
-      if (existing != null) {
-        return existing.id;
+      final hit = tagIdByKey[key];
+      if (hit != null) {
+        return hit;
       }
       try {
         final created = await createTagUseCase.createTag(
           name: name.trim(),
           color: color,
         );
-        tagByName[key] = created;
+        tagIdByKey[key] = created.id;
         tagsCreated++;
         return created.id;
       } catch (error) {
@@ -268,7 +280,8 @@ class ImportSidecarsUseCase {
       }
     }
 
-    for (final data in folderDataByPath.values) {
+    for (final folderEntry in folderDataByPath.entries) {
+      final data = folderEntry.value;
       final manifest = data.manifest;
       filesNotFound += data.missingFileNames.length;
 
@@ -293,7 +306,8 @@ class ImportSidecarsUseCase {
           fileName: fileName,
         );
 
-        final tagIds = <String>{...?currentTagIdsByMedia[mediaId]};
+        final existing = existingMediaById[mediaId];
+        final tagIds = <String>{...?existing?.tagIds};
         for (final tagName in fileEntry.tags) {
           final color = manifest.tags[tagName]?.color ?? _defaultTagColor;
           final id = await resolveTagId(tagName, color);
@@ -302,7 +316,6 @@ class ImportSidecarsUseCase {
           }
         }
 
-        final existing = existingMediaById[mediaId];
         mediaToUpsert.add(
           MediaEntity(
             id: mediaId,
@@ -330,7 +343,9 @@ class ImportSidecarsUseCase {
         }
       }
 
-      final root = rootByFolder[p.normalize(data.folderPath)];
+      // The entry key is already the normalized folder path (putIfAbsent above),
+      // so reuse it instead of normalizing the raw path a second time.
+      final root = rootByFolder[folderEntry.key];
       if (root != null &&
           (manifest.folderTags.isNotEmpty || manifest.folderFavorite)) {
         if (manifest.folderTags.isNotEmpty) {
@@ -363,12 +378,11 @@ class ImportSidecarsUseCase {
       // One heterogeneous batch: each directory keeps its own additive,
       // deduplicated tag list. The Isar implementation merges rather than
       // replaces, so other profiles' ids survive, and reports missing rows
-      // instead of throwing for them.
+      // instead of throwing for them. Values already originate from ordered
+      // sets, so no additional dedup copy is needed.
       final payload = <String, List<String>>{
         for (final entry in directoryTagAssignments.entries)
-          entry.key: List<String>.unmodifiable(
-            LinkedHashSet<String>.from(entry.value),
-          ),
+          entry.key: List<String>.unmodifiable(entry.value),
       };
       final batchResult = await directoryRepository.updateDirectoryTagsBatch(
         payload,
