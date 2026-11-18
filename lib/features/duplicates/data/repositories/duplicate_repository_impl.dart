@@ -119,15 +119,19 @@ class DuplicateRepositoryImpl
   /// The index is a pure function of the ordered (id, path, type, hash,
   /// dimensions) snapshot, so retuning sensitivity re-queries without
   /// rebuilding; any library, hash, or ordering change misses and rebuilds.
+  /// The snapshot is compared element-wise (exact), never via a lossy hash.
   _LookupIndexEntry? _lookupIndexCache;
 
-  /// Last raw cluster result for the default clusterer.
+  /// Raw cluster results for the default clusterer, keyed by threshold.
   ///
-  /// Reused ONLY for an identical ordered candidate/hash snapshot plus
-  /// threshold: the cached value holds index positions, never candidates, so
-  /// a hit still remaps onto the fresh candidate objects and reapplies the
-  /// current keeper strategy and dismissal decisions. Custom clusterers
-  /// bypass this entirely and keep their exact call-through behavior.
+  /// Reused ONLY for an identical ordered candidate/hash snapshot: the cached
+  /// values hold index positions, never candidates, so a hit still remaps
+  /// onto the fresh candidate objects and reapplies the current keeper
+  /// strategy and dismissal decisions. The map holds at most one snapshot
+  /// with up to three thresholds (strict/balanced/loose share the snapshot),
+  /// so sensitivity round trips and overlapping loads reuse instead of
+  /// recomputing. Custom clusterers bypass this entirely and keep their
+  /// exact call-through behavior.
   _GroupClusterCache? _groupClusterCache;
 
   static const int _maximumCandidatePolicyVersion = 1;
@@ -408,52 +412,68 @@ class DuplicateRepositoryImpl
           }
           ImageHashResult? result;
           Object? preparationError;
-          try {
-            final progressEvents = StreamController<VideoPreparationProgress>();
-            final resultFuture = _hashMedia(
-              item,
-              directories: directories,
-              cancellation: cancellation,
-              onProgress: progressEvents.add,
-            );
-            resultFuture.then<void>(
-              (_) => progressEvents.close(),
-              onError: (Object error, StackTrace stackTrace) {
-                progressEvents.addError(error, stackTrace);
-                return progressEvents.close();
-              },
-            );
-            await for (final preparationProgress in progressEvents.stream) {
-              if (!_isCurrentPreparationOperation(
-                    operation,
-                    cancellation: cancellation,
-                  ) ||
-                  !isVideo) {
-                continue;
-              }
-              yield DuplicateScanProgress(
-                processed: processed,
-                total: total,
-                reused: reused,
-                failed: failed,
-                pipeline: videoPipeline,
-                currentVideoId: item.id,
-                currentVideoName: item.name,
-                currentVideoPath: item.path,
-                stage: preparationProgress.stage,
-                currentItemProcessed: preparationProgress.currentItemProcessed,
-                currentItemTotal: preparationProgress.currentItemTotal,
-                failures: List<VideoPreparationFailure>.unmodifiable(failures),
-                newFailureCount: newFailureCount,
-                previousFailureCount: previousFailureCount,
-                excludedFailureCount: excludedFailureCount,
-                storageWarning: _storageWarning,
-              );
+          if (item.type != MediaType.video) {
+            // Image fast path: the root-isolate hasher needs no progress
+            // forwarding. This avoids a StreamController, a then-closure, and
+            // a stream drain per image while preserving the shared
+            // error/cancellation/persistence semantics below.
+            try {
+              result = await _hasher.hashFile(item.path);
+            } catch (error) {
+              preparationError = error;
             }
-            result = await resultFuture;
-            await progressEvents.close();
-          } catch (error) {
-            preparationError = error;
+          } else {
+            try {
+              final progressEvents =
+                  StreamController<VideoPreparationProgress>();
+              final resultFuture = _hashMedia(
+                item,
+                directories: directories,
+                cancellation: cancellation,
+                onProgress: progressEvents.add,
+              );
+              resultFuture.then<void>(
+                (_) => progressEvents.close(),
+                onError: (Object error, StackTrace stackTrace) {
+                  progressEvents.addError(error, stackTrace);
+                  return progressEvents.close();
+                },
+              );
+              await for (final preparationProgress in progressEvents.stream) {
+                if (!_isCurrentPreparationOperation(
+                      operation,
+                      cancellation: cancellation,
+                    ) ||
+                    !isVideo) {
+                  continue;
+                }
+                yield DuplicateScanProgress(
+                  processed: processed,
+                  total: total,
+                  reused: reused,
+                  failed: failed,
+                  pipeline: videoPipeline,
+                  currentVideoId: item.id,
+                  currentVideoName: item.name,
+                  currentVideoPath: item.path,
+                  stage: preparationProgress.stage,
+                  currentItemProcessed:
+                      preparationProgress.currentItemProcessed,
+                  currentItemTotal: preparationProgress.currentItemTotal,
+                  failures: List<VideoPreparationFailure>.unmodifiable(
+                    failures,
+                  ),
+                  newFailureCount: newFailureCount,
+                  previousFailureCount: previousFailureCount,
+                  excludedFailureCount: excludedFailureCount,
+                  storageWarning: _storageWarning,
+                );
+              }
+              result = await resultFuture;
+              await progressEvents.close();
+            } catch (error) {
+              preparationError = error;
+            }
           }
           if (!_isCurrentPreparationOperation(
             operation,
@@ -2788,17 +2808,21 @@ class DuplicateRepositoryImpl
 
   /// Returns the cached per-type lookup index for this exact ordered
   /// candidate snapshot, rebuilding it when anything changed.
+  ///
+  /// The snapshot is compared element-wise (exact): order, identity, path,
+  /// media type, hash, and dimensions all participate, so no lossy digest
+  /// can alias two different libraries onto one index.
   _CandidateLookupIndex _lookupIndexFor(List<DuplicateCandidate> candidates) {
-    final key = _candidateSnapshotKey(candidates);
     final cached = _lookupIndexCache;
-    if (cached != null && cached.key == key) {
+    if (cached != null && cached.key.matches(candidates)) {
       return cached.index.remapped(candidates);
     }
+    final snapshot = _CandidateSnapshot.capture(candidates);
     final hashesByType = <String, List<int>>{};
     final positionsByType = <String, List<int>>{};
     for (var i = 0; i < candidates.length; i++) {
-      final typeName = candidates[i].media.type.name;
-      (hashesByType[typeName] ??= <int>[]).add(candidates[i].hash);
+      final typeName = snapshot.typeNames[i];
+      (hashesByType[typeName] ??= <int>[]).add(snapshot.hashes[i]);
       (positionsByType[typeName] ??= <int>[]).add(i);
     }
     final index = _CandidateLookupIndex(
@@ -2811,40 +2835,8 @@ class DuplicateRepositoryImpl
           ),
       },
     );
-    _lookupIndexCache = _LookupIndexEntry(key, index);
+    _lookupIndexCache = _LookupIndexEntry(snapshot, index);
     return index;
-  }
-
-  /// Snapshot identity for one ordered candidate list.
-  ///
-  /// Covers everything matching and grouping observe: order, identity, path
-  /// (tie-break order), media type (partitioning), hash, and keeper-visible
-  /// dimensions. The content [hash] is lossy on its own, so it is pinned by
-  /// the list [length] and its boundary ids: a bare hash collision can no
-  /// longer silently reuse a stale lookup index or cluster result. Any real
-  /// change still misses the lookup and cluster caches, and a hit remaps
-  /// onto the fresh candidate objects exactly as before.
-  static _CandidateSnapshot _candidateSnapshotKey(
-    List<DuplicateCandidate> candidates,
-  ) {
-    var hash = candidates.length;
-    for (final candidate in candidates) {
-      hash = Object.hash(
-        hash,
-        candidate.id,
-        candidate.media.path,
-        candidate.media.type.name,
-        candidate.hash,
-        candidate.width,
-        candidate.height,
-      );
-    }
-    return (
-      hash: hash,
-      length: candidates.length,
-      firstId: candidates.isEmpty ? null : candidates.first.id,
-      lastId: candidates.isEmpty ? null : candidates.last.id,
-    );
   }
 
   Future<List<DuplicateCandidate>> _loadLookupCandidates(
@@ -4742,16 +4734,34 @@ class DuplicateRepositoryImpl
     // Resolve only the signatures that actually clustered: scoped
     // primary-key reads instead of hydrating the whole dismissal table.
     // Data sources without the lookup capability keep the legacy full read.
-    final dismissed = await _matchingDismissals(
-      <String>{for (final group in groups) group.signature},
+    // Each signature and reclaimable key is computed exactly once per load;
+    // the sort carries the original cluster order as a tiebreaker so ties
+    // keep their previous order.
+    final signatures = List<String>.generate(
+      groups.length,
+      (index) => groups[index].signature,
+      growable: false,
     );
-    final visible = <DuplicateGroup>[
-      for (final group in groups)
-        if (!dismissed.contains(group.signature)) group,
-    ];
+    final dismissed = await _matchingDismissals(signatures.toSet());
+    final scored = <({DuplicateGroup group, int reclaimable, int index})>[];
+    for (var index = 0; index < groups.length; index++) {
+      if (!dismissed.contains(signatures[index])) {
+        scored.add((
+          group: groups[index],
+          reclaimable: groups[index].reclaimableBytes,
+          index: index,
+        ));
+      }
+    }
 
-    visible.sort((a, b) => b.reclaimableBytes.compareTo(a.reclaimableBytes));
-    return visible;
+    scored.sort((a, b) {
+      final byReclaimable = b.reclaimable.compareTo(a.reclaimable);
+      if (byReclaimable != 0) {
+        return byReclaimable;
+      }
+      return a.index.compareTo(b.index);
+    });
+    return <DuplicateGroup>[for (final entry in scored) entry.group];
   }
 
   /// Scoped dismissal read with a legacy fallback.
@@ -4779,11 +4789,12 @@ class DuplicateRepositoryImpl
   /// clusterers remain synchronous so test and extension implementations keep
   /// their exact behavior and dependency injection contract.
   ///
-  /// The default path additionally reuses the last raw cluster result when
-  /// the ordered candidate/hash snapshot and threshold are identical: the
-  /// cache holds index positions only, so a hit still remaps onto the fresh
-  /// candidate objects and the caller reapplies the current keeper strategy
-  /// and dismissal decisions on top.
+  /// The default path reuses raw cluster results for an identical ordered
+  /// candidate/hash snapshot across all sensitivity thresholds (at most one
+  /// snapshot with up to three threshold entries): the cache holds index
+  /// positions only, so a hit still remaps onto the fresh candidate objects
+  /// and the caller reapplies the current keeper strategy and dismissal
+  /// decisions on top. Dismissals are never cached.
   Future<List<List<DuplicateCandidate>>> _clusterCandidates(
     List<DuplicateCandidate> candidates,
     int threshold,
@@ -4792,27 +4803,38 @@ class DuplicateRepositoryImpl
       return _clusterer.cluster(candidates, threshold);
     }
 
-    final key = _candidateSnapshotKey(candidates);
     final cached = _groupClusterCache;
-    if (cached != null &&
-        cached.key == key &&
-        cached.threshold == threshold) {
-      return <List<DuplicateCandidate>>[
-        for (final group in cached.clusters)
-          <DuplicateCandidate>[for (final index in group) candidates[index]],
+    if (cached != null && cached.snapshot.matches(candidates)) {
+      final hit = cached.clustersByThreshold[threshold];
+      if (hit != null) {
+        return <List<DuplicateCandidate>>[
+          for (final group in hit)
+            <DuplicateCandidate>[for (final index in group) candidates[index]],
+        ];
+      }
+      final hashes = cached.snapshot.hashes;
+      final indexes = await Isolate.run(
+        () => clusterHashIndexes(hashes, threshold),
+      );
+      cached.clustersByThreshold[threshold] = indexes;
+      if (cached.clustersByThreshold.length > 3) {
+        cached.clustersByThreshold.remove(
+          cached.clustersByThreshold.keys.first,
+        );
+      }
+      return [
+        for (final group in indexes)
+          [for (final index in group) candidates[index]],
       ];
     }
 
-    final hashes = candidates
-        .map((candidate) => candidate.hash)
-        .toList(growable: false);
+    final snapshot = _CandidateSnapshot.capture(candidates);
     final indexes = await Isolate.run(
-      () => clusterHashIndexes(hashes, threshold),
+      () => clusterHashIndexes(snapshot.hashes, threshold),
     );
     _groupClusterCache = _GroupClusterCache(
-      key: key,
-      threshold: threshold,
-      clusters: indexes,
+      snapshot,
+      <int, List<List<int>>>{threshold: indexes},
     );
     return [
       for (final group in indexes)
@@ -5296,15 +5318,78 @@ final class _CandidateLookupIndex {
   }
 }
 
-/// Ordered candidate/hash snapshot identity: a lossy content hash pinned by
-/// the list length and its boundary ids, so a bare hash collision cannot
-/// silently reuse a stale lookup index or cluster result. Compared by value.
-typedef _CandidateSnapshot = ({
-  int hash,
-  int length,
-  String? firstId,
-  String? lastId,
-});
+/// Ordered candidate/hash snapshot: the exact primitive vectors for one
+/// ordered candidate list (order, identity, path, media type, hash, keeper
+/// dimensions). Compared element-wise, so no lossy digest can alias two
+/// different libraries onto one cached index or cluster result.
+final class _CandidateSnapshot {
+  const _CandidateSnapshot({
+    required this.ids,
+    required this.paths,
+    required this.typeNames,
+    required this.hashes,
+    required this.widths,
+    required this.heights,
+  });
+
+  /// Captures the snapshot vectors in a single pass over [candidates].
+  factory _CandidateSnapshot.capture(List<DuplicateCandidate> candidates) {
+    final ids = List<String>.filled(candidates.length, '', growable: false);
+    final paths = List<String>.filled(candidates.length, '', growable: false);
+    final typeNames = List<String>.filled(
+      candidates.length,
+      '',
+      growable: false,
+    );
+    final hashes = List<int>.filled(candidates.length, 0, growable: false);
+    final widths = List<int>.filled(candidates.length, 0, growable: false);
+    final heights = List<int>.filled(candidates.length, 0, growable: false);
+    for (var i = 0; i < candidates.length; i++) {
+      final candidate = candidates[i];
+      ids[i] = candidate.id;
+      paths[i] = candidate.media.path;
+      typeNames[i] = candidate.media.type.name;
+      hashes[i] = candidate.hash;
+      widths[i] = candidate.width;
+      heights[i] = candidate.height;
+    }
+    return _CandidateSnapshot(
+      ids: List<String>.unmodifiable(ids),
+      paths: List<String>.unmodifiable(paths),
+      typeNames: List<String>.unmodifiable(typeNames),
+      hashes: List<int>.unmodifiable(hashes),
+      widths: List<int>.unmodifiable(widths),
+      heights: List<int>.unmodifiable(heights),
+    );
+  }
+
+  final List<String> ids;
+  final List<String> paths;
+  final List<String> typeNames;
+  final List<int> hashes;
+  final List<int> widths;
+  final List<int> heights;
+
+  /// Exact element-wise comparison against a fresh candidate list, with an
+  /// early exit on the first difference.
+  bool matches(List<DuplicateCandidate> candidates) {
+    if (candidates.length != ids.length) {
+      return false;
+    }
+    for (var i = 0; i < candidates.length; i++) {
+      final candidate = candidates[i];
+      if (candidate.id != ids[i] ||
+          candidate.media.path != paths[i] ||
+          candidate.media.type.name != typeNames[i] ||
+          candidate.hash != hashes[i] ||
+          candidate.width != widths[i] ||
+          candidate.height != heights[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+}
 
 final class _LookupIndexEntry {
   const _LookupIndexEntry(this.key, this.index);
@@ -5314,19 +5399,14 @@ final class _LookupIndexEntry {
 }
 
 final class _GroupClusterCache {
-  const _GroupClusterCache({
-    required this.key,
-    required this.threshold,
-    required this.clusters,
-  });
+  _GroupClusterCache(this.snapshot, Map<int, List<List<int>>> clusters)
+    : clustersByThreshold = Map<int, List<List<int>>>.from(clusters);
 
-  /// Ordered candidate/hash snapshot identity (see `_candidateSnapshotKey`):
-  /// content hash pinned by length and boundary ids.
-  final _CandidateSnapshot key;
+  /// Exact ordered snapshot the cached index positions were computed from.
+  final _CandidateSnapshot snapshot;
 
-  /// Sensitivity threshold the cached [clusters] were computed with.
-  final int threshold;
-
-  /// Raw index-position groups; remapped onto fresh candidates on every hit.
-  final List<List<int>> clusters;
+  /// Raw index-position groups by sensitivity threshold (at most three
+  /// entries: one snapshot shared by strict/balanced/loose). Remapped onto
+  /// fresh candidates on every hit; dismissals are never cached.
+  final Map<int, List<List<int>>> clustersByThreshold;
 }
