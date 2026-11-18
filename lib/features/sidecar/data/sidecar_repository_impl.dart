@@ -69,7 +69,7 @@ class SidecarRepositoryImpl implements SidecarRepository {
           // validationErrors is null for this branch).
           LoggingService.instance.warning(
             '[Sidecar] Refusing unsafe or out-of-root backup folder '
-            '"$folderPath".',
+            '"${sanitizeForLog(folderPath)}".',
           );
           manifests.add(null);
           fileNameLists.add(null);
@@ -227,7 +227,7 @@ class SidecarRepositoryImpl implements SidecarRepository {
             if (validationError != null) {
               LoggingService.instance.warning(
                 '[Sidecar] Failed to resolve backup folder '
-                '"${folderPaths[i]}": $validationError',
+                '"${sanitizeForLog(folderPaths[i])}": $validationError',
               );
             }
             failures.add(folderPaths[i]);
@@ -236,7 +236,7 @@ class SidecarRepositoryImpl implements SidecarRepository {
           if (failed[i]) {
             LoggingService.instance.warning(
               '[Sidecar] Failed to resolve backup folder '
-              '"${folderPaths[i]}": ${firstErrors[i]}',
+              '"${sanitizeForLog(folderPaths[i])}": ${firstErrors[i]}',
             );
             failures.add(folderPaths[i]);
             continue;
@@ -252,7 +252,7 @@ class SidecarRepositoryImpl implements SidecarRepository {
         } catch (error) {
           LoggingService.instance.warning(
             '[Sidecar] Failed to resolve backup folder '
-            '"${folderPaths[i]}": $error',
+            '"${sanitizeForLog(folderPaths[i])}": $error',
           );
           failures.add(folderPaths[i]);
         } finally {

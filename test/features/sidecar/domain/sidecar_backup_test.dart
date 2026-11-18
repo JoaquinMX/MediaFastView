@@ -459,6 +459,14 @@ void main() {
       expect(ok!.roots.length, 3);
     });
 
+    test('sanitizeForLog replaces control characters', () {
+      expect(sanitizeForLog('/lib/photos'), '/lib/photos');
+      expect(sanitizeForLog('ok.jpg'), 'ok.jpg');
+      expect(sanitizeForLog('a\nb\x1Bc\x7Fd'), 'a?b?c?d');
+      expect(sanitizeForLog('back\\s.jpg'), 'back\\s.jpg',
+          reason: 'backslash is legal on macOS and stays untouched');
+    });
+
     test('runtime-generic root map decodes without copying', () {
       // A non-Map manifests value is rejected outright.
       String badManifests(dynamic manifests) {
@@ -531,6 +539,38 @@ void main() {
       expect(identical(asStringKeyedMap(genericInput), genericInput),
           isFalse,
           reason: 'generic maps are converted, not aliased');
+    });
+
+    test('fromJson never mutates the caller-held input map', () {
+      // The typed fast path aliases the decoder input by reference; prove
+      // the decoder only reads by comparing against a deep snapshot taken
+      // before the call. A JSON round-trip would erase the runtime type
+      // arguments, so the input is built directly (no string involved).
+      Map<String, dynamic> manifestFields() => <String, dynamic>{
+        'schema': kSidecarManifestSchema,
+        'version': kSidecarManifestVersion,
+        'generatedAt': DateTime.utc(2026).toIso8601String(),
+        'tags': <String, dynamic>{
+          'T': <String, dynamic>{'color': 9},
+        },
+        'files': <String, dynamic>{
+          'a.jpg': <String, dynamic>{'size': 1, 'mtimeMs': 2},
+        },
+      };
+      final input = <String, dynamic>{
+        'originalPath': '/library',
+        'name': 'library',
+        'manifests': <String, dynamic>{
+          '.': manifestFields(),
+        },
+      };
+      // Deep snapshot via a JSON round-trip (decoders never see strings).
+      final snapshot =
+          jsonDecode(jsonEncode(input)) as Map<String, dynamic>;
+      final root = SidecarBackupRoot.fromJson(input);
+      expect(root, isNotNull);
+      expect(root!.manifestsByRelativeFolder['.']!.tags['T']!.color, 9);
+      expect(input, equals(snapshot));
     });
   });
 }

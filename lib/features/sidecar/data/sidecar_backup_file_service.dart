@@ -23,9 +23,8 @@ class FilePickerSidecarBackupFileService implements SidecarBackupFileService {
 
   /// Test seam: selects the UTF-8 encoder so tests can count or stub
   /// encoding and prove deferral-until-selection without timing.
-  /// Production code always uses the default constructor ([utf8.encode]).
-  /// Annotated test-only so production call sites stand out in review;
-  /// the seam changes no validation and grants no extra capability.
+  /// Production code always uses the default constructor ([utf8.encode]);
+  /// this seam must never be used outside tests.
   @visibleForTesting
   FilePickerSidecarBackupFileService.withEncoder(
     List<int> Function(String contents) encodeUtf8,

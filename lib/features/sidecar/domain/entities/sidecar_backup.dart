@@ -84,6 +84,14 @@ class SidecarBackupRoot {
   static bool isSafeFileName(String fileName) => _isSafeFileName(fileName);
 }
 
+/// Replaces C0/C1 control characters (including newlines) and DEL with
+/// `?` so backup-controlled folder/file names cannot forge or garble log
+/// lines when interpolated into diagnostics. The structured `failures`
+/// lists always carry the authoritative value; this is only for log text.
+String sanitizeForLog(String value) {
+  return value.replaceAll(RegExp('[\x00-\x1F\x7F]'), '?');
+}
+
 /// A portable single-file backup of the active profile's sidecar metadata.
 class SidecarBackup {
   const SidecarBackup({

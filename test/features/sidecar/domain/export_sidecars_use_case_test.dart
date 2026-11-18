@@ -907,16 +907,19 @@ void main() {
       expect(manifests['keep']!.files['KEEP.jpg']!.tags, <String>['Family']);
       expect(manifests['keep']!.files['KEEP.jpg']!.favorite, isFalse);
       // Counts track the final maps, not per-media records (which would
-      // report 2 favorites here instead of 1).
+      // report 2 favorites here instead of 1). The two same-folder
+      // basename overwrites are counted instead of silent.
       expect(preparation.result.rootsSaved, 1);
       expect(preparation.result.manifestsSaved, 3);
       expect(preparation.result.filesCovered, 3);
       expect(preparation.result.favoritesCovered, 1);
+      expect(preparation.result.duplicateBasenames, 2);
       expect(preparation.result.failures, isEmpty);
       expect(
         preparation.result.describe(),
         'Saved one backup with 3 folder records covering 3 files '
-        'and 1 favorite.',
+        'and 1 favorite. 2 duplicate file names overwritten by a '
+        'later entry.',
       );
       expect(directories.calls, 1);
       expect(media.calls, 1);

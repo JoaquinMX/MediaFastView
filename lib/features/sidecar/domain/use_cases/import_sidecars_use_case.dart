@@ -285,7 +285,7 @@ class ImportSidecarsUseCase {
         return created.id;
       } catch (error) {
         LoggingService.instance.warning(
-          '[Sidecar] Skipping tag "$name": $error',
+          '[Sidecar] Skipping tag "${sanitizeForLog(name)}": $error',
         );
         tagsSkipped++;
         return null;

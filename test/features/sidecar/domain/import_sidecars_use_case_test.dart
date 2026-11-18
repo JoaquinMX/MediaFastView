@@ -1607,7 +1607,7 @@ void main() {
       expect(result.tagsSkipped, 1);
       expect(
         result.describe(),
-        contains('1 tag could not be restored.'),
+        contains('1 tag assignment could not be restored.'),
       );
     },
   );
@@ -1695,7 +1695,7 @@ void main() {
       expect(result.tagsSkipped, 1);
       expect(
         result.describe(),
-        contains('1 tag could not be restored.'),
+        contains('1 tag assignment could not be restored.'),
       );
     },
   );

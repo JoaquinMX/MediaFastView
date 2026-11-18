@@ -165,6 +165,9 @@ class ExportSidecarsUseCase {
     // so export skips those entries and reports their folder here instead of
     // producing an archive the importer would refuse in full.
     final unsafeNameFolders = <String>{};
+    // Same-folder basename collisions overwritten below: counted so the
+    // loss mirrors import's duplicateMediaIds instead of staying silent.
+    var duplicateBasenames = 0;
 
     for (final folder in sortedCandidateFolders) {
       final vocab = <String, SidecarTagDef>{};
@@ -194,9 +197,11 @@ class ExportSidecarsUseCase {
         // counted via duplicateMediaIds). The overwrite is logged so it
         // is not silent.
         if (files.containsKey(media.name)) {
+          duplicateBasenames++;
           LoggingService.instance.warning(
-            '[Sidecar] Duplicate file name "${media.name}" in folder '
-            '"$folder": later entry overwrites the earlier one.',
+            '[Sidecar] Duplicate file name "${sanitizeForLog(media.name)}" '
+            'in folder "${sanitizeForLog(folder)}": later entry '
+            'overwrites the earlier one.',
           );
         }
         files[media.name] = SidecarFileEntry(
@@ -320,6 +325,7 @@ class ExportSidecarsUseCase {
         manifestsSaved: manifestsSaved,
         filesCovered: filesCovered,
         favoritesCovered: favoritesCovered,
+        duplicateBasenames: duplicateBasenames,
         failures: failures.toList(),
       ),
     );

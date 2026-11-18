@@ -7,6 +7,7 @@ class SidecarExportResult {
     this.manifestsSaved = 0,
     this.filesCovered = 0,
     this.favoritesCovered = 0,
+    this.duplicateBasenames = 0,
     this.failures = const <String>[],
   });
 
@@ -20,6 +21,11 @@ class SidecarExportResult {
 
   /// Number of favorite entries written (media + folder).
   final int favoritesCovered;
+
+  /// Number of same-folder basename collisions overwritten by a later
+  /// record (last-writer-wins by design; counted like import's
+  /// duplicateMediaIds so the loss is visible, not silent).
+  final int duplicateBasenames;
 
   /// Folders that could not be exported: either no tracked library root
   /// covers them, or their manifest lost entries to unsafe file names.
@@ -52,6 +58,12 @@ class SidecarExportResult {
       );
     }
     buffer.write('.');
+    if (duplicateBasenames > 0) {
+      buffer.write(
+        ' $duplicateBasenames duplicate file name${duplicateBasenames == 1 ? '' : 's'} '
+        'overwritten by a later entry.',
+      );
+    }
     if (hasFailures) {
       buffer.write(
         ' ${failures.length} '
@@ -149,7 +161,7 @@ class SidecarImportResult {
     buffer.write('.');
     if (tagsSkipped > 0) {
       buffer.write(
-        ' $tagsSkipped tag${tagsSkipped == 1 ? '' : 's'} '
+        ' $tagsSkipped tag assignment${tagsSkipped == 1 ? '' : 's'} '
         'could not be restored.',
       );
     }
