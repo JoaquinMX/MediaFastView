@@ -819,4 +819,58 @@ void main() {
     );
     expect(fake.playbackPayloads, isEmpty);
   });
+
+  test(
+      'same-value single-key update persists again while its key diverges',
+      () async {
+    final fake = _FakeSettingsRepository();
+    final container = _makeContainer(fake);
+    final notifier = await _readyNotifier(container);
+
+    // The persist fails and both repair reads fail too, so the theme key
+    // is treated as diverged even though the store never changed.
+    fake.failures['saveThemeMode'] = 1;
+    fake.loadFailures = 2;
+    await notifier.updateThemeMode(ThemeMode.dark);
+    expect(fake.themeStarted, [ThemeMode.dark]);
+    expect(_published(container).themeMode, ThemeMode.system);
+
+    // Same value as confirmed must still be re-persisted for this key.
+    fake.events.clear();
+    await notifier.updateThemeMode(ThemeMode.system);
+    expect(
+      fake.events.where((event) => event.startsWith('saveThemeMode')),
+      isNotEmpty,
+      reason: 'diverged single-key update must reconverge, not skip',
+    );
+    expect(fake.themeStarted, [ThemeMode.dark, ThemeMode.system]);
+
+    // Reconverged: the next same-value update skips the write again.
+    fake.events.clear();
+    await notifier.updateThemeMode(ThemeMode.system);
+    expect(
+      fake.events.where((event) => event.startsWith('saveThemeMode')),
+      isEmpty,
+      reason: 'reconverged key allows the skip again',
+    );
+  });
+
+  test('same-value playback update still enqueues while a write is pending',
+      () async {
+    final fake = _FakeSettingsRepository();
+    final container = _makeContainer(fake);
+    final notifier = await _readyNotifier(container);
+
+    // Gate the first playback write so it stays pending.
+    fake.saveGates['savePlaybackSettings'] = Completer<void>();
+    final first = notifier.updateAutoplayVideos(true);
+    // Optimistic playback is now enabled; the seemingly redundant second
+    // update must stay queued because the in-flight write may still fail.
+    final second = notifier.updateAutoplayVideos(true);
+    fake.saveGates['savePlaybackSettings']!.complete();
+    await Future.wait([first, second]);
+
+    expect(fake.playbackPayloads.length, 2);
+    expect(fake.persisted.playbackSettings.autoplayVideos, isTrue);
+  });
 }

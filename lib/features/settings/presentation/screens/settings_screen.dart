@@ -13,9 +13,10 @@ import '../widgets/settings_preference_tiles.dart';
 /// The shell subscribes once to the loading, value-presence, and error
 /// signals, so ordinary preference changes never rebuild it: the loaded
 /// subtree below stays stable and each preference row rebuilds itself
-/// through its own `select`. A background refresh keeps the loaded list
+/// through its own `select`. A background reload keeps the loaded list
 /// (and its scroll position) instead of tearing the whole subtree down;
 /// the spinner only covers the initial load, when there is nothing to show.
+/// A failed reload still surfaces the error page.
 class SettingsScreen extends ConsumerWidget {
   const SettingsScreen({super.key});
 

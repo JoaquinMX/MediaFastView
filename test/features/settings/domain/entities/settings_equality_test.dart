@@ -91,6 +91,10 @@ void main() {
         ),
         base,
       );
+      // The type guards reject non-entity objects instead of throwing.
+      expect(base == Object(), isFalse);
+      // ignore: unrelated_type_equality_checks
+      expect(base.playbackSettings == Object(), isFalse);
       expect(
         base.copyWith(autoNavigateSiblingDirectories: true),
         isNot(base),

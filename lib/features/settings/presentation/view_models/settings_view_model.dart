@@ -52,14 +52,17 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
   /// Mutations published optimistically but not yet confirmed by persistence.
   final List<_PendingSettingsMutation> _pendingMutations = [];
 
-  /// Whether the platform store may hold a value rejected by a failed write.
+  /// Keys whose platform store may hold a value rejected by a failed write.
   ///
-  /// Set only when a persist fails and both repair attempts fail, meaning
-  /// the store could still surface the rejected value on the next load.
-  /// While set, same-value updates are not skipped: re-persisting the
-  /// confirmed value is the only in-scope path that can reconverge the
-  /// store. Cleared by any successful persist or reload.
-  bool _storeDiverged = false;
+  /// A key is added only when its persist fails and both repair attempts
+  /// fail, meaning the store could still surface the rejected value on the
+  /// next load. Tracked per key (see [_PendingSettingsMutation.keys]): a
+  /// successful persist of one key must not clear the divergence of another
+  /// key that was never repaired. While a key is present, same-value updates
+  /// for it are not skipped: re-persisting the confirmed value is the only
+  /// in-scope path that can reconverge the store. Cleared per key by a
+  /// successful persist or repair, and wholesale by a successful reload.
+  final Set<String> _divergedKeys = <String>{};
 
   /// The last settings snapshot known to be persisted (or freshly loaded).
   AppSettings? _confirmedSettings;
@@ -192,7 +195,7 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
       _rebasePublished();
       return;
     }
-    _storeDiverged = false;
+    _divergedKeys.clear();
     _confirmedSettings = loaded;
   }
 
@@ -515,7 +518,7 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
     }
     final candidate = builder(current.playbackSettings);
     if (_pendingMutations.isEmpty &&
-        !_storeDiverged &&
+        !_divergedKeys.contains(_playbackSettingsKeys) &&
         candidate == current.playbackSettings) {
       // No-op (e.g. a redundant programmatic call): skip the queue and the
       // platform write entirely instead of persisting an identical value.
@@ -524,14 +527,13 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
       // must stay queued to converge the store.
       return Future.value();
     }
-    AppSettings mapper(AppSettings settings) => settings.copyWith(
-      playbackSettings: builder(settings.playbackSettings),
-    );
+    AppSettings mapper(AppSettings settings) =>
+        settings.copyWith(playbackSettings: builder(settings.playbackSettings));
     // The payload is derived once from this transaction's persist base, never
     // from the mutable published state, so a concurrent failure cannot leak
     // a rolled-back value into this write.
     final mutation = _PendingSettingsMutation(
-      keys: 'playbackSettings',
+      keys: _playbackSettingsKeys,
       mapper: mapper,
       persist: (persistBase) =>
           _updatePlaybackSettingsUseCase(builder(persistBase.playbackSettings)),
@@ -560,7 +562,7 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
     }
     final candidate = mapper(current);
     if (_pendingMutations.isEmpty &&
-        !_storeDiverged &&
+        !_divergedKeys.contains(keys) &&
         readValue(candidate) == readValue(current)) {
       // No-op commit (e.g. a slider released on its starting value): the
       // confirmed snapshot already holds this value, so skip the queue and
@@ -616,37 +618,36 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
       // cache holding the rejected value. Best-effort re-persist the
       // confirmed snapshot so disk/cache matches the reverted UI instead of
       // resurfacing the mix on restart or on the next same-process load.
-      final repair = mutation.repair;
-      if (repair != null) {
+      // Every mutation carries a repair (required by the constructor), so a
+      // failed persist always gets a reconverge attempt.
+      try {
+        await mutation.repair(persistBase);
+        // Repair re-persisted the confirmed snapshot (or verified the
+        // store already agrees), so this key is reconverged.
+        _divergedKeys.remove(mutation.keys);
+      } catch (firstRepairError, firstRepairStack) {
+        LoggingService.instance.debug(
+          'Settings repair attempt failed (${mutation.keys}): '
+          '$firstRepairError',
+        );
+        LoggingService.instance.debug('$firstRepairStack');
+        // ONE bounded retry of the repair, still inside this queued persist
+        // task so it stays serialized behind other writes and never adopts
+        // torn state. Log-and-continue if the retry also fails.
         try {
-          await repair(persistBase);
-          // Repair re-persisted the confirmed snapshot (or verified the
-          // store already agrees), so the store is reconverged.
-          _storeDiverged = false;
-        } catch (firstRepairError, firstRepairStack) {
-          LoggingService.instance.debug(
-            'Settings repair attempt failed (${mutation.keys}): '
-            '$firstRepairError',
+          await mutation.repair(persistBase);
+          _divergedKeys.remove(mutation.keys);
+        } catch (repairError, repairStack) {
+          LoggingService.instance.error(
+            'Failed to repair settings after failed write '
+            '(${mutation.keys}); disk/cache may still hold the rejected '
+            'value: $repairError',
           );
-          LoggingService.instance.debug('$firstRepairStack');
-          // ONE bounded retry of the repair, still inside this queued persist
-          // task so it stays serialized behind other writes and never adopts
-          // torn state. Log-and-continue if the retry also fails.
-          try {
-            await repair(persistBase);
-            _storeDiverged = false;
-          } catch (repairError, repairStack) {
-            LoggingService.instance.error(
-              'Failed to repair settings after failed write '
-              '(${mutation.keys}); disk/cache may still hold the rejected '
-              'value: $repairError',
-            );
-            LoggingService.instance.debug('$repairStack');
-            // Both repair attempts failed: the store may resurface the
-            // rejected value, so same-value updates must not be skipped
-            // until a persist or reload reconverges it.
-            _storeDiverged = true;
-          }
+          LoggingService.instance.debug('$repairStack');
+          // Both repair attempts failed: the store may resurface the
+          // rejected value, so same-value updates for this key must not
+          // be skipped until a persist, repair, or reload reconverges it.
+          _divergedKeys.add(mutation.keys);
         }
       }
       _pendingMutations.remove(mutation);
@@ -654,7 +655,7 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
       return;
     }
     _confirmedSettings = mutation.candidate;
-    _storeDiverged = false;
+    _divergedKeys.remove(mutation.keys);
     _pendingMutations.remove(mutation);
     if (state.hasError ||
         (state.valueOrNull == null && _confirmedSettings != null)) {
@@ -689,7 +690,7 @@ class _PendingSettingsMutation {
     required this.mapper,
     required this.persist,
     required this.candidate,
-    this.repair,
+    required this.repair,
   });
 
   /// Affected keys, used in persist/repair failure logs so a divergence
@@ -705,12 +706,17 @@ class _PendingSettingsMutation {
 
   /// Best-effort repair run after [persist] throws, re-persisting the
   /// confirmed snapshot so a partial multi-key write cannot diverge disk
-  /// from the reverted UI. Null when the write is atomic.
-  final Future<void> Function(AppSettings persistBase)? repair;
+  /// from the reverted UI.
+  final Future<void> Function(AppSettings persistBase) repair;
 
   /// The latest optimistic value for this transaction (updated on rebase).
   AppSettings candidate;
 }
+
+/// Key identifying playback-setting writes in [_PendingSettingsMutation.keys]
+/// and divergence tracking. Shared by the skip gate and the mutation so the
+/// two can never drift apart.
+const String _playbackSettingsKeys = 'playbackSettings';
 
 String _sidecarBackupFileName(DateTime date) {
   final year = date.year.toString().padLeft(4, '0');

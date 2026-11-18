@@ -612,6 +612,12 @@ void main() {
         .refreshSettings();
     await tester.pump();
 
+    // Positive control: the reload is genuinely in flight with the old
+    // value still present, so the assertions below pin the loading state
+    // instead of passing vacuously.
+    expect(container.read(settingsViewModelProvider).isLoading, isTrue);
+    expect(container.read(settingsViewModelProvider).hasValue, isTrue);
+
     // The spinner must not replace the list while the reload is in flight:
     // tearing the subtree down would lose the scroll position and rebuild
     // every row for no visible change.
