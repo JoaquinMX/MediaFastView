@@ -714,6 +714,60 @@ void main() {
       },
     );
 
+    test(
+      'tag write follows shifted target by identity, revision bumps',
+      () async {
+        final list = imageMedia(3);
+        final viewModel = createVm(list);
+        viewModel.goToIndex(1);
+        final tag = TagEntity(
+          id: 't1',
+          name: 'Tag',
+          color: 0xFF000000,
+          createdAt: DateTime(2024, 1, 1),
+        );
+        final target = list[1];
+        final updatedTarget = target.copyWith(tagIds: const ['t1']);
+        final gate = Completer<TagMutationResult>();
+        when(
+          tagMutationService.toggleTagForMedia(target, tag),
+        ).thenAnswer((_) => gate.future);
+
+        final pending = viewModel.toggleTag(tag);
+        // Concurrent removal of an EARLIER item mid-await: the target
+        // survives but shifts from index 1 to index 0.
+        viewModel.goToIndex(0);
+        expect(viewModel.removeCurrentItem(), isTrue);
+        expect(viewModel.totalItems, equals(2));
+        expect(viewModel.currentMedia!.id, equals('img-1'));
+        final revisionAfterRemoval =
+            (viewModel.state as SlideshowPaused).structureRevision;
+
+        gate.complete(
+          TagMutationResult(
+            outcome: TagMutationOutcome.added,
+            updatedMedia: updatedTarget,
+          ),
+        );
+        final result = await pending;
+        // Result passes through on all paths.
+        expect(result.outcome, equals(TagMutationOutcome.added));
+        expect(result.updatedMedia?.tagIds, contains('t1'));
+
+        // The surviving target row refreshes despite the index shift, and
+        // the in-place write emits a structural update (revision bump).
+        expect(
+          viewModel.mediaList.firstWhere((m) => m.id == 'img-1').tagIds,
+          contains('t1'),
+        );
+        expect(viewModel.currentMedia?.tagIds, contains('t1'));
+        expect(
+          (viewModel.state as SlideshowPaused).structureRevision,
+          greaterThan(revisionAfterRemoval),
+        );
+      },
+    );
+
     test('tag success writes in place and returns result', () async {
       final list = imageMedia(2);
       final viewModel = createVm(list);

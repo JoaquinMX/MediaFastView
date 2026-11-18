@@ -808,6 +808,22 @@ void main() {
       expect(favoritesRepository.getFavoritesCalls, 0);
     });
 
+    test('directory-ids read failure maps to FavoritesError without writes',
+        () async {
+      favoritesRepository.seedDirectories(<String>['d']);
+      favoritesRepository.failDirectoryIds = Exception('directory ids boom');
+
+      await viewModel.clearAllFavorites();
+
+      expect(viewModel.state, isA<FavoritesError>());
+      expect(
+        (viewModel.state as FavoritesError).message,
+        'Failed to clear favorites.',
+      );
+      expect(favoritesRepository.removeFavoritesCalls, 0);
+      expect(favoritesRepository.getFavoritesCalls, 0);
+    });
+
     test('tracks pending ids only for the duration of the clear', () async {
       favoritesRepository.seedMedia(<String>['a']);
       favoritesRepository.seedDirectories(<String>['d']);

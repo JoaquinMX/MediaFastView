@@ -201,24 +201,24 @@ class SlideshowViewModel extends StateNotifier<SlideshowState> {
       return const TagMutationResult(outcome: TagMutationOutcome.unchanged);
     }
 
-    // Capture the target before the await: a concurrent deletion or
-    // navigation during the mutation must not retarget the in-place write.
-    final targetOrderIndex = currentIndex;
-    final targetMediaIndex = _playOrder.isNotEmpty
-        ? _playOrder[targetOrderIndex]
-        : targetOrderIndex;
+    // Capture the target identity before the await: a concurrent deletion
+    // or navigation during the mutation must not retarget the in-place
+    // write. The slot is resolved by identity after the await, so a target
+    // that survived with a shifted index still refreshes; a removed target
+    // (no matching id) still drops the in-place write.
     final targetId = media.id;
 
     final result = await _tagMutationService.toggleTagForMedia(media, tag);
 
-    // Only write back if the captured slot still identifies the same media.
-    // Otherwise drop the in-place write; the result is still returned.
-    if (result.updatedMedia != null &&
-        targetMediaIndex >= 0 &&
-        targetMediaIndex < _mediaList.length &&
-        _mediaList[targetMediaIndex].id == targetId) {
-      _mediaList[targetMediaIndex] = result.updatedMedia!;
-      _emitStateUpdate();
+    // Resolve the write slot by identity: the captured index may be stale
+    // when an earlier item was removed mid-await. Only drop the write when
+    // the target itself is gone. The result is returned on all paths.
+    if (result.updatedMedia != null) {
+      final slot = _mediaList.indexWhere((m) => m.id == targetId);
+      if (slot >= 0) {
+        _mediaList[slot] = result.updatedMedia!;
+        _emitStateUpdate();
+      }
     }
 
     return result;

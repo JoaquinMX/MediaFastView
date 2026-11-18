@@ -703,6 +703,129 @@ void main() {
       expect(await batched.getFavorites(), isEmpty);
     });
 
+    test('large typeless removal batches reads within the window', () async {
+      expect(IsarFavoritesDataSource.resolveBatchSize, equals(32));
+      final tracking = _TrackingFavoriteStore();
+      final batched = IsarFavoritesDataSource(
+        database,
+        profileId: 'profile-1',
+        favoriteStoreBuilder: (_) => tracking,
+        mediaStoreBuilder: (_) => mediaStore,
+        directoryStoreBuilder: (_) => directoryStore,
+      );
+      final moment = DateTime.utc(2024, 5, 1);
+      const count = 70;
+      for (var i = 0; i < count; i++) {
+        await tracking.put(
+          buildFavorite(
+            'item-$i',
+            FavoriteItemType.media,
+            addedAt: moment,
+          ).toCollection(),
+        );
+        await tracking.put(
+          buildFavorite(
+            'item-$i',
+            FavoriteItemType.directory,
+            addedAt: moment,
+          ).toCollection(),
+        );
+      }
+      tracking.resetCounters();
+
+      // 71 inputs collapse to 70 unique reads; unbounded fan-out would peak
+      // at 70 concurrent reads, chunked windows cap the peak at 32.
+      await batched.removeFavorites(<String>[
+        for (var i = 0; i < count; i++) 'item-$i',
+        'item-0',
+      ]);
+
+      expect(tracking.getByItemIdCalls, equals(count));
+      expect(tracking.maxInFlight, greaterThan(1));
+      expect(
+        tracking.maxInFlight,
+        lessThanOrEqualTo(IsarFavoritesDataSource.resolveBatchSize),
+      );
+      expect(await batched.getFavorites(), isEmpty);
+    });
+
+    test('large addFavorites batches link lookups within the window', () async {
+      final trackingMedia = _TrackingLinkMediaStore();
+      final trackingDirectory = _TrackingLinkDirectoryStore();
+      final capturing = _CapturingFavoriteStore();
+      final batched = IsarFavoritesDataSource(
+        database,
+        profileId: 'profile-1',
+        favoriteStoreBuilder: (_) => capturing,
+        mediaStoreBuilder: (_) => trackingMedia,
+        directoryStoreBuilder: (_) => trackingDirectory,
+      );
+      final jan = DateTime.utc(2024, 1, 1);
+      FavoriteModel mediaAt(String id, int version, DateTime addedAt) {
+        return FavoriteModel(
+          itemId: id,
+          profileId: 'profile-1',
+          itemType: FavoriteItemType.media,
+          addedAt: addedAt,
+          metadata: <String, dynamic>{'v': version},
+        );
+      }
+
+      FavoriteModel directoryAt(String id, DateTime addedAt) {
+        return FavoriteModel(
+          itemId: id,
+          profileId: 'profile-1',
+          itemType: FavoriteItemType.directory,
+          addedAt: addedAt,
+        );
+      }
+
+      // 70 inputs with one duplicate key ('m-dup' at positions 5 and 40):
+      // 35 media + 35 directory rows, so unbounded fan-out would peak at 35
+      // concurrent media reads — above the window of 32.
+      final inputs = <FavoriteModel>[];
+      for (var i = 0; i < 70; i++) {
+        if (i == 5) {
+          inputs.add(mediaAt('m-dup', 1, jan));
+        } else if (i == 40) {
+          inputs.add(mediaAt('m-dup', 2, jan.add(const Duration(hours: 1))));
+        } else if (i.isEven) {
+          inputs.add(mediaAt('m-$i', 0, jan.add(Duration(seconds: i))));
+        } else {
+          inputs.add(directoryAt('d-$i', jan.add(Duration(seconds: i))));
+        }
+      }
+
+      await batched.addFavorites(inputs);
+
+      expect(
+        trackingMedia.maxInFlight,
+        lessThanOrEqualTo(IsarFavoritesDataSource.resolveBatchSize),
+      );
+      expect(
+        trackingDirectory.maxInFlight,
+        lessThanOrEqualTo(IsarFavoritesDataSource.resolveBatchSize),
+      );
+      // Full correctness: 70 inputs collapse to 69 survivors, all written
+      // with last-wins intact.
+      final persisted = await batched.getFavorites();
+      expect(persisted, hasLength(69));
+      final dup = persisted.firstWhere((fav) => fav.itemId == 'm-dup');
+      expect(dup.metadata, equals(<String, dynamic>{'v': 2}));
+      // Order-preserving: first-key position retained in the batch write.
+      final written = capturing.lastPutAll;
+      expect(written, isNotNull);
+      expect(written, hasLength(69));
+      final expectedIds = <String>[];
+      for (var i = 0; i < 70; i++) {
+        if (i == 40) {
+          continue;
+        }
+        expectedIds.add(i == 5 ? 'm-dup' : (i.isEven ? 'm-$i' : 'd-$i'));
+      }
+      expect(written!.map((row) => row.itemId).toList(), equals(expectedIds));
+    });
+
     test('typeless removal with empty input is a no-op', () async {
       final tracking = _TrackingFavoriteStore();
       final batched = IsarFavoritesDataSource(
@@ -813,6 +936,46 @@ class _TrackingFavoriteStore extends InMemoryFavoriteCollectionStore {
     try {
       await Future<void>.delayed(const Duration(milliseconds: 20));
       return await super.getByItemId(profileId, itemId);
+    } finally {
+      inFlight--;
+    }
+  }
+}
+
+/// Tracks link-store read concurrency for the chunked [_mapModels] fan-out.
+class _TrackingLinkMediaStore extends InMemoryMediaCollectionStore {
+  int inFlight = 0;
+  int maxInFlight = 0;
+
+  @override
+  Future<MediaCollection?> getByMediaId(String mediaId) async {
+    inFlight++;
+    if (inFlight > maxInFlight) {
+      maxInFlight = inFlight;
+    }
+    try {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      return await super.getByMediaId(mediaId);
+    } finally {
+      inFlight--;
+    }
+  }
+}
+
+/// Tracks link-store read concurrency for the chunked [_mapModels] fan-out.
+class _TrackingLinkDirectoryStore extends InMemoryDirectoryCollectionStore {
+  int inFlight = 0;
+  int maxInFlight = 0;
+
+  @override
+  Future<DirectoryCollection?> getByDirectoryId(String directoryId) async {
+    inFlight++;
+    if (inFlight > maxInFlight) {
+      maxInFlight = inFlight;
+    }
+    try {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      return await super.getByDirectoryId(directoryId);
     } finally {
       inFlight--;
     }

@@ -38,6 +38,15 @@ class IsarFavoritesDataSource {
   final MediaCollectionStoreBuilder _mediaStoreBuilder;
   final DirectoryCollectionStoreBuilder _directoryStoreBuilder;
 
+  /// Maximum concurrent link/resolution reads issued in one window.
+  ///
+  /// Both [_mapModels] and [_resolveFavoriteIds] fan out independent reads;
+  /// they proceed in sequential chunks of at most this size so a large batch
+  /// (e.g. thousands of ids via clear-all flows) cannot open unbounded
+  /// concurrent queries. Within each chunk reads still run concurrently via
+  /// [Future.wait]; chunks concatenate in order.
+  static const int resolveBatchSize = 32;
+
   late final FavoriteCollectionStore _favoriteStore = _favoriteStoreBuilder(
     _database,
   );
@@ -137,8 +146,10 @@ class IsarFavoritesDataSource {
   /// A typed removal addresses rows directly through the deterministic
   /// composite id; a typeless one fans out across both types first, so the
   /// write txn never has to read. Inputs are deduplicated either way. The
-  /// typeless fan-out is batched with [Future.wait]: lookups are independent,
-  /// so they run concurrently and the results are unioned (order-independent).
+  /// typeless fan-out is processed in sequential chunks of at most
+  /// [resolveBatchSize]: lookups within a chunk run concurrently and the
+  /// results are unioned (order-independent), while chunks run one after
+  /// another to bound peak concurrency.
   ///
   /// Read-your-write note: ids resolved here can go stale if a concurrent
   /// writer adds the same natural key between resolution and `deleteByIds`
@@ -163,12 +174,19 @@ class IsarFavoritesDataSource {
     if (uniqueIds.isEmpty) {
       return const <Id>[];
     }
-    final matches = await Future.wait(
-      uniqueIds.map((itemId) => _favoriteStore.getByItemId(profileId, itemId)),
-    );
+    final uniqueList = uniqueIds.toList(growable: false);
     final ids = <Id>{};
-    for (final rows in matches) {
-      ids.addAll(rows.map((collection) => collection.id));
+    for (var start = 0; start < uniqueList.length; start += resolveBatchSize) {
+      final end = (start + resolveBatchSize < uniqueList.length)
+          ? start + resolveBatchSize
+          : uniqueList.length;
+      final chunk = uniqueList.sublist(start, end);
+      final matches = await Future.wait(
+        chunk.map((itemId) => _favoriteStore.getByItemId(profileId, itemId)),
+      );
+      for (final rows in matches) {
+        ids.addAll(rows.map((collection) => collection.id));
+      }
     }
     return ids.toList(growable: false);
   }
@@ -342,9 +360,11 @@ class IsarFavoritesDataSource {
 
   /// Maps models to collections, resolving media/directory links.
   ///
-  /// Link lookups are independent per row, so they run concurrently via
-  /// [Future.wait] rather than one serial await per row. Input order is
-  /// preserved in the output.
+  /// Link lookups are independent per row, so each chunk of at most
+  /// [resolveBatchSize] rows runs concurrently via [Future.wait] while chunks
+  /// run sequentially to bound peak concurrency. Chunk results concatenate
+  /// in input order, so output order is preserved exactly as a single
+  /// unbounded [Future.wait] would produce.
   Future<List<FavoriteCollection>> _mapModels(
     List<FavoriteModel> favorites,
   ) async {
@@ -352,7 +372,17 @@ class IsarFavoritesDataSource {
       return const <FavoriteCollection>[];
     }
     await _ensureReady();
-    return Future.wait(favorites.map(_mapModel));
+    final mapped = <FavoriteCollection>[];
+    for (var start = 0; start < favorites.length; start += resolveBatchSize) {
+      final end = (start + resolveBatchSize < favorites.length)
+          ? start + resolveBatchSize
+          : favorites.length;
+      final chunk = await Future.wait(
+        favorites.sublist(start, end).map(_mapModel),
+      );
+      mapped.addAll(chunk);
+    }
+    return mapped;
   }
 
   Future<FavoriteCollection> _mapModel(FavoriteModel favorite) async {
