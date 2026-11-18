@@ -17,30 +17,4 @@ class MediaViewerRepositoryImpl implements MediaViewerRepository {
   Future<MediaEntity?> getMediaById(String mediaId) async {
     return _mediaRepository.getMediaById(mediaId);
   }
-
-  @override
-  Future<MediaEntity?> getNextMedia(
-    String currentMediaId,
-    List<String> mediaIds,
-  ) async {
-    final currentIndex = mediaIds.indexOf(currentMediaId);
-    if (currentIndex == -1 || currentIndex == mediaIds.length - 1) {
-      return null;
-    }
-    final nextMediaId = mediaIds[currentIndex + 1];
-    return getMediaById(nextMediaId);
-  }
-
-  @override
-  Future<MediaEntity?> getPreviousMedia(
-    String currentMediaId,
-    List<String> mediaIds,
-  ) async {
-    final currentIndex = mediaIds.indexOf(currentMediaId);
-    if (currentIndex == -1 || currentIndex == 0) {
-      return null;
-    }
-    final previousMediaId = mediaIds[currentIndex - 1];
-    return getMediaById(previousMediaId);
-  }
 }
