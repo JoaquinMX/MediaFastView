@@ -187,39 +187,45 @@ class _SidecarRootMappingDialogState extends State<_SidecarRootMappingDialog> {
     final textTheme = Theme.of(context).textTheme;
     final titleStyle = textTheme.titleSmall;
     final pathStyle = textTheme.bodySmall;
-    // Explicitly bounded viewport height: keeps the lazy list bounded
+    // Explicitly bounded list viewport: keeps the lazy list bounded
     // inside the dialog on large screens while still fitting short
     // surfaces without overflow. (LayoutBuilder cannot be used here:
     // AlertDialog measures content intrinsically, which LayoutBuilder
-    // does not support.) The reserve (~216px measured) covers title,
-    // actions, insets, and dialog padding; the floor keeps one row
-    // visible on very short landscape phones. The ListView below stays bounded by Expanded inside this
-    // box, so it never hits an unbounded-height viewport exception.
-    final viewportHeight = (MediaQuery.sizeOf(context).height - 216)
-        .clamp(80.0, 520.0)
-        .toDouble();
+    // does not support.) The explanatory text lives OUTSIDE the fixed
+    // box (it sizes naturally and scrolls with the dialog), so the box
+    // only needs room for rows: the reserve covers title, actions,
+    // insets, and dialog padding, scaled by the ambient text scaler so
+    // large accessibility text does not push chrome past the reserve;
+    // the floor keeps one row visible on very short landscape phones.
+    // The ListView below stays bounded by this box, so it never hits
+    // an unbounded-height viewport exception.
+    final textScale = MediaQuery.textScalerOf(context).scale(1.0);
+    final listHeight =
+        (MediaQuery.sizeOf(context).height - 216.0 * textScale)
+            .clamp(80.0, 520.0)
+            .toDouble();
     final unmatched = widget.preparation.unmatchedRoots;
     return AlertDialog(
       title: const Text('Map Library Folders'),
-      // Scrollable as a last resort: on very short screens the fixed box
-      // above plus chrome can exceed the available height; scrolling the
-      // dialog then beats a layout overflow. On normal screens nothing
-      // scrolls (content fits), so the lazy list keeps its own viewport.
+      // Scrollable as a last resort: on very short screens the content
+      // can exceed the available height; scrolling the dialog then beats
+      // a layout overflow. On normal screens nothing scrolls (content
+      // fits), so the lazy list keeps its own viewport.
       scrollable: true,
-      content: SizedBox(
-        width: 560,
-        height: viewportHeight,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            const Text(
-              'Some folders have moved since this backup was created. '
-              'Choose the current library folder for each saved folder, or '
-              'skip it.',
-            ),
-            const SizedBox(height: 12),
-            Expanded(
-              child: ListView.builder(
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const Text(
+            'Some folders have moved since this backup was created. '
+            'Choose the current library folder for each saved folder, or '
+            'skip it.',
+          ),
+          const SizedBox(height: 12),
+          SizedBox(
+            width: 560,
+            height: listHeight,
+            child: ListView.builder(
                 itemCount: unmatched.length,
                 itemBuilder: (context, index) {
                   final savedRoot = unmatched[index];
@@ -250,7 +256,6 @@ class _SidecarRootMappingDialogState extends State<_SidecarRootMappingDialog> {
             ),
           ],
         ),
-      ),
       actions: [
         TextButton(
           onPressed: () => Navigator.of(context).pop(),

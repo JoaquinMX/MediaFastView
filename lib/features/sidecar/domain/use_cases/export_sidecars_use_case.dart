@@ -256,6 +256,13 @@ class ExportSidecarsUseCase {
       final portableRelativeFolder = relativeFolder == '.'
           ? '.'
           : relativeFolder.split(p.separator).join('/');
+      // Defense in depth: p.relative of a covering root is always a safe
+      // relative folder, but a corrupted cached path must never produce
+      // an archive the strict decoder rejects. Refuse loudly instead.
+      if (!SidecarBackupRoot.isSafeRelativeFolder(portableRelativeFolder)) {
+        failures.add(entry.key);
+        continue;
+      }
       manifestsByRootId.putIfAbsent(
         root.id,
         () => <String, SidecarManifest>{},
@@ -264,8 +271,8 @@ class ExportSidecarsUseCase {
 
     // Folders rejected for unsafe file names are reported even when their
     // manifest never reached the root-assignment loop (empty after skips).
-    // failures is a LinkedHashSet, so insertion order (and the resulting
-    // failures list order) matches the previous List-with-contains behavior:
+    // failures is an insertion-ordered set, so insertion order (and the
+    // resulting failures list order) matches the previous behavior:
     // unowned folders keep their assignment-loop positions first, then the
     // unsafe folders are appended late with exact deduplication (a folder
     // that is both keeps its earlier position). The explicit sort pins the
