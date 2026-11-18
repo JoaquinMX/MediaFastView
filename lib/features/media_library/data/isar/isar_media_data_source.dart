@@ -176,6 +176,13 @@ class IsarMediaDataSource {
   ///
   /// Writes in batches of at most [writeBatchSize] rows so a library-scale
   /// upsert never holds one giant transaction open.
+  ///
+  /// Exceptional-path atomicity trade-off (matches [saveMedia]): chunking
+  /// splits one logical upsert into N per-batch transactions. A mid-loop
+  /// throw (fatal I/O) therefore leaves a partial store plus a stale
+  /// generation — callers must treat the surfaced [PersistenceError] as
+  /// "cache may be partial, re-run the refresh", never as a silent no-op.
+  /// No behavior change.
   Future<void> upsertMedia(List<MediaModel> media) async {
     var wrote = false;
     await _executeSafely(() async {
@@ -1350,8 +1357,10 @@ class IsarMediaDataSource {
   /// Path-occupancy snapshot for the unique-path replacement warnings.
   ///
   /// Returns occupants keyed by lower-cased path. Native stores resolve the
-  /// requested paths in one indexed union; compatible stores reuse the media
-  /// rows already fetched for the operation, so no extra reads are needed.
+  /// requested paths in chunked indexed unions (at most
+  /// [tagResolveBatchSize] paths per union, merged like [_resolveTags]);
+  /// compatible stores reuse the media rows already fetched for the
+  /// operation, so no extra reads are needed.
   Future<Map<String, MediaCollection>> _occupantsByLowerPath(
     List<String> paths,
     Map<String, MediaCollection> prefetched,
@@ -1362,24 +1371,22 @@ class IsarMediaDataSource {
     }
     final store = _mediaStore;
     if (store is IsarMediaCollectionStore) {
-      final rows = await store.getByPaths(unique);
+      final rows = await _getByPathsChunked(store, unique);
       final result = <String, MediaCollection>{};
       for (final row in rows) {
         result[row.path.toLowerCase()] = row;
       }
-      // Index-normalization fallback for paths the bulk where missed: one
-      // batched case-insensitive filter instead of one full-scan filter
-      // probe per miss, so the normal case (unoccupied destinations) costs
-      // a bounded query count however large the batch is.
+      // Index-normalization fallback for paths the bulk where missed: batched
+      // case-insensitive filters (one per chunk) instead of one full-scan
+      // filter probe per miss, so the normal case (unoccupied destinations)
+      // costs a bounded query count however large the batch is.
       final missing = <String>[
         for (final path in unique)
           if (!result.containsKey(path.toLowerCase())) path,
       ];
       if (missing.isNotEmpty) {
-        final wanted = <String>{
-          for (final path in missing) path.toLowerCase(),
-        };
-        final fallback = await store.getByPathsFilter(missing);
+        final wanted = <String>{for (final path in missing) path.toLowerCase()};
+        final fallback = await _getByPathsFilterChunked(store, missing);
         for (final row in fallback) {
           final key = row.path.toLowerCase();
           if (wanted.contains(key)) {
@@ -1479,6 +1486,40 @@ class IsarMediaDataSource {
       resolved.addAll(await _tagStore.getByTagIds(unique.sublist(index, end)));
     }
     return resolved;
+  }
+
+  /// Chunked path union mirroring [_resolveTags]: at most
+  /// [tagResolveBatchSize] paths per store call, merged back into one list.
+  Future<List<MediaCollection>> _getByPathsChunked(
+    IsarMediaCollectionStore store,
+    List<String> paths,
+  ) async {
+    if (paths.length <= tagResolveBatchSize) {
+      return store.getByPaths(paths);
+    }
+    final merged = <MediaCollection>[];
+    for (var index = 0; index < paths.length; index += tagResolveBatchSize) {
+      final end = (index + tagResolveBatchSize).clamp(0, paths.length);
+      merged.addAll(await store.getByPaths(paths.sublist(index, end)));
+    }
+    return merged;
+  }
+
+  /// Chunked path-filter union mirroring [_resolveTags] and
+  /// [_getByPathsChunked].
+  Future<List<MediaCollection>> _getByPathsFilterChunked(
+    IsarMediaCollectionStore store,
+    List<String> paths,
+  ) async {
+    if (paths.length <= tagResolveBatchSize) {
+      return store.getByPathsFilter(paths);
+    }
+    final merged = <MediaCollection>[];
+    for (var index = 0; index < paths.length; index += tagResolveBatchSize) {
+      final end = (index + tagResolveBatchSize).clamp(0, paths.length);
+      merged.addAll(await store.getByPathsFilter(paths.sublist(index, end)));
+    }
+    return merged;
   }
 
   /// Maps [collections] to models with other profiles' tag ids hidden.
@@ -1734,33 +1775,83 @@ class IsarMediaCollectionStore implements MediaCollectionStore {
   /// One indexed union instead of one lookup per path. Case-insensitive
   /// through the `path` index, matching [getByPath]; callers apply the
   /// batched [getByPathsFilter] fallback for values the index normalizes
-  /// differently.
-  Future<List<MediaCollection>> getByPaths(List<String> paths) {
+  /// differently. Chunked at [IsarMediaDataSource.tagResolveBatchSize] like
+  /// [_resolveTags] so thousands of moved paths never build one giant
+  /// anyOf; chunks are merged back into one result.
+  Future<List<MediaCollection>> getByPaths(List<String> paths) async {
     if (paths.isEmpty) {
-      return Future.value(const <MediaCollection>[]);
+      return const <MediaCollection>[];
     }
-    return _collection
-        .where()
-        .anyOf(paths, (query, path) => query.pathEqualTo(path))
-        .findAll();
+    if (paths.length <= IsarMediaDataSource.tagResolveBatchSize) {
+      return _collection
+          .where()
+          .anyOf(paths, (query, path) => query.pathEqualTo(path))
+          .findAll();
+    }
+    final merged = <MediaCollection>[];
+    for (
+      var index = 0;
+      index < paths.length;
+      index += IsarMediaDataSource.tagResolveBatchSize
+    ) {
+      final end = (index + IsarMediaDataSource.tagResolveBatchSize).clamp(
+        0,
+        paths.length,
+      );
+      merged.addAll(
+        await _collection
+            .where()
+            .anyOf(
+              paths.sublist(index, end),
+              (query, path) => query.pathEqualTo(path),
+            )
+            .findAll(),
+      );
+    }
+    return merged;
   }
 
   /// Bulk case-insensitive path-occupancy read for the replacement warnings.
   ///
   /// One filter union instead of one full-scan filter probe per miss: union
   /// of the per-path [getByPath] filter fallbacks (same case-insensitive
-  /// predicate) with a bounded query count.
-  Future<List<MediaCollection>> getByPathsFilter(List<String> paths) {
+  /// predicate) with a bounded query count. Chunked at
+  /// [IsarMediaDataSource.tagResolveBatchSize] like [_resolveTags] and
+  /// [getByPaths]; chunks are merged back into one result.
+  Future<List<MediaCollection>> getByPathsFilter(List<String> paths) async {
     if (paths.isEmpty) {
-      return Future.value(const <MediaCollection>[]);
+      return const <MediaCollection>[];
     }
-    return _collection
-        .filter()
-        .anyOf(
-          paths,
-          (query, path) => query.pathEqualTo(path, caseSensitive: false),
-        )
-        .findAll();
+    if (paths.length <= IsarMediaDataSource.tagResolveBatchSize) {
+      return _collection
+          .filter()
+          .anyOf(
+            paths,
+            (query, path) => query.pathEqualTo(path, caseSensitive: false),
+          )
+          .findAll();
+    }
+    final merged = <MediaCollection>[];
+    for (
+      var index = 0;
+      index < paths.length;
+      index += IsarMediaDataSource.tagResolveBatchSize
+    ) {
+      final end = (index + IsarMediaDataSource.tagResolveBatchSize).clamp(
+        0,
+        paths.length,
+      );
+      merged.addAll(
+        await _collection
+            .filter()
+            .anyOf(
+              paths.sublist(index, end),
+              (query, path) => query.pathEqualTo(path, caseSensitive: false),
+            )
+            .findAll(),
+      );
+    }
+    return merged;
   }
 
   /// First [limit] rows carrying [directoryId] in index order.

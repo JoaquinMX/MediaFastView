@@ -1,8 +1,11 @@
 import 'dart:async';
+import 'dart:ffi';
+import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:isar/isar.dart';
+import 'package:media_fast_view/core/services/isar_database.dart';
 import 'package:media_fast_view/core/utils/batch_update_result.dart';
 import 'package:media_fast_view/features/media_library/data/isar/directory_collection.dart';
 import 'package:media_fast_view/features/media_library/data/isar/isar_media_data_source.dart';
@@ -651,9 +654,15 @@ Future<void> _pollUntil(bool Function() done, {String? reason}) async {
   );
 }
 
+/// Explicit split for provider vs VM-direct count traffic (no StackTrace).
+abstract class _ProviderCountsHook {
+  Future<Map<String, DirectoryMediaCounts>> getDirectoryMediaCountsForProvider();
+}
+
 /// P3 instrumented paged repository: counts directory-count aggregations
 /// (the VM's eager work) and per-page fetches with real counts.
-class P3CountingRepository extends PagedInMemoryMediaRepository {
+class P3CountingRepository extends PagedInMemoryMediaRepository
+    implements _ProviderCountsHook {
   P3CountingRepository(super.media);
 
   /// VM-direct aggregations (via [_refreshDirectoryMediaCounts]).
@@ -662,19 +671,13 @@ class P3CountingRepository extends PagedInMemoryMediaRepository {
   /// Provider-owned evaluations (via [directoryMediaCountsProvider],
   /// including invalidation ribbons). Tracked separately so the work-
   /// avoidance assertion (no VM-direct work without tagged sorts) is not
-  /// conflated with badge-provider traffic.
+  /// conflated with badge-provider traffic. Incremented only through the
+  /// explicit provider override in [p3container], never via StackTrace
+  /// sniffing.
   int providerCountsCalls = 0;
   final Map<int, int> pageCallsByIndex = <int, int>{};
 
-  @override
-  Future<Map<String, DirectoryMediaCounts>> getDirectoryMediaCounts() async {
-    if (StackTrace.current.toString().contains(
-      'directoryMediaCountsProvider',
-    )) {
-      providerCountsCalls++;
-    } else {
-      directCountsCalls++;
-    }
+  Map<String, DirectoryMediaCounts> _computeCounts() {
     final counts = <String, DirectoryMediaCounts>{};
     for (final m in _media) {
       final prev = counts[m.directoryId] ?? const DirectoryMediaCounts();
@@ -685,6 +688,19 @@ class P3CountingRepository extends PagedInMemoryMediaRepository {
       );
     }
     return counts;
+  }
+
+  @override
+  Future<Map<String, DirectoryMediaCounts>> getDirectoryMediaCounts() async {
+    directCountsCalls++;
+    return _computeCounts();
+  }
+
+  @override
+  Future<Map<String, DirectoryMediaCounts>>
+  getDirectoryMediaCountsForProvider() async {
+    providerCountsCalls++;
+    return _computeCounts();
   }
 
   @override
@@ -697,7 +713,8 @@ class P3CountingRepository extends PagedInMemoryMediaRepository {
 
 /// Adds an artificial delay to every page fetch so concurrent ensurePage
 /// calls overlap in flight (coalescing test).
-class P3DelayRepository extends PagedInMemoryMediaRepository {
+class P3DelayRepository extends PagedInMemoryMediaRepository
+    implements _ProviderCountsHook {
   P3DelayRepository(super.media, {this.pageDelay = Duration.zero});
 
   Duration pageDelay;
@@ -705,15 +722,7 @@ class P3DelayRepository extends PagedInMemoryMediaRepository {
   int providerCountsCalls = 0;
   final Map<int, int> pageCallsByIndex = <int, int>{};
 
-  @override
-  Future<Map<String, DirectoryMediaCounts>> getDirectoryMediaCounts() async {
-    if (StackTrace.current.toString().contains(
-      'directoryMediaCountsProvider',
-    )) {
-      providerCountsCalls++;
-    } else {
-      directCountsCalls++;
-    }
+  Map<String, DirectoryMediaCounts> _computeCounts() {
     final counts = <String, DirectoryMediaCounts>{};
     for (final m in _media) {
       final prev = counts[m.directoryId] ?? const DirectoryMediaCounts();
@@ -724,6 +733,19 @@ class P3DelayRepository extends PagedInMemoryMediaRepository {
       );
     }
     return counts;
+  }
+
+  @override
+  Future<Map<String, DirectoryMediaCounts>> getDirectoryMediaCounts() async {
+    directCountsCalls++;
+    return _computeCounts();
+  }
+
+  @override
+  Future<Map<String, DirectoryMediaCounts>>
+  getDirectoryMediaCountsForProvider() async {
+    providerCountsCalls++;
+    return _computeCounts();
   }
 
   @override
@@ -2578,6 +2600,17 @@ void main() {
           mediaRepositoryProvider.overrideWith((ref) {
             return MediaRepositoryNotifier(repo);
           }),
+          // Explicit provider-count hook: the badge provider counts through
+          // getDirectoryMediaCountsForProvider, the VM counts through
+          // getDirectoryMediaCounts. No StackTrace sniffing.
+          directoryMediaCountsProvider.overrideWith((ref) async {
+            final current = ref.watch(mediaRepositoryProvider);
+            if (current is _ProviderCountsHook) {
+              return (current as _ProviderCountsHook)
+                  .getDirectoryMediaCountsForProvider();
+            }
+            return current.getDirectoryMediaCounts();
+          }),
           if (assignTagUseCase != null)
             assignTagUseCaseProvider.overrideWith((ref) => assignTagUseCase),
           mediaViewModelProvider.overrideWithProvider((params) {
@@ -3008,31 +3041,44 @@ void main() {
               .media
               .map((m) => m.id)
               .toList();
-      // Observed from here on: any emission after disposal would land here.
-      final emissions = <MediaState>[];
-      final probe = container.listen<MediaState>(
-        mediaViewModelProvider(params),
-        (_, next) => emissions.add(next),
+      final beforeResident = vm.residentCount;
+      final beforeTotal = vm.totalCount;
+      // Direct notifier listener stays attached across the container disposal
+      // below (container listens drive auto-dispose; a notifier addListener
+      // does not), so any post-dispose emission attempt on the dead instance
+      // is observed here instead of being silently dropped by closing the
+      // container probe before disposal. Removing the post-fetch
+      // mounted/epoch/generation guard must make this test fail (via an
+      // emission here or a resident/total advance below).
+      final directEmits = <MediaState>[];
+      final removeDirect = vm.addListener(
+        directEmits.add,
+        fireImmediately: false,
       );
+      addTearDown(removeDirect);
       repo.gatedPage = 1;
       final parked = vm.ensurePage(1);
       await _pollUntil(
         () => repo.gate != null,
         reason: 'ensurePage never parked before dispose',
       );
-      // Disposing drops both subscriptions; the parked fetch must complete
-      // silently against a dead view model. Capture the pre-dispose window
-      // first: reading vm.state after dispose throws (debug guard).
+      // Disposing drops the container subscriptions; the parked fetch must
+      // complete silently against a dead view model. Capture the pre-dispose
+      // window first: reading vm.state after dispose throws (debug guard).
       final preDisposeState = vm.state;
-      probe.close();
       keepAlive.close();
       await container.pump();
       final shadow = PagedInMemoryMediaRepository(List<MediaEntity>.from(repo._media));
       repo.gate!.complete(await shadow.queryMediaPage(repo.gatedQuery!));
       await parked;
       await container.pump();
-      // Nothing was emitted after disposal started ...
-      expect(emissions, isEmpty);
+      // Nothing was emitted on the dead instance after disposal started ...
+      expect(directEmits, isEmpty);
+      // ... and the dead instance did not advance its resident window or
+      // total across the parked completion (a removed guard would store page
+      // 1 and grow residence before emitting).
+      expect(vm.residentCount, beforeResident);
+      expect(vm.totalCount, beforeTotal);
       // ... the view model held its pre-dispose window at disposal time ...
       expect(preDisposeState, isA<MediaLoaded>());
       expect(
@@ -3509,7 +3555,42 @@ void main() {
     });
 
     group('isar bounded bulk writes', () {
+      // Bounded-query counts below run against in-memory doubles plus a
+      // native-path fake ([_NativeQueryCounter] is an
+      // [IsarMediaCollectionStore], so the data source takes the native bulk
+      // path). The native-gated test at the end of this group re-proves the
+      // path-union bound on a real core (explicit skip when the dylib is
+      // absent); the wider real-Isar round-trips live in
+      // `isar_query_integration_test.dart` (skipped with
+      // `native Isar core unavailable ...` when the dylib is absent). The
+      // fake proves the chunking contract (every union/tag batch carries at
+      // most [IsarMediaDataSource.tagResolveBatchSize] conditions) while the
+      // integration suite proves the same queries execute on a real core.
       const profile = 'fix1-profile';
+
+      // Native core probe for the gated bound below (same layout every
+      // native test in this repo probes): the Flutter ephemeral symlink
+      // first, then the pub-cache dylib.
+      final String? nativeCorePath = _nativeIsarCorePath();
+      final bool nativeAvailable =
+          Platform.isMacOS && nativeCorePath != null;
+      final Object? nativeSkip = nativeAvailable
+          ? null
+          : 'native Isar core unavailable (probed Flutter ephemeral '
+                'symlink and pub-cache isar_flutter_libs-*/macos/libisar.dylib)';
+
+      setUpAll(() async {
+        final coreLibrary = nativeCorePath;
+        if (!nativeAvailable || coreLibrary == null) {
+          return;
+        }
+        await Isar.initializeIsarCore(
+          libraries: <Abi, String>{
+            Abi.macosArm64: coreLibrary,
+            Abi.macosX64: coreLibrary,
+          },
+        );
+      });
 
       MediaModel isarRow(
         String id,
@@ -3676,6 +3757,151 @@ void main() {
         },
       );
 
+      test(
+        'path unions resolve in bounded chunks at the tag bound',
+        () async {
+          final native = _NativeQueryCounter();
+          final directories = InMemoryDirectoryCollectionStore();
+          final tags = InMemoryTagCollectionStore();
+          await seedIsarDir(directories, 'dir-1');
+          final dataSource = IsarMediaDataSource(
+            FakeIsarDatabase(),
+            profileId: profile,
+            mediaStoreBuilder: (_) => native,
+            directoryStoreBuilder: (_) => directories,
+            tagStoreBuilder: (_) => tags,
+          );
+
+          await dataSource.replaceMediaBatch(<({String oldMediaId, MediaModel newMedia})>[
+            for (var i = 0; i < 600; i++)
+              (
+                oldMediaId: 'p-$i',
+                newMedia: isarRow('q-$i', 'dir-1',
+                    path: '/root/dir-1/q-$i.jpg'),
+              ),
+          ]);
+
+          // 600 unique paths at 256 per union: three indexed unions plus at
+          // most three batched filter fallbacks, never one 600-condition
+          // anyOf and never one probe per destination.
+          expect(native.getByPathsCalls, 3);
+          expect(
+            native.getByPathsCallSizes.every(
+              (size) => size <= IsarMediaDataSource.tagResolveBatchSize,
+            ),
+            isTrue,
+          );
+          expect(
+            native.getByPathsCallSizes.fold(0, (sum, size) => sum + size),
+            600,
+          );
+          expect(native.getByPathsFilterCalls, 3);
+          expect(
+            native.getByPathsFilterCallSizes.every(
+              (size) => size <= IsarMediaDataSource.tagResolveBatchSize,
+            ),
+            isTrue,
+          );
+          expect(native.getByPathCalls, 0);
+          expect(native.putAllSizes.fold(0, (sum, size) => sum + size), 600);
+          expect(native.rows, hasLength(600));
+          expect(await native.getByMediaId('q-599'), isNotNull);
+        },
+      );
+
+      test(
+        'native path unions stay bounded at the tag bound (real Isar)',
+        () async {
+          // Same chunking contract as the fake above, now executed on a
+          // real core: the counting store is an [IsarMediaCollectionStore],
+          // so the data source takes the native bulk path and every query
+          // below really runs against Isar.
+          final tempDir = await Directory.systemTemp.createTemp(
+            'media-native-paths-',
+          );
+          addTearDown(() async {
+            if (await tempDir.exists()) {
+              await tempDir.delete(recursive: true);
+            }
+          });
+          final database = IsarDatabase(
+            schemas: const <CollectionSchema<dynamic>>[
+              DirectoryCollectionSchema,
+              MediaCollectionSchema,
+              TagCollectionSchema,
+            ],
+            name: 'native_paths_${DateTime.now().microsecondsSinceEpoch}',
+            directoryResolver: () async => tempDir,
+          );
+          await database.open();
+          addTearDown(() async {
+            await database.close();
+          });
+          await database.instance.writeTxn(() async {
+            await database.instance.collection<DirectoryCollection>().put(
+              DirectoryModel(
+                id: 'dir-1',
+                path: '/root/dir-1',
+                name: 'Directory dir-1',
+                profileIds: const <String>[profile],
+                lastModified: DateTime.utc(2024, 1, 1),
+              ).toCollection(),
+            );
+          });
+          final counting = _NativeChunkCounter(database);
+          final dataSource = IsarMediaDataSource(
+            database,
+            profileId: profile,
+            mediaStoreBuilder: (_) => counting,
+          );
+
+          await dataSource.replaceMediaBatch(<({String oldMediaId, MediaModel newMedia})>[
+            for (var i = 0; i < 600; i++)
+              (
+                oldMediaId: 'p-$i',
+                newMedia: isarRow('q-$i', 'dir-1',
+                    path: '/root/dir-1/q-$i.jpg'),
+              ),
+          ]);
+
+          // 600 unique paths at 256 per union: three indexed unions through
+          // the real `path` index, never one 600-condition anyOf; the
+          // batched filter fallback stays chunked too, with no
+          // per-destination probes.
+          expect(counting.getByPathsCallSizes, hasLength(3));
+          expect(
+            counting.getByPathsCallSizes.every(
+              (size) => size <= IsarMediaDataSource.tagResolveBatchSize,
+            ),
+            isTrue,
+          );
+          expect(
+            counting.getByPathsCallSizes.fold(0, (sum, size) => sum + size),
+            600,
+          );
+          expect(counting.getByPathsFilterCalls, 3);
+          expect(
+            counting.getByPathsFilterCallSizes.every(
+              (size) => size <= IsarMediaDataSource.tagResolveBatchSize,
+            ),
+            isTrue,
+          );
+          expect(
+            counting.getByPathsFilterCallSizes.fold(
+              0,
+              (sum, size) => sum + size,
+            ),
+            600,
+          );
+          expect(counting.getByPathCalls, 0);
+          // The chunked merge is complete on the real core: every row
+          // persisted and readable through the real prod path.
+          expect(await dataSource.getMedia(), hasLength(600));
+          expect(await counting.getByMediaId('q-599'), isNotNull);
+        },
+        skip: nativeSkip,
+      );
+
       test('tag ownership union resolves in bounded chunks', () async {
         final tags = _TagCallCounter();
         final directories = InMemoryDirectoryCollectionStore();
@@ -3818,6 +4044,18 @@ class _TagCallCounter extends InMemoryTagCollectionStore {
 /// Native-path fake: an [IsarMediaCollectionStore] backed by memory so the
 /// indexed bulk paths (not just the compatible fallbacks) run for real,
 /// with counters proving bounded query counts.
+/// Native-path fake: an [IsarMediaCollectionStore] backed by memory so the
+/// indexed bulk paths (not just the compatible fallbacks) run for real,
+/// with counters proving bounded query counts.
+///
+/// Bounded-query counts here run against this native-path fake (which is an
+/// [IsarMediaCollectionStore], so the data source takes the native bulk
+/// path), not against real Isar: real-Isar round-trips live in
+/// `isar_query_integration_test.dart` behind a native-core gate
+/// (`native Isar core unavailable ...` skip). The fake proves the chunking
+/// contract (every union carries at most [IsarMediaDataSource.tagResolveBatchSize]
+/// conditions); the integration suite proves the same queries execute on a
+/// real core.
 class _NativeQueryCounter extends IsarMediaCollectionStore {
   _NativeQueryCounter() : super(FakeIsarDatabase());
 
@@ -3827,6 +4065,8 @@ class _NativeQueryCounter extends IsarMediaCollectionStore {
   int getByPathCalls = 0;
   int getByIdsCalls = 0;
   final List<int> putAllSizes = <int>[];
+  final List<int> getByPathsCallSizes = <int>[];
+  final List<int> getByPathsFilterCallSizes = <int>[];
 
   @override
   Future<List<MediaCollection?>> getByIds(List<Id> ids) async {
@@ -3843,6 +4083,7 @@ class _NativeQueryCounter extends IsarMediaCollectionStore {
   @override
   Future<List<MediaCollection>> getByPaths(List<String> paths) async {
     getByPathsCalls += 1;
+    getByPathsCallSizes.add(paths.length);
     final wanted = <String>{for (final path in paths) path.toLowerCase()};
     return <MediaCollection>[
       for (final row in rows.values)
@@ -3853,6 +4094,7 @@ class _NativeQueryCounter extends IsarMediaCollectionStore {
   @override
   Future<List<MediaCollection>> getByPathsFilter(List<String> paths) async {
     getByPathsFilterCalls += 1;
+    getByPathsFilterCallSizes.add(paths.length);
     final wanted = <String>{for (final path in paths) path.toLowerCase()};
     return <MediaCollection>[
       for (final row in rows.values)
@@ -3911,4 +4153,80 @@ class _NativeQueryCounter extends IsarMediaCollectionStore {
     clone.directory.value = media.directory.value;
     return clone;
   }
+}
+
+/// Counting native store: an [IsarMediaCollectionStore] subclass, so the
+/// data source takes the native bulk path against real Isar while the test
+/// observes every path-union size.
+class _NativeChunkCounter extends IsarMediaCollectionStore {
+  _NativeChunkCounter(super.database);
+
+  final List<int> getByPathsCallSizes = <int>[];
+  final List<int> getByPathsFilterCallSizes = <int>[];
+  int getByPathsFilterCalls = 0;
+  int getByPathCalls = 0;
+
+  @override
+  Future<List<MediaCollection>> getByPaths(List<String> paths) {
+    getByPathsCallSizes.add(paths.length);
+    return super.getByPaths(paths);
+  }
+
+  @override
+  Future<List<MediaCollection>> getByPathsFilter(List<String> paths) {
+    getByPathsFilterCalls += 1;
+    getByPathsFilterCallSizes.add(paths.length);
+    return super.getByPathsFilter(paths);
+  }
+
+  @override
+  Future<MediaCollection?> getByPath(String path) {
+    getByPathCalls += 1;
+    return super.getByPath(path);
+  }
+}
+
+/// Locates a native Isar core library: the Flutter ephemeral symlink first
+/// (the layout every other native test in this repo probes), then the
+/// pub-cache copy so the gated tests run on checkouts without a macOS
+/// build. Null when neither exists, in which case native-gated tests skip
+/// with the probed locations as evidence.
+String? _nativeIsarCorePath() {
+  const String symlink =
+      'macos/Flutter/ephemeral/.symlinks/plugins/'
+      'isar_flutter_libs/macos/libisar.dylib';
+  final File linked = File(symlink);
+  if (linked.existsSync()) {
+    return linked.absolute.path;
+  }
+  final String? pubCache = Platform.environment['PUB_CACHE'];
+  final String home = Platform.environment['HOME'] ?? '';
+  final List<String> roots = <String>[
+    if (pubCache != null && pubCache.isNotEmpty) '$pubCache/hosted/pub.dev',
+    if (home.isNotEmpty) '$home/.pub-cache/hosted/pub.dev',
+  ];
+  final List<File> found = <File>[];
+  for (final String root in roots) {
+    final Directory hosted = Directory(root);
+    if (!hosted.existsSync()) {
+      continue;
+    }
+    for (final FileSystemEntity entity in hosted.listSync()) {
+      if (entity is! Directory) {
+        continue;
+      }
+      if (!p.basename(entity.path).startsWith('isar_flutter_libs-')) {
+        continue;
+      }
+      final File candidate = File('${entity.path}/macos/libisar.dylib');
+      if (candidate.existsSync()) {
+        found.add(candidate);
+      }
+    }
+  }
+  if (found.isEmpty) {
+    return null;
+  }
+  found.sort((File a, File b) => a.path.compareTo(b.path));
+  return found.last.path;
 }

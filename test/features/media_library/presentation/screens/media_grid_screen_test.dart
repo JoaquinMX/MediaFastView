@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart' hide MediaQuery;
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_fast_view/core/constants/ui_constants.dart';
@@ -19,7 +20,6 @@ import 'package:media_fast_view/features/media_library/presentation/models/direc
 import 'package:media_fast_view/features/media_library/presentation/screens/media_grid_screen.dart';
 import 'package:media_fast_view/features/media_library/presentation/view_models/media_grid_view_model.dart';
 import 'package:media_fast_view/features/media_library/presentation/widgets/media_grid_item.dart';
-import 'package:media_fast_view/shared/providers/settings_providers.dart';
 import 'package:media_fast_view/shared/providers/active_profile_provider.dart';
 import 'package:media_fast_view/shared/providers/repository_providers.dart';
 import 'package:mockito/mockito.dart';
@@ -811,30 +811,17 @@ void main() {
       expect(target.siblings.single.bookmarkData, 'bm-b');
     });
 
-    test('preference provider carries the setting the delete path branches on', () {
+    test('preference-gated delete branch selects navigate vs pop', () {
       // The screen reads navigateToSiblingAfterDirectoryDeleteProvider and
       // only attempts the sibling navigation above when it is true; a null
       // helper result always falls back to pop. Driving
       // _deleteCurrentDirectory itself in a pump test is too entangled (it
       // awaits a confirm dialog, trashes files on real IO, and touches the
-      // directory repository), so the branch is pinned here: the provider
-      // wiring plus the helper outcomes that select each route.
-      final on = ProviderContainer(
-        overrides: [
-          navigateToSiblingAfterDirectoryDeleteProvider.overrideWithValue(true),
-        ],
-      );
-      final off = ProviderContainer(
-        overrides: [
-          navigateToSiblingAfterDirectoryDeleteProvider.overrideWithValue(
-            false,
-          ),
-        ],
-      );
-      addTearDown(on.dispose);
-      addTearDown(off.dispose);
-      expect(on.read(navigateToSiblingAfterDirectoryDeleteProvider), isTrue);
-      expect(off.read(navigateToSiblingAfterDirectoryDeleteProvider), isFalse);
+      // directory repository), so the branch is pinned here through the
+      // helper outcomes that select each route: siblings available selects
+      // navigate, a lone entry selects pop. (No provider round-trip
+      // assertions: overriding a provider with a value and reading it back
+      // cannot fail and proves nothing about the delete path.)
       // Preference on + siblings available -> helper yields a target (navigate).
       expect(
         siblingNavigationAfterDelete(
@@ -853,4 +840,71 @@ void main() {
       );
     });
   });
+
+  testWidgets(
+    'help button opened from the keyboard refocuses the grid on close',
+    (tester) async {
+      // Mirrors the directory-screen help-focus contract: the keyboard-opened
+      // path must fail if routed around _showShortcutHelp (which explicitly
+      // refocuses the grid node on close). Opening with tester.tap cannot
+      // fail because focus never leaves the grid, so this test focuses the
+      // help button first and activates it with Enter instead. Do NOT revert
+      // this to a tap without keeping the focus-on-button precondition.
+      FocusNode? capturedGridNode;
+      FocusNode gridFocusNode() {
+        if (capturedGridNode != null) return capturedGridNode!;
+        final primary = FocusManager.instance.primaryFocus;
+        expect(primary, isNotNull, reason: 'grid holds primary focus');
+        capturedGridNode = primary!;
+        return capturedGridNode!;
+      }
+
+      await pumpScreen(tester);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.byType(GridView), findsOneWidget);
+      expect(gridFocusNode().hasFocus, isTrue);
+
+      final helpFinder = find.widgetWithIcon(IconButton, Icons.help_outline);
+      expect(helpFinder, findsOneWidget);
+      Focus.of(
+        tester.element(
+          find.descendant(of: helpFinder, matching: find.byType(Icon)),
+        ),
+      ).requestFocus();
+      await tester.pump();
+      expect(
+        Focus.of(
+          tester.element(
+            find.descendant(of: helpFinder, matching: find.byType(Icon)),
+          ),
+        ).hasFocus,
+        isTrue,
+        reason: 'help button holds focus before keyboard activation',
+      );
+      expect(gridFocusNode().hasPrimaryFocus, isFalse);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.text('Keyboard shortcuts'), findsOneWidget);
+      expect(gridFocusNode().hasFocus, isFalse);
+      await tester.tap(
+        find.descendant(
+          of: find.byType(Dialog),
+          matching: find.widgetWithIcon(IconButton, Icons.close),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.text('Keyboard shortcuts'), findsNothing);
+      // Primary (not subtree) focus: without _showShortcutHelp, primary
+      // returns to the help button inside the grid subtree, so hasFocus
+      // stays true and cannot discriminate.
+      expect(gridFocusNode().hasPrimaryFocus, isTrue);
+      expect(tester.takeException(), isNull);
+    },
+  );
 }

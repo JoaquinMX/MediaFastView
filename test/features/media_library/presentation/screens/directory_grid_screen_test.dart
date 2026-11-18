@@ -2,6 +2,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_fast_view/core/services/bookmark_service.dart';
@@ -1173,13 +1174,32 @@ void main() {
       }
 
       Future<void> openAndCloseHelp() async {
+        final helpFinder = find.widgetWithIcon(IconButton, Icons.help_outline);
+        expect(helpFinder, findsOneWidget);
+        // Keyboard-open: focus sits on the help button before activation, so
+        // automatic dialog focus-restore would return to the button, not the
+        // grid. The keyboard-opened path must fail if routed around
+        // _showShortcutHelp (which explicitly refocuses the grid node on
+        // close); a tap-opened path cannot fail because focus never leaves
+        // the grid. Do NOT revert this to tester.tap without keeping the
+        // focus-on-button precondition.
+        Focus.of(
+          tester.element(
+            find.descendant(of: helpFinder, matching: find.byType(Icon)),
+          ),
+        ).requestFocus();
+        await tester.pump();
         expect(
-          find.widgetWithIcon(IconButton, Icons.help_outline),
-          findsOneWidget,
+          Focus.of(
+            tester.element(
+              find.descendant(of: helpFinder, matching: find.byType(Icon)),
+            ),
+          ).hasFocus,
+          isTrue,
+          reason: 'help button holds focus before keyboard activation',
         );
-        await tester.tap(
-          find.widgetWithIcon(IconButton, Icons.help_outline),
-        );
+        expect(gridFocusNode().hasPrimaryFocus, isFalse);
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 100));
         await tester.pump(const Duration(milliseconds: 100));
@@ -1196,8 +1216,11 @@ void main() {
         await tester.pump(const Duration(milliseconds: 100));
         await tester.pump(const Duration(milliseconds: 100));
         expect(find.text('Keyboard shortcuts'), findsNothing);
-        // _showShortcutHelp refocuses the grid node on close.
-        expect(gridFocusNode().hasFocus, isTrue);
+        // _showShortcutHelp refocuses the grid node on close. Assert primary
+        // (not subtree) focus: without the explicit refocus, primary returns
+        // to the help button inside the grid subtree, so hasFocus stays true
+        // and cannot discriminate.
+        expect(gridFocusNode().hasPrimaryFocus, isTrue);
         expect(tester.takeException(), isNull);
       }
 

@@ -448,6 +448,7 @@ class _MediaGridScreenState extends ConsumerState<MediaGridScreen> {
             appBar: _MediaGridAppBar(
               params: _params!,
               onDeleteCurrentDirectory: _deleteCurrentDirectory,
+              onShowHelp: _showShortcutHelp,
             ),
             body: Stack(
               children: [
@@ -1037,10 +1038,14 @@ class _MediaGridAppBar extends ConsumerWidget implements PreferredSizeWidget {
   const _MediaGridAppBar({
     required this.params,
     required this.onDeleteCurrentDirectory,
+    required this.onShowHelp,
   });
 
   final MediaViewModelParams params;
   final VoidCallback onDeleteCurrentDirectory;
+
+  /// Shows the shortcut help and refocuses the grid on close.
+  final Future<void> Function() onShowHelp;
 
   @override
   Size get preferredSize => const Size.fromHeight(kToolbarHeight);
@@ -1049,11 +1054,12 @@ class _MediaGridAppBar extends ConsumerWidget implements PreferredSizeWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final isSelectionMode = ref.watch(mediaSelectionModeProvider(params));
     if (isSelectionMode) {
-      return _MediaSelectionAppBar(params: params);
+      return _MediaSelectionAppBar(params: params, onShowHelp: onShowHelp);
     }
     return _MediaNormalAppBar(
       params: params,
       onDeleteCurrentDirectory: onDeleteCurrentDirectory,
+      onShowHelp: onShowHelp,
     );
   }
 }
@@ -1063,10 +1069,14 @@ class _MediaNormalAppBar extends ConsumerWidget implements PreferredSizeWidget {
   const _MediaNormalAppBar({
     required this.params,
     required this.onDeleteCurrentDirectory,
+    required this.onShowHelp,
   });
 
   final MediaViewModelParams params;
   final VoidCallback onDeleteCurrentDirectory;
+
+  /// Shows the shortcut help and refocuses the grid on close.
+  final Future<void> Function() onShowHelp;
 
   @override
   Size get preferredSize => const Size.fromHeight(kToolbarHeight);
@@ -1148,7 +1158,7 @@ class _MediaNormalAppBar extends ConsumerWidget implements PreferredSizeWidget {
         IconButton(
           icon: const Icon(Icons.help_outline),
           tooltip: 'Keyboard shortcuts (?)',
-          onPressed: () => ShortcutHelpOverlay.show(context),
+          onPressed: () => unawaited(onShowHelp()),
         ),
         if (_isMacOS)
           IconButton(
@@ -1257,9 +1267,12 @@ Future<void> _moveCurrentDirectory(
 /// favorites, never the full grid state.
 class _MediaSelectionAppBar extends ConsumerWidget
     implements PreferredSizeWidget {
-  const _MediaSelectionAppBar({required this.params});
+  const _MediaSelectionAppBar({required this.params, required this.onShowHelp});
 
   final MediaViewModelParams params;
+
+  /// Shows the shortcut help and refocuses the grid on close.
+  final Future<void> Function() onShowHelp;
 
   @override
   Size get preferredSize => const Size.fromHeight(kToolbarHeight);
@@ -1404,7 +1417,7 @@ class _MediaSelectionAppBar extends ConsumerWidget
           ),
         ],
         IconButton(
-          onPressed: () => ShortcutHelpOverlay.show(context),
+          onPressed: () => unawaited(onShowHelp()),
           icon: const Icon(Icons.help_outline),
           tooltip: 'Keyboard shortcuts (?)',
         ),
