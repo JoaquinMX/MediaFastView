@@ -38,6 +38,12 @@ class SimilarMediaHistoryStore {
   // suppression skip below revalidates with one cheap stat instead of
   // re-resolving the support directory (which counts as storage IO).
   final Map<String, String> _confirmedHistoryPaths = <String, String>{};
+  // Length and mtime recorded at the same flush (or load) time as the path
+  // above. Existence alone cannot confirm the persisted mode: a replaced or
+  // truncated file keeps the same name, so the skip requires both to match
+  // and any mismatch forces one re-flush.
+  final Map<String, int> _confirmedHistoryLengths = <String, int>{};
+  final Map<String, int> _confirmedHistoryMtimes = <String, int>{};
   final Map<String, Future<void>> _operations = <String, Future<void>>{};
   final Map<String, int> _generations = <String, int>{};
   final Set<String> _deletedProfiles = <String>{};
@@ -80,12 +86,20 @@ class SimilarMediaHistoryStore {
         // Already persisted: skip the redundant disk write. A failed
         // persistence leaves _persistedModes stale, so the retry below still
         // flushes instead of being suppressed. The file may also have been
-        // removed externally after a successful persist, so one cheap stat
-        // on the last confirmed path re-validates before skipping; a
-        // missing (or never-confirmed) path still flushes.
+        // removed or replaced externally after a successful persist, so one
+        // cheap stat on the last confirmed path re-validates the length and
+        // mtime recorded at flush time before skipping; a missing path, a
+        // length/mtime mismatch, or a never-confirmed path falls through to
+        // one re-flush.
         final confirmed = _confirmedHistoryPaths[profileId];
-        if (confirmed != null && await File(confirmed).exists()) {
-          return;
+        if (confirmed != null) {
+          final stat = await File(confirmed).stat();
+          if (stat.type != FileSystemEntityType.notFound &&
+              stat.size == _confirmedHistoryLengths[profileId] &&
+              stat.modified.millisecondsSinceEpoch ==
+                  _confirmedHistoryMtimes[profileId]) {
+            return;
+          }
         }
       }
       _lastModes[profileId] = mode;
@@ -135,6 +149,9 @@ class SimilarMediaHistoryStore {
       _memory[profileId] = <SimilarMediaHistorySnapshot>[];
       _lastModes.remove(profileId);
       _persistedModes[profileId] = null;
+      _confirmedHistoryPaths.remove(profileId);
+      _confirmedHistoryLengths.remove(profileId);
+      _confirmedHistoryMtimes.remove(profileId);
       _loaded.add(profileId);
       try {
         final file = await _fileFor(profileId);
@@ -160,6 +177,9 @@ class SimilarMediaHistoryStore {
       _memory[profileId] = <SimilarMediaHistorySnapshot>[];
       _lastModes.remove(profileId);
       _persistedModes[profileId] = null;
+      _confirmedHistoryPaths.remove(profileId);
+      _confirmedHistoryLengths.remove(profileId);
+      _confirmedHistoryMtimes.remove(profileId);
       _loaded.add(profileId);
       try {
         final file = await _fileFor(profileId);
@@ -183,6 +203,10 @@ class SimilarMediaHistoryStore {
       final file = await _fileFor(profileId);
       _confirmedHistoryPaths[profileId] = file.path;
       if (await file.exists()) {
+        final stat = await file.stat();
+        _confirmedHistoryLengths[profileId] = stat.size;
+        _confirmedHistoryMtimes[profileId] =
+            stat.modified.millisecondsSinceEpoch;
         final decoded = await _decodeHistoryJson(await file.readAsString());
         final rawSnapshots = decoded is Map ? decoded['snapshots'] : decoded;
         if (decoded is Map && decoded['lastMode'] is String) {
@@ -229,17 +253,23 @@ class SimilarMediaHistoryStore {
       await temp.writeAsString(encoded, flush: true);
       await temp.rename(file.path);
       _confirmedHistoryPaths[profileId] = file.path;
+      final stat = await file.stat();
+      _confirmedHistoryLengths[profileId] = stat.size;
+      _confirmedHistoryMtimes[profileId] =
+          stat.modified.millisecondsSinceEpoch;
       _persistedModes[profileId] = _lastModes[profileId];
       _storageWarnings.remove(profileId);
     } catch (error) {
       // A failed flush may leave snapshots memory-only while the on-disk
       // file (and its mode) is unchanged: invalidate the persisted-mode
       // record so a later saveLastMode with the unchanged mode retries the
-      // flush instead of hitting the exists-check fast path. Only the
+      // flush instead of hitting the stat fast path. Only the
       // failure path invalidates, so the hot-path skip still avoids
       // redundant writes and a successful retry re-arms it exactly once.
       _persistedModes[profileId] = null;
       _confirmedHistoryPaths.remove(profileId);
+      _confirmedHistoryLengths.remove(profileId);
+      _confirmedHistoryMtimes.remove(profileId);
       _warn(profileId, 'Could not persist similar-media history: $error');
     }
   }

@@ -1228,6 +1228,129 @@ void main() {
     },
   );
 
+  test('caller subject-map mutation cannot poison later resident reads',
+      () async {
+    final root = await Directory.systemTemp.createTemp('similar-subjects-');
+    addTearDown(() => root.delete(recursive: true));
+    final store = SimilarMediaCacheStore(rootDirectory: root);
+    // Mutable caller-owned maps: the shared descriptor constructor copies
+    // the outer subjects map and every inner frameSubjects map into
+    // unmodifiable views, so post-write mutation must not leak inward. If
+    // the clone aliased the caller's maps, the warm read below would
+    // observe the poisoned values.
+    final subjects = <String, double>{'coast': 0.8};
+    final frameSubjects = <Map<String, double>>[
+      <String, double>{'coast': 0.5},
+    ];
+    await store.writeDescription(
+      profileId: 'travel',
+      description: SimilarMediaCachedDescription(
+        path: '/video.mp4',
+        fingerprint: 'v1',
+        recipe: 'recipe1',
+        descriptor: SimilarMediaDescriptor(
+          recipe: 'recipe1',
+          visualDescriptors: [Uint8List.fromList([1])],
+          subjects: subjects,
+          frameSubjects: frameSubjects,
+        ),
+      ),
+    );
+    subjects['coast'] = 0.1;
+    subjects['intruder'] = 0.9;
+    frameSubjects.single['coast'] = 0.1;
+    frameSubjects.single['intruder'] = 0.9;
+    final warm = await store.readDescription(
+      profileId: 'travel',
+      path: '/video.mp4',
+      fingerprint: 'v1',
+      recipe: 'recipe1',
+    );
+    expect(warm, isNotNull);
+    expect(warm!.descriptor.subjects, {'coast': 0.8});
+    expect(
+      warm.descriptor.frameSubjects,
+      [
+        {'coast': 0.5},
+      ],
+    );
+  });
+
+  test('warm reads hand out independent subject-map copies', () async {
+    final root = await Directory.systemTemp.createTemp('similar-maps-');
+    addTearDown(() => root.delete(recursive: true));
+    final store = SimilarMediaCacheStore(rootDirectory: root);
+    await store.writeDescription(
+      profileId: 'travel',
+      description: SimilarMediaCachedDescription(
+        path: '/video.mp4',
+        fingerprint: 'v1',
+        recipe: 'recipe1',
+        descriptor: SimilarMediaDescriptor(
+          recipe: 'recipe1',
+          visualDescriptors: [Uint8List.fromList([1])],
+          subjects: const {'coast': 0.8},
+          frameSubjects: const [
+            {'coast': 0.5},
+          ],
+        ),
+      ),
+    );
+    final first = await store.readDescription(
+      profileId: 'travel',
+      path: '/video.mp4',
+      fingerprint: 'v1',
+      recipe: 'recipe1',
+    );
+    final second = await store.readDescription(
+      profileId: 'travel',
+      path: '/video.mp4',
+      fingerprint: 'v1',
+      recipe: 'recipe1',
+    );
+    expect(first, isNotNull);
+    expect(second, isNotNull);
+    // Equal content, independent objects: no map is shared with the
+    // canonical entry or between reads. If the read clone aliased the
+    // canonical maps, these identities would collapse.
+    expect(second!.descriptor.subjects, first!.descriptor.subjects);
+    expect(
+      identical(second.descriptor.subjects, first.descriptor.subjects),
+      isFalse,
+    );
+    expect(second.descriptor.frameSubjects, first.descriptor.frameSubjects);
+    expect(
+      identical(
+        second.descriptor.frameSubjects.single,
+        first.descriptor.frameSubjects.single,
+      ),
+      isFalse,
+    );
+    // The handed-out views are unmodifiable, so read callers cannot poison
+    // the working set even by attempting a write.
+    expect(
+      () => first.descriptor.subjects['coast'] = 0.1,
+      throwsUnsupportedError,
+    );
+    expect(
+      () => first.descriptor.frameSubjects.single['coast'] = 0.1,
+      throwsUnsupportedError,
+    );
+    final third = await store.readDescription(
+      profileId: 'travel',
+      path: '/video.mp4',
+      fingerprint: 'v1',
+      recipe: 'recipe1',
+    );
+    expect(third!.descriptor.subjects, {'coast': 0.8});
+    expect(
+      third.descriptor.frameSubjects,
+      [
+        {'coast': 0.5},
+      ],
+    );
+  });
+
   test('normalized path aliases share one version-1 record file', () async {
     final root = await Directory.systemTemp.createTemp('similar-alias-');
     addTearDown(() => root.delete(recursive: true));
@@ -1462,12 +1585,14 @@ void main() {
             descriptor.visualDescriptors.map(base64Encode).toList(),
         'frameTimestampsMs': descriptor.frameTimestampsMs,
         'frameSubjects': descriptor.frameSubjects,
-        'subjects': nanJson ? <String, double>{'coast': 1.5} : descriptor.subjects,
+        'subjects': nanJson ? <String, double>{'coast': 0.5} : descriptor.subjects,
       });
       if (nanJson) {
         // JSON cannot represent NaN: a corrupted record carries a bare NaN
         // token, which the read path must reject (decode failure -> null).
-        encoded = encoded.replaceFirst('"coast":1.5', '"coast":NaN');
+        // The placeholder encodes 0.5 (in range), so non-finiteness is the
+        // only possible reject reason for this row.
+        encoded = encoded.replaceFirst('"coast":0.5', '"coast":NaN');
       }
       await file.writeAsString(encoded, flush: true);
       final probe = SimilarMediaCacheStore(rootDirectory: readRoot);

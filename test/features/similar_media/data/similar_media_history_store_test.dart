@@ -161,6 +161,42 @@ void main() {
       expect(resolutions, afterRetry);
     },
   );
+
+  test(
+    'same-mode saveLastMode re-flushes after external content replacement',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'similar-history-replace-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final store = SimilarMediaHistoryStore(rootDirectory: root);
+      await store.saveLastMode('profile-a', SimilarMediaMode.subject);
+
+      final file = await _historyFile(root);
+      // Externally replace the history file with different content under the
+      // same name: existence alone would treat it as persisted, so the
+      // length/mtime check must force one re-flush instead of skipping.
+      await file.writeAsString(
+        '{"version":1,"lastMode":"visual","snapshots":[]}',
+        flush: true,
+      );
+      await store.saveLastMode('profile-a', SimilarMediaMode.subject);
+
+      final reopened = SimilarMediaHistoryStore(rootDirectory: root);
+      expect(
+        await reopened.loadLastMode('profile-a'),
+        SimilarMediaMode.subject,
+      );
+      // The deletion case still re-flushes instead of skipping.
+      await file.delete();
+      await store.saveLastMode('profile-a', SimilarMediaMode.subject);
+      final afterDelete = SimilarMediaHistoryStore(rootDirectory: root);
+      expect(
+        await afterDelete.loadLastMode('profile-a'),
+        SimilarMediaMode.subject,
+      );
+    },
+  );
 }
 
 SimilarMediaHistorySnapshot _snapshot(String profileId) {
@@ -182,4 +218,13 @@ SimilarMediaHistorySnapshot _snapshot(String profileId) {
     matches: const [],
     issues: const [],
   );
+}
+
+Future<File> _historyFile(Directory root) async {
+  await for (final entity in root.list(recursive: true, followLinks: false)) {
+    if (entity is File && entity.path.endsWith('.json')) {
+      return entity;
+    }
+  }
+  throw StateError('Expected a history file.');
 }

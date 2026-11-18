@@ -440,7 +440,13 @@ Future<String> _encodeCacheRecord(Map<String, dynamic> row) async {
 
 /// Payload estimate without an extra serialization pass: the persisted row
 /// already holds base64 descriptor strings, so summing their lengths
-/// (at most 13 short reads) approximates the encoded size.
+/// (at most 12 short reads) plus the variable-length identity strings and
+/// every subject-map key approximates the encoded size. Numeric confidences
+/// use a fixed per-entry allowance instead of formatting, keeping the
+/// traversal allocation-free (a counting walk, no new collections). The sum
+/// under-counts JSON punctuation and number spellings, so records near the
+/// threshold may still encode inline; the threshold is a heuristic for
+/// isolate offload, not a bound on the encoded size.
 int _cacheRowPayloadLength(Map<String, dynamic> row) {
   var total = 0;
   final descriptors = row['visualDescriptors'];
@@ -450,6 +456,36 @@ int _cacheRowPayloadLength(Map<String, dynamic> row) {
         total += descriptor.length;
       }
     }
+  }
+  total += _subjectMapLength(row['subjects']);
+  final frameSubjects = row['frameSubjects'];
+  if (frameSubjects is List) {
+    for (final entry in frameSubjects) {
+      total += _subjectMapLength(entry);
+    }
+  }
+  for (final key in <String>['path', 'fingerprint', 'recipe']) {
+    final value = row[key];
+    if (value is String) {
+      total += value.length;
+    }
+  }
+  return total;
+}
+
+/// Counting length of one subject map: every key plus a fixed allowance per
+/// entry for the numeric confidence, separators, and nesting punctuation.
+int _subjectMapLength(Object? value) {
+  if (value is! Map) {
+    return 0;
+  }
+  var total = 0;
+  for (final entry in value.entries) {
+    final key = entry.key;
+    if (key is String) {
+      total += key.length;
+    }
+    total += 8;
   }
   return total;
 }
@@ -499,10 +535,15 @@ bool _validConfidences(Map<String, double> subjects) {
 }
 
 /// Defensive copy with a normalized path. The shared descriptor constructor
-/// already copies every collection (including descriptor bytes) into
-/// unmodifiable views, so passing the canonical references through retains
-/// the ownership boundary without a second copy here: callers can neither
-/// poison the working set through write arguments nor through bytes returned
+/// (MediaAnalysisDescription in
+/// lib/features/media_analysis/domain/entities/media_analysis_description.dart)
+/// copies every collection into unmodifiable views: descriptor bytes via
+/// Uint8List.fromList, subjects via Map.unmodifiable, and each inner
+/// frameSubjects map via Map.unmodifiable(entry) inside a list mapping — so
+/// nested maps are deep enough (fresh outer map per inner map; values are
+/// doubles) that passing the canonical references through retains the
+/// ownership boundary without a second copy here: callers can neither poison
+/// the working set through write arguments nor through bytes/maps returned
 /// from reads.
 SimilarMediaCachedDescription _cloneDescription(
   SimilarMediaCachedDescription value,

@@ -10,6 +10,8 @@ void main() {
   tearDown(() async {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, null);
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMessageHandler(channel.name, null);
   });
 
   test('parses describeMedia and comparison wire payloads', () async {
@@ -392,21 +394,35 @@ void main() {
     );
   });
 
-  test('stored descriptor owns a copy of a Uint8List wire payload', () async {
+  test('stored descriptor owns bytes decoded from the reply envelope',
+      () async {
+    // setMockMethodCallHandler round-trips handler results through the
+    // channel codec, so it cannot discriminate ownership: mutating a
+    // test-owned payload after the call never reaches the parsed value.
+    // This test drives the raw messenger instead and RETAINS the reply
+    // envelope: the codec decodes typed data as views into that buffer, so
+    // corrupting it afterwards reaches every aliased view.
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    const codec = StandardMethodCodec();
     final wireBytes = Uint8List.fromList([1, 2, 3]);
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(channel, (call) async {
-          return <String, dynamic>{
-            'recipe': similarMediaNativeRecipe,
-            'frames': <Map<String, dynamic>>[
-              <String, dynamic>{
-                'timestampMs': 1200,
-                'visualDescriptor': wireBytes,
-                'subjects': <String, double>{'coast': 0.8},
-              },
-            ],
-          };
-        });
+    ByteData? replyEnvelope;
+    messenger.setMockMessageHandler(channel.name, (ByteData? message) async {
+      final call = codec.decodeMethodCall(message);
+      expect(call.method, 'describeMedia');
+      final envelope = codec.encodeSuccessEnvelope(<String, dynamic>{
+        'recipe': similarMediaNativeRecipe,
+        'frames': <Map<String, dynamic>>[
+          <String, dynamic>{
+            'timestampMs': 1200,
+            'visualDescriptor': wireBytes,
+            'subjects': <String, double>{'coast': 0.8},
+          },
+        ],
+      });
+      replyEnvelope = envelope;
+      return envelope;
+    });
     final bridge = NativeSimilarMediaBridge(channel: channel);
 
     final description = await bridge.describeMedia(
@@ -417,25 +433,56 @@ void main() {
 
     expect(description.visualDescriptors.single.toList(), [1, 2, 3]);
     expect(description.timestampMs, 1200);
-    wireBytes[0] = 9;
-    wireBytes[1] = 9;
-    wireBytes[2] = 9;
+    // Control: a second decode of the retained envelope yields a live codec
+    // view into the reply buffer. If the SDK ever copies typed data on
+    // decode, this control fails loudly instead of leaving a false
+    // ownership proof standing.
+    final controlView =
+        ((codec.decodeEnvelope(replyEnvelope!) as Map)['frames'] as List)
+            .first['visualDescriptor'] as Uint8List;
+    final rawEnvelope = replyEnvelope!.buffer.asUint8List(
+      replyEnvelope!.offsetInBytes,
+      replyEnvelope!.lengthInBytes,
+    );
+    for (var i = 0; i < rawEnvelope.length; i++) {
+      rawEnvelope[i] = 9;
+    }
+    expect(controlView.toList(), [9, 9, 9]);
+    // The stored descriptor survived the corruption of every codec view, so
+    // it aliases neither the decoded reply nor the reply buffer: the shared
+    // descriptor constructor owns the bytes even though _bytes forwards
+    // Uint8List payloads without copying.
     expect(description.visualDescriptors.single.toList(), [1, 2, 3]);
+    expect(identical(description.visualDescriptors.single, wireBytes), isFalse);
+    expect(
+      identical(description.visualDescriptors.single, controlView),
+      isFalse,
+    );
   });
 
-  test('stored descriptor owns a copy of a generic int-list payload', () async {    final wireList = <int>[4, 5, 6];
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(channel, (call) async {
-          return <String, dynamic>{
-            'recipe': similarMediaNativeRecipe,
-            'frames': <Map<String, dynamic>>[
-              <String, dynamic>{
-                'visualDescriptor': wireList,
-                'subjects': <String, double>{'coast': 0.5},
-              },
-            ],
-          };
-        });
+  test('stored descriptor copies a generic int-list payload off the envelope',
+      () async {
+    // Same raw-messenger harness as the Uint8List ownership test: the reply
+    // envelope is retained and corrupted after the call. _bytes copies
+    // generic int lists element-wise into a freshly allocated Uint8List, so
+    // the stored bytes must be unaffected through every path.
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    const codec = StandardMethodCodec();
+    ByteData? replyEnvelope;
+    messenger.setMockMessageHandler(channel.name, (ByteData? message) async {
+      final envelope = codec.encodeSuccessEnvelope(<String, dynamic>{
+        'recipe': similarMediaNativeRecipe,
+        'frames': <Map<String, dynamic>>[
+          <String, dynamic>{
+            'visualDescriptor': <int>[4, 5, 6],
+            'subjects': <String, double>{'coast': 0.5},
+          },
+        ],
+      });
+      replyEnvelope = envelope;
+      return envelope;
+    });
     final bridge = NativeSimilarMediaBridge(channel: channel);
 
     final description = await bridge.describeMedia(
@@ -445,9 +492,13 @@ void main() {
     );
 
     expect(description.visualDescriptors.single.toList(), [4, 5, 6]);
-    wireList[0] = 9;
-    wireList[1] = 9;
-    wireList[2] = 9;
+    final rawEnvelope = replyEnvelope!.buffer.asUint8List(
+      replyEnvelope!.offsetInBytes,
+      replyEnvelope!.lengthInBytes,
+    );
+    for (var i = 0; i < rawEnvelope.length; i++) {
+      rawEnvelope[i] = 9;
+    }
     expect(description.visualDescriptors.single.toList(), [4, 5, 6]);
   });
 
