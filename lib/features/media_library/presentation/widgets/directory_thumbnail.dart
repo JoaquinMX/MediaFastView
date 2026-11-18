@@ -62,7 +62,10 @@ class _DirectoryThumbnailState extends ConsumerState<DirectoryThumbnail> {
 
   @override
   Widget build(BuildContext context) {
-    ref.watch(directoryCoverControllerProvider(widget.directoryPath));
+    // Retain the cover-controller lifetime without rebuilding for its
+    // AsyncValue transitions: watching the notifier keeps the autoDispose
+    // provider alive, while cover updates arrive via catalog invalidation.
+    ref.watch(directoryCoverControllerProvider(widget.directoryPath).notifier);
     final catalog = ref.watch(
       directoryPreviewCatalogProvider(
         DirectoryPreviewCatalogQuery(

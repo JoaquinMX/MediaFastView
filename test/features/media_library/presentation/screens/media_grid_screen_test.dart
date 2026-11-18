@@ -61,10 +61,7 @@ class _ScreenMediaRepository implements MediaRepository, PagedMediaRepository {
     final start = query.pageIndex * size;
     final pageItems = start >= ordered.length
         ? const <MediaEntity>[]
-        : ordered.sublist(
-            start,
-            (start + size).clamp(0, ordered.length),
-          );
+        : ordered.sublist(start, (start + size).clamp(0, ordered.length));
     return MediaPage(
       items: List<MediaEntity>.unmodifiable(pageItems),
       totalCount: ordered.length,
@@ -146,8 +143,10 @@ class _ScreenMediaRepository implements MediaRepository, PagedMediaRepository {
   @override
   Future<BatchUpdateResult> updateMediaTagsBatch(
     Map<String, List<String>> mediaTags,
-  ) async =>
-      BatchUpdateResult(successfulIds: mediaTags.keys.toList(), failureReasons: const {});
+  ) async => BatchUpdateResult(
+    successfulIds: mediaTags.keys.toList(),
+    failureReasons: const {},
+  );
 
   @override
   Future<void> removeMediaForDirectory(String directoryId) async {}
@@ -159,7 +158,9 @@ class _ScreenMediaRepository implements MediaRepository, PagedMediaRepository {
   Future<int> pruneMissingMedia() async => 0;
 
   @override
-  Future<int> rescanLibrary({void Function(int done, int total)? onProgress}) async => 0;
+  Future<int> rescanLibrary({
+    void Function(int done, int total)? onProgress,
+  }) async => 0;
 
   @override
   Future<void> clearAllMedia() async {}
@@ -182,7 +183,10 @@ class _ScreenFavoritesRepository implements FavoritesRepository {
   Future<List<String>> getFavoriteMediaIds() async => const [];
 
   @override
-  Future<bool> isFavorite(String itemId, {FavoriteItemType type = FavoriteItemType.media}) async => false;
+  Future<bool> isFavorite(
+    String itemId, {
+    FavoriteItemType type = FavoriteItemType.media,
+  }) async => false;
 
   @override
   Future<void> removeFavorite(String itemId) async {}
@@ -225,7 +229,9 @@ void main() {
     when(mediaCache.getMediaForDirectory(any)).thenAnswer((_) async => []);
     when(mediaCache.removeMediaForDirectory(any)).thenAnswer((_) async {});
     when(mediaCache.upsertMedia(any)).thenAnswer((_) async {});
-    final repo = _ScreenMediaRepository(items ?? [_item('a', 'a.jpg'), _item('b', 'b.jpg')]);
+    final repo = _ScreenMediaRepository(
+      items ?? [_item('a', 'a.jpg'), _item('b', 'b.jpg')],
+    );
     final favs = _ScreenFavoritesRepository();
     final dirRepo = MockDirectoryRepository();
     when(
@@ -421,6 +427,248 @@ void main() {
 
     expect(find.text('${'a' * 199}$astral...'), findsOneWidget);
     expect(find.textContaining('�'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('membership change rebuilds only changed tile and toolbar', (
+    tester,
+  ) async {
+    final items = <MediaEntity>[
+      _item('a', 'a.jpg'),
+      _item('b', 'b.jpg'),
+      _item('c', 'c.jpg'),
+      _item('d', 'd.jpg'),
+    ];
+    final container = await pumpScreen(tester, items: items);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.byType(GridView), findsOneWidget);
+    const params = MediaViewModelParams(
+      directoryPath: '/dir1',
+      directoryName: 'dir1',
+    );
+
+    // Establish selection mode before measuring another membership change.
+    container
+        .read(mediaViewModelProvider(params).notifier)
+        .toggleMediaSelection('a');
+    await tester.pump();
+    expect(find.text('1 selected'), findsOneWidget);
+
+    MediaGridItem tileWidget(String id) => tester.widget<MediaGridItem>(
+      find.byWidgetPredicate(
+        (widget) => widget is MediaGridItem && widget.media.id == id,
+      ),
+    );
+    Element tileElement(String id) => tester.element(
+      find.byWidgetPredicate(
+        (widget) => widget is MediaGridItem && widget.media.id == id,
+      ),
+    );
+
+    final aWidgetBefore = tileWidget('a');
+    final bWidgetBefore = tileWidget('b');
+    final cWidgetBefore = tileWidget('c');
+    final dWidgetBefore = tileWidget('d');
+    final aElementBefore = tileElement('a');
+    final bElementBefore = tileElement('b');
+    final cElementBefore = tileElement('c');
+    final dElementBefore = tileElement('d');
+    final tileKeys = <String, GlobalKey>{};
+    for (final id in <String>['a', 'b', 'c', 'd']) {
+      tileElement(id).visitAncestorElements((element) {
+        if (element.widget.runtimeType.toString() == '_MediaGridTile') {
+          tileKeys[id] = element.widget.key! as GlobalKey;
+          return false;
+        }
+        return true;
+      });
+    }
+    expect(tileKeys.keys, containsAll(<String>['a', 'b', 'c', 'd']));
+    final gridWidgetBefore = tester.widget<GridView>(find.byType(GridView));
+    final gridElementBefore = tester.element(find.byType(GridView));
+    final mediaBefore = container.read(mediaGridItemsProvider(params));
+    expect(find.byIcon(Icons.check), findsOneWidget);
+
+    // Per-tile select emissions: provider-call evidence combined below with
+    // widget/element identity and visible affordances (no single signal alone).
+    var bEmissions = 0;
+    var cEmissions = 0;
+    final subB = container.listen<bool>(
+      selectedMediaIdsProvider(params).select((ids) => ids.contains('b')),
+      (_, _) => bEmissions++,
+    );
+    final subC = container.listen<bool>(
+      selectedMediaIdsProvider(params).select((ids) => ids.contains('c')),
+      (_, _) => cEmissions++,
+    );
+    addTearDown(subB.close);
+    addTearDown(subC.close);
+
+    // Instrument Flutter's real dirty-element callback so tile and toolbar
+    // rebuild counts are observed at the production ConsumerWidget elements.
+    final tileBuilds = <String, int>{};
+    var toolbarBuilds = 0;
+    final previousRebuildCallback = debugOnRebuildDirtyWidget;
+    debugOnRebuildDirtyWidget = (element, _) {
+      for (final entry in tileKeys.entries) {
+        if (identical(element.widget.key, entry.value)) {
+          tileBuilds.update(entry.key, (count) => count + 1, ifAbsent: () => 1);
+        }
+      }
+      if (element.widget.runtimeType.toString() == '_MediaSelectionAppBar') {
+        toolbarBuilds++;
+      }
+    };
+
+    // Toggle one more tile: changed tile + toolbar count update.
+    try {
+      container
+          .read(mediaViewModelProvider(params).notifier)
+          .toggleMediaSelection('b');
+      await tester.pump();
+    } finally {
+      debugOnRebuildDirtyWidget = previousRebuildCallback;
+    }
+
+    // Toolbar reflects the new count (selection boundary rebuilt).
+    expect(find.text('2 selected'), findsOneWidget);
+    expect(find.byIcon(Icons.check), findsNWidgets(2));
+    expect(tileBuilds, <String, int>{'b': 1});
+    expect(toolbarBuilds, 1);
+    expect(bEmissions, 1);
+    expect(cEmissions, 0);
+
+    // Changed tile rebuilt in place (new widget, same element, flipped flag).
+    final bWidgetAfter = tileWidget('b');
+    expect(bWidgetAfter.isSelected, isTrue);
+    expect(identical(bWidgetBefore, bWidgetAfter), isFalse);
+    expect(identical(bElementBefore, tileElement('b')), isTrue);
+
+    // Previously selected tile stays selected without rebuilding.
+    final aWidgetAfter = tileWidget('a');
+    expect(aWidgetAfter.isSelected, isTrue);
+    expect(identical(aWidgetBefore, aWidgetAfter), isTrue);
+    expect(identical(aElementBefore, tileElement('a')), isTrue);
+
+    // Untouched visible tiles do not rebuild or remount.
+    expect(tileWidget('c').isSelected, isFalse);
+    expect(tileWidget('d').isSelected, isFalse);
+    expect(identical(cWidgetBefore, tileWidget('c')), isTrue);
+    expect(identical(dWidgetBefore, tileWidget('d')), isTrue);
+    expect(identical(cElementBefore, tileElement('c')), isTrue);
+    expect(identical(dElementBefore, tileElement('d')), isTrue);
+
+    // Grid parent stays quiet: same GridView widget and element, and the
+    // resident list instance is reused across the selection-only emission.
+    expect(
+      identical(
+        gridWidgetBefore,
+        tester.widget<GridView>(find.byType(GridView)),
+      ),
+      isTrue,
+    );
+    expect(
+      identical(gridElementBefore, tester.element(find.byType(GridView))),
+      isTrue,
+    );
+    expect(
+      identical(mediaBefore, container.read(mediaGridItemsProvider(params))),
+      isTrue,
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('entering and leaving selection mode updates all checkboxes', (
+    tester,
+  ) async {
+    final items = <MediaEntity>[
+      _item('a', 'a.jpg'),
+      _item('b', 'b.jpg'),
+      _item('c', 'c.jpg'),
+    ];
+    final container = await pumpScreen(tester, items: items);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pump(const Duration(milliseconds: 100));
+    const params = MediaViewModelParams(
+      directoryPath: '/dir1',
+      directoryName: 'dir1',
+    );
+
+    MediaGridItem tileWidget(String id) => tester.widget<MediaGridItem>(
+      find.byWidgetPredicate(
+        (widget) => widget is MediaGridItem && widget.media.id == id,
+      ),
+    );
+
+    // At rest there are no checkbox affordances.
+    expect(find.byIcon(Icons.check), findsNothing);
+    expect(find.byIcon(Icons.circle_outlined), findsNothing);
+    for (final id in <String>['a', 'b', 'c']) {
+      expect(tileWidget(id).isSelectionMode, isFalse);
+      expect(tileWidget(id).isSelected, isFalse);
+    }
+
+    // Entering selection mode shows a checkbox on every tile.
+    container
+        .read(mediaViewModelProvider(params).notifier)
+        .toggleMediaSelection('a');
+    await tester.pump();
+    expect(find.text('1 selected'), findsOneWidget);
+    expect(find.byIcon(Icons.check), findsOneWidget);
+    expect(find.byIcon(Icons.circle_outlined), findsNWidgets(2));
+    for (final id in <String>['a', 'b', 'c']) {
+      expect(tileWidget(id).isSelectionMode, isTrue);
+    }
+    expect(tileWidget('a').isSelected, isTrue);
+
+    // Leaving selection mode clears every checkbox affordance.
+    container
+        .read(mediaViewModelProvider(params).notifier)
+        .clearMediaSelection();
+    await tester.pump();
+    expect(find.text('1 selected'), findsNothing);
+    expect(find.byIcon(Icons.check), findsNothing);
+    expect(find.byIcon(Icons.circle_outlined), findsNothing);
+    for (final id in <String>['a', 'b', 'c']) {
+      expect(tileWidget(id).isSelectionMode, isFalse);
+      expect(tileWidget(id).isSelected, isFalse);
+    }
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('viewer callbacks receive the latest resident window', (
+    tester,
+  ) async {
+    final items = <MediaEntity>[
+      for (var i = 0; i < 350; i++) _item('m-$i', 'm-$i.jpg'),
+    ];
+    final container = await pumpScreen(tester, items: items);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pump(const Duration(milliseconds: 100));
+    const params = MediaViewModelParams(
+      directoryPath: '/dir1',
+      directoryName: 'dir1',
+    );
+    final viewModel = container.read(mediaViewModelProvider(params).notifier);
+    expect(viewModel.totalCount, 350);
+    const residentBound =
+        MediaViewModel.gridPageSize * MediaViewModel.maxResidentPages;
+    expect(viewModel.residentCount, lessThanOrEqualTo(residentBound));
+
+    // The viewer resolves the whole result from the latest window, not a
+    // stale cache: all 350 ids in global order.
+    final whole = await viewModel.wholeResultForViewerResult();
+    expect(whole.totalCount, 350);
+    expect(whole.items, hasLength(350));
+    expect(whole.items.first.id, 'm-0');
+    expect(whole.items.map((item) => item.id).toSet(), <String>{
+      for (var i = 0; i < 350; i++) 'm-$i',
+    });
+    expect(viewModel.residentCount, lessThanOrEqualTo(residentBound));
     expect(tester.takeException(), isNull);
   });
 }
