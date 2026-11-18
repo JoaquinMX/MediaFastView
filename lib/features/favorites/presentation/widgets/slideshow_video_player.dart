@@ -469,8 +469,11 @@ class _SlideshowVideoPlayerState extends State<SlideshowVideoPlayer> {
     // indicator for a dead player. The terminal [_hasInitFailed] state now
     // renders a static error affordance instead: no spinner, no retry loop.
     if (_hasInitFailed) {
-      return const Center(
-        child: Icon(Icons.error_outline, size: 64, color: Colors.white),
+      return Center(
+        child: Semantics(
+          label: 'Video could not be loaded',
+          child: Icon(Icons.error_outline, size: 64, color: Colors.white),
+        ),
       );
     }
     final controller = _activeController;

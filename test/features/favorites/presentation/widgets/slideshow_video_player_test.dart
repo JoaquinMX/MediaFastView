@@ -578,6 +578,10 @@ void main() {
     }
 
     expect(find.byIcon(Icons.error_outline), findsOneWidget);
+    expect(
+      find.bySemanticsLabel('Video could not be loaded'),
+      findsOneWidget,
+    );
     expect(find.byType(CircularProgressIndicator), findsNothing);
     expect(find.byType(AspectRatio), findsNothing);
     expect(progress, isEmpty);
