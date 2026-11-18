@@ -2328,6 +2328,318 @@ void main() {
     );
     expect(review.dismissedBySuggestion, isNotEmpty);
   });
+
+  test('named paging batches catalog resolution and validation work', () async {
+    const photoCount = 20;
+    const perPhoto = 5;
+    const totalRows = photoCount * perPhoto;
+    const personId = 'person-a';
+    final assets = <LibraryCatalogAsset>[];
+    final metadataByPath = <String, MediaAnalysisFileMetadata>{};
+    final anchors = _FakePeopleRepository();
+    final cache = _FakePeopleCache();
+    final analysis = FakeAnalysisRepository();
+    final anchorOrder = <String>[];
+    for (var photo = 0; photo < photoCount; photo++) {
+      final token = 'named-photo-$photo';
+      final metadata = _metadataFor(token);
+      final media = LibraryCatalogAsset(
+        mediaId: 'media-named-$photo',
+        path: '/root-a/named-$photo.jpg',
+        name: 'named-$photo.jpg',
+        revision: _revision(metadata),
+        type: MediaType.image,
+        size: metadata.size,
+        lastModified: metadata.lastModified,
+        directoryId: 'root-a',
+      );
+      assets.add(media);
+      metadataByPath[media.path] = metadata;
+      final faces = <PeopleCachedFace>[];
+      for (var slot = 0; slot < perPhoto; slot++) {
+        final anchorId = 'anchor-named-$photo-$slot';
+        anchorOrder.add(anchorId);
+        final face = _cachedFace(
+          media,
+          anchorId,
+          _basis((photo + slot) % 128),
+          assetId: 'asset-named-$photo',
+        );
+        faces.add(face);
+        anchors.anchors[anchorId] = face.anchor;
+      }
+      cache.seedProjection(
+        PeopleFaceAnalysisProjection(
+          profileId: 'profile-a',
+          assetId: 'asset-named-$photo',
+          mediaId: media.mediaId,
+          path: media.path,
+          directoryId: media.directoryId,
+          revision: media.revision,
+          modelVersion: 'model-1',
+          recipe: 'people-recipe-1',
+          sourceWidth: 1200,
+          sourceHeight: 800,
+          faces: faces,
+          updatedAt: DateTime.utc(2026),
+        ),
+      );
+    }
+    for (var index = 0; index < anchorOrder.length; index++) {
+      final anchorId = anchorOrder[index];
+      final anchor = anchors.anchors[anchorId]!;
+      final id = 'named-${index.toString().padLeft(3, '0')}';
+      analysis.projections[id] = CollectionProjection(
+        id: id,
+        profileId: 'profile-a',
+        kind: CollectionProjectionKind.personSuggestion,
+        key: id,
+        recipe: 'people-recipe-1',
+        collectionId: personId,
+        assetId: anchor.assetId,
+        revision: anchor.revision,
+        payload: jsonEncode(<String, Object?>{
+          'kind': 'namedPersonMatch',
+          'anchorId': anchor.id,
+          'assetId': anchor.assetId,
+          'revision': anchor.revision,
+          'personCollectionId': personId,
+          'similarity': 0.9,
+          'margin': 0.3,
+          'confidence': 'strong',
+        }),
+        updatedAt: DateTime.utc(2026),
+      );
+    }
+    final catalog = _CountingCatalog(assets);
+    final metadataReader = _FakeMetadataReader(metadataByPath);
+    final service = _service(
+      asset: assets.first,
+      bridge: _FakePeopleBridge(),
+      cache: cache,
+      assets: assets,
+      peopleRepository: anchors,
+      collectionsRepository: _PeopleCollectionsRepository(<CollectionEntity>[
+        _person(personId, 'Ada'),
+      ]),
+      analysisRepository: analysis,
+      metadataReader: metadataReader,
+      catalog: catalog,
+    );
+
+    catalog.resolvedMediaIdBatches.clear();
+    metadataReader.readsByPath.clear();
+    cache.getCalls = 0;
+    anchors.anchorReads = 0;
+    anchors.assignmentReads = 0;
+
+    final page = await service.pageNamedPersonSuggestions(
+      profileId: 'profile-a',
+      personCollectionId: personId,
+      rootDirectoryIds: const <String>[],
+      limit: 50,
+    );
+
+    expect(page.items, hasLength(50));
+    expect(page.hasMore, isTrue);
+    expect(page.nextCursor, isNotNull);
+    expect(page.nextCursor, page.items.last.projectionId);
+    expect(page.items.map((item) => item.projectionId).toList(), <String>[
+      for (var index = 0; index < 50; index++)
+        'named-${index.toString().padLeft(3, '0')}',
+    ]);
+    expect(
+      page.items.map((item) => item.face.anchorId).toList(),
+      anchorOrder.take(50).toList(),
+    );
+    expect(
+      page.items.every(
+        (item) =>
+            item.confidence == PeopleNamedSuggestionConfidence.strong &&
+            item.personName == 'Ada' &&
+            item.personCollectionId == personId,
+      ),
+      isTrue,
+    );
+    expect(
+      page.items.every(
+        (item) =>
+            item.face.sourceWidth == 1200 &&
+            item.face.sourceHeight == 800 &&
+            item.similarity == 0.9,
+      ),
+      isTrue,
+    );
+    expect(catalog.resolvedMediaIdBatches, hasLength(1));
+    expect(
+      catalog.resolvedMediaIdBatches.single.length,
+      lessThanOrEqualTo(256),
+    );
+    final metadataReads = metadataReader.readsByPath.values.fold<int>(
+      0,
+      (sum, count) => sum + count,
+    );
+    expect(metadataReads, lessThanOrEqualTo(photoCount));
+    expect(cache.getCalls, lessThanOrEqualTo(photoCount));
+    expect(anchors.anchorReads, lessThanOrEqualTo(totalRows));
+    expect(anchors.assignmentReads, lessThanOrEqualTo(totalRows));
+
+    final second = await service.pageNamedPersonSuggestions(
+      profileId: 'profile-a',
+      personCollectionId: personId,
+      rootDirectoryIds: const <String>[],
+      afterProjectionId: page.nextCursor,
+      limit: 50,
+    );
+    expect(second.items, hasLength(50));
+    expect(second.hasMore, isFalse);
+    expect(second.nextCursor, isNull);
+    expect(
+      second.items.map((item) => item.face.anchorId).toList(),
+      anchorOrder.skip(50).toList(),
+    );
+  });
+
+  test(
+    'unnamed paging batches catalog resolution and validation work',
+    () async {
+      const photoCount = 20;
+      const groupCount = 51;
+      final assets = <LibraryCatalogAsset>[];
+      final metadataByPath = <String, MediaAnalysisFileMetadata>{};
+      for (var photo = 0; photo < photoCount; photo++) {
+        final token = 'unnamed-photo-$photo';
+        final metadata = _metadataFor(token);
+        final media = LibraryCatalogAsset(
+          mediaId: 'media-unnamed-$photo',
+          path: '/root-a/unnamed-$photo.jpg',
+          name: 'unnamed-$photo.jpg',
+          revision: _revision(metadata),
+          type: MediaType.image,
+          size: metadata.size,
+          lastModified: metadata.lastModified,
+          directoryId: 'root-a',
+        );
+        assets.add(media);
+        metadataByPath[media.path] = metadata;
+      }
+      LibraryCatalogAsset mediaAt(int photo) => assets[photo % photoCount];
+      final analysis = FakeAnalysisRepository();
+      for (var group = 0; group < groupCount; group++) {
+        final firstPhoto = group % photoCount;
+        var secondPhoto = (group + 7) % photoCount;
+        if (secondPhoto == firstPhoto) {
+          secondPhoto = (secondPhoto + 1) % photoCount;
+        }
+        final firstMedia = mediaAt(firstPhoto);
+        final secondMedia = mediaAt(secondPhoto);
+        final seedId = 'u-anchor-$group-0';
+        final otherId = 'u-anchor-$group-1';
+        final id = 'ugroup-${group.toString().padLeft(3, '0')}';
+        Map<String, Object?> faceJson(
+          String anchorId,
+          LibraryCatalogAsset media, {
+          required double similarity,
+        }) => <String, Object?>{
+          'anchorId': anchorId,
+          'assetId': 'asset-unnamed-${media.mediaId}',
+          'mediaId': media.mediaId,
+          'path': media.path,
+          'revision': media.revision,
+          'sourceWidth': 1200,
+          'sourceHeight': 800,
+          'left': 0.2,
+          'top': 0.2,
+          'width': 0.1,
+          'height': 0.1,
+          'similarity': similarity,
+        };
+        analysis.projections[id] = CollectionProjection(
+          id: id,
+          profileId: 'profile-a',
+          kind: CollectionProjectionKind.faceGroupSummary,
+          key: 'unnamed:all:$seedId',
+          recipe: 'people-recipe-1',
+          payload: jsonEncode(<String, Object?>{
+            'kind': 'unnamedFaceGroup',
+            'scopeKey': 'all',
+            'seedAnchorId': seedId,
+            'confidence': 'strong',
+            'faces': <Map<String, Object?>>[
+              faceJson(seedId, firstMedia, similarity: 1),
+              faceJson(otherId, secondMedia, similarity: 0.9),
+            ],
+          }),
+          updatedAt: DateTime.utc(2026),
+        );
+      }
+      final catalog = _CountingCatalog(assets);
+      final metadataReader = _FakeMetadataReader(metadataByPath);
+      final people = _FakePeopleRepository();
+      final service = _service(
+        asset: assets.first,
+        bridge: _FakePeopleBridge(),
+        cache: _FakePeopleCache(),
+        assets: assets,
+        peopleRepository: people,
+        analysisRepository: analysis,
+        metadataReader: metadataReader,
+        catalog: catalog,
+      );
+
+      catalog.resolvedMediaIdBatches.clear();
+      metadataReader.readsByPath.clear();
+
+      final page = await service.pageSuggestions(
+        profileId: 'profile-a',
+        rootDirectoryIds: const <String>[],
+        limit: 50,
+      );
+
+      expect(page.items, hasLength(50));
+      expect(page.hasMore, isTrue);
+      expect(page.nextCursor, isNotNull);
+      expect(page.nextCursor, page.items.last.projectionId);
+      expect(page.items.map((item) => item.projectionId).toList(), <String>[
+        for (var group = 0; group < 50; group++)
+          'ugroup-${group.toString().padLeft(3, '0')}',
+      ]);
+      expect(
+        page.items.every(
+          (item) =>
+              item.confidence == PeopleGroupSuggestionConfidence.strong &&
+              item.faces.length == 2,
+        ),
+        isTrue,
+      );
+      expect(
+        page.items.first.faces.map((face) => face.anchorId).toList(),
+        <String>['u-anchor-0-0', 'u-anchor-0-1'],
+      );
+      expect(catalog.resolvedMediaIdBatches, hasLength(1));
+      expect(
+        catalog.resolvedMediaIdBatches.single.length,
+        lessThanOrEqualTo(256),
+      );
+      final metadataReads = metadataReader.readsByPath.values.fold<int>(
+        0,
+        (sum, count) => sum + count,
+      );
+      expect(metadataReads, lessThanOrEqualTo(photoCount));
+      expect(people.assignmentReads, lessThanOrEqualTo(groupCount * 2));
+
+      final second = await service.pageSuggestions(
+        profileId: 'profile-a',
+        rootDirectoryIds: const <String>[],
+        afterProjectionId: page.nextCursor,
+        limit: 50,
+      );
+      expect(second.items, hasLength(1));
+      expect(second.hasMore, isFalse);
+      expect(second.nextCursor, isNull);
+      expect(second.items.single.projectionId, 'ugroup-050');
+    },
+  );
 }
 
 PeopleGroupingServiceImpl _service({
@@ -2830,6 +3142,8 @@ final class _FakePeopleBridge extends Fake implements PeopleAnalysisBridge {
 
 final class _FakePeopleCache extends Fake implements PeopleFaceAnalysisCache {
   final Map<String, PeopleFaceAnalysisProjection> values = {};
+  int getCalls = 0;
+  final Map<String, int> getsByAsset = <String, int>{};
 
   String _key(String profileId, String assetId) => '$profileId\u0000$assetId';
 
@@ -2855,6 +3169,8 @@ final class _FakePeopleCache extends Fake implements PeopleFaceAnalysisCache {
     required String modelVersion,
     required String recipe,
   }) async {
+    getCalls++;
+    getsByAsset.update(assetId, (count) => count + 1, ifAbsent: () => 1);
     final projection = values[_key(profileId, assetId)];
     if (projection == null ||
         projection.revision != revision ||
@@ -2913,6 +3229,8 @@ final class _FakePeopleCache extends Fake implements PeopleFaceAnalysisCache {
 final class _FakePeopleRepository extends Fake
     implements PeopleOrganizationRepository {
   int reconcileCalls = 0;
+  int anchorReads = 0;
+  int assignmentReads = 0;
   int organizationGeneration = 0;
   final Map<String, FaceAnchor> anchors = {};
   final Map<String, FaceAssignment> assignments = {};
@@ -3030,13 +3348,19 @@ final class _FakePeopleRepository extends Fake
   Future<FaceAssignment?> getFaceAssignment({
     required String profileId,
     required String anchorId,
-  }) async => assignments[anchorId];
+  }) async {
+    assignmentReads++;
+    return assignments[anchorId];
+  }
 
   @override
   Future<FaceAnchor?> getFaceAnchor({
     required String profileId,
     required String anchorId,
-  }) async => anchors[anchorId];
+  }) async {
+    anchorReads++;
+    return anchors[anchorId];
+  }
 
   @override
   Future<List<FaceAssignment>> pageFaceAssignments({
