@@ -684,6 +684,13 @@ void main() {
       expect(resumeEvents.last.processed, total);
       final full = await tap.getByMediaIds(media.map((item) => item.id));
       expect(full, hasLength(total));
+      // Banked rows must not be re-decoded: resume decodes exactly the
+      // remainder (total minus banked).
+      expect(
+        resumeHasher.calls,
+        total - partial.length,
+        reason: 'banked rows must not be re-decoded on resume',
+      );
 
       // ignore: avoid_print
       print(

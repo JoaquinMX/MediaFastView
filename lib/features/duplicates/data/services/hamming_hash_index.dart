@@ -48,13 +48,19 @@ const int _smallRadiusCutoff = 4;
 /// and never for scan-only populations, and few-distinct populations are
 /// answered from distinct-hash posting lists without any tree at all, so a
 /// repeated distance computation per row never happens for them.
+/// Cost-attribution note: construction medians exclude the deferred tree
+/// build — the first tree-path query carries it. Benchmarks that warm up
+/// before sampling therefore report steady-state query cost, not first-query
+/// cost; see the `steadyQueryMedianMs` column.
 abstract final class HammingHashIndex {
   /// Builds an index over a snapshot of [hashes].
   ///
-  /// The snapshot is a private copy: mutating [hashes] afterwards — or
-  /// holding no other reference — never changes query results.
+  /// The snapshot is a private, immutable copy: mutating [hashes]
+  /// afterwards — or holding no other reference — never changes query
+  /// results, and no in-class path can write it in place (which would
+  /// corrupt posting-list/tree invariants silently).
   factory HammingHashIndex(List<int> hashes) {
-    final snapshot = List<int>.of(hashes, growable: false);
+    final snapshot = List<int>.unmodifiable(hashes);
     if (snapshot.length <= _flatScanCrossover) {
       return _FlatHammingIndex(snapshot);
     }

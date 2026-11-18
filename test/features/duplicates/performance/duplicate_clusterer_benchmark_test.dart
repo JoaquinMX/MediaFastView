@@ -471,7 +471,7 @@ void main() {
       );
     }, timeout: const Timeout(Duration(minutes: 10)));
 
-    test('index build, first-query split and amortized batch queries', () {
+    test('index build, steady-query split and amortized batch queries', () {
       final radii = DuplicateSensitivity.values
           .map((sensitivity) => sensitivity.threshold)
           .toList();
@@ -498,12 +498,52 @@ void main() {
               reps: size <= 10000 ? 3 : 2,
             );
             final index = HammingHashIndex(hashes);
-            final firstQuerySamples = _measureMs(
+            // Steady-state query cost: 2 warmups already ran on this index,
+            // so the lazily-built BK-tree (if this path needs one) is built
+            // during warmup and the samples below exclude it. Construction
+            // medians likewise exclude the deferred build; the first
+            // tree-path query in production carries it (see class doc).
+            final steadyQuerySamples = _measureMs(
               () {
                 index.within(allQueries.first, radius);
               },
               warmups: 2,
               reps: 5,
+            );
+            // Planted queries: derived from real population members at
+            // fixed small distances (exact, 2-bit, 10-bit flips), so the
+            // index-vs-flat gate below cannot pass vacuously — the exact
+            // and 2-flip plants match at every radius (4/8/12), the 10-flip
+            // plant at r=12. Random 64-bit queries almost never hit, so
+            // without these the gate reduces to 0 == 0.
+            final planted = <int>[
+              hashes[0],
+              hashes[7] ^ 0x3,
+              hashes[13] ^ 0x3FF,
+            ];
+            var plantedIndexed = 0;
+            var plantedFlat = 0;
+            for (final query in planted) {
+              plantedIndexed += index.within(query, radius).length;
+              for (final hash in hashes) {
+                if (hammingDistance(hash, query) <= radius) {
+                  plantedFlat++;
+                }
+              }
+            }
+            expect(
+              plantedIndexed,
+              plantedFlat,
+              reason:
+                  'planted index/scan agreement size=$size '
+                  '${density.key} r=$radius',
+            );
+            expect(
+              plantedIndexed,
+              greaterThan(0),
+              reason:
+                  'planted queries must hit size=$size '
+                  '${density.key} r=$radius',
             );
 
             for (final queryCount in queryCounts) {
@@ -546,8 +586,8 @@ void main() {
                 'index size=$size density=${density.key} radius=$radius '
                 'queries=$queryCount strategy=${index.queryStrategy(radius)} '
                 'buildMedianMs=${_median(buildSamples).toStringAsFixed(2)} '
-                'firstQueryMedianMs='
-                '${_median(firstQuerySamples).toStringAsFixed(3)} '
+                'steadyQueryMedianMs='
+                '${_median(steadyQuerySamples).toStringAsFixed(3)} '
                 'batchMedianMs=${batchMedian.toStringAsFixed(2)} '
                 'amortizedPerQueryMs='
                 '${(batchMedian / queryCount).toStringAsFixed(3)} '
@@ -557,6 +597,41 @@ void main() {
           }
         }
       }
+    }, timeout: const Timeout(Duration(minutes: 10)));
+
+    test('dense wide-radius proxy agreement above oracle scale', () {
+      // The 50k sparse/dense r8/r12 cluster cells are skipped as
+      // construction-quadratic; the tight-neighborhood oracle covers
+      // agreement on 480 rows. This proxy covers dense r12 one order of
+      // magnitude higher (5k, ~1s from the measured 10k scaling) with the
+      // same flat-scan agreement + determinism gates used elsewhere here.
+      final hashes = _dense(5000, _seedDense);
+      const radius = 12;
+      final index = HammingHashIndex(hashes);
+      var indexedTotal = 0;
+      var flatTotal = 0;
+      for (var i = 0; i < hashes.length; i += 50) {
+        final query = hashes[i] ^ 0xF; // 4 flips: hits at r=12.
+        indexedTotal += index.within(query, radius).length;
+        for (final hash in hashes) {
+          if (hammingDistance(hash, query) <= radius) {
+            flatTotal++;
+          }
+        }
+      }
+      expect(
+        indexedTotal,
+        flatTotal,
+        reason: 'dense-5k proxy index/scan agreement r=12',
+      );
+      expect(indexedTotal, greaterThan(0));
+      final first = clusterHashIndexes(hashes, radius);
+      final second = clusterHashIndexes(hashes, radius);
+      expect(
+        _groupsChecksum(first, hashes),
+        _groupsChecksum(second, hashes),
+        reason: 'dense-5k proxy determinism r=12',
+      );
     }, timeout: const Timeout(Duration(minutes: 10)));
   });
 }

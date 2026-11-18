@@ -714,8 +714,12 @@ void main() {
         library[1].id: _hashFor(library[1], 1),
         library[2].id: _hashFor(library[2], 0xFFFF),
       };
+      // One repository instance throughout: the reversed-order and
+      // metadata-change loads below must defeat a live snapshot cache,
+      // not a brand-new instance with nothing cached.
+      final fakeMedia = _FakeMediaRepository(library);
       final repository = DuplicateRepositoryImpl(
-        mediaRepository: _FakeMediaRepository(library),
+        mediaRepository: fakeMedia,
         hashDataSource: _FakeHashDataSource(store),
         dismissedDataSource: _FakeDismissedDataSource(),
       );
@@ -725,28 +729,20 @@ void main() {
       );
       expect(membershipOf(baseline), hasLength(1));
 
-      // Reversed input order: same membership sets, no stale index reuse.
-      final reversed = DuplicateRepositoryImpl(
-        mediaRepository: _FakeMediaRepository(library.reversed.toList()),
-        hashDataSource: _FakeHashDataSource(store),
-        dismissedDataSource: _FakeDismissedDataSource(),
-      );
-      final reversedGroups = await reversed.loadGroups(
+      // Reversed input order on the SAME instance: same membership sets,
+      // no stale index reuse.
+      fakeMedia.media = library.reversed.toList();
+      final reversedGroups = await repository.loadGroups(
         sensitivity: DuplicateSensitivity.strict,
         keeperStrategy: KeeperStrategy.highestResolution,
       );
       expect(membershipOf(reversedGroups), membershipOf(baseline));
 
       // Metadata-only change without a hash refresh makes the row stale, so
-      // the group dissolves on the next load.
+      // the group dissolves on the next load of the same instance.
       final changed = library[1].copyWith(size: library[1].size + 1);
-      final changedLibrary = <MediaEntity>[library[0], changed, library[2]];
-      final changedRepository = DuplicateRepositoryImpl(
-        mediaRepository: _FakeMediaRepository(changedLibrary),
-        hashDataSource: _FakeHashDataSource(store),
-        dismissedDataSource: _FakeDismissedDataSource(),
-      );
-      final afterMetadata = await changedRepository.loadGroups(
+      fakeMedia.media = <MediaEntity>[library[0], changed, library[2]];
+      final afterMetadata = await repository.loadGroups(
         sensitivity: DuplicateSensitivity.strict,
         keeperStrategy: KeeperStrategy.highestResolution,
       );

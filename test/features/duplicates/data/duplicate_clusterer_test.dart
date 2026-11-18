@@ -58,6 +58,18 @@ void main() {
       ]);
     });
 
+    test('threshold 64 and above groups every pair', () {
+      final hashes = <int>[-1, -2, 0x7FFFFFFFFFFFFFFF, 0];
+      // The maximum Hamming distance over 64-bit pairs is 64, so the >=64
+      // match-everything path yields a single group in input order.
+      expect(clusterHashIndexes(hashes, 64), [
+        <int>[0, 1, 2, 3],
+      ]);
+      expect(clusterHashIndexes(hashes, 100), [
+        <int>[0, 1, 2, 3],
+      ]);
+    });
+
     test('reordered multisets preserve deterministic component membership', () {
       final first = <int>[0, 1, 3, 0xFFFF, 0xFFFE, 27];
       final reordered = <int>[0xFFFE, 3, 0xFFFF, 27, 1, 0];
@@ -73,7 +85,21 @@ void main() {
 
       for (final threshold in [0, 1, 2, 3, 4, 8, 12]) {
         final actual = members(clusterHashIndexes(first, threshold), first);
-        final repeated = members(clusterHashIndexes(first, threshold), first);
+        // Repeat stability over a defensive copy: a second call over equal
+        // input must agree, AND the call must never mutate its input. The
+        // posting-list dedup builds its own map; an in-place sort here
+        // would corrupt the caller's row order and fail the snapshot gate.
+        final probe = List<int>.of(first);
+        final repeated = members(
+          clusterHashIndexes(probe, threshold),
+          probe,
+        );
+        expect(
+          probe,
+          first,
+          reason: 'clusterHashIndexes must not mutate its input',
+        );
+        expect(repeated, actual);
         final shuffled = members(
           clusterHashIndexes(reordered, threshold),
           reordered,

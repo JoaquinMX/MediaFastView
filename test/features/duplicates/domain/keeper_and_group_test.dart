@@ -241,13 +241,16 @@ void main() {
       );
     });
 
-    test('full ties keep the earliest input candidate', () {
-      // Identical quality signals except id order reversed vs input order:
-      // the stable-sort base returns the first input element only when ids
-      // also tie; here ids differ so winner is deterministic by id, but a
-      // fully identical pair must keep input order.
-      final first = buildCandidate(
-        'same',
+    test('full ties fall back to id order deterministically', () {
+      // All quality signals tied: the id is the final tiebreak with
+      // higher-is-better direction, so the single-pass maximum keeps the
+      // lexicographically LARGEST id regardless of input order.
+      // (Earliest-wins on a bitwise-full tie is unobservable through the
+      // returned id string; input-order determinism is pinned here and by
+      // the reversed/permuted test below, and single-pass/base parity by
+      // the cross-check here and the fuzz test.)
+      DuplicateCandidate tied(String id) => buildCandidate(
+        id,
         0,
         width: 100,
         height: 100,
@@ -255,22 +258,16 @@ void main() {
         modified: DateTime(2020),
         path: '/same.jpg',
       );
-      final second = buildCandidate(
-        'same',
-        0,
-        width: 100,
-        height: 100,
-        size: 1000,
-        modified: DateTime(2020),
-        path: '/same.jpg',
-      );
-      final list = [first, second];
-      final keeper = KeeperStrategy.highestResolution.selectKeeperId(list);
-      expect(keeper, 'same');
-      expect(
-        baseSelectKeeperId(KeeperStrategy.highestResolution, list),
-        keeper,
-      );
+      final low = tied('aaa');
+      final high = tied('zzz');
+      for (final strategy in KeeperStrategy.values) {
+        expect(strategy.selectKeeperId([low, high]), 'zzz');
+        expect(strategy.selectKeeperId([high, low]), 'zzz');
+        expect(
+          baseSelectKeeperId(strategy, [high, low]),
+          strategy.selectKeeperId([low, high]),
+        );
+      }
     });
 
     test('reversed and permuted inputs pick the same keeper', () {

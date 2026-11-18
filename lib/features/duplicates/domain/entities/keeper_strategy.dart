@@ -22,8 +22,9 @@ extension KeeperStrategyX on KeeperStrategy {
     assert(candidates.isNotEmpty, 'A group always has at least one candidate');
     // Single-pass maximum under [_compare]: identical winner to the former
     // copy-and-sort, without the O(k log k) sort or the copied list.
-    // Strict `> 0` keeps the earliest candidate on full ties, matching the
-    // stable sort's first-element win.
+    // Strict `> 0` keeps the earliest candidate on full ties: a deterministic
+    // earliest-wins guarantee (the former copy-and-sort relied on sort order,
+    // which Dart leaves unspecified on full ties).
     var best = candidates[0];
     for (var i = 1; i < candidates.length; i++) {
       final candidate = candidates[i];
