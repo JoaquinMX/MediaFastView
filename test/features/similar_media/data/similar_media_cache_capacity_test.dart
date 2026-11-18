@@ -1523,9 +1523,10 @@ void main() {
         nanJson: false,
       ),
       (
-        // The writer persists only the outer recipe while the reader rebuilds
-        // descriptor.recipe from that same field, so write validation alone
-        // observes the mismatch and must reject it.
+        // The write path normalizes the stored descriptor to the outer
+        // recipe (reproducing the old JSON round-trip, where the reader
+        // rebuilds descriptor.recipe from row['recipe']), so the mismatch
+        // is accepted and reads back normalized.
         name: 'mismatched outer and descriptor recipes',
         build: () => corpusDescriptor(
           visual: [corpusBytes([1])],
@@ -1631,11 +1632,36 @@ void main() {
         nanJson: entry.nanJson,
       );
       if (entry.name == 'mismatched outer and descriptor recipes') {
-        // Write validation rejects the mismatch, but the equivalent
-        // single-recipe disk record rebuilds both recipes from one field and
-        // stays consistent, so it must still read: no parity by construction.
-        expect(wrote, isFalse, reason: 'mismatched recipes must be rejected.');
+        // Write normalizes the stored descriptor to the outer recipe
+        // (old round-trip result), so both sides accept and the read-back
+        // descriptor.recipe equals the outer recipe.
+        expect(wrote, isTrue, reason: 'mismatched recipes must normalize.');
         expect(read, isTrue, reason: 'rebuilt record stays consistent.');
+        final normalizeRoot = await Directory.systemTemp.createTemp(
+          'similar-parity-normalize-',
+        );
+        addTearDown(() => normalizeRoot.delete(recursive: true));
+        final normalizeStore = SimilarMediaCacheStore(
+          rootDirectory: normalizeRoot,
+        );
+        await normalizeStore.writeDescription(
+          profileId: 'travel',
+          description: SimilarMediaCachedDescription(
+            path: path,
+            fingerprint: 'v1',
+            recipe: 'recipe1',
+            descriptor: descriptor,
+          ),
+        );
+        final normalized = await normalizeStore.readDescription(
+          profileId: 'travel',
+          path: path,
+          fingerprint: 'v1',
+          recipe: 'recipe1',
+        );
+        expect(normalized, isNotNull);
+        expect(normalized!.recipe, 'recipe1');
+        expect(normalized.descriptor.recipe, 'recipe1');
         continue;
       }
       expect(

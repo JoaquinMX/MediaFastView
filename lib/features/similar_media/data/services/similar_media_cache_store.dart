@@ -501,13 +501,6 @@ Future<dynamic> _decodeCacheRecord(String contents) async {
 /// acceptance rules without a JSON/base64 decode/re-encode round-trip.
 bool _isValidDescription(SimilarMediaCachedDescription value) {
   final descriptor = value.descriptor;
-  // The writer persists only value.recipe while the reader rebuilds
-  // descriptor.recipe from that same field, so a mismatch is inert today
-  // (single producer sets both); still rejected so write and read
-  // validation stay in lockstep if a second producer ever appears.
-  if (descriptor.recipe != value.recipe) {
-    return false;
-  }
   final count = descriptor.visualDescriptors.length;
   if (count == 0 || count > 12) {
     return false;
@@ -571,7 +564,11 @@ SimilarMediaCachedDescription _cloneDescription(
     recipe: value.recipe,
     timestampMs: value.timestampMs,
     descriptor: SimilarMediaDescriptor(
-      recipe: value.descriptor.recipe,
+      // Normalize to the canonical outer recipe before validation,
+      // reproducing the old JSON round-trip result: the writer persists
+      // only value.recipe and the reader rebuilds descriptor.recipe from
+      // that same field, so a native-echo mismatch is inert.
+      recipe: value.recipe,
       visualDescriptors: value.descriptor.visualDescriptors,
       subjects: value.descriptor.subjects,
       frameTimestampsMs: value.descriptor.frameTimestampsMs,

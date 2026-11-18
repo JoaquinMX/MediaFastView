@@ -617,7 +617,7 @@ Future<String> _encodeHistoryJson(
 }
 
 Future<dynamic> _decodeHistoryJson(String value) async {
-  if (value.length < 64 * 1024) {
+  if (value.length < _historyInlineByteThreshold) {
     return jsonDecode(value);
   }
   return Isolate.run(() => jsonDecode(value));
