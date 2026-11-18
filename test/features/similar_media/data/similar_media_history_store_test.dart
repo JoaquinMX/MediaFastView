@@ -71,6 +71,49 @@ void main() {
     expect(await store.load('profile-a'), isEmpty);
     expect(store.warningFor('profile-a'), contains('history unavailable'));
   });
+
+  test(
+    'unchanged last mode skips redundant writes but retries after failure',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'similar-history-suppress-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      var failPersistence = true;
+      var resolutions = 0;
+      final store = SimilarMediaHistoryStore(
+        directoryResolver: () async {
+          resolutions++;
+          if (failPersistence) {
+            throw StateError('history unavailable');
+          }
+          return root;
+        },
+      );
+
+      await store.saveLastMode('profile-a', SimilarMediaMode.subject);
+      expect(await store.loadLastMode('profile-a'), SimilarMediaMode.subject);
+      expect(store.warningFor('profile-a'), isNotNull);
+      final afterFailure = resolutions;
+      // A failed persistence must not be suppressed: retrying the same mode
+      // still attempts the write.
+      await store.saveLastMode('profile-a', SimilarMediaMode.subject);
+      expect(resolutions, greaterThan(afterFailure));
+      // The retry succeeds once storage recovers and clears the warning.
+      failPersistence = false;
+      await store.saveLastMode('profile-a', SimilarMediaMode.subject);
+      expect(store.warningFor('profile-a'), isNull);
+      // An unchanged, already-persisted mode performs no further IO.
+      final afterPersist = resolutions;
+      await store.saveLastMode('profile-a', SimilarMediaMode.subject);
+      expect(resolutions, afterPersist);
+      // A changed mode always persists.
+      await store.saveLastMode('profile-a', SimilarMediaMode.visual);
+      expect(resolutions, greaterThan(afterPersist));
+      final reopened = SimilarMediaHistoryStore(rootDirectory: root);
+      expect(await reopened.loadLastMode('profile-a'), SimilarMediaMode.visual);
+    },
+  );
 }
 
 SimilarMediaHistorySnapshot _snapshot(String profileId) {

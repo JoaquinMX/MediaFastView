@@ -3,9 +3,11 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_fast_view/features/similar_media/data/services/similar_media_cache_store.dart';
 import 'package:media_fast_view/features/similar_media/domain/entities/similar_media_descriptor.dart';
+import 'package:path/path.dart' as p;
 
 void main() {
   test(
@@ -1014,6 +1016,247 @@ void main() {
       ),
       isNull,
     );
+  });
+
+  test(
+    'typed validation rejects invalid descriptors without a decode round-trip',
+    () async {
+      final root = await Directory.systemTemp.createTemp('similar-validate-');
+      addTearDown(() => root.delete(recursive: true));
+      final store = SimilarMediaCacheStore(rootDirectory: root);
+
+      Future<void> expectRejected(
+        SimilarMediaDescriptor descriptor,
+        String reason,
+      ) async {
+        await expectLater(
+          store.writeDescription(
+            profileId: 'travel',
+            description: SimilarMediaCachedDescription(
+              path: '/video.mp4',
+              fingerprint: 'v1',
+              recipe: 'recipe1',
+              descriptor: descriptor,
+            ),
+          ),
+          throwsFormatException,
+          reason: reason,
+        );
+      }
+
+      SimilarMediaDescriptor descriptor({
+        required List<Uint8List> visual,
+        Map<String, double> subjects = const {'coast': 0.8},
+        List<int?>? frameTimestampsMs,
+        List<Map<String, double>>? frameSubjects,
+        int? durationMs,
+      }) => SimilarMediaDescriptor(
+        recipe: 'recipe1',
+        visualDescriptors: visual,
+        subjects: subjects,
+        frameTimestampsMs: frameTimestampsMs,
+        frameSubjects: frameSubjects,
+        durationMs: durationMs,
+      );
+
+      Uint8List bytes(List<int> values) => Uint8List.fromList(values);
+
+      // Empty and excessive descriptor lists.
+      await expectRejected(
+        descriptor(visual: const []),
+        'empty descriptor list must be rejected',
+      );
+      await expectRejected(
+        descriptor(visual: List.generate(13, (_) => bytes([1]))),
+        'more than 12 descriptors must be rejected',
+      );
+      // Inconsistent frame lengths.
+      await expectRejected(
+        descriptor(visual: [bytes([1])], frameTimestampsMs: const [1, 2]),
+        'frame timestamp length mismatch must be rejected',
+      );
+      await expectRejected(
+        descriptor(
+          visual: [bytes([1])],
+          frameSubjects: const [
+            {'coast': 0.5},
+            {'coast': 0.5},
+          ],
+        ),
+        'frame subject length mismatch must be rejected',
+      );
+      // Empty descriptor bytes.
+      await expectRejected(
+        descriptor(visual: [Uint8List(0)]),
+        'empty descriptor bytes must be rejected',
+      );
+      // Negative frame timestamps.
+      await expectRejected(
+        descriptor(
+          visual: [bytes([1]), bytes([2])],
+          frameTimestampsMs: const [10, -3],
+        ),
+        'negative frame timestamps must be rejected',
+      );
+      // Invalid confidences in subjects and frame subjects.
+      for (final confidence in [-0.1, 1.5, double.nan, double.infinity]) {
+        await expectRejected(
+          descriptor(
+            visual: [bytes([1])],
+            subjects: {'coast': confidence},
+          ),
+          'subject confidence $confidence must be rejected',
+        );
+        await expectRejected(
+          descriptor(
+            visual: [bytes([1])],
+            frameSubjects: [
+              {'coast': confidence},
+            ],
+          ),
+          'frame subject confidence $confidence must be rejected',
+        );
+      }
+      // Invalid durations.
+      await expectRejected(
+        descriptor(visual: [bytes([1])], durationMs: 0),
+        'zero duration must be rejected',
+      );
+      await expectRejected(
+        descriptor(visual: [bytes([1])], durationMs: -5),
+        'negative duration must be rejected',
+      );
+
+      // Boundary values are still accepted: 12 descriptors, confidences at
+      // 0.0/1.0, null timestamps, and a null duration.
+      await store.writeDescription(
+        profileId: 'travel',
+        description: SimilarMediaCachedDescription(
+          path: '/boundary.mp4',
+          fingerprint: 'v1',
+          recipe: 'recipe1',
+          descriptor: descriptor(
+            visual: List.generate(12, (_) => bytes([7])),
+            subjects: const {'low': 0.0, 'high': 1.0},
+          ),
+        ),
+      );
+      final accepted = await store.readDescription(
+        profileId: 'travel',
+        path: '/boundary.mp4',
+        fingerprint: 'v1',
+        recipe: 'recipe1',
+      );
+      expect(accepted, isNotNull);
+      expect(accepted!.descriptor.visualDescriptors, hasLength(12));
+
+      // Rejections never poison later writes for the same key.
+      await store.writeDescription(
+        profileId: 'travel',
+        description: _description(path: '/video.mp4', bytes: [9]),
+      );
+      expect(
+        (await store.readDescription(
+          profileId: 'travel',
+          path: '/video.mp4',
+          fingerprint: 'v1',
+        ))!
+            .descriptor
+            .visualDescriptors
+            .single,
+        [9],
+      );
+    },
+  );
+
+  test(
+    'caller descriptor byte mutation cannot poison warm or reopened reads',
+    () async {
+      final root = await Directory.systemTemp.createTemp('similar-own-');
+      addTearDown(() => root.delete(recursive: true));
+      final store = SimilarMediaCacheStore(rootDirectory: root);
+      final description = _description(path: '/video.mp4', bytes: [1, 2, 3]);
+      await store.writeDescription(
+        profileId: 'travel',
+        description: description,
+      );
+      // Mutate the caller's descriptor bytes after the write completes.
+      description.descriptor.visualDescriptors.single[0] = 99;
+      description.descriptor.visualDescriptors.single[1] = 88;
+      // The warm resident entry retains the original bytes.
+      final warm = await store.readDescription(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+        recipe: 'recipe1',
+      );
+      expect(warm, isNotNull);
+      expect(warm!.descriptor.visualDescriptors.single, [1, 2, 3]);
+      // The reopened disk entry retains the original bytes.
+      final reopened = SimilarMediaCacheStore(rootDirectory: root);
+      final cold = await reopened.readDescription(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+        recipe: 'recipe1',
+      );
+      expect(cold, isNotNull);
+      expect(cold!.descriptor.visualDescriptors.single, [1, 2, 3]);
+      // Mutating returned read bytes cannot poison later resident reads.
+      warm.descriptor.visualDescriptors.single[0] = 77;
+      final again = await store.readDescription(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+        recipe: 'recipe1',
+      );
+      expect(again!.descriptor.visualDescriptors.single, [1, 2, 3]);
+    },
+  );
+
+  test('normalized path aliases share one version-1 record file', () async {
+    final root = await Directory.systemTemp.createTemp('similar-alias-');
+    addTearDown(() => root.delete(recursive: true));
+    final store = SimilarMediaCacheStore(rootDirectory: root);
+    await store.writeDescription(
+      profileId: 'travel',
+      description: _description(path: '/photos/../video.mp4', bytes: [4, 5]),
+    );
+    // Warm reads resolve aliases through the shared normalized identity.
+    final warm = await store.readDescription(
+      profileId: 'travel',
+      path: '/./video.mp4',
+      fingerprint: 'v1',
+      recipe: 'recipe1',
+    );
+    expect(warm, isNotNull);
+    expect(warm!.descriptor.visualDescriptors.single, [4, 5]);
+    // Reopened reads resolve the same disk record through another alias.
+    final reopened = SimilarMediaCacheStore(rootDirectory: root);
+    final cold = await reopened.readDescription(
+      profileId: 'travel',
+      path: '/video.mp4',
+      fingerprint: 'v1',
+      recipe: 'recipe1',
+    );
+    expect(cold, isNotNull);
+    expect(cold!.descriptor.visualDescriptors.single, [4, 5]);
+    // Exactly one record file exists, named with the legacy version-1
+    // scheme: sha256(profile) directory and sha256([normalized, ts]) file.
+    final normalized = p.normalize(p.absolute('/video.mp4'));
+    final expectedSelection = sha256
+        .convert(utf8.encode(jsonEncode([normalized, null])))
+        .toString();
+    final expectedProfile = sha256.convert(utf8.encode('travel')).toString();
+    final files = <File>[];
+    await for (final entity in root.list(recursive: true, followLinks: false)) {
+      if (entity is File && entity.path.endsWith('.json')) {
+        files.add(entity);
+      }
+    }
+    expect(files, hasLength(1));
+    expect(p.basenameWithoutExtension(files.single.path), expectedSelection);
+    expect(p.basename(p.dirname(files.single.path)), expectedProfile);
   });
 }
 

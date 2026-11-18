@@ -29,6 +29,11 @@ class SimilarMediaHistoryStore {
       <String, List<SimilarMediaHistorySnapshot>>{};
   final Set<String> _loaded = <String>{};
   final Map<String, SimilarMediaMode> _lastModes = <String, SimilarMediaMode>{};
+  // Last mode confirmed on disk per profile. Comparing only the in-memory
+  // mode would suppress a retry after a failed persistence, so unchanged
+  // writes are skipped only when the persisted value already matches.
+  final Map<String, SimilarMediaMode?> _persistedModes =
+      <String, SimilarMediaMode?>{};
   final Map<String, Future<void>> _operations = <String, Future<void>>{};
   final Map<String, int> _generations = <String, int>{};
   final Set<String> _deletedProfiles = <String>{};
@@ -66,6 +71,13 @@ class SimilarMediaHistoryStore {
         return;
       }
       await _loadProfile(profileId);
+      if (_lastModes[profileId] == mode &&
+          _persistedModes[profileId] == mode) {
+        // Already persisted: skip the redundant disk write. A failed
+        // persistence leaves _persistedModes stale, so the retry below still
+        // flushes instead of being suppressed.
+        return;
+      }
       _lastModes[profileId] = mode;
       await _flush(profileId, _memory[profileId] ?? const []);
     });
@@ -112,6 +124,7 @@ class SimilarMediaHistoryStore {
     return _synchronized(profileId, () async {
       _memory[profileId] = <SimilarMediaHistorySnapshot>[];
       _lastModes.remove(profileId);
+      _persistedModes[profileId] = null;
       _loaded.add(profileId);
       try {
         final file = await _fileFor(profileId);
@@ -136,6 +149,7 @@ class SimilarMediaHistoryStore {
     return _synchronized(profileId, () async {
       _memory[profileId] = <SimilarMediaHistorySnapshot>[];
       _lastModes.remove(profileId);
+      _persistedModes[profileId] = null;
       _loaded.add(profileId);
       try {
         final file = await _fileFor(profileId);
@@ -182,6 +196,7 @@ class SimilarMediaHistoryStore {
     }
     values.sort((first, second) => second.createdAt.compareTo(first.createdAt));
     _memory[profileId] = values;
+    _persistedModes[profileId] = _lastModes[profileId];
   }
 
   Future<void> _flush(
@@ -192,13 +207,17 @@ class SimilarMediaHistoryStore {
       final file = await _fileFor(profileId);
       await file.parent.create(recursive: true);
       final temp = File('${file.path}.tmp');
-      final encoded = await _encodeHistoryJson(<String, dynamic>{
-        'version': 1,
-        'lastMode': _lastModes[profileId]?.name,
-        'snapshots': values.map(_toJson).toList(growable: false),
-      });
+      final encoded = await _encodeHistoryJson(
+        <String, dynamic>{
+          'version': 1,
+          'lastMode': _lastModes[profileId]?.name,
+          'snapshots': values.map(_toJson).toList(growable: false),
+        },
+        _historyContentUnits(values),
+      );
       await temp.writeAsString(encoded, flush: true);
       await temp.rename(file.path);
+      _persistedModes[profileId] = _lastModes[profileId];
       _storageWarnings.remove(profileId);
     } catch (error) {
       _warn(profileId, 'Could not persist similar-media history: $error');
@@ -451,8 +470,34 @@ class SimilarMediaHistoryStore {
 String _boundedHistoryWarning(String value) =>
     value.length <= 2000 ? value : value.substring(0, 2000);
 
-Future<String> _encodeHistoryJson(Map<String, dynamic> value) =>
-    Isolate.run(() => jsonEncode(value));
+// Small histories encode inline: measurements show Isolate.run adds
+// ~70-190us of fixed overhead while direct jsonEncode of such payloads costs
+// <100us. The content-unit count (snapshots + matches + issues, ~tens of KB
+// at the threshold) is derived from already-typed values, so no extra
+// serialization pass is needed; larger histories stay off the main isolate.
+const int _historyInlineContentUnits = 32;
 
-Future<dynamic> _decodeHistoryJson(String value) =>
-    Isolate.run(() => jsonDecode(value));
+int _historyContentUnits(List<SimilarMediaHistorySnapshot> values) {
+  var units = values.length;
+  for (final snapshot in values) {
+    units += snapshot.matches.length + snapshot.issues.length;
+  }
+  return units;
+}
+
+Future<String> _encodeHistoryJson(
+  Map<String, dynamic> value,
+  int contentUnits,
+) async {
+  if (contentUnits <= _historyInlineContentUnits) {
+    return jsonEncode(value);
+  }
+  return Isolate.run(() => jsonEncode(value));
+}
+
+Future<dynamic> _decodeHistoryJson(String value) async {
+  if (value.length < 64 * 1024) {
+    return jsonDecode(value);
+  }
+  return Isolate.run(() => jsonDecode(value));
+}
