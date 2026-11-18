@@ -92,20 +92,45 @@ class ExportSidecarsUseCase {
     // set is tracked separately so candidate folders and sorted progress
     // callbacks are unchanged: folders whose manifests end up empty still
     // advance progress.
-    final mediaByFolder = <String, List<MediaEntity>>{};
+    //
+    // Grouping is memoized two ways without changing observable output:
+    // normalized parents are cached by raw dirname (M media sharing folders
+    // normalize once per distinct dirname), and each retained record resolves
+    // its tags and favorite membership once here in a single pass over its
+    // tag ids. The manifest loop below reuses that resolution instead of
+    // scanning tag ids a second time.
+    final folderByRawDirname = <String, String>{};
+    final mediaByFolder = <String, List<_RetainedMedia>>{};
     final allMediaFolders = <String>{};
     for (final media in allMedia) {
       if (media.type == MediaType.directory) {
         continue;
       }
-      final folder = p.normalize(p.dirname(media.path));
+      final rawDirname = p.dirname(media.path);
+      var folder = folderByRawDirname[rawDirname];
+      if (folder == null) {
+        folder = p.normalize(rawDirname);
+        folderByRawDirname[rawDirname] = folder;
+      }
       allMediaFolders.add(folder);
-      final hasResolvableTag = media.tagIds.any(tagsById.containsKey);
+      List<TagEntity>? resolvedTags;
+      for (final tagId in media.tagIds) {
+        final tag = tagsById[tagId];
+        if (tag != null) {
+          (resolvedTags ??= <TagEntity>[]).add(tag);
+        }
+      }
       final isFavorite = favoriteMediaIds.contains(media.id);
-      if (!hasResolvableTag && !isFavorite) {
+      if ((resolvedTags == null || resolvedTags.isEmpty) && !isFavorite) {
         continue;
       }
-      mediaByFolder.putIfAbsent(folder, () => <MediaEntity>[]).add(media);
+      mediaByFolder.putIfAbsent(folder, () => <_RetainedMedia>[]).add(
+        _RetainedMedia(
+          media: media,
+          resolvedTags: resolvedTags ?? const <TagEntity>[],
+          isFavorite: isFavorite,
+        ),
+      );
     }
 
     final rootByFolder = <String, DirectoryEntity>{
@@ -132,6 +157,10 @@ class ExportSidecarsUseCase {
 
     final generatedAt = DateTime.now();
     final manifestsByFolder = <String, SidecarManifest>{};
+    // Final favorite totals per manifest folder (favorited files plus one
+    // when the folder itself is favorited), recorded at build time so the
+    // summary below never rescans accepted file entries.
+    final favoritesByFolder = <String, int>{};
     final sortedCandidateFolders = candidateFolders.toList()..sort();
     var processed = 0;
     // Folders that lost at least one file entry to an unsafe file name. The
@@ -143,24 +172,38 @@ class ExportSidecarsUseCase {
     for (final folder in sortedCandidateFolders) {
       final vocab = <String, SidecarTagDef>{};
       final files = <String, SidecarFileEntry>{};
+      // Collision-aware count of favorited entries in [files]: duplicate
+      // basenames overwrite with later entries winning, so the count tracks
+      // the current map (delta on replace) instead of incrementing per
+      // media record. A naive per-media counter would drift whenever an
+      // overwrite changes favorite status.
+      var fileFavorites = 0;
 
-      for (final media in mediaByFolder[folder] ?? const <MediaEntity>[]) {
+      for (final retained in mediaByFolder[folder] ??
+          const <_RetainedMedia>[]) {
+        final media = retained.media;
         if (!SidecarBackupRoot.isSafeFileName(media.name)) {
           unsafeNameFolders.add(folder);
           continue;
         }
         final tagNames = <String>[];
-        for (final tagId in media.tagIds) {
-          final tag = tagsById[tagId];
-          if (tag == null) {
-            continue;
-          }
+        for (final tag in retained.resolvedTags) {
           tagNames.add(tag.name);
           vocab[tag.name] = SidecarTagDef(color: tag.color);
         }
-        final isFavorite = favoriteMediaIds.contains(media.id);
+        final isFavorite = retained.isFavorite;
         if (tagNames.isEmpty && !isFavorite) {
           continue;
+        }
+        final previous = files[media.name];
+        if (previous != null) {
+          if (previous.favorite && !isFavorite) {
+            fileFavorites--;
+          } else if (!previous.favorite && isFavorite) {
+            fileFavorites++;
+          }
+        } else if (isFavorite) {
+          fileFavorites++;
         }
         files[media.name] = SidecarFileEntry(
           size: media.size,
@@ -198,6 +241,8 @@ class ExportSidecarsUseCase {
         continue;
       }
       manifestsByFolder[folder] = manifest;
+      favoritesByFolder[folder] =
+          fileFavorites + (folderFavorite ? 1 : 0);
       processed++;
       onProgress?.call(processed, sortedCandidateFolders.length);
     }
@@ -206,6 +251,10 @@ class ExportSidecarsUseCase {
     // root-relative path. No media-root filesystem access is needed to create a
     // metadata-only backup, so stale cached entries remain recoverable.
     final manifestsByRootId = <String, Map<String, SidecarManifest>>{};
+    // Favorite totals keyed exactly like [manifestsByRootId], so a duplicate
+    // relative-folder key replacing its manifest also replaces its total and
+    // the summary below only ever aggregates final accepted output.
+    final favoritesByRootRelative = <String, Map<String, int>>{};
     final rootsById = <String, DirectoryEntity>{};
     final failures = <String>{};
     for (final entry in manifestsByFolder.entries) {
@@ -223,17 +272,22 @@ class ExportSidecarsUseCase {
         root.id,
         () => <String, SidecarManifest>{},
       )[portableRelativeFolder] = entry.value;
+      favoritesByRootRelative.putIfAbsent(
+        root.id,
+        () => <String, int>{},
+      )[portableRelativeFolder] = favoritesByFolder[entry.key]!;
     }
 
     // Folders rejected for unsafe file names are reported even when their
     // manifest never reached the root-assignment loop (empty after skips).
     // failures is a LinkedHashSet, so insertion order (and the resulting
-    // failures list order) matches the previous List-with-contains behavior.
-    for (final folder in sortedCandidateFolders) {
-      if (unsafeNameFolders.contains(folder)) {
-        failures.add(folder);
-      }
-    }
+    // failures list order) matches the previous List-with-contains behavior:
+    // unowned folders keep their assignment-loop positions first, then the
+    // already-sorted unsafeNameFolders set is appended late with exact
+    // deduplication (a folder that is both keeps its earlier position).
+    // This replaces rescanning every candidate folder with a single pass
+    // over only the unsafe set.
+    failures.addAll(unsafeNameFolders);
 
     final backupRoots = <SidecarBackupRoot>[
       for (final entry in manifestsByRootId.entries)
@@ -244,16 +298,21 @@ class ExportSidecarsUseCase {
         ),
     ];
 
-    // Count only manifests that made it into a saved-root record, accumulating
-    // over accepted output instead of a temporary manifest list.
+    // Count only manifests that made it into a saved-root record, reading
+    // the per-manifest favorite totals recorded at build time instead of
+    // rescanning every accepted file entry. files.length is O(1) on the
+    // final map, and the stored favorite totals already account for
+    // basename/relative-key overwrites, so the summary cannot drift from
+    // the shipped output.
     var manifestsSaved = 0;
     var filesCovered = 0;
     var favoritesCovered = 0;
-    for (final root in backupRoots) {
-      for (final manifest in root.manifestsByRelativeFolder.values) {
+    for (final entry in manifestsByRootId.entries) {
+      final favoritesByRelative = favoritesByRootRelative[entry.key]!;
+      for (final relativeEntry in entry.value.entries) {
         manifestsSaved++;
-        filesCovered += manifest.files.length;
-        favoritesCovered += _favoritesIn(manifest);
+        filesCovered += relativeEntry.value.files.length;
+        favoritesCovered += favoritesByRelative[relativeEntry.key]!;
       }
     }
 
@@ -267,15 +326,6 @@ class ExportSidecarsUseCase {
         failures: failures.toList(),
       ),
     );
-  }
-
-  /// Number of favorite entries a manifest records: favorited files plus the
-  /// folder itself when favorited.
-  int _favoritesIn(SidecarManifest manifest) {
-    final favoriteFiles = manifest.files.values
-        .where((entry) => entry.favorite)
-        .length;
-    return favoriteFiles + (manifest.folderFavorite ? 1 : 0);
   }
 
   /// Roots ordered by descending raw path length, preserving original order
@@ -312,4 +362,23 @@ class ExportSidecarsUseCase {
     }
     return null;
   }
+}
+
+/// A media record retained for manifest building with its tag and favorite
+/// resolution computed once during grouping, so later stages never rescan
+/// its tag ids.
+class _RetainedMedia {
+  const _RetainedMedia({
+    required this.media,
+    required this.resolvedTags,
+    required this.isFavorite,
+  });
+
+  final MediaEntity media;
+
+  /// Tags from [MediaEntity.tagIds] that resolved against the tag snapshot,
+  /// in original tag-id order.
+  final List<TagEntity> resolvedTags;
+
+  final bool isFavorite;
 }
