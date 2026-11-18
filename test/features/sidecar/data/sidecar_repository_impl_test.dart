@@ -56,7 +56,6 @@ class _InstrumentedFileService implements SidecarFileService {
   bool scopeReleased = false;
   final List<String> requestedPaths = <String>[];
   final List<String> events = <String>[];
-  final List<String> startOrder = <String>[];
   final Map<String, Completer<void>> gates = <String, Completer<void>>{};
 
   @override
@@ -75,7 +74,6 @@ class _InstrumentedFileService implements SidecarFileService {
   Future<SidecarFileStat?> statFile(String filePath) async {
     launched++;
     requestedPaths.add(filePath);
-    startOrder.add(p.basename(filePath));
     inFlight++;
     if (inFlight > maxInFlight) {
       maxInFlight = inFlight;

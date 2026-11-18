@@ -2089,7 +2089,7 @@ void main() {
         tagIds: const <String>['t-keep'],
         directoryId: generateDirectoryId('/lib/a'),
       );
-      final beforeFirstTags = irrelevant.first.tagIds;
+      final beforeFirstTags = List<String>.of(irrelevant.first.tagIds);
       final root = DirectoryEntity(
         id: generateDirectoryId('/lib'),
         path: '/lib',

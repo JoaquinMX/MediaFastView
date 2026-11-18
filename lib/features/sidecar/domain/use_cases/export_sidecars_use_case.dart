@@ -283,11 +283,12 @@ class ExportSidecarsUseCase {
     // failures is a LinkedHashSet, so insertion order (and the resulting
     // failures list order) matches the previous List-with-contains behavior:
     // unowned folders keep their assignment-loop positions first, then the
-    // already-sorted unsafeNameFolders set is appended late with exact
-    // deduplication (a folder that is both keeps its earlier position).
-    // This replaces rescanning every candidate folder with a single pass
-    // over only the unsafe set.
-    failures.addAll(unsafeNameFolders);
+    // unsafe folders are appended late with exact deduplication (a folder
+    // that is both keeps its earlier position). The explicit sort pins the
+    // order to sorted-candidate order even though the unsafe set is already
+    // inserted in that order today. This replaces rescanning every
+    // candidate folder with a single pass over only the unsafe set.
+    failures.addAll(unsafeNameFolders.toList()..sort());
 
     final backupRoots = <SidecarBackupRoot>[
       for (final entry in manifestsByRootId.entries)

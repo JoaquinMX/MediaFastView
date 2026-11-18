@@ -375,7 +375,9 @@ void main() {
     test('backslash names stay accepted (posix basename behavior)', () {
       // On posix, '\' is an ordinary filename character: basename('a\\b')
       // is 'a\\b' itself, so these remain accepted — pinned to keep the
-      // validator byte-identical rather than newly strict.
+      // validator byte-identical rather than newly strict. This holds only
+      // because the feature is macOS/iOS-only (see _isSafeFileName); a
+      // backslash is a legal filename character there, never a separator.
       final decoded = serializer.decodeBackup(backupWithFile('back\\s.jpg'));
       expect(decoded, isNotNull);
       expect(

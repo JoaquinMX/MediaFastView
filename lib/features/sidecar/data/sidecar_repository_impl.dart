@@ -16,10 +16,15 @@ class SidecarRepositoryImpl implements SidecarRepository {
 
   final SidecarFileService fileService;
 
-  /// Maximum concurrent [SidecarFileService.statFile] calls within one folder.
-  /// Folders stay sequential so failure isolation and report ordering match
-  /// manifest iteration order.
-  static const int maxConcurrentStatsPerFolder = 8;
+  /// Maximum concurrent [SidecarFileService.statFile] calls in flight.
+  /// One aggregate budget shared across ALL folders in a single
+  /// resolveBackupRoot invocation (not per folder): folders launch in
+  /// manifest order into the shared queue and a freed slot is reused by
+  /// the next pending file via Future.any, so small folders overlap.
+  /// Failure isolation and report ordering still match manifest iteration
+  /// order because assembly (phase 3) is manifest-ordered regardless of
+  /// completion order.
+  static const int maxConcurrentStats = 8;
 
   @override
   Future<SidecarReadReport> resolveBackupRoot(
@@ -140,11 +145,18 @@ class SidecarRepositoryImpl implements SidecarRepository {
 
         while (next < pendingFolder.length || inFlight.isNotEmpty) {
           while (next < pendingFolder.length &&
-              inFlight.length < maxConcurrentStatsPerFolder) {
+              inFlight.length < maxConcurrentStats) {
             final taskIndex = next++;
+            // A folder that already failed stops competing for the shared
+            // budget: its remaining queued files are skipped at dequeue
+            // time instead of consuming slots whose results would be
+            // discarded.
+            if (failed[pendingFolder[taskIndex]]) {
+              continue;
+            }
             final task = runOne(taskIndex);
             inFlight.add(task);
-            task.whenComplete(() => inFlight.remove(task));
+            task.whenComplete(() => inFlight.remove(task)).ignore();
           }
           if (inFlight.isNotEmpty) {
             await Future.any(inFlight.toList(growable: false));
