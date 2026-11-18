@@ -248,4 +248,92 @@ void main() {
       }
     });
   });
+
+  group('standalone-manifest permissive filenames and ordering', () {
+    const serializer = SidecarSerializer();
+
+    Map<String, dynamic> manifestWithFiles(Map<String, dynamic> files) =>
+        <String, dynamic>{
+          'schema': kSidecarManifestSchema,
+          'version': kSidecarManifestVersion,
+          'generatedAt': DateTime.utc(2026, 7, 18).toIso8601String(),
+          'folderTags': <dynamic>[],
+          'folderFavorite': false,
+          'tags': <String, dynamic>{},
+          'files': files,
+        };
+
+    test('unsafe file names stay accepted in standalone manifests', () {
+      // Portable backups reject these same names; a standalone manifest is
+      // permissive and keeps whatever keys it finds.
+      final json = manifestWithFiles(<String, dynamic>{
+        '../evil.jpg': <String, dynamic>{'size': 1, 'mtimeMs': 2},
+        '/abs.jpg': <String, dynamic>{'size': 3, 'mtimeMs': 4},
+        '': <String, dynamic>{'size': 5, 'mtimeMs': 6},
+        'ok.jpg': <String, dynamic>{'size': 7, 'mtimeMs': 8},
+      });
+
+      final direct = SidecarManifest.fromJson(json)!;
+      expect(
+        direct.files.keys.toSet(),
+        <String>{'../evil.jpg', '/abs.jpg', '', 'ok.jpg'},
+      );
+      expect(direct.files['../evil.jpg']!.size, 1);
+
+      // Same permissiveness through the tolerant top-level decoder.
+      final decoded = serializer.decode(jsonEncode(json))!;
+      expect(
+        decoded.files.keys.toSet(),
+        <String>{'../evil.jpg', '/abs.jpg', '', 'ok.jpg'},
+      );
+      expect(decoded.files['/abs.jpg']!.mtimeMs, 4);
+    });
+
+    test('tag and file iteration order follows the JSON document order', () {
+      const raw =
+          '{"schema":"media-fast-view/tags","version":1,'
+          '"generatedAt":"2026-07-18T00:00:00.000Z",'
+          '"tags":{"zeta":{"color":1},"alpha":{"color":2},"mike":{"color":3}},'
+          '"files":{"z.jpg":{"size":1,"mtimeMs":1},'
+          '"a.jpg":{"size":2,"mtimeMs":2},"m.jpg":{"size":3,"mtimeMs":3}}}';
+
+      final manifest = serializer.decode(raw)!;
+
+      expect(manifest.tags.keys.toList(), <String>['zeta', 'alpha', 'mike']);
+      expect(
+        manifest.files.keys.toList(),
+        <String>['z.jpg', 'a.jpg', 'm.jpg'],
+      );
+    });
+
+    test('runtime-generic nested maps parse like typed ones', () {
+      final typed = manifestWithFiles(<String, dynamic>{
+        'a.jpg': <String, dynamic>{
+          'size': 4,
+          'mtimeMs': 5,
+          'tags': <dynamic>['T'],
+        },
+      })
+        ..['tags'] = <String, dynamic>{
+          'T': <String, dynamic>{'color': 6},
+        };
+      final generic = manifestWithFiles(<String, dynamic>{
+        'a.jpg': <dynamic, dynamic>{
+          'size': 4,
+          'mtimeMs': 5,
+          'tags': <dynamic>['T'],
+        },
+      })
+        ..['tags'] = <String, dynamic>{
+          'T': <dynamic, dynamic>{'color': 6},
+        };
+
+      final fromTyped = SidecarManifest.fromJson(typed)!;
+      final fromGeneric = SidecarManifest.fromJson(generic)!;
+
+      expect(fromGeneric.toJson(), equals(fromTyped.toJson()));
+      expect(fromGeneric.tags['T']!.color, 6);
+      expect(fromGeneric.files['a.jpg']!.tags, <String>['T']);
+    });
+  });
 }

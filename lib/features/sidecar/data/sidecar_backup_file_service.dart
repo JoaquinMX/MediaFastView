@@ -26,9 +26,8 @@ class FilePickerSidecarBackupFileService implements SidecarBackupFileService {
     String contents, {
     required String suggestedName,
   }) async {
-    final bytes = Uint8List.fromList(utf8.encode(contents));
-
     if (Platform.isIOS) {
+      final bytes = Uint8List.fromList(utf8.encode(contents));
       final path = await FilePicker.platform.saveFile(
         dialogTitle: 'Save Tags & Favorites Backup',
         fileName: suggestedName,
@@ -49,6 +48,11 @@ class FilePickerSidecarBackupFileService implements SidecarBackupFileService {
       if (path == null) {
         return false;
       }
+      // UTF-8 encoding is deferred until a destination is selected: a
+      // canceled dialog returns above and performs no encoding work at all.
+      // The iOS branch above keeps encoding first because its bytes are
+      // handed to the picker itself.
+      final bytes = Uint8List.fromList(utf8.encode(contents));
       await File(path).writeAsBytes(bytes, flush: true);
       return true;
     }

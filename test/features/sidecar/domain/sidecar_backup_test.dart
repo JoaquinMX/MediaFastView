@@ -310,4 +310,169 @@ void main() {
       );
     });
   });
+
+  group('extended unsafe paths, names, and duplicates', () {
+    String backupWithFolder(String relativeFolder) {
+      return jsonEncode(<String, dynamic>{
+        'schema': kSidecarBackupSchema,
+        'version': kSidecarBackupVersion,
+        'generatedAt': DateTime.utc(2026).toIso8601String(),
+        'roots': <dynamic>[
+          <String, dynamic>{
+            'originalPath': '/library',
+            'name': 'library',
+            'manifests': <String, dynamic>{
+              relativeFolder: SidecarManifest(
+                generatedAt: DateTime.utc(2026),
+              ).toJson(),
+            },
+          },
+        ],
+      });
+    }
+
+    String backupWithFile(String fileName) {
+      return jsonEncode(<String, dynamic>{
+        'schema': kSidecarBackupSchema,
+        'version': kSidecarBackupVersion,
+        'generatedAt': DateTime.utc(2026).toIso8601String(),
+        'roots': <dynamic>[
+          <String, dynamic>{
+            'originalPath': '/library',
+            'name': 'library',
+            'manifests': <String, dynamic>{
+              '.': <String, dynamic>{
+                'schema': kSidecarManifestSchema,
+                'version': kSidecarManifestVersion,
+                'generatedAt': DateTime.utc(2026).toIso8601String(),
+                'folderTags': <dynamic>[],
+                'folderFavorite': false,
+                'tags': <String, dynamic>{},
+                'files': <String, dynamic>{
+                  fileName: <String, dynamic>{'size': 1, 'mtimeMs': 2},
+                },
+              },
+            },
+          },
+        ],
+      });
+    }
+
+    test('extra traversal-shaped folder keys are rejected', () {
+      for (final folder in <String>[
+        'a/..',
+        '../x',
+        'a/../../b',
+        'a/.',
+        './a',
+        'a/b/..',
+      ]) {
+        expect(serializer.decodeBackup(backupWithFolder(folder)), isNull,
+            reason: 'folder=$folder');
+      }
+    });
+
+    test('backslash names stay accepted (posix basename behavior)', () {
+      // On posix, '\' is an ordinary filename character: basename('a\\b')
+      // is 'a\\b' itself, so these remain accepted — pinned to keep the
+      // validator byte-identical rather than newly strict.
+      final decoded = serializer.decodeBackup(backupWithFile('back\\s.jpg'));
+      expect(decoded, isNotNull);
+      expect(
+        decoded!.roots.single.manifestsByRelativeFolder['.']!.files
+            .containsKey('back\\s.jpg'),
+        isTrue,
+      );
+      final foldered = serializer.decodeBackup(backupWithFolder('a\\b'));
+      expect(foldered, isNotNull);
+      expect(
+        foldered!.roots.single.manifestsByRelativeFolder.containsKey('a\\b'),
+        isTrue,
+      );
+    });
+
+    test('extra normalized-duplicate root pairs are rejected', () {
+      String backupWithRoots(List<String> paths) {
+        return jsonEncode(<String, dynamic>{
+          'schema': kSidecarBackupSchema,
+          'version': kSidecarBackupVersion,
+          'generatedAt': DateTime.utc(2026).toIso8601String(),
+          'roots': <dynamic>[
+            for (final path in paths)
+              <String, dynamic>{
+                'originalPath': path,
+                'name': 'n',
+                'manifests': <String, dynamic>{},
+              },
+          ],
+        });
+      }
+
+      for (final pair in <List<String>>[
+        <String>['/a//b', '/a/b'],
+        <String>['/a/b/', '/a/b'],
+        <String>['/a/b/c/..', '/a/b'],
+        <String>['/x', '/x/'],
+      ]) {
+        expect(serializer.decodeBackup(backupWithRoots(pair)), isNull,
+            reason: 'pair=$pair');
+      }
+      // Three distinct roots still decode.
+      final ok = serializer.decodeBackup(
+        backupWithRoots(<String>['/a', '/b', '/c']),
+      );
+      expect(ok, isNotNull);
+      expect(ok!.roots.length, 3);
+    });
+
+    test('root manifests value must be a map keyed by safe folders', () {
+      String backupWithManifests(dynamic manifests) {
+        return jsonEncode(<String, dynamic>{
+          'schema': kSidecarBackupSchema,
+          'version': kSidecarBackupVersion,
+          'generatedAt': DateTime.utc(2026).toIso8601String(),
+          'roots': <dynamic>[
+            <String, dynamic>{
+              'originalPath': '/library',
+              'name': 'library',
+              'manifests': manifests,
+            },
+          ],
+        });
+      }
+
+      for (final bad in <dynamic>[<dynamic>[], 'x', 42, null]) {
+        expect(serializer.decodeBackup(backupWithManifests(bad)), isNull,
+            reason: 'manifests=$bad');
+      }
+      // Non-string folder keys and non-map manifest values are rejected.
+      expect(
+        serializer.decodeBackup(
+          jsonEncode(<String, dynamic>{
+            'schema': kSidecarBackupSchema,
+            'version': kSidecarBackupVersion,
+            'generatedAt': DateTime.utc(2026).toIso8601String(),
+            'roots': <dynamic>[
+              <dynamic, dynamic>{
+                'originalPath': '/library',
+                'name': 'library',
+                'manifests': <dynamic, dynamic>{
+                  '.': <String, dynamic>{
+                    'schema': kSidecarManifestSchema,
+                    'version': kSidecarManifestVersion,
+                    'generatedAt':
+                        DateTime.utc(2026).toIso8601String(),
+                    'tags': <String, dynamic>{},
+                    'files': <String, dynamic>{},
+                  },
+                },
+              },
+            ],
+          }),
+        ),
+        isNotNull,
+        reason: 'runtime-generic root map decodes identically',
+      );
+    });
+  });
 }

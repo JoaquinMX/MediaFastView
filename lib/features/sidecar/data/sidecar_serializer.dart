@@ -43,6 +43,10 @@ class SidecarSerializer {
   /// errors or non-map JSON. Single shared tolerant-parse site for both
   /// decode entry points (one jsonDecode per decode/decodeBackup call; no
   /// parse-count reduction is claimed).
+  ///
+  /// Maps already keyed by strings (everything `jsonDecode` produces) are
+  /// returned directly with no copy; other map implementations are eagerly
+  /// converted with the same observable result as before.
   static Map<String, dynamic>? _decodeJsonObject(String contents) {
     dynamic decoded;
     try {
@@ -50,9 +54,12 @@ class SidecarSerializer {
     } on FormatException {
       return null;
     }
-    if (decoded is! Map) {
-      return null;
+    if (decoded is Map<String, dynamic>) {
+      return decoded;
     }
-    return Map<String, dynamic>.from(decoded);
+    if (decoded is Map) {
+      return Map<String, dynamic>.from(decoded);
+    }
+    return null;
   }
 }
