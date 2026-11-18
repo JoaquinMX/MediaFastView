@@ -1625,6 +1625,89 @@ void main() {
       );
     }
   });
+
+  test(
+    'store-path clone contract rides the shared constructor copy both ways',
+    () async {
+      // Pins the load-bearing shared-constructor contract end to end:
+      // MediaAnalysisDescription
+      // (lib/features/media_analysis/domain/entities/media_analysis_description.dart)
+      // copies visualDescriptors via Uint8List.fromList, subjects via
+      // Map.unmodifiable, and every inner frameSubjects map via
+      // Map.unmodifiable(entry). The store performs no second deep copy, so
+      // if that constructor ever aliases caller maps or drops an
+      // unmodifiable view, this test fails loudly.
+      final root = await Directory.systemTemp.createTemp(
+        'similar-clone-contract-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final store = SimilarMediaCacheStore(rootDirectory: root);
+      final subjects = <String, double>{'coast': 0.8};
+      final frameSubjects = <Map<String, double>>[
+        <String, double>{'coast': 0.5},
+      ];
+      await store.writeDescription(
+        profileId: 'travel',
+        description: SimilarMediaCachedDescription(
+          path: '/video.mp4',
+          fingerprint: 'v1',
+          recipe: 'recipe1',
+          descriptor: SimilarMediaDescriptor(
+            recipe: 'recipe1',
+            visualDescriptors: [Uint8List.fromList([1])],
+            subjects: subjects,
+            frameSubjects: frameSubjects,
+          ),
+        ),
+      );
+      // Write side: mutating the caller-held maps after the write completes
+      // must not leak into the canonical resident entry.
+      subjects['coast'] = 0.1;
+      subjects['intruder'] = 0.9;
+      frameSubjects.single['coast'] = 0.1;
+      frameSubjects.single['intruder'] = 0.9;
+      final warm = await store.readDescription(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+        recipe: 'recipe1',
+      );
+      expect(warm, isNotNull);
+      expect(warm!.descriptor.subjects, {'coast': 0.8});
+      expect(
+        warm.descriptor.frameSubjects,
+        [
+          {'coast': 0.5},
+        ],
+      );
+      // Read side: the handed-out maps are the constructor's unmodifiable
+      // views, so mutation attempts throw and the next read is unaffected.
+      // If the constructor ever aliased mutable maps, these would succeed
+      // and poison the working set instead of throwing.
+      expect(
+        () => warm.descriptor.subjects['coast'] = 0.1,
+        throwsUnsupportedError,
+      );
+      expect(
+        () => warm.descriptor.frameSubjects.single['coast'] = 0.1,
+        throwsUnsupportedError,
+      );
+      final again = await store.readDescription(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+        recipe: 'recipe1',
+      );
+      expect(again, isNotNull);
+      expect(again!.descriptor.subjects, {'coast': 0.8});
+      expect(
+        again.descriptor.frameSubjects,
+        [
+          {'coast': 0.5},
+        ],
+      );
+    },
+  );
 }
 
 SimilarMediaCachedFailure _failure() => SimilarMediaCachedFailure(

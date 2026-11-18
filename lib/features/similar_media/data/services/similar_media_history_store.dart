@@ -93,12 +93,19 @@ class SimilarMediaHistoryStore {
         // one re-flush.
         final confirmed = _confirmedHistoryPaths[profileId];
         if (confirmed != null) {
-          final stat = await File(confirmed).stat();
-          if (stat.type != FileSystemEntityType.notFound &&
-              stat.size == _confirmedHistoryLengths[profileId] &&
-              stat.modified.millisecondsSinceEpoch ==
-                  _confirmedHistoryMtimes[profileId]) {
-            return;
+          try {
+            final stat = await File(confirmed).stat();
+            if (stat.type != FileSystemEntityType.notFound &&
+                stat.size == _confirmedHistoryLengths[profileId] &&
+                stat.modified.microsecondsSinceEpoch ==
+                    _confirmedHistoryMtimes[profileId]) {
+              return;
+            }
+          } on FileSystemException {
+            // A confirmation-stat failure (EACCES/EIO/ENOTDIR) falls through
+            // to the normal _flush below so failure semantics (warn +
+            // invalidate) match every other persistence failure instead of
+            // escaping the save call.
           }
         }
       }
@@ -199,6 +206,11 @@ class SimilarMediaHistoryStore {
     }
     _loaded.add(profileId);
     final values = <SimilarMediaHistorySnapshot>[];
+    // Tracks an unrecognised on-disk lastMode token: the in-memory mode still
+    // coerces to visual for callers, but the persisted record must NOT be
+    // treated as confirmed, or a later saveLastMode(visual) would skip
+    // forever and leave the stale token on disk.
+    var unknownLastModeToken = false;
     try {
       final file = await _fileFor(profileId);
       _confirmedHistoryPaths[profileId] = file.path;
@@ -206,12 +218,17 @@ class SimilarMediaHistoryStore {
         final stat = await file.stat();
         _confirmedHistoryLengths[profileId] = stat.size;
         _confirmedHistoryMtimes[profileId] =
-            stat.modified.millisecondsSinceEpoch;
+            stat.modified.microsecondsSinceEpoch;
         final decoded = await _decodeHistoryJson(await file.readAsString());
         final rawSnapshots = decoded is Map ? decoded['snapshots'] : decoded;
         if (decoded is Map && decoded['lastMode'] is String) {
+          final token = decoded['lastMode'] as String;
+          final known = SimilarMediaMode.values.any(
+            (mode) => mode.name == token,
+          );
+          unknownLastModeToken = !known;
           _lastModes[profileId] = SimilarMediaMode.values.firstWhere(
-            (mode) => mode.name == decoded['lastMode'],
+            (mode) => mode.name == token,
             orElse: () => SimilarMediaMode.visual,
           );
         }
@@ -231,7 +248,11 @@ class SimilarMediaHistoryStore {
     }
     values.sort((first, second) => second.createdAt.compareTo(first.createdAt));
     _memory[profileId] = values;
-    _persistedModes[profileId] = _lastModes[profileId];
+    // An unrecognised token coerces in memory but is never treated as
+    // persisted, so the next saveLastMode(visual) rewrites/normalizes the
+    // record instead of skipping on the coerced value.
+    _persistedModes[profileId] =
+        unknownLastModeToken ? null : _lastModes[profileId];
   }
 
   Future<void> _flush(
@@ -252,13 +273,23 @@ class SimilarMediaHistoryStore {
       );
       await temp.writeAsString(encoded, flush: true);
       await temp.rename(file.path);
+      // The path and mode are confirmed by the successful atomic rename
+      // above; only the length/mtime fast-path confirmation below may still
+      // fail. A stat failure here must not produce a spurious persistence
+      // warning or invalidate the persisted mode: it drops only the
+      // confirmation so the next unchanged save does at most one re-flush.
       _confirmedHistoryPaths[profileId] = file.path;
-      final stat = await file.stat();
-      _confirmedHistoryLengths[profileId] = stat.size;
-      _confirmedHistoryMtimes[profileId] =
-          stat.modified.millisecondsSinceEpoch;
       _persistedModes[profileId] = _lastModes[profileId];
       _storageWarnings.remove(profileId);
+      try {
+        final stat = await file.stat();
+        _confirmedHistoryLengths[profileId] = stat.size;
+        _confirmedHistoryMtimes[profileId] =
+            stat.modified.microsecondsSinceEpoch;
+      } catch (_) {
+        _confirmedHistoryLengths.remove(profileId);
+        _confirmedHistoryMtimes.remove(profileId);
+      }
     } catch (error) {
       // A failed flush may leave snapshots memory-only while the on-disk
       // file (and its mode) is unchanged: invalidate the persisted-mode

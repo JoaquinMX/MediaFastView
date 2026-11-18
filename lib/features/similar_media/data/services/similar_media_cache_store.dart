@@ -538,13 +538,23 @@ bool _validConfidences(Map<String, double> subjects) {
 /// (MediaAnalysisDescription in
 /// lib/features/media_analysis/domain/entities/media_analysis_description.dart)
 /// copies every collection into unmodifiable views: descriptor bytes via
-/// Uint8List.fromList, subjects via Map.unmodifiable, and each inner
-/// frameSubjects map via Map.unmodifiable(entry) inside a list mapping — so
-/// nested maps are deep enough (fresh outer map per inner map; values are
-/// doubles) that passing the canonical references through retains the
-/// ownership boundary without a second copy here: callers can neither poison
-/// the working set through write arguments nor through bytes/maps returned
-/// from reads.
+/// Uint8List.fromList per entry, subjects via Map.unmodifiable(subjects),
+/// and each inner frameSubjects map via Map.unmodifiable(entry) inside a
+/// list mapping — so nested maps are deep enough (fresh outer map per inner
+/// map; values are doubles) that passing the canonical references through
+/// retains the ownership boundary without a second copy here: callers can
+/// neither poison the working set through write arguments nor through
+/// bytes/maps returned from reads.
+/// Load-bearing dependency: this clone performs NO local deep copy of the
+/// subject maps or bytes beyond that constructor. If the shared constructor
+/// ever stops copying (aliases caller lists/maps, drops an unmodifiable
+/// view, or shares an inner frameSubjects map), the store's ownership
+/// boundary breaks silently. The dedicated end-to-end clone-contract test in
+/// test/features/similar_media/data/similar_media_cache_capacity_test.dart
+/// (write with caller-held mutable subjects/frameSubjects maps, mutate the
+/// caller maps, warm read unaffected; then attempt to mutate the maps
+/// returned by readDescription, next read unaffected) fails loudly on any
+/// such constructor change.
 SimilarMediaCachedDescription _cloneDescription(
   SimilarMediaCachedDescription value,
 ) {

@@ -1,5 +1,7 @@
+import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_fast_view/features/duplicates/domain/entities/image_lookup_source.dart';
 import 'package:media_fast_view/features/media_library/domain/entities/media_entity.dart';
@@ -194,6 +196,72 @@ void main() {
       expect(
         await afterDelete.loadLastMode('profile-a'),
         SimilarMediaMode.subject,
+      );
+    },
+  );
+
+  test(
+    'confirmation stat failure falls through to flush with a warning',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'similar-history-stat-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final store = SimilarMediaHistoryStore(rootDirectory: root);
+      await store.saveLastMode('profile-a', SimilarMediaMode.subject);
+      expect(store.warningFor('profile-a'), isNull);
+
+      // Replace the confirmed history directory with a regular file so the
+      // skip-path confirmation stat on the last confirmed path throws
+      // ENOTDIR (FileSystemException) instead of returning a status.
+      final file = await _historyFile(root);
+      final parent = file.parent;
+      await parent.delete(recursive: true);
+      await File(parent.path).writeAsString('Not a directory.');
+
+      // Must not throw: the stat failure falls through to the normal _flush
+      // path, which also fails here and publishes a storage warning — the
+      // same degradation as any other persistence failure.
+      await store.saveLastMode('profile-a', SimilarMediaMode.subject);
+      expect(store.warningFor('profile-a'), isNotNull);
+    },
+  );
+
+  test(
+    'unknown on-disk lastMode token is normalized instead of skipped',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'similar-history-unknown-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final digest = sha256.convert(utf8.encode('profile-a')).toString();
+      final file = File(
+        '${root.path}/similar_media/history_$digest.json',
+      );
+      await file.parent.create(recursive: true);
+      await file.writeAsString(
+        jsonEncode(<String, dynamic>{
+          'version': 1,
+          'lastMode': 'mystery',
+          'snapshots': <dynamic>[],
+        }),
+        flush: true,
+      );
+
+      final store = SimilarMediaHistoryStore(rootDirectory: root);
+      // Unknown tokens still coerce for callers.
+      expect(await store.loadLastMode('profile-a'), SimilarMediaMode.visual);
+      await store.saveLastMode('profile-a', SimilarMediaMode.visual);
+
+      // The stale token must be rewritten, not skipped: a fresh read sees a
+      // clean visual token.
+      final rewritten =
+          jsonDecode(await file.readAsString()) as Map<String, dynamic>;
+      expect(rewritten['lastMode'], SimilarMediaMode.visual.name);
+      final reopened = SimilarMediaHistoryStore(rootDirectory: root);
+      expect(
+        await reopened.loadLastMode('profile-a'),
+        SimilarMediaMode.visual,
       );
     },
   );
