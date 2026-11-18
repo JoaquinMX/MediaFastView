@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -29,6 +31,9 @@ class ProfileManagementDialog extends ConsumerStatefulWidget {
     final guard = _guardOf(context);
     if (guard != null) {
       if (!guard.tryAcquire()) {
+        LoggingService.instance.debug(
+          'Profile create already in progress; ignoring duplicate request',
+        );
         return;
       }
       try {
@@ -39,6 +44,10 @@ class ProfileManagementDialog extends ConsumerStatefulWidget {
       return;
     }
     if (!_staticAcquire()) {
+      LoggingService.instance.debug(
+        'Profile create already in progress (static); '
+        'ignoring duplicate request',
+      );
       return;
     }
     try {
@@ -73,6 +82,9 @@ class ProfileManagementDialog extends ConsumerStatefulWidget {
     final guard = _guardOf(context);
     if (guard != null) {
       if (!guard.tryAcquire()) {
+        LoggingService.instance.debug(
+          'Profile rename already in progress; ignoring duplicate request',
+        );
         return;
       }
       try {
@@ -83,6 +95,10 @@ class ProfileManagementDialog extends ConsumerStatefulWidget {
       return;
     }
     if (!_staticAcquire()) {
+      LoggingService.instance.debug(
+        'Profile rename already in progress (static); '
+        'ignoring duplicate request',
+      );
       return;
     }
     try {
@@ -123,6 +139,9 @@ class ProfileManagementDialog extends ConsumerStatefulWidget {
     final guard = _guardOf(context);
     if (guard != null) {
       if (!guard.tryAcquire()) {
+        LoggingService.instance.debug(
+          'Profile delete already in progress; ignoring duplicate request',
+        );
         return;
       }
       try {
@@ -133,6 +152,10 @@ class ProfileManagementDialog extends ConsumerStatefulWidget {
       return;
     }
     if (!_staticAcquire()) {
+      LoggingService.instance.debug(
+        'Profile delete already in progress (static); '
+        'ignoring duplicate request',
+      );
       return;
     }
     try {
@@ -217,6 +240,13 @@ class ProfileManagementDialog extends ConsumerStatefulWidget {
               'Deleted active profile $profileId with no remaining profiles; '
               'keeping the active id and refreshing the list',
             );
+            if (context.mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(
+                  content: Text('Select a profile to continue.'),
+                ),
+              );
+            }
           } else {
             await container
                 .read(activeProfileIdProvider.notifier)
@@ -238,20 +268,48 @@ class ProfileManagementDialog extends ConsumerStatefulWidget {
     });
   }
 
-  /// Redacts absolute-path-looking segments (`/...`) down to their basename,
-  /// so directory paths (home directory/username) never reach device logs.
-  /// Rename messages carry names only; delete/set_directory messages can carry
-  /// paths, so the same redaction applies wherever a message may hold one.
+  /// Redacts absolute-path-looking segments down to their basename, so
+  /// directory paths (home directory/username) never reach device logs.
+  ///
+  /// Covers Unix absolutes (including segments with interior spaces such as
+  /// `My Photos`), backslash/UNC forms and drive-letter forms. Every log arm
+  /// below routes through this helper; snackbars keep the human message.
   static String _redactPaths(String message) {
-    return message.replaceAllMapped(RegExp("/[^ \\n'\"]+"), (match) {
-      final path = match.group(0)!;
-      final parts = path
-          .split('/')
-          .where((segment) => segment.isNotEmpty)
-          .toList(growable: false);
-      return parts.isEmpty ? path : parts.last;
-    });
+    final withoutWindows = message.replaceAllMapped(
+      _windowsAbsolutePattern,
+      (match) => _basenameOf(match.group(0)!),
+    );
+    return withoutWindows.replaceAllMapped(
+      _unixAbsolutePattern,
+      (match) => _basenameOf(match.group(0)!),
+    );
   }
+
+  static String _basenameOf(String path) {
+    final parts = path
+        .split(RegExp(r'[/\\]'))
+        .where((segment) => segment.isNotEmpty)
+        .toList(growable: false);
+    return parts.isEmpty ? path : parts.last;
+  }
+
+  /// One path segment: no separators, whitespace limited to interior single
+  /// spaces, and no `:;,()[]` or quotes, so a trailing `: cause` never merges
+  /// into the redacted span while `My Photos`-style spaces stay one segment.
+  static const String _pathSegment =
+      "[^/\\\\\\s:'\";,\\[\\]()]+(?: +[^/\\\\\\s:'\";,\\[\\]()]+)*";
+
+  /// Matches `C:\...`, `C:/...`, `\\server\share\...` and `\rooted\...` forms.
+  static final RegExp _windowsAbsolutePattern = RegExp(
+    "(?:[A-Za-z]:[\\\\/]|\\\\\\\\|\\\\)"
+    "(?:$_pathSegment)"
+    "(?:[\\\\/](?:$_pathSegment))*",
+  );
+
+  /// Matches `/`-rooted runs, including segments with interior spaces.
+  static final RegExp _unixAbsolutePattern = RegExp(
+    "/(?:$_pathSegment)(?:/(?:$_pathSegment))*",
+  );
 
   /// Surfaces a validation failure instead of letting it die in the console.
   ///
@@ -264,8 +322,12 @@ class ProfileManagementDialog extends ConsumerStatefulWidget {
     try {
       await action();
     } on ProfileValidationException catch (error) {
+      // Names/ids ride inside the interpolated message, so the log carries a
+      // stable operation code + error class only; the snackbar keeps the
+      // human-readable message.
       LoggingService.instance.warning(
-        'Profile validation failed: ${_redactPaths('$error')}',
+        'Profile validation failed (code=profile-validation, '
+        'error=${error.runtimeType})',
       );
       if (context.mounted) {
         ScaffoldMessenger.of(
@@ -273,7 +335,9 @@ class ProfileManagementDialog extends ConsumerStatefulWidget {
         ).showSnackBar(SnackBar(content: Text(error.message)));
       }
     } on PersistenceError catch (error) {
-      LoggingService.instance.warning('Profile save failed: $error');
+      LoggingService.instance.warning(
+        'Profile save failed: ${_redactPaths('$error')}',
+      );
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
@@ -288,7 +352,26 @@ class ProfileManagementDialog extends ConsumerStatefulWidget {
       if (!error.message.contains('dispos')) {
         rethrow;
       }
-      LoggingService.instance.warning('Profile operation failed: $error');
+      LoggingService.instance.warning(
+        'Profile operation failed: ${_redactPaths('$error')}',
+      );
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Could not save changes. Please try again.'),
+          ),
+        );
+      }
+    } catch (error, stackTrace) {
+      // Any other throw (for example a FileSystemException from ancillary
+      // cleanup after the main write): an unawaited onPressed future must not
+      // die as an unhandled zone error with zero feedback, so log at error
+      // level and show the generic retry snackbar.
+      LoggingService.instance.error(
+        'Profile operation failed (${error.runtimeType}): '
+        '${_redactPaths('$error')}',
+        <String, dynamic>{'stackTrace': _redactPaths('$stackTrace')},
+      );
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
@@ -313,8 +396,12 @@ class ProfileManagementDialog extends ConsumerStatefulWidget {
     );
   }
 
-  // Serializes overlapping saves within one dialog instance; the static
-  // fallback below covers stray out-of-dialog callers with no dialog state.
+  // Serializes overlapping operations within one dialog instance: New/Rename/
+  // Delete acquire it through the static entry points, and row switches
+  // acquire it synchronously in onTap (a stale `busy` prop cannot serialize
+  // two rapid taps before rebuild; the state guard can). Refusals only log;
+  // the static fallback below covers stray out-of-dialog callers with no
+  // dialog state.
   static bool _staticBusy = false;
 
   static bool _staticAcquire() {
@@ -362,6 +449,9 @@ class _ProfileManagementDialogState
 
   Future<void> _create() async {
     if (!tryAcquire()) {
+      LoggingService.instance.debug(
+        'Profile create already in progress; ignoring duplicate request',
+      );
       return;
     }
     try {
@@ -414,6 +504,30 @@ class _ProfileManagementDialogState
   }
 }
 
+/// Switches the active profile, reporting a store failure as a retry snackbar
+/// instead of letting it die in the console.
+Future<void> _switchToProfile(
+  BuildContext context,
+  WidgetRef ref,
+  String profileId,
+) async {
+  try {
+    await ref.read(activeProfileIdProvider.notifier).switchTo(profileId);
+  } catch (error) {
+    LoggingService.instance.warning(
+      'Profile switch failed: '
+      '${ProfileManagementDialog._redactPaths('$error')}',
+    );
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Could not switch profile. Please try again.'),
+        ),
+      );
+    }
+  }
+}
+
 /// One profile row.
 ///
 /// Subscribes to its own slices only: the row's name string and its own
@@ -461,25 +575,30 @@ class _ProfileRow extends ConsumerWidget {
       title: Text(currentName),
       onTap: busy
           ? null
-          : () async {
-              try {
-                await ref
-                    .read(activeProfileIdProvider.notifier)
-                    .switchTo(profileId);
-              } catch (error) {
-                LoggingService.instance.warning(
-                  'Profile switch failed: $error',
-                );
-                if (context.mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text(
-                        'Could not switch profile. Please try again.',
-                      ),
-                    ),
-                  );
-                }
+          : () {
+              // Sync-acquire the dialog guard: two rapid taps on different
+              // rows before rebuild would both see a stale `busy == false`,
+              // so only the state guard serializes them. Same
+              // tryAcquire/finally discipline as New/Rename/Delete.
+              final guard = ProfileManagementDialog._guardOf(context);
+              if (guard == null) {
+                unawaited(_switchToProfile(context, ref, profileId));
+                return;
               }
+              if (!guard.tryAcquire()) {
+                LoggingService.instance.debug(
+                  'Profile switch already in progress; '
+                  'ignoring duplicate request',
+                );
+                return;
+              }
+              unawaited(() async {
+                try {
+                  await _switchToProfile(context, ref, profileId);
+                } finally {
+                  guard.release();
+                }
+              }());
             },
       trailing: Row(
         mainAxisSize: MainAxisSize.min,

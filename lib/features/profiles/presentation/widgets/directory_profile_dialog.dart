@@ -13,9 +13,8 @@ import '../../domain/profile_validation.dart';
 /// This is how a folder is shared: ticking another profile makes it appear there
 /// with no folder picker and no rescan, because it is the same row underneath —
 /// same bookmark, same scan cache.
-/// Basename of [path] (the last non-empty `/`- or `\`-separated segment),
-/// used to redact absolute directory paths out of device logs.
-String _basename(String path) {
+/// Basename of [path] (the last non-empty `/`- or `\`-separated segment).
+String _basenameOf(String path) {
   final parts = path
       .split(RegExp(r'[/\\]'))
       .where((segment) => segment.isNotEmpty)
@@ -23,15 +22,37 @@ String _basename(String path) {
   return parts.isEmpty ? path : parts.last;
 }
 
-/// Redacts occurrences of the absolute [directoryPath] in [message], replacing
-/// them with its basename. Log lines stay greppable without carrying the home
-/// directory (and username) into device logs. The user-facing snackbar keeps
-/// the full message.
-String _redactDirectoryPath(String message, String directoryPath) {
-  if (directoryPath.isEmpty) {
-    return message;
-  }
-  return message.replaceAll(directoryPath, _basename(directoryPath));
+/// One path segment: no separators, whitespace limited to interior single
+/// spaces, and no `:;,()[]` or quotes, so a trailing `: cause` or
+/// `, path = '...'` never merges into the redacted span while
+/// `My Photos`-style interior spaces stay one segment.
+const String _pathSegment =
+    "[^/\\\\\\s:'\";,\\[\\]()]+(?: +[^/\\\\\\s:'\";,\\[\\]()]+)*";
+
+/// Matches `C:\...`, `C:/...`, `\\server\share\...` and `\rooted\...` forms.
+final RegExp _windowsAbsolutePattern = RegExp(
+  "(?:[A-Za-z]:[\\\\/]|\\\\\\\\|\\\\)"
+  "(?:$_pathSegment)"
+  "(?:[\\\\/](?:$_pathSegment))*",
+);
+
+/// Matches `/`-rooted runs, including segments with interior spaces.
+final RegExp _unixAbsolutePattern = RegExp(
+  "/(?:$_pathSegment)(?:/(?:$_pathSegment))*",
+);
+
+/// Redacts absolute paths in [message] down to their basenames. Log lines
+/// stay greppable without carrying the home directory (and username) into
+/// device logs. The user-facing snackbar keeps the full message.
+String _redactPaths(String message) {
+  final withoutWindows = message.replaceAllMapped(
+    _windowsAbsolutePattern,
+    (match) => _basenameOf(match.group(0)!),
+  );
+  return withoutWindows.replaceAllMapped(
+    _unixAbsolutePattern,
+    (match) => _basenameOf(match.group(0)!),
+  );
 }
 
 class DirectoryProfileDialog extends ConsumerStatefulWidget {
@@ -147,7 +168,7 @@ class _DirectoryProfileDialogState
     } on ProfileValidationException catch (error) {
       LoggingService.instance.warning(
         'Directory profiles validation failed: '
-        '${_redactDirectoryPath('$error', widget.directory.path)}',
+        '${_redactPaths('$error')}',
       );
       // The dialog may have been dismissed mid-save, which disposes ref:
       // never touch ref (or setState) once unmounted.
@@ -160,7 +181,7 @@ class _DirectoryProfileDialogState
       return;
     } on PersistenceError catch (error) {
       LoggingService.instance.warning(
-        'Directory profiles save failed: $error',
+        'Directory profiles save failed: ${_redactPaths('$error')}',
       );
       if (!mounted) {
         return;

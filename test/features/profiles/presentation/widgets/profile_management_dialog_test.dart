@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -112,6 +113,50 @@ class _FailingSaveRepository implements ProfileRepository {
 
   @override
   Future<void> removeProfile(String id) => _delegate.removeProfile(id);
+}
+
+/// Fails every write with a caller-supplied message, so redaction of
+/// path-bearing persistence failures is observed through the real use case.
+class _MessageFailingSaveRepository implements ProfileRepository {
+  _MessageFailingSaveRepository(this._delegate, this.message);
+
+  final ProfileRepository _delegate;
+  final String message;
+
+  @override
+  Future<List<ProfileEntity>> getProfiles() => _delegate.getProfiles();
+
+  @override
+  Future<void> saveProfile(ProfileEntity profile) async {
+    throw PersistenceError(message);
+  }
+
+  @override
+  Future<void> removeProfile(String id) => _delegate.removeProfile(id);
+}
+
+/// Blocks the first active-profile write at a gate while counting every
+/// write, so two rapid row taps can land before the first switch completes.
+class _GatedCountingActiveProfileStore extends ActiveProfileStore {
+  _GatedCountingActiveProfileStore(this.gate);
+
+  Completer<void> gate;
+  final entered = Completer<void>();
+  int writes = 0;
+  String? stored;
+
+  @override
+  Future<String?> read() async => stored;
+
+  @override
+  Future<void> write(String profileId) async {
+    writes += 1;
+    if (!entered.isCompleted) {
+      entered.complete();
+    }
+    await gate.future;
+    stored = profileId;
+  }
 }
 
 /// Fails the next write only, then delegates, so a test can prove the guard
@@ -1180,13 +1225,20 @@ void main() {
         find.text('A profile named "Alpha" already exists'),
         findsOneWidget,
       );
+      // The log carries a stable operation code + error class only: the
+      // interpolated name must never reach device logs.
       expect(
         logs.messages.any(
           (message) =>
               message.contains('Profile validation failed') &&
-              message.contains('already exists'),
+              message.contains('ProfileValidationException') &&
+              message.contains('profile-validation'),
         ),
         isTrue,
+      );
+      expect(
+        logs.messages.any((message) => message.contains('already exists')),
+        isFalse,
       );
       expect((await fixture.storedProfiles()), hasLength(1));
     });
@@ -1323,6 +1375,237 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(ProfileManagementDialog), findsOneWidget);
       expect(find.text('Alpha'), findsOneWidget);
+    });
+
+    testWidgets(
+        'an unexpected cleanup failure logs at error and shows a retry '
+        'snackbar', (tester) async {
+      final fixture = _ManagementFixture();
+      await fixture.seed([
+        _profile('pa', 'Alpha'),
+        _profile('pb', 'Beta'),
+      ]);
+      final container = fixture.container(
+        activeId: 'pa',
+        extra: <Override>[
+          deleteProfileUseCaseProvider.overrideWithValue(
+            DeleteProfileUseCase(
+              fixture.repository,
+              fixture.sourcesFor,
+              cleanupLookup: (_) async {
+                throw FileSystemException(
+                  'cannot remove lookup history',
+                  '/Users/me/My Photos/lookup',
+                );
+              },
+            ),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      final logs = _CapturingLogOutput();
+      LoggingService.instance.addOutput(logs);
+      addTearDown(() => LoggingService.instance.removeOutput(logs));
+
+      await fixture.pumpDialog(tester, container);
+      await tester.pumpAndSettle();
+
+      // Deleting the non-active row still runs cleanup, which throws an
+      // unexpected FileSystemException after the org data is destroyed.
+      await tester.tap(_deleteButtonFor('Beta'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+      await tester.pumpAndSettle();
+
+      // The generic arm catches it: error-level log plus the retry snackbar,
+      // not an unhandled zone error with zero feedback.
+      expect(tester.takeException(), isNull);
+      expect(
+        find.text('Could not save changes. Please try again.'),
+        findsOneWidget,
+      );
+      expect(
+        logs.messages.any(
+          (message) =>
+              message.startsWith('LogLevel.error') &&
+              message.contains('Profile operation failed') &&
+              message.contains('FileSystemException'),
+        ),
+        isTrue,
+      );
+      // The cleanup path is redacted like every other log arm.
+      expect(
+        logs.messages.any(
+          (message) => message.contains('/Users/me/My Photos/lookup'),
+        ),
+        isFalse,
+      );
+      // The row survives: the throw landed before the profile removal.
+      expect(find.text('Beta'), findsOneWidget);
+      expect(
+        (await fixture.storedProfiles()).map((profile) => profile.id),
+        contains('pb'),
+      );
+    });
+
+    testWidgets(
+        'empty post-delete re-read keeps the delete report and signals '
+        'continuation', (tester) async {
+      final fixture = _ManagementFixture();
+      await fixture.seed([
+        _profile('pa', 'Alpha'),
+        _profile('pb', 'Beta'),
+      ]);
+      final flagged = _FlaggedGetProfilesUseCase(
+        GetProfilesUseCase(fixture.repository),
+      );
+      final container = fixture.container(
+        activeId: 'pa',
+        extra: <Override>[
+          getProfilesUseCaseProvider.overrideWithValue(flagged),
+        ],
+      );
+      addTearDown(container.dispose);
+      final logs = _CapturingLogOutput();
+      LoggingService.instance.addOutput(logs);
+      addTearDown(() => LoggingService.instance.removeOutput(logs));
+
+      await fixture.pumpDialog(tester, container);
+      await tester.pumpAndSettle();
+
+      // Drive only the post-delete re-read empty: the delete itself still runs
+      // against the real two-profile store and commits.
+      flagged.returnEmpty = true;
+
+      await tester.tap(_deleteButtonFor('Alpha'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+      await tester.pumpAndSettle();
+
+      // The committed delete is reported first ...
+      expect(tester.takeException(), isNull);
+      expect(find.textContaining('Deleted "Alpha"'), findsOneWidget);
+
+      // ... and the empty remainder surfaces a user-visible continuation
+      // signal on top of the warning log, instead of a silent dangling id.
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(find.text('Select a profile to continue.'), findsOneWidget);
+      expect(container.read(activeProfileIdProvider), 'pa');
+      expect(
+        logs.messages.any((message) => message.contains('no remaining')),
+        isTrue,
+      );
+    });
+
+    testWidgets(
+        'a persistence message carrying absolute paths is redacted in logs',
+        (tester) async {
+      final fixture = _ManagementFixture();
+      await fixture.seed([_profile('pa', 'Alpha')]);
+      final container = fixture.container(
+        activeId: 'pa',
+        extra: <Override>[
+          createProfileUseCaseProvider.overrideWithValue(
+            CreateProfileUseCase(
+              _MessageFailingSaveRepository(
+                fixture.repository,
+                'failure at /Users/me/My Photos/RedVault and '
+                r'C:\Users\me\BlueVault',
+              ),
+            ),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      final logs = _CapturingLogOutput();
+      LoggingService.instance.addOutput(logs);
+      addTearDown(() => LoggingService.instance.removeOutput(logs));
+
+      await fixture.pumpDialog(tester, container);
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('New profile'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'Zed');
+      await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(
+        find.text('Could not save changes. Please try again.'),
+        findsOneWidget,
+      );
+      // Basenames keep the line greppable; the absolute forms never land.
+      expect(
+        logs.messages.any(
+          (message) =>
+              message.contains('Profile save failed') &&
+              message.contains('RedVault') &&
+              message.contains('BlueVault'),
+        ),
+        isTrue,
+      );
+      expect(
+        logs.messages.any(
+          (message) => message.contains('/Users/me/My Photos/RedVault'),
+        ),
+        isFalse,
+      );
+      expect(
+        logs.messages.any(
+          (message) => message.contains(r'C:\Users\me\BlueVault'),
+        ),
+        isFalse,
+      );
+      expect(find.textContaining('RedVault'), findsNothing);
+      expect((await fixture.storedProfiles()), hasLength(1));
+    });
+
+    testWidgets('rapid taps on two rows start a single switch', (tester) async {
+      final fixture = _ManagementFixture();
+      await fixture.seed([
+        _profile('pa', 'Alpha'),
+        _profile('pb', 'Beta'),
+        _profile('pc', 'Gamma'),
+      ]);
+      final gate = Completer<void>();
+      final gatedStore = _GatedCountingActiveProfileStore(gate);
+      final container = fixture.container(
+        activeId: 'pa',
+        extra: <Override>[
+          activeProfileStoreProvider.overrideWithValue(gatedStore),
+        ],
+      );
+      addTearDown(container.dispose);
+      final logs = _CapturingLogOutput();
+      LoggingService.instance.addOutput(logs);
+      addTearDown(() => LoggingService.instance.removeOutput(logs));
+
+      await fixture.pumpDialog(tester, container);
+      await tester.pumpAndSettle();
+
+      // Two rapid taps before rebuild: the stale `busy` prop lets both onTap
+      // closures run, but the synchronously acquired dialog guard admits only
+      // the first switch.
+      await tester.tap(find.text('Beta'));
+      await tester.tap(find.text('Gamma'));
+      await gatedStore.entered.future;
+
+      expect(gatedStore.writes, 1);
+      expect(
+        logs.messages.any(
+          (message) => message.contains('already in progress'),
+        ),
+        isTrue,
+      );
+
+      gate.complete();
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(gatedStore.writes, 1);
+      expect(container.read(activeProfileIdProvider), 'pb');
     });
   });
 }

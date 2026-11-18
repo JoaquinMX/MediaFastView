@@ -45,12 +45,15 @@ class SetDirectoryProfilesUseCase {
     }
 
     final current = existing.profileIds.toSet();
-    // Compare the STORED list length (not the deduped set length) against the
-    // requested set: duplicate-id rows are not producible by current writers,
-    // but a duplicates-bearing row must still proceed to the normalising write
-    // below instead of early-outing as "unchanged".
-    if (existing.profileIds.length == requested.length &&
-        requested.containsAll(existing.profileIds)) {
+    // Compare SET to SET: the stored list length (not the deduped set length)
+    // must not gate the early-out, so stored ['a','b','a'] against requested
+    // {a,b,c} (3-vs-3 with different sets) still proceeds to the normalising
+    // write instead of early-outing as "unchanged". An equal set with a
+    // duplicates-bearing row still normalises for the same reason; only a
+    // duplicate-free row whose set already equals the request skips the write.
+    if (current.length == existing.profileIds.length &&
+        current.length == requested.length &&
+        current.containsAll(requested)) {
       return;
     }
 
