@@ -32,10 +32,22 @@ class _SidecarRootMappingDialog extends StatefulWidget {
 class _SidecarRootMappingDialogState extends State<_SidecarRootMappingDialog> {
   static const String _skipValue = '__skip__';
 
-  late final Map<String, String?> _selectedRootIds = <String, String?>{
-    for (final root in widget.preparation.unmatchedRoots)
-      root.originalPath: null,
-  };
+  static const DropdownMenuItem<String> _skipItem = DropdownMenuItem<String>(
+    value: _skipValue,
+    child: Text('Skip this folder'),
+  );
+
+  /// Dialog-lifetime selection state shared by every (lazily built) row.
+  ///
+  /// Rows are stateless views over this map: reserving, releasing, and
+  /// retaining selections all flow through [setState] here, so an offscreen
+  /// row's choice still reserves its root in every other instantiated row.
+  late Map<String, String?> _selectedRootIds;
+
+  /// Centralized reservation set derived from automatic mappings plus every
+  /// current selection. Updated only when selections or the preparation
+  /// change, never reallocated per build or per row.
+  late Set<String> _reservedRootIds;
 
   /// Dialog-lifetime cache: one immutable menu item per current root.
   ///
@@ -48,10 +60,22 @@ class _SidecarRootMappingDialogState extends State<_SidecarRootMappingDialog> {
   /// new preparation reusing the same list keeps the existing cache (the
   /// dialog is shown once per preparation via showDialog, so this path is
   /// not reached in practice).
-  late Map<String, DropdownMenuItem<String>> _cachedRootItems =
-      _buildCachedRootItems(widget.preparation.currentRoots);
-  late List<DirectoryEntity> _currentRootsSnapshot =
-      List<DirectoryEntity>.unmodifiable(widget.preparation.currentRoots);
+  late Map<String, DropdownMenuItem<String>> _cachedRootItems;
+  late List<DirectoryEntity> _currentRootsSnapshot;
+
+  @override
+  void initState() {
+    super.initState();
+    _selectedRootIds = <String, String?>{
+      for (final root in widget.preparation.unmatchedRoots)
+        root.originalPath: null,
+    };
+    _currentRootsSnapshot = List<DirectoryEntity>.unmodifiable(
+      widget.preparation.currentRoots,
+    );
+    _cachedRootItems = _buildCachedRootItems(widget.preparation.currentRoots);
+    _syncReservations();
+  }
 
   static Map<String, DropdownMenuItem<String>> _buildCachedRootItems(
     List<DirectoryEntity> roots,
@@ -68,6 +92,16 @@ class _SidecarRootMappingDialogState extends State<_SidecarRootMappingDialog> {
     };
   }
 
+  /// Recomputes the dialog-lifetime reservation set without allocating in
+  /// [build]. Call after any selection or preparation-identity change.
+  void _syncReservations() {
+    _reservedRootIds = <String>{
+      ...widget.preparation.automaticRootMappings.values,
+      for (final selected in _selectedRootIds.values)
+        if (selected != null) selected,
+    };
+  }
+
   @override
   void didUpdateWidget(covariant _SidecarRootMappingDialog oldWidget) {
     super.didUpdateWidget(oldWidget);
@@ -75,75 +109,103 @@ class _SidecarRootMappingDialogState extends State<_SidecarRootMappingDialog> {
       widget.preparation.currentRoots,
       oldWidget.preparation.currentRoots,
     )) {
-      _currentRootsSnapshot =
-          List<DirectoryEntity>.unmodifiable(widget.preparation.currentRoots);
-      _cachedRootItems =
-          _buildCachedRootItems(widget.preparation.currentRoots);
+      _currentRootsSnapshot = List<DirectoryEntity>.unmodifiable(
+        widget.preparation.currentRoots,
+      );
+      _cachedRootItems = _buildCachedRootItems(widget.preparation.currentRoots);
+    }
+    if (!identical(
+      widget.preparation.unmatchedRoots,
+      oldWidget.preparation.unmatchedRoots,
+    )) {
+      // Reconcile dialog-lifetime selections with the new unmatched identity:
+      // retain choices for paths that are still unmatched, default new paths
+      // to null (skip), and drop paths that are no longer unmatched so stale
+      // selections can never leak into Load results.
+      final reconciled = <String, String?>{
+        for (final root in widget.preparation.unmatchedRoots)
+          root.originalPath: _selectedRootIds[root.originalPath],
+      };
+      _selectedRootIds
+        ..clear()
+        ..addAll(reconciled);
+    }
+    if (!identical(
+          widget.preparation.currentRoots,
+          oldWidget.preparation.currentRoots,
+        ) ||
+        !identical(
+          widget.preparation.unmatchedRoots,
+          oldWidget.preparation.unmatchedRoots,
+        ) ||
+        !identical(
+          widget.preparation.automaticRootMappings,
+          oldWidget.preparation.automaticRootMappings,
+        )) {
+      _syncReservations();
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    // Derive every reserved id ONCE per build (O(A + U)): automatic mappings
-    // plus all current selections. Per-row filtering below stays O(U * C)
-    // but no longer re-derives the reserved set once per row (O(U * (A + U))).
-    final reservedRootIds = <String>{
-      ...widget.preparation.automaticRootMappings.values,
-      for (final selected in _selectedRootIds.values)
-        if (selected != null) selected,
-    };
+    // Hoisted once per build and shared by every instantiated row (instead of
+    // Theme.of per row per build).
+    final textTheme = Theme.of(context).textTheme;
+    final titleStyle = textTheme.titleSmall;
+    final pathStyle = textTheme.bodySmall;
+    // Explicitly bounded viewport height: keeps the lazy list bounded inside
+    // the dialog on large screens while still fitting small screens without
+    // overflow. The ListView below is bounded by Expanded inside this box, so
+    // it never hits an unbounded-height viewport exception.
+    final viewportHeight = (MediaQuery.sizeOf(context).height * 0.6)
+        .clamp(240.0, 520.0)
+        .toDouble();
+    final unmatched = widget.preparation.unmatchedRoots;
     return AlertDialog(
       title: const Text('Map Library Folders'),
       content: SizedBox(
         width: 560,
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              const Text(
-                'Some folders have moved since this backup was created. '
-                'Choose the current library folder for each saved folder, or '
-                'skip it.',
+        height: viewportHeight,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text(
+              'Some folders have moved since this backup was created. '
+              'Choose the current library folder for each saved folder, or '
+              'skip it.',
+            ),
+            const SizedBox(height: 12),
+            Expanded(
+              child: ListView.builder(
+                itemCount: unmatched.length,
+                itemBuilder: (context, index) {
+                  final savedRoot = unmatched[index];
+                  return _SidecarRootMappingRow(
+                    key: ValueKey<String>(
+                      'sidecar-root-mapping-row-${savedRoot.originalPath}',
+                    ),
+                    fieldKey: ValueKey<String>(
+                      'sidecar-root-mapping-${savedRoot.originalPath}',
+                    ),
+                    savedName: savedRoot.name,
+                    savedPath: savedRoot.originalPath,
+                    titleStyle: titleStyle,
+                    pathStyle: pathStyle,
+                    fieldValue:
+                        _selectedRootIds[savedRoot.originalPath] ?? _skipValue,
+                    items: _itemsFor(savedRoot.originalPath),
+                    onChanged: (value) {
+                      setState(() {
+                        _selectedRootIds[savedRoot.originalPath] =
+                            value == _skipValue ? null : value;
+                        _syncReservations();
+                      });
+                    },
+                  );
+                },
               ),
-              const SizedBox(height: 20),
-              for (final savedRoot in widget.preparation.unmatchedRoots) ...[
-                Text(
-                  savedRoot.name,
-                  style: Theme.of(context).textTheme.titleSmall,
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  savedRoot.originalPath,
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
-                const SizedBox(height: 8),
-                DropdownButtonFormField<String>(
-                  key: ValueKey<String>(
-                    'sidecar-root-mapping-${savedRoot.originalPath}',
-                  ),
-                  initialValue:
-                      _selectedRootIds[savedRoot.originalPath] ?? _skipValue,
-                  isExpanded: true,
-                  decoration: const InputDecoration(
-                    border: OutlineInputBorder(),
-                    labelText: 'Current library folder',
-                  ),
-                  items: _itemsFor(
-                    savedRoot.originalPath,
-                    reservedRootIds: reservedRootIds,
-                  ),
-                  onChanged: (value) {
-                    setState(() {
-                      _selectedRootIds[savedRoot.originalPath] =
-                          value == _skipValue ? null : value;
-                    });
-                  },
-                ),
-                const SizedBox(height: 20),
-              ],
-            ],
-          ),
+            ),
+          ],
         ),
       ),
       actions: [
@@ -166,26 +228,83 @@ class _SidecarRootMappingDialogState extends State<_SidecarRootMappingDialog> {
 
   /// Filtered item list for one row. Reuses the dialog-lifetime cached
   /// [DropdownMenuItem] instances; only the list itself is rebuilt, so every
-  /// row (not just an edited row) reflects the latest reservations on the
-  /// next build. The row's own selection is always retained.
+  /// instantiated row (not just an edited row) reflects the latest
+  /// centralized reservations on the next build. The row's own selection is
+  /// always retained.
   ///
-  /// [reservedRootIds] is derived once per [build] and shared across all rows
-  /// (O(A + U)); per-row filtering over the dialog-local snapshot stays
-  /// O(C) per row, O(U * C) for the dialog.
-  List<DropdownMenuItem<String>> _itemsFor(
-    String savedPath, {
-    required Set<String> reservedRootIds,
-  }) {
+  /// Reads the centralized [_reservedRootIds] (derived once per selection or
+  /// preparation change, O(A + U)); per-row filtering over the dialog-local
+  /// snapshot stays O(C) per instantiated row instead of O(U * C) for all
+  /// rows on every build.
+  List<DropdownMenuItem<String>> _itemsFor(String savedPath) {
     final ownSelected = _selectedRootIds[savedPath];
     return <DropdownMenuItem<String>>[
-      const DropdownMenuItem<String>(
-        value: _skipValue,
-        child: Text('Skip this folder'),
-      ),
+      _skipItem,
       for (final currentRoot in _currentRootsSnapshot)
         if (currentRoot.id == ownSelected ||
-            !reservedRootIds.contains(currentRoot.id))
+            !_reservedRootIds.contains(currentRoot.id))
           _cachedRootItems[currentRoot.id]!,
     ];
+  }
+}
+
+/// Stateless view over dialog-lifetime state for one lazily built row.
+///
+/// Holds no selection or reservation state of its own: [fieldValue], [items],
+/// and [onChanged] are all driven by [_SidecarRootMappingDialogState], so
+/// updating one instantiated row refreshes reservations across every other
+/// instantiated row on the next dialog build.
+class _SidecarRootMappingRow extends StatelessWidget {
+  const _SidecarRootMappingRow({
+    super.key,
+    required this.fieldKey,
+    required this.savedName,
+    required this.savedPath,
+    required this.titleStyle,
+    required this.pathStyle,
+    required this.fieldValue,
+    required this.items,
+    required this.onChanged,
+  });
+
+  final Key fieldKey;
+  final String savedName;
+  final String savedPath;
+  final TextStyle? titleStyle;
+  final TextStyle? pathStyle;
+  final String fieldValue;
+  final List<DropdownMenuItem<String>> items;
+  final ValueChanged<String?> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 20),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(savedName, style: titleStyle),
+          const SizedBox(height: 2),
+          Text(savedPath, style: pathStyle),
+          const SizedBox(height: 8),
+          DropdownButtonFormField<String>(
+            key: fieldKey,
+            // FormField syncs internal state from a changed initialValue in
+            // didUpdateWidget, so each parent rebuild pushes the centralized
+            // selection into the instantiated row. (The deprecated `value`
+            // alias maps to initialValue; pass initialValue directly.)
+            initialValue: fieldValue,
+            isExpanded: true,
+            decoration: const InputDecoration(
+              border: OutlineInputBorder(),
+              labelText: 'Current library folder',
+            ),
+            items: items,
+            onChanged: onChanged,
+          ),
+        ],
+      ),
+    );
   }
 }
