@@ -1411,9 +1411,10 @@ void main() {
       List<int?>? frameTimestampsMs,
       List<Map<String, double>>? frameSubjects,
       int? durationMs,
+      String recipe = 'recipe1',
     }) =>
         SimilarMediaDescriptor(
-          recipe: 'recipe1',
+          recipe: recipe,
           visualDescriptors: visual,
           subjects: subjects,
           frameTimestampsMs: frameTimestampsMs,
@@ -1521,6 +1522,17 @@ void main() {
         ),
         nanJson: false,
       ),
+      (
+        // The writer persists only the outer recipe while the reader rebuilds
+        // descriptor.recipe from that same field, so write validation alone
+        // observes the mismatch and must reject it.
+        name: 'mismatched outer and descriptor recipes',
+        build: () => corpusDescriptor(
+          visual: [corpusBytes([1])],
+          recipe: 'recipe2',
+        ),
+        nanJson: false,
+      ),
     ];
 
     Future<bool> writeAccepts(
@@ -1618,6 +1630,14 @@ void main() {
         path,
         nanJson: entry.nanJson,
       );
+      if (entry.name == 'mismatched outer and descriptor recipes') {
+        // Write validation rejects the mismatch, but the equivalent
+        // single-recipe disk record rebuilds both recipes from one field and
+        // stays consistent, so it must still read: no parity by construction.
+        expect(wrote, isFalse, reason: 'mismatched recipes must be rejected.');
+        expect(read, isTrue, reason: 'rebuilt record stays consistent.');
+        continue;
+      }
       expect(
         read,
         wrote,

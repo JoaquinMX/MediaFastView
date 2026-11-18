@@ -216,6 +216,11 @@ class SimilarMediaHistoryStore {
       _confirmedHistoryPaths[profileId] = file.path;
       if (await file.exists()) {
         final stat = await file.stat();
+        if (stat.size > _maximumHistoryRecordBytes) {
+          throw const FormatException(
+            'Similar-media history record exceeds its limit.',
+          );
+        }
         _confirmedHistoryLengths[profileId] = stat.size;
         _confirmedHistoryMtimes[profileId] =
             stat.modified.microsecondsSinceEpoch;
@@ -550,6 +555,14 @@ class SimilarMediaHistoryStore {
 
 String _boundedHistoryWarning(String value) =>
     value.length <= 2000 ? value : value.substring(0, 2000);
+
+// Upper bound for one history record on load. The legitimate payload is at
+// most 20 snapshots of matches/issues whose variable-length strings stay in
+// the KB range (bookmark payloads, diagnostics), so 32 MiB is comfortably
+// above it. The check runs on the file length before readAsString, mirroring
+// the cache store analogue: an externally replaced or corrupt record is
+// ignored with a profile warning and the next atomic _flush rewrites it.
+const int _maximumHistoryRecordBytes = 32 * 1024 * 1024;
 
 // Small histories encode inline: measurements show Isolate.run adds
 // ~70-190us of fixed overhead while direct jsonEncode of such payloads costs

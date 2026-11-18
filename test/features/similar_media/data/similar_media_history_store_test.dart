@@ -7,6 +7,8 @@ import 'package:media_fast_view/features/duplicates/domain/entities/image_lookup
 import 'package:media_fast_view/features/media_library/domain/entities/media_entity.dart';
 import 'package:media_fast_view/features/similar_media/data/services/similar_media_history_store.dart';
 import 'package:media_fast_view/features/similar_media/domain/entities/similar_media_history_snapshot.dart';
+import 'package:media_fast_view/features/similar_media/domain/entities/similar_media_issue.dart';
+import 'package:media_fast_view/features/similar_media/domain/entities/similar_media_match.dart';
 import 'package:media_fast_view/features/similar_media/domain/entities/similar_media_mode.dart';
 import 'package:media_fast_view/features/similar_media/domain/entities/similar_media_query.dart';
 import 'package:media_fast_view/features/similar_media/domain/entities/similar_media_source.dart';
@@ -265,6 +267,73 @@ void main() {
       );
     },
   );
+
+  test(
+    'over-limit history records are ignored with a warning and rewritten on next save',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'similar-history-overlimit-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final store = SimilarMediaHistoryStore(rootDirectory: root);
+      await store.save(_snapshot('profile-a'));
+
+      // Replace the valid record with a valid-but-over-limit one: one
+      // snapshot whose issue payload pushes the file past the load gate.
+      final file = await _historyFile(root);
+      final record =
+          jsonDecode(await file.readAsString()) as Map<String, dynamic>;
+      final first = Map<String, dynamic>.from(
+        (record['snapshots'] as List).first as Map,
+      );
+      first['issues'] = <dynamic>[
+        <String, dynamic>{
+          'kind': 'nativeFailure',
+          'message': 'x' * (33 * 1024 * 1024),
+        },
+      ];
+      record['snapshots'] = <dynamic>[first];
+      await file.writeAsString(jsonEncode(record), flush: true);
+      expect(await file.length(), greaterThan(32 * 1024 * 1024));
+
+      // The oversized record is ignored (not thrown, not loaded): the load
+      // degrades exactly like the cache store with a profile warning.
+      final fresh = SimilarMediaHistoryStore(rootDirectory: root);
+      expect(await fresh.load('profile-a'), isEmpty);
+      expect(fresh.warningFor('profile-a'), contains('exceeds its limit'));
+
+      // The next atomic flush rewrites a valid record and clears the warning.
+      await fresh.save(_snapshot('profile-a'));
+      expect(fresh.warningFor('profile-a'), isNull);
+      final reopened = SimilarMediaHistoryStore(rootDirectory: root);
+      final loaded = await reopened.load('profile-a');
+      expect(loaded, hasLength(1));
+      expect(loaded.single.id, 'snapshot-1');
+    },
+  );
+
+  test(
+    'a full twenty-snapshot maximum-field record loads below the size gate',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'similar-history-max-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final store = SimilarMediaHistoryStore(rootDirectory: root);
+      for (var index = 0; index < 20; index++) {
+        await store.save(_largeSnapshot('profile-a', index));
+      }
+      expect(await store.load('profile-a'), hasLength(20));
+
+      // The legitimate maximum stays comfortably below the load gate, so the
+      // size check cannot reject real records: 32 MiB mirrors the store bound.
+      final file = await _historyFile(root);
+      expect(await file.length(), lessThan(32 * 1024 * 1024));
+
+      final reopened = SimilarMediaHistoryStore(rootDirectory: root);
+      expect(await reopened.load('profile-a'), hasLength(20));
+    },
+  );
 }
 
 SimilarMediaHistorySnapshot _snapshot(String profileId) {
@@ -285,6 +354,56 @@ SimilarMediaHistorySnapshot _snapshot(String profileId) {
     ),
     matches: const [],
     issues: const [],
+  );
+}
+
+SimilarMediaHistorySnapshot _largeSnapshot(String profileId, int index) {
+  final source = ImageLookupSource(
+    path: '/source-$index.jpg',
+    name: 'source-$index.jpg',
+    size: 1,
+    lastModified: DateTime.utc(2026),
+    mediaType: MediaType.image,
+    // Security-scoped bookmark payloads vary into multi-KB: the dominant
+    // variable-length field of a legitimate record.
+    bookmarkData: 'b' * 8192,
+  );
+  return SimilarMediaHistorySnapshot(
+    id: 'snapshot-$index',
+    profileId: profileId,
+    createdAt: DateTime.utc(2026, 1, 1).add(Duration(seconds: index)),
+    query: SimilarMediaQuery(
+      source: SimilarMediaSource(media: source),
+      mode: SimilarMediaMode.visual,
+    ),
+    matches: <SimilarMediaMatch>[
+      for (var matchIndex = 0; matchIndex < 10; matchIndex++)
+        SimilarMediaMatch(
+          media: MediaEntity(
+            id: 'match-$index-$matchIndex',
+            path: '/match-$index-$matchIndex.jpg',
+            name: 'match-$index-$matchIndex.jpg',
+            type: MediaType.image,
+            size: 2,
+            lastModified: DateTime.utc(2026),
+            tagIds: const <String>[],
+            directoryId: 'library',
+            bookmarkData: 'm' * 2048,
+          ),
+          distance: 0.1,
+          sharedSubjects: const <String>['coast', 'sunset'],
+        ),
+    ],
+    issues: <SimilarMediaIssue>[
+      for (var issueIndex = 0; issueIndex < 5; issueIndex++)
+        SimilarMediaIssue(
+          kind: SimilarMediaIssueKind.nativeFailure,
+          message: 'Candidate $issueIndex failed.',
+          mediaId: 'issue-$index-$issueIndex',
+          mediaPath: '/issue-$index-$issueIndex.jpg',
+          diagnosticDetails: 'x' * 4096,
+        ),
+    ],
   );
 }
 

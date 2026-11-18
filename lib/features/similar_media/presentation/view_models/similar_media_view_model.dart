@@ -35,6 +35,13 @@ class SimilarMediaModeState {
        issues = List<SimilarMediaIssue>.unmodifiable(issues),
        stableMatchIds = List<String>.unmodifiable(stableMatchIds);
 
+  /// Private sharing bypasses the public constructor's unmodifiable wrap, so
+  /// every list argument must already be a canonical (unmodifiable) list:
+  /// either a previously published instance reused by identity (zero-alloc)
+  /// or a fresh unmodifiable copy. Callers route candidates through the
+  /// view-model canonical-list helper so a caller-owned mutable list can
+  /// never reach publicly reachable state, even where the issue-cap fast
+  /// paths return their input directly.
   SimilarMediaModeState._sharing({
     required this.phase,
     required this.progress,
@@ -628,12 +635,15 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
             SimilarMediaModeState._sharing(
               phase: SimilarMediaModePhase.running,
               progress: progress,
-              matches: matches,
-              issues: issues,
+              matches: _canonicalList(current.matches, matches),
+              issues: _canonicalList(current.issues, issues),
               query: query,
               isHistorySnapshot: false,
               runId: runId,
-              stableMatchIds: stableIds,
+              stableMatchIds: _canonicalList(
+                current.stableMatchIds,
+                stableIds,
+              ),
               sortClosestFirst: current.sortClosestFirst,
             ),
           );
@@ -666,12 +676,12 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
       final nextMode = SimilarMediaModeState._sharing(
         phase: phase,
         progress: result.progress,
-        matches: matches,
-        issues: issues,
+        matches: _canonicalList(current.matches, matches),
+        issues: _canonicalList(current.issues, issues),
         query: result.query,
         isHistorySnapshot: false,
         runId: runId,
-        stableMatchIds: stableIds,
+        stableMatchIds: _canonicalList(current.stableMatchIds, stableIds),
         sortClosestFirst: current.sortClosestFirst,
       );
       _replaceModeAndSource(query.mode, nextMode, result.query.source);
@@ -709,23 +719,29 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
           ),
           // Capped like every other issue list: a full backlog plus the
           // fatal entry must stay at 100 + one recomputed summary.
-          issues: _capIssues(
-            List<SimilarMediaIssue>.unmodifiable(
-              <SimilarMediaIssue>[
-                ...current.issues,
-                SimilarMediaIssue(
-                  kind: SimilarMediaIssueKind.nativeFailure,
-                  message: 'Similar-media search failed: $error',
-                ),
-              ],
+          issues: _canonicalList(
+            current.issues,
+            _capIssues(
+              List<SimilarMediaIssue>.unmodifiable(
+                <SimilarMediaIssue>[
+                  ...current.issues,
+                  SimilarMediaIssue(
+                    kind: SimilarMediaIssueKind.nativeFailure,
+                    message: 'Similar-media search failed: $error',
+                  ),
+                ],
+              ),
             ),
           ),
           query: query,
           isHistorySnapshot: false,
           runId: runId,
-          stableMatchIds: current.stableMatchIds,
+          stableMatchIds: _canonicalList(
+            current.stableMatchIds,
+            current.stableMatchIds,
+          ),
           sortClosestFirst: current.sortClosestFirst,
-          matches: current.matches,
+          matches: _canonicalList(current.matches, current.matches),
         ),
       );
     } finally {
@@ -1002,6 +1018,19 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
       }
     }
     return true;
+  }
+
+  /// Canonical-list boundary for SimilarMediaModeState._sharing: reuses the
+  /// previously published instance by identity (zero-alloc on unchanged
+  /// ticks) and takes ownership of anything else with exactly one
+  /// unmodifiable copy, so publicly reachable matches/issues/stable ids are
+  /// always canonical even where the issue-cap fast paths hand back their
+  /// input directly.
+  List<T> _canonicalList<T>(List<T> current, List<T> next) {
+    if (identical(next, current)) {
+      return current;
+    }
+    return List<T>.unmodifiable(next);
   }
 
   /// Compares once and returns the canonical list with the outcome, so hot
@@ -1421,18 +1450,24 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
       SimilarMediaModeState._sharing(
         phase: SimilarMediaModePhase.failed,
         progress: modeState.progress,
-        matches: modeState.matches,
+        matches: _canonicalList(modeState.matches, modeState.matches),
         // Capped like every other issue list so repeated source-unavailable
         // or pick errors cannot grow the resident state unboundedly.
-        issues: _capIssues(
-          List<SimilarMediaIssue>.unmodifiable(
-            <SimilarMediaIssue>[...modeState.issues, issue],
+        issues: _canonicalList(
+          modeState.issues,
+          _capIssues(
+            List<SimilarMediaIssue>.unmodifiable(
+              <SimilarMediaIssue>[...modeState.issues, issue],
+            ),
           ),
         ),
         query: modeState.query,
         isHistorySnapshot: modeState.isHistorySnapshot,
         runId: modeState.runId,
-        stableMatchIds: modeState.stableMatchIds,
+        stableMatchIds: _canonicalList(
+          modeState.stableMatchIds,
+          modeState.stableMatchIds,
+        ),
         sortClosestFirst: modeState.sortClosestFirst,
       ),
     );
