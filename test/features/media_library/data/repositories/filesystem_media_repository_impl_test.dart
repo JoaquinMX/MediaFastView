@@ -50,6 +50,12 @@ void main() {
       isarMediaDataSource.getMedia(),
     ).thenAnswer((_) async => <MediaModel>[]);
     when(
+      isarMediaDataSource.getMediaById(any),
+    ).thenAnswer((_) async => null);
+    when(
+      isarMediaDataSource.resolveMediaByIds(any),
+    ).thenAnswer((_) async => <MediaModel>[]);
+    when(
       isarMediaDataSource.getMediaForDirectory(any),
     ).thenAnswer((_) async => <MediaModel>[]);
     when(isarMediaDataSource.saveMedia(any)).thenAnswer((_) async {});
@@ -374,8 +380,8 @@ void main() {
       );
 
       when(
-        isarMediaDataSource.getMedia(),
-      ).thenAnswer((_) async => [persistedModel]);
+        isarMediaDataSource.getMediaById(any),
+      ).thenAnswer((_) async => persistedModel);
       when(
         directoryRepository.getDirectoryById(directoryId),
       ).thenAnswer((_) async => directory);
@@ -393,6 +399,8 @@ void main() {
       expect(result, isNotNull);
       expect(result!.tagIds, equals(const ['tag-a']));
       expect(result.size, equals(1024));
+      verify(isarMediaDataSource.getMediaById('media-1')).called(1);
+      verifyNever(isarMediaDataSource.getMedia());
     });
 
     test('falls back to persisted data when rescan fails', () async {
@@ -418,8 +426,8 @@ void main() {
       );
 
       when(
-        isarMediaDataSource.getMedia(),
-      ).thenAnswer((_) async => [persistedModel]);
+        isarMediaDataSource.getMediaById(any),
+      ).thenAnswer((_) async => persistedModel);
       when(
         directoryRepository.getDirectoryById(directoryId),
       ).thenAnswer((_) async => directory);
@@ -461,7 +469,9 @@ void main() {
         directoryId: directoryId,
       );
 
-      when(isarMediaDataSource.getMedia()).thenAnswer((_) async => []);
+      when(
+        isarMediaDataSource.getMediaById(any),
+      ).thenAnswer((_) async => null);
       when(
         directoryRepository.getDirectories(),
       ).thenAnswer((_) async => [directory]);
@@ -487,6 +497,256 @@ void main() {
       expect(result!.tagIds, equals(const ['tag-c']));
       expect(result.size, equals(2048));
       verify(directoryRepository.getDirectories()).called(1);
+      verify(isarMediaDataSource.getMediaById('media-3')).called(1);
+      verifyNever(isarMediaDataSource.getMedia());
+    });
+  });
+
+  group('getMediaById with real cache', () {
+    late Directory tempRoot;
+    late InMemoryDirectoryCollectionStore realDirectoryStore;
+    late InMemoryMediaCollectionStore realMediaStore;
+    late InMemoryTagCollectionStore realTagStore;
+    late _CountingIsarMediaDataSource realMediaDataSource;
+    late _StaticDirectoryRepository staticDirectories;
+
+    DirectoryEntity rootEntity(String path) {
+      return DirectoryEntity(
+        id: generateDirectoryId(path),
+        path: path,
+        name: path.split(Platform.pathSeparator).last,
+        thumbnailPath: null,
+        tagIds: const [],
+        profileIds: const ['repo-profile'],
+        lastModified: DateTime(2024),
+        bookmarkData: path,
+      );
+    }
+
+    Future<void> seedDirectoryRow(String path) async {
+      await realDirectoryStore.put(
+        DirectoryModel(
+          id: generateDirectoryId(path),
+          path: path,
+          name: path.split(Platform.pathSeparator).last,
+          profileIds: const ['repo-profile'],
+          lastModified: DateTime(2024),
+        ).toCollection(),
+      );
+    }
+
+    FilesystemMediaRepositoryImpl buildRepository() {
+      final bookmark = _EchoBookmarkService();
+      final permissions = _GrantingPermissionService();
+      return FilesystemMediaRepositoryImpl(
+        bookmark,
+        staticDirectories,
+        realMediaDataSource,
+        permissionService: permissions,
+        filesystemDataSource: FilesystemMediaDataSource(bookmark, permissions),
+      );
+    }
+
+    setUp(() async {
+      tempRoot = await Directory.systemTemp.createTemp('p2-repo-lookup-');
+      addTearDown(() async {
+        if (await tempRoot.exists()) {
+          await tempRoot.delete(recursive: true);
+        }
+      });
+      realDirectoryStore = InMemoryDirectoryCollectionStore();
+      realMediaStore = InMemoryMediaCollectionStore();
+      realTagStore = InMemoryTagCollectionStore();
+      realMediaDataSource = _CountingIsarMediaDataSource(
+        FakeIsarDatabase(),
+        profileId: 'repo-profile',
+        mediaStoreBuilder: (_) => realMediaStore,
+        directoryStoreBuilder: (_) => realDirectoryStore,
+        tagStoreBuilder: (_) => realTagStore,
+      );
+      staticDirectories = _StaticDirectoryRepository(<DirectoryEntity>[]);
+    });
+
+    testWidgets('returns refreshed metadata with preserved tags', (tester) async {
+      await tester.runAsync(() async {
+        File('${tempRoot.path}/keep.jpg').writeAsBytesSync(const <int>[1, 2, 3, 4]);
+      });
+      staticDirectories.directories.add(rootEntity(tempRoot.path));
+      await seedDirectoryRow(tempRoot.path);
+      final realRepository = buildRepository();
+
+      final first = (await tester.runAsync(
+        () => realRepository.getMediaForDirectoryPath(tempRoot.path),
+      ))!;
+      final keep = first.firstWhere((item) => item.name == 'keep.jpg');
+      // Corrupt the cached row: stale size, retained tags. The lookup must
+      // return the disk truth (size 4) with the cached tags preserved.
+      final stale = MediaModel(
+        id: keep.id,
+        path: keep.path,
+        name: keep.name,
+        type: keep.type,
+        size: 1,
+        lastModified: keep.lastModified,
+        tagIds: const <String>['retained'],
+        directoryId: keep.directoryId,
+      );
+      await tester.runAsync(() => realMediaStore.put(stale.toCollection()));
+      realMediaDataSource.getMediaCalls = 0;
+      realMediaDataSource.getMediaByIdCalls = 0;
+
+      final found = (await tester.runAsync(
+        () => realRepository.getMediaById(keep.id),
+      ))!;
+
+      expect(found, isNotNull);
+      expect(found.name, 'keep.jpg');
+      expect(found.size, keep.size);
+      expect(found.size, isNot(1));
+      expect(found.tagIds, contains('retained'));
+      expect(realMediaDataSource.getMediaCalls, 0);
+      expect(realMediaDataSource.getMediaByIdCalls, 1);
+    });
+
+    testWidgets('falls back to cached rows when the directory is missing',
+        (tester) async {
+      await seedDirectoryRow(tempRoot.path);
+      final realRepository = buildRepository();
+      const staleId = 'orphan-1';
+      await tester.runAsync(
+        () => realMediaStore.put(
+          MediaModel(
+            id: staleId,
+            path: '${tempRoot.path}/orphan.jpg',
+            name: 'orphan.jpg',
+            type: MediaType.image,
+            size: 17,
+            lastModified: DateTime(2024),
+            tagIds: const <String>['orphan-tag'],
+            directoryId: 'no-such-directory',
+          ).toCollection(),
+        ),
+      );
+
+      final found = (await tester.runAsync(
+        () => realRepository.getMediaById(staleId),
+      ))!;
+
+      expect(found, isNotNull);
+      expect(found.name, 'orphan.jpg');
+      expect(found.size, 17);
+      expect(found.tagIds, equals(const <String>['orphan-tag']));
+      expect(realMediaDataSource.getMediaCalls, 0);
+      expect(realMediaDataSource.getMediaByIdCalls, 1);
+    });
+
+    testWidgets('falls back to cached rows when the rescan misses', (tester) async {
+      await tester.runAsync(() async {
+        File('${tempRoot.path}/stay.jpg').writeAsBytesSync(const <int>[9]);
+      });
+      staticDirectories.directories.add(rootEntity(tempRoot.path));
+      await seedDirectoryRow(tempRoot.path);
+      final realRepository = buildRepository();
+
+      final first = (await tester.runAsync(
+        () => realRepository.getMediaForDirectoryPath(tempRoot.path),
+      ))!;
+      final stay = first.firstWhere((item) => item.name == 'stay.jpg');
+      await tester.runAsync(
+        () => realMediaDataSource.updateMediaTags(stay.id, const <String>['kept']),
+      );
+      await tester.runAsync(() async {
+        File('${tempRoot.path}/stay.jpg').deleteSync();
+      });
+      realMediaDataSource.getMediaCalls = 0;
+      realMediaDataSource.getMediaByIdCalls = 0;
+
+      final found = (await tester.runAsync(
+        () => realRepository.getMediaById(stay.id),
+      ))!;
+
+      expect(found, isNotNull);
+      expect(found.name, 'stay.jpg');
+      expect(found.tagIds, contains('kept'));
+      expect(realMediaDataSource.getMediaCalls, 0);
+      expect(realMediaDataSource.getMediaByIdCalls, 1);
+    });
+
+    testWidgets('falls back to scanning directories for unknown ids',
+        (tester) async {
+      await tester.runAsync(() async {
+        File('${tempRoot.path}/fallback.jpg').writeAsBytesSync(const <int>[5, 6]);
+      });
+      staticDirectories.directories.add(rootEntity(tempRoot.path));
+      await seedDirectoryRow(tempRoot.path);
+      final realRepository = buildRepository();
+      final probe = FilesystemMediaDataSource(
+        _EchoBookmarkService(),
+        _GrantingPermissionService(),
+      );
+      final scanned = (await tester.runAsync(
+        () => probe.scanMediaForDirectory(
+          tempRoot.path,
+          generateDirectoryId(tempRoot.path),
+        ),
+      ))!;
+      final target = scanned.firstWhere((item) => item.name == 'fallback.jpg');
+
+      final found = (await tester.runAsync(
+        () => realRepository.getMediaById(target.id),
+      ))!;
+
+      expect(found, isNotNull);
+      expect(found.name, 'fallback.jpg');
+      expect(found.id, target.id);
+      final missing = await tester.runAsync(
+        () => realRepository.getMediaById('no-such-id'),
+      );
+      expect(missing, isNull);
+      expect(realMediaDataSource.getMediaCalls, 0);
+      expect(realMediaDataSource.getMediaByIdCalls, 2);
+    });
+
+    testWidgets('hides rows outside the active profile', (tester) async {
+      final outsidePath = '${tempRoot.path}-outside';
+      await tester.runAsync(() async {
+        Directory(outsidePath).createSync(recursive: true);
+        File('$outsidePath/ghost.jpg').writeAsBytesSync(const <int>[7]);
+      });
+      addTearDown(() async {
+        final outside = Directory(outsidePath);
+        if (await outside.exists()) {
+          await outside.delete(recursive: true);
+        }
+      });
+      staticDirectories.directories.add(rootEntity(tempRoot.path));
+      await seedDirectoryRow(tempRoot.path);
+      final realRepository = buildRepository();
+      const ghostId = 'ghost-outside';
+      await tester.runAsync(
+        () => realMediaStore.put(
+          MediaModel(
+            id: ghostId,
+            path: '$outsidePath/ghost.jpg',
+            name: 'ghost.jpg',
+            type: MediaType.image,
+            size: 7,
+            lastModified: DateTime(2024),
+            tagIds: const <String>['ghost-tag'],
+            directoryId: generateDirectoryId(outsidePath),
+          ).toCollection(),
+        ),
+      );
+      // Sanity: the row exists in the store yet is invisible to the profile.
+      expect(await realMediaStore.getByMediaId(ghostId), isNotNull);
+
+      final found = await tester.runAsync(
+        () => realRepository.getMediaById(ghostId),
+      );
+
+      expect(found, isNull);
+      expect(realMediaDataSource.getMediaCalls, 0);
+      expect(realMediaDataSource.getMediaByIdCalls, 1);
     });
   });
 
@@ -890,4 +1150,36 @@ class _StaticDirectoryRepository extends Fake implements DirectoryRepository {
     String directoryId,
     String? bookmarkData,
   ) async {}
+}
+
+class _CountingIsarMediaDataSource extends IsarMediaDataSource {
+  _CountingIsarMediaDataSource(
+    super.database, {
+    required super.profileId,
+    super.mediaStoreBuilder,
+    super.directoryStoreBuilder,
+    super.tagStoreBuilder,
+  });
+
+  int getMediaCalls = 0;
+  int getMediaByIdCalls = 0;
+  final List<int> resolveBatchSizes = <int>[];
+
+  @override
+  Future<List<MediaModel>> getMedia() {
+    getMediaCalls += 1;
+    return super.getMedia();
+  }
+
+  @override
+  Future<MediaModel?> getMediaById(String mediaId) {
+    getMediaByIdCalls += 1;
+    return super.getMediaById(mediaId);
+  }
+
+  @override
+  Future<List<MediaModel>> resolveMediaByIds(List<String> mediaIds) {
+    resolveBatchSizes.add(mediaIds.length);
+    return super.resolveMediaByIds(mediaIds);
+  }
 }

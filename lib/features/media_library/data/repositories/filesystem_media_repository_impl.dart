@@ -163,8 +163,9 @@ class FilesystemMediaRepositoryImpl
 
   @override
   Future<MediaEntity?> getMediaById(String id) async {
-    final allMedia = await _mediaDataSource.getMedia();
-    final localMedia = allMedia.where((media) => media.id == id).firstOrNull;
+    // Bounded primary-key lookup: never loads the whole profile library,
+    // and rows invisible to this profile resolve to nothing.
+    final localMedia = await _mediaDataSource.getMediaById(id);
 
     if (localMedia == null) {
       return _scanDirectoriesForMedia(id);
@@ -278,8 +279,9 @@ class FilesystemMediaRepositoryImpl
 
     // Get media from local storage that have the specified tags
     final allLocalMedia = await _mediaDataSource.getMedia();
+    final requestedTags = tagIds.toSet();
     final filteredLocalMedia = allLocalMedia
-        .where((media) => media.tagIds.any((tagId) => tagIds.contains(tagId)))
+        .where((media) => media.tagIds.any(requestedTags.contains))
         .toList();
 
     // Group by directoryId to avoid scanning the same directory multiple times
@@ -291,7 +293,7 @@ class FilesystemMediaRepositoryImpl
     final result = <MediaEntity>[];
     for (final entry in mediaByDirectory.entries) {
       final directoryId = entry.key;
-      final mediaIds = entry.value;
+      final idSet = entry.value.toSet();
 
       final directory = await _directoryRepository.getDirectoryById(
         directoryId,
@@ -305,7 +307,7 @@ class FilesystemMediaRepositoryImpl
 
       // Filter to only include media with matching IDs
       result.addAll(
-        directoryMedia.where((media) => mediaIds.contains(media.id)),
+        directoryMedia.where((media) => idSet.contains(media.id)),
       );
     }
 
