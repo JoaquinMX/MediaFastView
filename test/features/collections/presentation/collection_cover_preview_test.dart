@@ -634,6 +634,93 @@ void main() {
     },
   );
 
+  testWidgets('disposing mid-assignment never runs the face branch', (
+    tester,
+  ) async {
+    // The assignment future is completer-gated: pump until the cover
+    // parks on it, dispose the tree, then complete it. The post-await
+    // disposal guards must drop the continuation before getFaceDetails.
+    final catalog = _Catalog();
+    final grouping = _Grouping(_face());
+    final organization = _GatedPeopleOrganization();
+    await tester.pumpWidget(
+      ProviderScope(
+        key: UniqueKey(),
+        overrides: <Override>[
+          collectionsRepositoryProvider.overrideWithValue(_Collections()),
+          libraryMediaCatalogProvider.overrideWithValue(catalog),
+          collectionCoverCatalogGenerationProvider.overrideWith(
+            (ref) => Stream<int>.value(0),
+          ),
+          peopleOrganizationRepositoryProvider.overrideWithValue(organization),
+          peopleGroupingServiceProvider.overrideWithValue(grouping),
+          thumbnailDiskCacheEnabledProvider.overrideWithValue(false),
+          thumbnailProvider.overrideWith(
+            (ref, request) async => throw StateError('No decoder in test'),
+          ),
+        ],
+        child: MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: SizedBox(
+                width: 320,
+                height: 246,
+                child: CollectionSummaryCard(
+                  summary: CollectionSummary(
+                    collection: CollectionEntity(
+                      id: 'person-1',
+                      profileId: 'profile-1',
+                      kind: CollectionKind.person,
+                      name: 'Jordan',
+                      coverAssetId: 'asset-1',
+                      coverFaceAnchorId: 'anchor-1',
+                      createdAt: DateTime.utc(2026),
+                      updatedAt: DateTime.utc(2026),
+                    ),
+                    memberCount: 2,
+                    availableCount: 2,
+                  ),
+                  profileId: 'profile-1',
+                  onTap: () {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    for (
+      var frame = 0;
+      frame < 50 && organization.assignmentCalls == 0;
+      frame++
+    ) {
+      await tester.pump(const Duration(milliseconds: 10));
+    }
+    expect(organization.assignmentCalls, 1);
+
+    // Dispose while the assignment is still pending.
+    await tester.pumpWidget(
+      const MaterialApp(home: Scaffold(body: SizedBox())),
+    );
+    organization.gate.complete(
+      FaceAssignment(
+        anchorId: 'anchor-1',
+        profileId: 'profile-1',
+        personCollectionId: 'person-1',
+        assignedAt: DateTime.utc(2026),
+      ),
+    );
+    await tester.runAsync(() async {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await _pumpFixedFrames(tester);
+
+    // Either disposal guard removed would let the continuation reach the
+    // grouping service exactly once.
+    expect(grouping.faceDetailsCalls, 0);
+    expect(tester.takeException(), isNull);
+  });
+
   group('collection summary comparison', () {
     CollectionSummary card({
       String id = 'card-1',
@@ -1053,6 +1140,21 @@ final class _Catalog extends Fake implements LibraryMediaCatalog {
   }
 }
 
+final class _GatedPeopleOrganization extends Fake
+    implements PeopleOrganizationRepository {
+  final Completer<FaceAssignment?> gate = Completer<FaceAssignment?>();
+  int assignmentCalls = 0;
+
+  @override
+  Future<FaceAssignment?> getFaceAssignment({
+    required String profileId,
+    required String anchorId,
+  }) async {
+    assignmentCalls++;
+    return gate.future;
+  }
+}
+
 final class _PeopleOrganization extends Fake
     implements PeopleOrganizationRepository {
   _PeopleOrganization(this.assignment);
@@ -1201,7 +1303,6 @@ final class _MappingPeople extends Fake
   );
 }
 
-/// Profile-gated catalog: only `profile-1` sees the shared photo.
 /// Flaky catalog for the error-recovery cover test: resolves normally until
 /// [shouldThrow] flips, then fails every resolution until cleared.
 final class _FlakyCoverCatalog extends Fake implements LibraryMediaCatalog {
@@ -1238,6 +1339,7 @@ final class _FlakyCoverCatalog extends Fake implements LibraryMediaCatalog {
   }
 }
 
+/// Profile-gated catalog: only `profile-1` sees the shared photo.
 final class _ProfileCatalog extends Fake implements LibraryMediaCatalog {
   int resolveCalls = 0;
 

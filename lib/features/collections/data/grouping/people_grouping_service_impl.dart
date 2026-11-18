@@ -1,9 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
-import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
 import 'package:uuid/uuid.dart';
 
 import 'package:media_fast_view/features/media_analysis/data/services/media_analysis_inference_scheduler.dart';
@@ -87,6 +87,23 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
   static const int _maximumCachedFaceLookups =
       _maximumQueries * _maximumNeighbors;
   static const int _maximumRequestCacheEntries = 512;
+
+  /// Attempts used to revalidate one suggestion page after a mid-validation
+  /// catalog generation change before the page is served as settled.
+  static const int _suggestionRetryAttempts = 2;
+
+  /// Removes the oldest entry once [cache] reached [cap].
+  ///
+  /// Dart maps iterate in insertion order, so dropping the first key is an
+  /// oldest-first eviction shared by every bounded request cache. Exposed
+  /// for tests to pin the bound without driving full scans.
+  @visibleForTesting
+  static void evictOldestIfFull<K, V>(Map<K, V> cache, int cap) {
+    if (cache.length >= cap) {
+      cache.remove(cache.keys.first);
+    }
+  }
+
   static const int _namedIndexFormatVersion = 3;
   static const int _unnamedIndexFormatVersion = 1;
   static const double peopleGroupStrongThreshold = 0.55;
@@ -458,9 +475,7 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
       return cache[key]!;
     }
     final matches = await _matchesCurrentFileRevision(source);
-    if (cache.length >= _maximumRequestCacheEntries) {
-      cache.remove(cache.keys.first);
-    }
+    evictOldestIfFull(cache, _maximumRequestCacheEntries);
     cache[key] = matches;
     return matches;
   }
@@ -632,7 +647,12 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
         if (resolution != null) {
           final beforePage = result.length;
           var generationChanged = false;
-          for (var attempt = 0; attempt < 2; attempt++) {
+          for (var attempt = 0; attempt < _suggestionRetryAttempts; attempt++) {
+            // The final attempt always serves its freshly validated page:
+            // generation watchers re-request on the next change, so any
+            // residual race self-corrects instead of producing an empty page
+            // with hasMore set.
+            final isFinalAttempt = attempt + 1 >= _suggestionRetryAttempts;
             if (attempt > 0) {
               sourceValidationCache.clear();
               assignmentCache.clear();
@@ -682,14 +702,16 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
             }
             if (overflow) {
               _requireProfileAvailable(profileId);
-              if (current.generation != _catalog.generation) {
+              if (current.generation != _catalog.generation &&
+                  !isFinalAttempt) {
                 generationChanged = true;
                 continue;
               }
+              generationChanged = false;
               break;
             }
             _requireProfileAvailable(profileId);
-            if (current.generation != _catalog.generation) {
+            if (current.generation != _catalog.generation && !isFinalAttempt) {
               generationChanged = true;
               continue;
             }
@@ -788,6 +810,10 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
         hasMore = false;
         break;
       }
+      // Snapshot the cursor before the page: every discard below restores
+      // it, so the next fetch resumes from unserved rows instead of losing
+      // them or pointing into discarded rows.
+      final pageCursor = cursor;
       var overflow = false;
       final candidates =
           <(CollectionProjection, _DecodedNamedMatch, FaceAnchor)>[];
@@ -830,8 +856,20 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
           checkCurrent: () => _requireProfileAvailable(profileId),
         );
         _requireProfileAvailable(profileId);
-        if (resolution != null) {
-          for (var attempt = 0; attempt < 2; attempt++) {
+        if (resolution == null) {
+          // The catalog generation moved twice mid-resolution, so nothing
+          // on this page validated: keep the pre-page cursor and resume the
+          // scan from unserved rows (or serve what settled on the tail).
+          cursor = pageCursor;
+          if (cursor == null && rows.length == 100) {
+            continue;
+          }
+          hasMore = rows.length == 100;
+          break;
+        }
+        {
+          var pageDiscarded = false;
+          for (var attempt = 0; attempt < _suggestionRetryAttempts; attempt++) {
             if (attempt > 0) {
               sourceValidationCache.clear();
               assignmentCache.clear();
@@ -845,6 +883,7 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
               );
               _requireProfileAvailable(profileId);
               if (resolution == null) {
+                pageDiscarded = true;
                 break;
               }
             }
@@ -941,8 +980,10 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
                 suggestions.removeRange(beforePage, suggestions.length);
                 sourceValidationCache.clear();
                 assignmentCache.clear();
+                pageDiscarded = true;
                 continue;
               }
+              pageDiscarded = false;
               break;
             }
             _requireProfileAvailable(profileId);
@@ -950,8 +991,23 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
               suggestions.removeRange(beforePage, suggestions.length);
               sourceValidationCache.clear();
               assignmentCache.clear();
+              pageDiscarded = true;
               continue;
             }
+            pageDiscarded = false;
+            break;
+          }
+          if (pageDiscarded) {
+            // Never serve or advance past rows validated against a stale
+            // generation: restore the pre-page cursor so the next fetch
+            // resumes from unserved rows. From the very first page there is
+            // no earlier cursor, so re-scan once the churn settles instead
+            // of emitting an unresumable hasMore page.
+            cursor = pageCursor;
+            if (cursor == null && rows.length == 100) {
+              continue;
+            }
+            hasMore = rows.length == 100;
             break;
           }
           if (overflow) {
@@ -3249,9 +3305,7 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
     if (cache.containsKey(anchorId)) {
       return cache[anchorId];
     }
-    if (cache.length >= _maximumCachedFaceLookups) {
-      cache.clear();
-    }
+    evictOldestIfFull(cache, _maximumCachedFaceLookups);
     final anchor = await _peopleRepository.getFaceAnchor(
       profileId: profileId,
       anchorId: anchorId,
@@ -3268,9 +3322,7 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
     if (cache.containsKey(anchorId)) {
       return cache[anchorId];
     }
-    if (cache.length >= _maximumRequestCacheEntries) {
-      cache.remove(cache.keys.first);
-    }
+    evictOldestIfFull(cache, _maximumRequestCacheEntries);
     final assignment = await _peopleRepository.getFaceAssignment(
       profileId: profileId,
       anchorId: anchorId,
@@ -3306,9 +3358,7 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
     if (cache.containsKey(key)) {
       return cache[key];
     }
-    if (cache.length >= _maximumCachedFaceLookups) {
-      cache.clear();
-    }
+    evictOldestIfFull(cache, _maximumCachedFaceLookups);
     final projection = await _faceCache.get(
       profileId: profileId,
       assetId: assetId,
@@ -3329,9 +3379,11 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
     if (cache.containsKey(anchor.id)) {
       return cache[anchor.id];
     }
-    if (cache.length >= _maximumCachedFaceLookups) {
-      cache.clear();
-    }
+    // The cached face is keyed by anchor id and recomputed from the current
+    // source on a miss, so entries never go stale across scans: oldest-first
+    // eviction only drops the least recently inserted lookup, which the next
+    // scan re-derives deterministically from the same inputs.
+    evictOldestIfFull(cache, _maximumCachedFaceLookups);
     if (source.mediaId != anchor.mediaId ||
         source.revision != anchor.revision ||
         source.path != anchor.path) {

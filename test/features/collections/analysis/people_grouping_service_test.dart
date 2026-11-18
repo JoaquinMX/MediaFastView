@@ -2789,6 +2789,277 @@ void main() {
   );
 
   test(
+    'stable overflow on retry is served with a cursor into served items',
+    () async {
+      // Two valid two-face groups with limit 1: the first attempt fills the
+      // page exactly (overflow), and a catalog write lands mid-validation
+      // WITHOUT revoking anything. The overflowed attempt is discarded, but
+      // the retry revalidates against a stable generation and overflows
+      // again — the final attempt must serve its freshly validated page
+      // with a consistent hasMore/cursor instead of an empty page.
+      LibraryCatalogAsset mediaFor(String token) {
+        final metadata = _metadataFor(token);
+        return LibraryCatalogAsset(
+          mediaId: 'media-stable-$token',
+          path: '/root-a/stable-$token.jpg',
+          name: 'stable-$token.jpg',
+          revision: _revision(metadata),
+          type: MediaType.image,
+          size: metadata.size,
+          lastModified: metadata.lastModified,
+          directoryId: 'root-a',
+        );
+      }
+
+      final firstA = mediaFor('a');
+      final firstB = mediaFor('b');
+      final secondA = mediaFor('c');
+      final secondB = mediaFor('d');
+      final assets = <LibraryCatalogAsset>[firstA, firstB, secondA, secondB];
+      final analysis = FakeAnalysisRepository();
+      Map<String, Object?> faceJson(
+        String anchorId,
+        LibraryCatalogAsset media,
+      ) => <String, Object?>{
+        'anchorId': anchorId,
+        'assetId': 'asset-stable-${media.mediaId}',
+        'mediaId': media.mediaId,
+        'path': media.path,
+        'revision': media.revision,
+        'sourceWidth': 1200,
+        'sourceHeight': 800,
+        'left': 0.2,
+        'top': 0.2,
+        'width': 0.1,
+        'height': 0.1,
+        'similarity': 0.9,
+      };
+      for (final (index, pair) in <(LibraryCatalogAsset, LibraryCatalogAsset)>[
+        (firstA, firstB),
+        (secondA, secondB),
+      ].indexed) {
+        final id = 'sgroup-00$index';
+        analysis.projections[id] = CollectionProjection(
+          id: id,
+          profileId: 'profile-a',
+          kind: CollectionProjectionKind.faceGroupSummary,
+          key: 'unnamed:all:stable-$index',
+          recipe: 'people-recipe-1',
+          payload: jsonEncode(<String, Object?>{
+            'kind': 'unnamedFaceGroup',
+            'scopeKey': 'all',
+            'seedAnchorId': 's-anchor-$index-0',
+            'confidence': 'strong',
+            'faces': <Map<String, Object?>>[
+              faceJson('s-anchor-$index-0', pair.$1),
+              faceJson('s-anchor-$index-1', pair.$2),
+            ],
+          }),
+          updatedAt: DateTime.utc(2026),
+        );
+      }
+      final catalog = _CountingCatalog(assets);
+      var bumped = false;
+      final metadataReader = _FakeMetadataReader(
+        <String, MediaAnalysisFileMetadata>{
+          for (final media in assets)
+            media.path: MediaAnalysisFileMetadata(
+              size: media.size,
+              lastModified: media.lastModified,
+            ),
+        },
+        // Stable for the first group's faces; bump the generation (without
+        // revoking anything) while the second group validates, so the
+        // overflowed first attempt discards and the retry overflows again.
+        onRead: (path) {
+          if (!bumped && path == secondA.path) {
+            bumped = true;
+            catalog.delegate.currentGeneration++;
+          }
+        },
+      );
+      final people = _FakePeopleRepository();
+      final service = _service(
+        asset: assets.first,
+        bridge: _FakePeopleBridge(),
+        cache: _FakePeopleCache(),
+        assets: assets,
+        peopleRepository: people,
+        analysisRepository: analysis,
+        metadataReader: metadataReader,
+        catalog: catalog,
+      );
+
+      catalog.resolvedMediaIdBatches.clear();
+      metadataReader.readsByPath.clear();
+
+      final page = await service.pageSuggestions(
+        profileId: 'profile-a',
+        rootDirectoryIds: const <String>[],
+        limit: 1,
+      );
+
+      // The discarded first attempt retries against a stable generation and
+      // serves the overflowed page: one item, hasMore set, and the cursor
+      // points at the served item (never null, never past unserved rows).
+      expect(bumped, isTrue);
+      expect(page.items, hasLength(1));
+      expect(page.items.single.projectionId, 'sgroup-000');
+      expect(page.hasMore, isTrue);
+      expect(page.nextCursor, isNotNull);
+      expect(page.nextCursor, page.items.last.projectionId);
+      expect(
+        page.items.map((item) => item.projectionId),
+        contains(page.nextCursor),
+      );
+      // One bounded batch per attempt (initial + retry), never per-face.
+      expect(catalog.resolvedMediaIdBatches, hasLength(2));
+      for (final media in assets) {
+        expect(catalog.resolveCallsForMediaId(media.mediaId), 2);
+      }
+    },
+  );
+
+  test(
+    'named page discard retries and serves a cursor into served items',
+    () async {
+      // Four valid named rows with limit 2: the first attempt overflows and
+      // a catalog write lands mid-validation without revoking anything, so
+      // the attempt discards and the retry serves. The cursor must stay
+      // inside the served items on every path that reports hasMore.
+      const personId = 'person-a';
+      final assets = <LibraryCatalogAsset>[];
+      final metadataByPath = <String, MediaAnalysisFileMetadata>{};
+      final anchors = _FakePeopleRepository();
+      final cache = _FakePeopleCache();
+      final analysis = FakeAnalysisRepository();
+      for (var index = 0; index < 4; index++) {
+        final token = 'retry-$index';
+        final metadata = _metadataFor(token);
+        final media = LibraryCatalogAsset(
+          mediaId: 'media-retry-$index',
+          path: '/root-a/retry-$index.jpg',
+          name: 'retry-$index.jpg',
+          revision: _revision(metadata),
+          type: MediaType.image,
+          size: metadata.size,
+          lastModified: metadata.lastModified,
+          directoryId: 'root-a',
+        );
+        assets.add(media);
+        metadataByPath[media.path] = metadata;
+        final anchorId = 'anchor-retry-$index';
+        final face = _cachedFace(
+          media,
+          anchorId,
+          _basis(index),
+          assetId: 'asset-retry-$index',
+        );
+        anchors.anchors[anchorId] = face.anchor;
+        cache.seedProjection(
+          PeopleFaceAnalysisProjection(
+            profileId: 'profile-a',
+            assetId: 'asset-retry-$index',
+            mediaId: media.mediaId,
+            path: media.path,
+            directoryId: media.directoryId,
+            revision: media.revision,
+            modelVersion: 'model-1',
+            recipe: 'people-recipe-1',
+            sourceWidth: 1200,
+            sourceHeight: 800,
+            faces: <PeopleCachedFace>[face],
+            updatedAt: DateTime.utc(2026),
+          ),
+        );
+        final id = 'named-retry-00$index';
+        analysis.projections[id] = CollectionProjection(
+          id: id,
+          profileId: 'profile-a',
+          kind: CollectionProjectionKind.personSuggestion,
+          key: id,
+          recipe: 'people-recipe-1',
+          collectionId: personId,
+          assetId: face.anchor.assetId,
+          revision: face.anchor.revision,
+          payload: jsonEncode(<String, Object?>{
+            'kind': 'namedPersonMatch',
+            'anchorId': anchorId,
+            'assetId': face.anchor.assetId,
+            'revision': face.anchor.revision,
+            'personCollectionId': personId,
+            'similarity': 0.9,
+            'margin': 0.3,
+            'confidence': 'strong',
+          }),
+          updatedAt: DateTime.utc(2026),
+        );
+      }
+      final catalog = _CountingCatalog(assets);
+      var bumped = false;
+      final metadataReader = _FakeMetadataReader(
+        metadataByPath,
+        // One-shot generation write mid-validation, revoking nothing: the
+        // first attempt discards and the retry serves the overflowed page.
+        onRead: (path) {
+          if (!bumped) {
+            bumped = true;
+            catalog.delegate.currentGeneration++;
+          }
+        },
+      );
+      final service = _service(
+        asset: assets.first,
+        bridge: _FakePeopleBridge(),
+        cache: cache,
+        assets: assets,
+        peopleRepository: anchors,
+        collectionsRepository: _PeopleCollectionsRepository(<CollectionEntity>[
+          _person(personId, 'Ada'),
+        ]),
+        analysisRepository: analysis,
+        metadataReader: metadataReader,
+        catalog: catalog,
+      );
+
+      catalog.resolvedMediaIdBatches.clear();
+
+      final page = await service.pageNamedPersonSuggestions(
+        profileId: 'profile-a',
+        personCollectionId: personId,
+        rootDirectoryIds: const <String>[],
+        limit: 2,
+      );
+
+      expect(bumped, isTrue);
+      expect(page.items, hasLength(2));
+      expect(page.hasMore, isTrue);
+      expect(page.nextCursor, isNotNull);
+      expect(page.nextCursor, page.items.last.projectionId);
+      expect(
+        page.items.map((item) => item.projectionId),
+        contains(page.nextCursor),
+      );
+      // One bounded batch per attempt (initial + retry), never per-face.
+      expect(catalog.resolvedMediaIdBatches, hasLength(2));
+    },
+  );
+
+  test('request cache eviction drops the oldest entry at the cap', () {
+    // The shared oldest-first helper pins the memory bound directly:
+    // inserting 600 keys through the production evict-then-insert order
+    // keeps the size capped, drops the oldest keys, and retains the newest.
+    final cache = <String, int>{};
+    for (var index = 0; index < 600; index += 1) {
+      PeopleGroupingServiceImpl.evictOldestIfFull(cache, 512);
+      cache['key-$index'] = index;
+    }
+    expect(cache, hasLength(512));
+    expect(cache.containsKey('key-0'), isFalse);
+    expect(cache['key-599'], 599);
+  });
+
+  test(
     'request caches stay bounded and correct past 512 scanned entries',
     () async {
       // 600 fully-assigned groups: every face validates its source file and

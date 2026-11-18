@@ -193,13 +193,11 @@ void main() {
         'COLLECTIONS_100K_PATH_RESOLVE '
         'rows=$_rowCount requests=$pathRequests '
         'pathResolveMs=${pathResolveWatch.elapsedMilliseconds} '
-        'mediaBatchReads=${catalog.bulkMediaReads} '
-        'perPathReads=${catalog.singleMediaReads}',
+        'mediaBatchReads=${catalog.bulkMediaReads}',
       );
       expect(pathResolvedCount, _rowCount);
       expect(pathRequests, 391);
       expect(catalog.bulkMediaReads, lessThanOrEqualTo(391));
-      expect(catalog.singleMediaReads, 0);
 
       final Stopwatch referenceWatch = Stopwatch()..start();
       var referenceCount = 0;

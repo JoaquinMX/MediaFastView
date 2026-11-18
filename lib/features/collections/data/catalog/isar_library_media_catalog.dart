@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:isar/isar.dart';
 import 'package:path/path.dart' as p;
 
@@ -30,29 +31,25 @@ class IsarLibraryMediaCatalog implements LibraryMediaCatalog {
   /// Each increment corresponds to one bounded `getAllByPath` batch against
   /// the real Isar `path` index. Tests observe these counters to assert the
   /// batched behavior without changing the public catalog contract.
+  @visibleForTesting
   int bulkMediaReads = 0;
 
-  /// Number of per-path single media reads issued through this catalog.
-  ///
-  /// [resolvePaths] performs none; the batched implementation replaced the
-  /// previous per-path filter reads. Retained as a regression tripwire: it
-  /// must remain zero for [resolvePaths].
-  int singleMediaReads = 0;
-
   /// Number of directory storage reads issued through this catalog.
+  @visibleForTesting
   int directoryReads = 0;
 
   /// Number of tag storage reads issued through this catalog.
+  @visibleForTesting
   int tagReads = 0;
 
   /// Total storage reads observed through the counters above.
-  int get totalStorageReads =>
-      bulkMediaReads + singleMediaReads + directoryReads + tagReads;
+  @visibleForTesting
+  int get totalStorageReads => bulkMediaReads + directoryReads + tagReads;
 
   /// Resets the query counters observed by tests.
+  @visibleForTesting
   void resetQueryCounts() {
     bulkMediaReads = 0;
-    singleMediaReads = 0;
     directoryReads = 0;
     tagReads = 0;
   }

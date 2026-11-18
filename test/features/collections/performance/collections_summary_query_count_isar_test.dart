@@ -68,6 +68,37 @@ void main() {
     },
     skip: canRun ? false : 'Requires the bundled macOS Isar core.',
   );
+
+  test(
+    'person summary with straddling groups stays within the page budget',
+    () async {
+      // Three live rows per asset across 1024 assets: every 256-row page
+      // straddles a group boundary, so the old head/trailing/complete
+      // triple-call shape cost ~11 reads per page. The single folded call
+      // keeps 6 per page (1 projection fetch + assets, anchors,
+      // assignments, face rejections, and photo removals in bounded
+      // `getAll` batches): 12 pages cost 72 plus the 3 summary reads.
+      await _expectBoundedStraddlingReads(
+        distinctAssets: 1024,
+        rowsPerAsset: 3,
+        readCap: 75,
+        literalCap: 75,
+      );
+    },
+    skip: canRun ? false : 'Requires the bundled macOS Isar core.',
+  );
+
+  test(
+    'person summary with head, complete, and trailing groups stays bounded',
+    () async {
+      // A carried asset completing on a page that also holds complete
+      // groups and a new trailing group exercises the head-completes
+      // branch, the complete-order counting, and the trailing carry in one
+      // folded call: 3 pages cost 18 plus the 3 summary reads.
+      await _expectBoundedIntricateReads(readCap: 21, literalCap: 21);
+    },
+    skip: canRun ? false : 'Requires the bundled macOS Isar core.',
+  );
 }
 
 /// Seeds one person with [distinctAssets] valid suggestions on distinct
@@ -202,6 +233,237 @@ Future<void> _expectBoundedPendingReads({
   expect(literalCap, 3 + 6 * pages);
 }
 
+/// Seeds [specs] as valid pending person-suggestion groups with deterministic
+/// ids, then returns the seeded asset count.
+///
+/// Deterministic `assetId`s keep `sortByAssetId` page layouts exact, so tests
+/// can place group boundaries relative to the 256-row projection pages.
+/// Every row carries a live anchor with no assignment, rejection, or removal,
+/// so every seeded asset counts as exactly one pending suggestion.
+Future<int> _seedPendingAssetGroups(
+  IsarDatabase database,
+  IsarCollectionsRepository repository,
+  CollectionEntity person,
+  List<(String token, int rows)> specs,
+  String idPrefix,
+) async {
+  final projections = <CollectionProjectionRecord>[];
+  for (final (token, rowCount) in specs) {
+    final asset = await repository.ensureAsset(
+      profileId: 'profile-a',
+      asset: CollectionAsset(
+        assetId: '$idPrefix-asset-$token',
+        mediaId: '$idPrefix-media-$token',
+        path: '/library/$idPrefix-$token.jpg',
+        revision: 'r1',
+        type: MediaType.image,
+        size: 1024,
+        lastModified: DateTime.utc(2026, 1, 1),
+        directoryId: 'root-a',
+      ),
+    );
+    final anchors = await repository.reconcileFaceAnchors(
+      profileId: 'profile-a',
+      assetId: asset.assetId,
+      mediaId: asset.mediaId,
+      path: asset.path,
+      revision: asset.revision,
+      modelVersion: 'model-1',
+      detectedAnchors: <FaceAnchor>[
+        for (var row = 0; row < rowCount; row++)
+          FaceAnchor(
+            id: '$idPrefix-anchor-$token-${row.toString().padLeft(4, '0')}',
+            profileId: 'profile-a',
+            assetId: asset.assetId,
+            mediaId: asset.mediaId,
+            path: asset.path,
+            revision: asset.revision,
+            modelVersion: 'model-1',
+            left: 0.1,
+            top: 0.1,
+            width: 0.2,
+            height: 0.2,
+            createdAt: DateTime.utc(2026, 1, 1),
+          ),
+      ],
+    );
+    for (var row = 0; row < anchors.length; row++) {
+      final anchor = anchors[row];
+      projections.add(
+        CollectionProjectionRecord(
+          projectionId:
+              '$idPrefix-projection-$token-${row.toString().padLeft(4, '0')}',
+          profileId: 'profile-a',
+          kind: CollectionProjectionKind.personSuggestion,
+          key: '$idPrefix-$token-$row',
+          recipe: 'people-v1',
+          payload: jsonEncode(<String, Object?>{
+            'kind': 'namedPersonMatch',
+            'anchorId': anchor.id,
+            'assetId': asset.assetId,
+            'revision': asset.revision,
+          }),
+          assetId: asset.assetId,
+          revision: asset.revision,
+          collectionId: person.id,
+          updatedAt: DateTime.utc(2026, 1, 4),
+        ),
+      );
+    }
+  }
+  await database.instance.writeTxn(() async {
+    await database.instance.collection<CollectionProjectionRecord>().putAll(
+      projections,
+    );
+  });
+  return specs.length;
+}
+
+/// Seeds [distinctAssets] groups of [rowsPerAsset] live rows (every projection
+/// page straddles a group boundary), then asserts the pending count alongside
+/// storage-read caps.
+///
+/// The expected budget is 3 (collection page + 2 member counts) plus 6 per
+/// 256-row projection page (1 projection fetch + 5 bounded `getAll`
+/// batches), with one folded validation call per page instead of separate
+/// head/trailing/complete calls.
+Future<void> _expectBoundedStraddlingReads({
+  required int distinctAssets,
+  required int rowsPerAsset,
+  required int readCap,
+  required int literalCap,
+}) async {
+  final Directory directory = await Directory.systemTemp.createTemp(
+    'collections-summary-straddling-',
+  );
+  final IsarDatabase database = await _openDatabase(directory);
+  addTearDown(() async {
+    await database.close();
+    await directory.delete(recursive: true);
+  });
+  final IsarCollectionsRepository repository = IsarCollectionsRepository(
+    database,
+  );
+  final CollectionEntity person = await repository.createCollection(
+    profileId: 'profile-a',
+    name: 'Alex',
+    kind: CollectionKind.person,
+  );
+
+  final seeded = await _seedPendingAssetGroups(
+    database,
+    repository,
+    person,
+    <(String, int)>[
+      for (var index = 0; index < distinctAssets; index++)
+        (index.toString().padLeft(4, '0'), rowsPerAsset),
+    ],
+    'straddle',
+  );
+
+  repository.resetQueryCounts();
+  final CollectionSummaryPage page = await repository.pageCollections(
+    profileId: 'profile-a',
+    kind: CollectionKind.person,
+  );
+
+  expect(page.collections, hasLength(1));
+  final CollectionSummary summary = page.collections.single;
+  expect(summary.pendingCount, seeded);
+
+  final int totalRows = distinctAssets * rowsPerAsset;
+  final int pages = (totalRows + 255) ~/ 256;
+  expect(repository.projectionPageReads, pages);
+  expect(repository.assetBulkReads, pages);
+  expect(repository.anchorBulkReads, pages);
+  expect(repository.assignmentBulkReads, pages);
+  expect(repository.faceRejectionBulkReads, pages);
+  expect(repository.photoRemovalBulkReads, pages);
+  expect(repository.assetSingleReads, 0);
+  expect(repository.anchorSingleReads, 0);
+  expect(repository.assignmentSingleReads, 0);
+  expect(repository.decisionSingleReads, 0);
+  expect(repository.memberPageReads, 0);
+  expect(repository.collectionReads, 1);
+  expect(repository.memberCountReads, 2);
+  expect(repository.totalStorageReads, lessThanOrEqualTo(readCap));
+  expect(readCap, 3 + 6 * pages);
+  expect(repository.totalStorageReads, lessThanOrEqualTo(literalCap));
+  expect(literalCap, 3 + 6 * pages);
+}
+
+/// Seeds a three-page layout where the middle page holds a completing head
+/// group, complete groups, and a new trailing group, then asserts the exact
+/// pending count alongside the folded single-call-per-page read budget.
+Future<void> _expectBoundedIntricateReads({
+  required int readCap,
+  required int literalCap,
+}) async {
+  final Directory directory = await Directory.systemTemp.createTemp(
+    'collections-summary-intricate-',
+  );
+  final IsarDatabase database = await _openDatabase(directory);
+  addTearDown(() async {
+    await database.close();
+    await directory.delete(recursive: true);
+  });
+  final IsarCollectionsRepository repository = IsarCollectionsRepository(
+    database,
+  );
+  final CollectionEntity person = await repository.createCollection(
+    profileId: 'profile-a',
+    name: 'Alex',
+    kind: CollectionKind.person,
+  );
+
+  // Page 1 carries asset A; page 2 completes A, counts B and C, and carries
+  // D; page 3 completes D and counts E. Deterministic ids keep the groups
+  // contiguous in this order across the 256-row pages.
+  final seeded = await _seedPendingAssetGroups(
+    database,
+    repository,
+    person,
+    const <(String, int)>[
+      ('a', 300),
+      ('b', 100),
+      ('c', 100),
+      ('d', 50),
+      ('e', 218),
+    ],
+    'intricate',
+  );
+
+  repository.resetQueryCounts();
+  final CollectionSummaryPage page = await repository.pageCollections(
+    profileId: 'profile-a',
+    kind: CollectionKind.person,
+  );
+
+  expect(page.collections, hasLength(1));
+  final CollectionSummary summary = page.collections.single;
+  expect(summary.pendingCount, seeded);
+  expect(seeded, 5);
+
+  const int pages = 3;
+  expect(repository.projectionPageReads, pages);
+  expect(repository.assetBulkReads, pages);
+  expect(repository.anchorBulkReads, pages);
+  expect(repository.assignmentBulkReads, pages);
+  expect(repository.faceRejectionBulkReads, pages);
+  expect(repository.photoRemovalBulkReads, pages);
+  expect(repository.assetSingleReads, 0);
+  expect(repository.anchorSingleReads, 0);
+  expect(repository.assignmentSingleReads, 0);
+  expect(repository.decisionSingleReads, 0);
+  expect(repository.memberPageReads, 0);
+  expect(repository.collectionReads, 1);
+  expect(repository.memberCountReads, 2);
+  expect(repository.totalStorageReads, lessThanOrEqualTo(readCap));
+  expect(readCap, 3 + 6 * pages);
+  expect(repository.totalStorageReads, lessThanOrEqualTo(literalCap));
+  expect(literalCap, 3 + 6 * pages);
+}
+
 /// Seeds one person asset with [projections] suggestion rows on that single
 /// asset, then asserts the pending count is exactly one under the same
 /// per-page read budget.
@@ -316,6 +578,13 @@ Future<void> _expectBoundedSingleAssetReads({
   expect(repository.memberPageReads, 0);
   expect(repository.collectionReads, 1);
   expect(repository.memberCountReads, 2);
+  // One folded validation call per page keeps every bulk category pinned to
+  // the page count, mirroring the multi-asset cases above.
+  expect(repository.assetBulkReads, pages);
+  expect(repository.anchorBulkReads, pages);
+  expect(repository.assignmentBulkReads, pages);
+  expect(repository.faceRejectionBulkReads, pages);
+  expect(repository.photoRemovalBulkReads, pages);
   expect(repository.totalStorageReads, lessThanOrEqualTo(readCap));
   expect(readCap, 3 + 6 * pages);
   expect(repository.totalStorageReads, lessThanOrEqualTo(literalCap));

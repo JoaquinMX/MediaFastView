@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
 import 'package:isar/isar.dart';
 import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
@@ -75,21 +76,35 @@ class IsarCollectionsRepository
   /// [_filteredPeopleSummary], and pending people-suggestion validation).
   /// Setup/write paths never touch these counters, so tests can measure the
   /// summary path without a reset even though one is provided.
+  @visibleForTesting
   int collectionReads = 0;
+  @visibleForTesting
   int memberCountReads = 0;
+  @visibleForTesting
   int memberPageReads = 0;
+  @visibleForTesting
   int projectionPageReads = 0;
+  @visibleForTesting
   int assetBulkReads = 0;
+  @visibleForTesting
   int anchorBulkReads = 0;
+  @visibleForTesting
   int assignmentBulkReads = 0;
+  @visibleForTesting
   int faceRejectionBulkReads = 0;
+  @visibleForTesting
   int photoRemovalBulkReads = 0;
+  @visibleForTesting
   int assetSingleReads = 0;
+  @visibleForTesting
   int anchorSingleReads = 0;
+  @visibleForTesting
   int assignmentSingleReads = 0;
+  @visibleForTesting
   int decisionSingleReads = 0;
 
   /// Total storage reads observed through the summary-path counters.
+  @visibleForTesting
   int get totalStorageReads =>
       collectionReads +
       memberCountReads +
@@ -106,6 +121,7 @@ class IsarCollectionsRepository
       decisionSingleReads;
 
   /// Resets the summary-path query counters observed by tests.
+  @visibleForTesting
   void resetQueryCounts() {
     collectionReads = 0;
     memberCountReads = 0;
@@ -4502,38 +4518,43 @@ class IsarCollectionsRepository
       var completeOrder = trailingIncomplete && groupOrder.isNotEmpty
           ? groupOrder.sublist(0, groupOrder.length - 1)
           : groupOrder;
+      // One validation call per page. The head chunk, the complete groups,
+      // and the trailing chunk hold disjoint row sets, and eligibility is
+      // monotone per asset (any eligible chunk decides it), so the single
+      // call's per-asset verdicts fold with the carried flag: the head
+      // chunk ORs into `carriedEligible`, complete groups count directly,
+      // and the trailing chunk seeds the next carry. Disjoint chunks keep
+      // every group counted exactly once.
+      final pageGroups = <String, List<CollectionProjectionRecord>>{};
+      final headAssetId = headContinues ? groupOrder.first : null;
+      if (headAssetId != null) {
+        pageGroups[headAssetId] = groups[headAssetId]!;
+      }
+      for (final assetId in completeOrder) {
+        pageGroups.putIfAbsent(assetId, () => groups[assetId]!);
+      }
+      if (trailingAssetId != null) {
+        pageGroups.putIfAbsent(trailingAssetId, () => groups[trailingAssetId]!);
+      }
+      final eligibleIds = pageGroups.isEmpty
+          ? const <String>{}
+          : await _eligiblePendingGroupIds(
+              pageGroups,
+              collection: collection,
+              canonicalDirectories: canonicalDirectories,
+            );
       if (headContinues) {
-        final headAssetId = groupOrder.first;
+        final headEligible =
+            carriedEligible || eligibleIds.contains(headAssetId);
         if (trailingAssetId == headAssetId) {
           // The whole page belongs to the carried asset: fold this chunk's
           // verdict in and carry only the flag.
-          if (!carriedEligible) {
-            carriedEligible =
-                await _countEligiblePendingGroups(
-                  <String, List<CollectionProjectionRecord>>{
-                    headAssetId: groups[headAssetId]!,
-                  },
-                  collection: collection,
-                  canonicalDirectories: canonicalDirectories,
-                ) >
-                0;
-          }
           carriedAssetId = headAssetId;
+          carriedEligible = headEligible;
           completeOrder = const <String>[];
         } else {
-          // The carried asset completes in this page: fold the head chunk in.
-          var headEligible = carriedEligible;
-          if (!headEligible) {
-            headEligible =
-                await _countEligiblePendingGroups(
-                  <String, List<CollectionProjectionRecord>>{
-                    headAssetId: groups[headAssetId]!,
-                  },
-                  collection: collection,
-                  canonicalDirectories: canonicalDirectories,
-                ) >
-                0;
-          }
+          // The carried asset completes in this page: fold the head chunk
+          // verdict in.
           if (headEligible) {
             count += 1;
           }
@@ -4545,32 +4566,17 @@ class IsarCollectionsRepository
         }
       }
       if (trailingAssetId != null && trailingAssetId != carriedAssetId) {
-        // A new trailing asset starts here: validate its first chunk now and
-        // carry only the verdict flag.
-        if (!carriedEligible) {
-          carriedEligible =
-              await _countEligiblePendingGroups(
-                <String, List<CollectionProjectionRecord>>{
-                  trailingAssetId: groups[trailingAssetId]!,
-                },
-                collection: collection,
-                canonicalDirectories: canonicalDirectories,
-              ) >
-              0;
-        }
+        // A new trailing asset starts here: carry only the verdict flag.
         carriedAssetId = trailingAssetId;
+        carriedEligible = eligibleIds.contains(trailingAssetId);
         completeOrder = completeOrder
             .where((assetId) => assetId != trailingAssetId)
             .toList(growable: false);
       }
-      if (completeOrder.isNotEmpty) {
-        count += await _countEligiblePendingGroups(
-          <String, List<CollectionProjectionRecord>>{
-            for (final assetId in completeOrder) assetId: groups[assetId]!,
-          },
-          collection: collection,
-          canonicalDirectories: canonicalDirectories,
-        );
+      for (final assetId in completeOrder) {
+        if (eligibleIds.contains(assetId)) {
+          count += 1;
+        }
       }
       if (!hasMore) {
         break;
@@ -4590,16 +4596,18 @@ class IsarCollectionsRepository
     return count;
   }
 
-  /// Counts how many of the given complete asset groups hold at least one
-  /// eligible pending suggestion. Every reference lookup below is a bounded
-  /// `getAll` batch of at most 256 keys.
-  Future<int> _countEligiblePendingGroups(
+  /// Returns the ids of the given asset groups holding at least one eligible
+  /// pending suggestion. Every reference lookup below is a bounded `getAll`
+  /// batch of at most 256 keys. Chunk row sets validated across pages stay
+  /// disjoint, so per-asset verdicts are monotone and safe to OR-fold with a
+  /// carried flag from earlier chunks.
+  Future<Set<String>> _eligiblePendingGroupIds(
     Map<String, List<CollectionProjectionRecord>> groups, {
     required CollectionRecord collection,
     required List<String> canonicalDirectories,
   }) async {
     if (groups.isEmpty) {
-      return 0;
+      return const <String>{};
     }
     final assetIds = groups.keys.toList(growable: false);
     final assetsById = <String, CollectionAssetRecord>{};
@@ -4667,7 +4675,7 @@ class IsarCollectionsRepository
       }
     }
     if (anchorsByAsset.isEmpty) {
-      return 0;
+      return const <String>{};
     }
     final allAnchorIds = <String>{
       for (final anchorIds in anchorsByAsset.values) ...anchorIds,
@@ -4710,7 +4718,7 @@ class IsarCollectionsRepository
       }
     }
     if (liveAnchorsByAsset.isEmpty) {
-      return 0;
+      return const <String>{};
     }
     // Any existing assignment blocks the suggestion, matching the previous
     // per-asset validation semantics.
@@ -4744,7 +4752,7 @@ class IsarCollectionsRepository
       }
     }
     if (unassignedByAsset.isEmpty) {
-      return 0;
+      return const <String>{};
     }
     final rejectionAnchorIds = <String>{
       for (final anchorIds in unassignedByAsset.values) ...anchorIds,
@@ -4795,7 +4803,7 @@ class IsarCollectionsRepository
       }
     }
     if (keptByAsset.isEmpty) {
-      return 0;
+      return const <String>{};
     }
     final removalAssetIds = keptByAsset.keys.toList(growable: false);
     final removedAssets = <String>{};
@@ -4829,10 +4837,10 @@ class IsarCollectionsRepository
         }
       }
     }
-    var eligible = 0;
+    final eligible = <String>{};
     for (final assetId in keptByAsset.keys) {
       if (!removedAssets.contains(assetId)) {
-        eligible += 1;
+        eligible.add(assetId);
       }
     }
     return eligible;

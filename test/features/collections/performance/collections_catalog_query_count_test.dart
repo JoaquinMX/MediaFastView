@@ -124,7 +124,6 @@ void main() {
         isTrue,
       );
       expect(catalog.bulkMediaReads, 1);
-      expect(catalog.singleMediaReads, 0);
       expect(catalog.totalStorageReads, lessThanOrEqualTo(3));
     },
     skip: canRun ? false : 'Requires the bundled macOS Isar core.',
@@ -154,7 +153,6 @@ void main() {
 
     expect(resolved, isEmpty);
     expect(catalog.bulkMediaReads, 0);
-    expect(catalog.singleMediaReads, 0);
   }, skip: canRun ? false : 'Requires the bundled macOS Isar core.');
 
   test('resolvePaths with 257 distinct inputs retains ArgumentError', () async {

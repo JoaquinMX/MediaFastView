@@ -102,17 +102,19 @@ final collectionCoverMediaProvider = FutureProvider.autoDispose
       // [CollectionCoverQuery] carries no root-directory ids, so the shared
       // family key must never gain a root dimension silently. Any future
       // root-scoped cover MUST extend the family key (fail loud here rather
-      // than sharing one resolution across scopes).
+      // than sharing one resolution across scopes). The runtime throw keeps
+      // this loud in release builds, where asserts are disabled.
       final sharedScope = (
         profileId: query.profileId,
         path: reference.path,
         rootDirectoryIdsKey: '',
       );
-      assert(
-        sharedScope.rootDirectoryIdsKey.isEmpty,
-        'Shared cover scope is profile-plus-path only; extend the family '
-        'key before adding root scoping.',
-      );
+      if (sharedScope.rootDirectoryIdsKey.isNotEmpty) {
+        throw StateError(
+          'Shared cover scope is profile-plus-path only; extend the family '
+          'key before adding root scoping.',
+        );
+      }
       final shared = ref.watch(collectionCoverAssetProvider(sharedScope));
       // Consume the shared resolution only when it completed for the current
       // generation. `valueOrNull` also returns retained data while reloading
