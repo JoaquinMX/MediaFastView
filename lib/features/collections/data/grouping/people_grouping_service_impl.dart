@@ -92,11 +92,21 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
   /// catalog generation change before the page is served as settled.
   static const int _suggestionRetryAttempts = 2;
 
+  /// Bounded rescans of one page position after a discard restores the
+  /// pre-page cursor. Sustained catalog churn degrades to the settled page
+  /// instead of rescanning forever: at most three fetch attempts per page
+  /// position (the initial fetch plus two rescans).
+  static const int _maximumPageRescans = 2;
+
   /// Removes the oldest entry once [cache] reached [cap].
   ///
   /// Dart maps iterate in insertion order, so dropping the first key is an
-  /// oldest-first eviction shared by every bounded request cache. Exposed
-  /// for tests to pin the bound without driving full scans.
+  /// oldest-first eviction shared by every bounded request cache. The cap is
+  /// a caller-provided bound so request and face caches keep their own
+  /// documented limits; every call site must pass its module cap
+  /// ([_maximumRequestCacheEntries] or [_maximumCachedFaceLookups]), never a
+  /// larger or unbounded value. Exposed for tests to pin the bound without
+  /// driving full scans.
   @visibleForTesting
   static void evictOldestIfFull<K, V>(Map<K, V> cache, int cap) {
     if (cache.length >= cap) {
@@ -607,8 +617,16 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
     var hasMore = false;
     final assignmentCache = <String, FaceAssignment?>{};
     final sourceValidationCache = <_CatalogSourceValidationKey, bool>{};
+    // Consecutive page restores without an intervening served page. Each
+    // restore re-fetches the same page position, so the count bounds
+    // rescans under sustained catalog churn; progress resets it.
+    var consecutiveRestores = 0;
     while (hasMoreRows && result.length <= boundedLimit) {
       _requireProfileAvailable(profileId);
+      // Snapshot the cursor before the page: every discard below restores
+      // it, so the next fetch resumes from unserved rows instead of losing
+      // them or pointing into discarded rows.
+      final pageCursor = cursor;
       final rows = await _analysisRepository.getProjectionPage(
         profileId: profileId,
         kind: CollectionProjectionKind.faceGroupSummary,
@@ -644,14 +662,29 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
           checkCurrent: () => _requireProfileAvailable(profileId),
         );
         _requireProfileAvailable(profileId);
-        if (resolution != null) {
+        if (resolution == null) {
+          // The catalog generation moved twice mid-resolution, so nothing
+          // on this page validated: keep the pre-page cursor and rescan
+          // from unserved rows a bounded number of times, then serve what
+          // settled so far.
+          cursor = pageCursor;
+          hasMore = false;
+          if (consecutiveRestores < _maximumPageRescans) {
+            consecutiveRestores++;
+            continue;
+          }
+          break;
+        }
+        {
           final beforePage = result.length;
           var generationChanged = false;
           for (var attempt = 0; attempt < _suggestionRetryAttempts; attempt++) {
-            // The final attempt always serves its freshly validated page:
-            // generation watchers re-request on the next change, so any
-            // residual race self-corrects instead of producing an empty page
-            // with hasMore set.
+            // The final attempt always serves its freshly validated page: a
+            // residual race can serve items revoked by a concurrent catalog
+            // write, but those entries were visible when validated and the
+            // review screen's refresh clears anything revoked after
+            // validation, instead of producing an empty page with hasMore
+            // set.
             final isFinalAttempt = attempt + 1 >= _suggestionRetryAttempts;
             if (attempt > 0) {
               sourceValidationCache.clear();
@@ -722,7 +755,18 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
             result.removeRange(beforePage, result.length);
             sourceValidationCache.clear();
             assignmentCache.clear();
+            // The discarded attempt must not advance past unserved rows:
+            // restore the pre-page cursor and drop its overflow flag, then
+            // rescan boundedly or serve what settled so far.
+            cursor = pageCursor;
+            hasMore = false;
+            if (consecutiveRestores < _maximumPageRescans) {
+              consecutiveRestores++;
+              continue;
+            }
+            break;
           }
+          consecutiveRestores = 0;
           if (result.length > boundedLimit) {
             hasMoreRows = false;
           } else if (rows.length < 256) {
@@ -739,6 +783,7 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
       if (result.length > boundedLimit || rows.length < 256) {
         hasMoreRows = false;
       } else {
+        consecutiveRestores = 0;
         cursor = rows.last.id;
       }
     }
@@ -796,6 +841,10 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
     final assignmentCache = <String, FaceAssignment?>{};
     final sourceValidationCache = <_CatalogSourceValidationKey, bool>{};
     final faceProjectionCache = <String, PeopleFaceAnalysisProjection?>{};
+    // Consecutive page restores without an intervening served page, mirroring
+    // the unnamed pager: each restore re-fetches the same page position, so
+    // the count bounds rescans under sustained catalog churn.
+    var consecutiveRestores = 0;
     while (suggestions.length <= boundedLimit) {
       _requireProfileAvailable(profileId);
       final rows = await _analysisRepository.getCollectionProjectionPage(
@@ -858,18 +907,26 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
         _requireProfileAvailable(profileId);
         if (resolution == null) {
           // The catalog generation moved twice mid-resolution, so nothing
-          // on this page validated: keep the pre-page cursor and resume the
-          // scan from unserved rows (or serve what settled on the tail).
+          // on this page validated: keep the pre-page cursor and rescan
+          // from unserved rows a bounded number of times, then serve what
+          // settled so far.
           cursor = pageCursor;
-          if (cursor == null && rows.length == 100) {
+          hasMore = false;
+          if (consecutiveRestores < _maximumPageRescans) {
+            consecutiveRestores++;
             continue;
           }
-          hasMore = rows.length == 100;
           break;
         }
         {
           var pageDiscarded = false;
           for (var attempt = 0; attempt < _suggestionRetryAttempts; attempt++) {
+            // The final attempt always serves its freshly validated page: a
+            // residual race can serve items revoked by a concurrent catalog
+            // write, but those entries were visible when validated and the
+            // review screen's refresh clears anything revoked after
+            // validation, instead of rescanning forever.
+            final isFinalAttempt = attempt + 1 >= _suggestionRetryAttempts;
             if (attempt > 0) {
               sourceValidationCache.clear();
               assignmentCache.clear();
@@ -976,7 +1033,8 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
             }
             if (overflow) {
               _requireProfileAvailable(profileId);
-              if (current.generation != _catalog.generation) {
+              if (current.generation != _catalog.generation &&
+                  !isFinalAttempt) {
                 suggestions.removeRange(beforePage, suggestions.length);
                 sourceValidationCache.clear();
                 assignmentCache.clear();
@@ -987,7 +1045,7 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
               break;
             }
             _requireProfileAvailable(profileId);
-            if (current.generation != _catalog.generation) {
+            if (current.generation != _catalog.generation && !isFinalAttempt) {
               suggestions.removeRange(beforePage, suggestions.length);
               sourceValidationCache.clear();
               assignmentCache.clear();
@@ -999,17 +1057,18 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
           }
           if (pageDiscarded) {
             // Never serve or advance past rows validated against a stale
-            // generation: restore the pre-page cursor so the next fetch
-            // resumes from unserved rows. From the very first page there is
-            // no earlier cursor, so re-scan once the churn settles instead
-            // of emitting an unresumable hasMore page.
+            // generation: restore the pre-page cursor and drop the
+            // discarded overflow flag, then rescan boundedly or serve what
+            // settled so far.
             cursor = pageCursor;
-            if (cursor == null && rows.length == 100) {
+            hasMore = false;
+            if (consecutiveRestores < _maximumPageRescans) {
+              consecutiveRestores++;
               continue;
             }
-            hasMore = rows.length == 100;
             break;
           }
+          consecutiveRestores = 0;
           if (overflow) {
             break;
           }
@@ -1026,6 +1085,7 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
       if (!hasMore) {
         break;
       }
+      consecutiveRestores = 0;
       cursor = rows.last.id;
     }
     return PeopleNamedPersonSuggestionPage(

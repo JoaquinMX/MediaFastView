@@ -101,9 +101,10 @@ final collectionCoverMediaProvider = FutureProvider.autoDispose
       // The scope is intentionally profile-plus-path only:
       // [CollectionCoverQuery] carries no root-directory ids, so the shared
       // family key must never gain a root dimension silently. Any future
-      // root-scoped cover MUST extend the family key (fail loud here rather
-      // than sharing one resolution across scopes). The runtime throw keeps
-      // this loud in release builds, where asserts are disabled.
+      // root-scoped cover MUST extend the family key. The runtime throw below
+      // is an edit-time tripwire (it compares against the '' literal assigned
+      // above): it fails loud in release builds, where asserts are disabled,
+      // if someone wires a root dimension into this scope.
       final sharedScope = (
         profileId: query.profileId,
         path: reference.path,
