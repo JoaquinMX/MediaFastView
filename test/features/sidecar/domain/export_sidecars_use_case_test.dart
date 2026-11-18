@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_fast_view/features/favorites/domain/entities/favorite_entity.dart';
 import 'package:media_fast_view/features/favorites/domain/entities/favorite_item_type.dart';
@@ -169,6 +168,22 @@ FavoriteEntity _mediaFavorite(String mediaId) {
   );
 }
 
+/// Deadline-bounded startup wait: scheduler turns, not wall clock, drive
+/// these gates, so poll until the condition holds instead of assuming a
+/// fixed number of event-loop turns is enough.
+Future<void> _waitFor(
+  bool Function() condition, {
+  Duration timeout = const Duration(seconds: 5),
+}) async {
+  final deadline = DateTime.now().add(timeout);
+  while (!condition()) {
+    if (DateTime.now().isAfter(deadline)) {
+      fail('Timed out waiting for condition');
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+  }
+}
+
 void main() {
   final family = TagEntity(
     id: 't-family',
@@ -271,9 +286,7 @@ void main() {
         tags: tags,
       )();
 
-      for (var i = 0; i < 10 && !directories.started; i++) {
-        await Future<void>.delayed(Duration.zero);
-      }
+      await _waitFor(() => directories.started);
       expect(directories.started, isTrue);
       // getDirectories gates the rest: it must finish before the snapshot
       // phase is even entered (migration runs there).
@@ -282,13 +295,9 @@ void main() {
       expect(tags.started, isFalse);
 
       directories.complete([root]);
-      for (
-        var i = 0;
-        i < 20 && !(media.started && favorites.started && tags.started);
-        i++
-      ) {
-        await Future<void>.delayed(Duration.zero);
-      }
+      await _waitFor(
+        () => media.started && favorites.started && tags.started,
+      );
       // All three snapshot reads are in flight while none has completed:
       // a single concurrent phase, not three serial waits.
       expect(media.started, isTrue);
@@ -760,11 +769,6 @@ void main() {
       expect(nonDirectory.length, 2006);
       expect(relevant.length, 6);
       expect(relevant.length, lessThan(nonDirectory.length));
-      debugPrint(
-        'P3 large fixture: grouping refs before=${nonDirectory.length} '
-        'after=${relevant.length} '
-        'folders=21 candidates=21',
-      );
 
       final preparation = await makeUseCase(
         media: media,
@@ -1252,15 +1256,6 @@ void main() {
         tags: tags,
       )();
       stopwatch.stop();
-      // Profiling evidence only (no timing thresholds): workload size and
-      // elapsed time plus exact output checks below.
-      debugPrint(
-        'P-export profile: media=${all.length} folders=$folderCount '
-        'elapsedUs=${stopwatch.elapsedMicroseconds} '
-        'manifests=${preparation.result.manifestsSaved} '
-        'files=${preparation.result.filesCovered} '
-        'favorites=${preparation.result.favoritesCovered}',
-      );
 
       expect(preparation.result.rootsSaved, 1);
       expect(preparation.result.manifestsSaved, folderCount);

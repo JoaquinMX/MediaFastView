@@ -6,8 +6,8 @@ import '../domain/entities/sidecar_backup.dart';
 import '../domain/entities/sidecar_file_stat.dart';
 import '../domain/entities/sidecar_folder_data.dart';
 import '../domain/entities/sidecar_read_report.dart';
-import '../domain/repositories/sidecar_repository.dart';
 import '../domain/entities/sidecar_manifest.dart';
+import '../domain/repositories/sidecar_repository.dart';
 import 'sidecar_file_service.dart';
 
 /// [SidecarRepository] backed by scoped filesystem metadata reads.
@@ -61,6 +61,14 @@ class SidecarRepositoryImpl implements SidecarRepository {
             p.isWithin(normalizedRoot, folderPath);
         if (!SidecarBackupRoot.isSafeRelativeFolder(relativeFolder) ||
             !staysInsideRoot) {
+          // Log the refusal: a traversal-shaped folder key is the highest-
+          // severity rejection path, so it gets the same path-only warning
+          // as unsafe file names (phase 3 cannot log it because
+          // validationErrors is null for this branch).
+          LoggingService.instance.warning(
+            '[Sidecar] Refusing unsafe or out-of-root backup folder '
+            '"$folderPath".',
+          );
           manifests.add(null);
           fileNameLists.add(null);
           validationErrors.add(null);

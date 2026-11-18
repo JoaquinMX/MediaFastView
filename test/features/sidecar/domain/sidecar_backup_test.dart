@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:media_fast_view/features/sidecar/data/sidecar_serializer.dart';
 import 'package:media_fast_view/features/sidecar/domain/entities/sidecar_backup.dart';
 import 'package:media_fast_view/features/sidecar/domain/entities/sidecar_file_entry.dart';
+import 'package:media_fast_view/features/sidecar/domain/entities/sidecar_json_map.dart';
 import 'package:media_fast_view/features/sidecar/domain/entities/sidecar_manifest.dart';
 
 void main() {
@@ -427,7 +428,13 @@ void main() {
       expect(ok!.roots.length, 3);
     });
 
-    test('root manifests value must be a map keyed by safe folders', () {
+    test('runtime-generic root map decodes without copying', () {
+      // A non-Map manifests value is rejected (see the loop above); here a
+      // runtime-generic map (dynamic type arguments, string content)
+      // decodes identically through the shared asStringKeyedMap fast path.
+      // (JSON object keys are always strings, so non-string folder keys
+      // cannot arrive via decodeBackup; the generic-map case below covers
+      // the conversion branch instead.)
       String backupWithManifests(dynamic manifests) {
         return jsonEncode(<String, dynamic>{
           'schema': kSidecarBackupSchema,
@@ -475,6 +482,11 @@ void main() {
         isNotNull,
         reason: 'runtime-generic root map decodes identically',
       );
+      // The shared helper converts runtime-generic maps branch-for-branch
+      // with the old eager Map.from behavior.
+      final converted = asStringKeyedMap(<dynamic, dynamic>{'k': 'v'});
+      expect(converted, isA<Map<String, dynamic>>());
+      expect(converted, <String, dynamic>{'k': 'v'});
     });
   });
 }
