@@ -16,11 +16,13 @@ import 'package:media_fast_view/features/media_library/domain/repositories/media
 import 'package:media_fast_view/features/media_library/domain/use_cases/get_media_use_case.dart';
 import 'package:media_fast_view/features/tagging/domain/entities/tag_entity.dart';
 import 'package:media_fast_view/features/tagging/domain/repositories/tag_repository.dart';
+import 'package:media_fast_view/features/tagging/presentation/widgets/tag_chip.dart';
 import 'package:media_fast_view/shared/providers/repository_providers.dart';
 import 'package:media_fast_view/features/settings/domain/entities/playback_settings.dart';
 import 'package:media_fast_view/shared/providers/settings_providers.dart';
 import 'package:media_fast_view/shared/utils/tag_lookup.dart';
 import 'package:media_fast_view/shared/utils/tag_mutation_service.dart';
+import 'package:mockito/mockito.dart';
 import '../view_models/slideshow_view_model_test.mocks.dart';
 import 'package:media_fast_view/core/utils/batch_update_result.dart';
 
@@ -48,6 +50,26 @@ class _EmptyTags implements TagRepository {
   Future<List<TagEntity>> getTags() async => const <TagEntity>[];
   @override
   Future<TagEntity?> getTagById(String id) async => null;
+  @override
+  Future<void> createTag(TagEntity tag) async {}
+  @override
+  Future<void> updateTag(TagEntity tag) async {}
+  @override
+  Future<void> deleteTag(String id) async {}
+  @override
+  Future<void> clearTags() async {}
+}
+
+class _SingleTag implements TagRepository {
+  _SingleTag(this.tag);
+
+  final TagEntity tag;
+
+  @override
+  Future<List<TagEntity>> getTags() async => <TagEntity>[tag];
+  @override
+  Future<TagEntity?> getTagById(String id) async =>
+      id == tag.id ? tag : null;
   @override
   Future<void> createTag(TagEntity tag) async {}
   @override
@@ -154,14 +176,20 @@ void main() {
     }
   });
 
-  Future<void> pumpScreen(WidgetTester tester) {
+  Future<void> pumpScreen(
+    WidgetTester tester, {
+    TagRepository? tagRepository,
+    TagMutationService? tagMutationService,
+  }) {
     final mediaRepo = _ThrowingMedia();
     return tester.pumpWidget(
       ProviderScope(
         overrides: <Override>[
-          tagLookupProvider.overrideWithValue(TagLookup(_EmptyTags())),
+          tagLookupProvider.overrideWithValue(
+            TagLookup(tagRepository ?? _EmptyTags()),
+          ),
           tagMutationServiceProvider.overrideWithValue(
-            MockTagMutationService(),
+            tagMutationService ?? MockTagMutationService(),
           ),
           videoPlaybackSettingsProvider.overrideWithValue(
             const PlaybackSettings.initial(),
@@ -258,4 +286,151 @@ void main() {
   // errorBuilder — neither under fake async nor tester.runAsync (verified
   // with a bare Image.file probe). The renderer itself is pre-existing code
   // preserved unchanged by this track.
+
+  testWidgets('play/pause control toggles playback structurally',
+      (tester) async {
+    await pumpScreen(tester);
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    viewModelOf(tester).startSlideshow();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.byTooltip('Pause'), findsWidgets);
+
+    await tester.tap(find.byTooltip('Pause').first);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(viewModelOf(tester).state, isA<SlideshowPaused>());
+    expect(find.byTooltip('Play'), findsWidgets);
+
+    await tester.tap(find.byTooltip('Play').first);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(viewModelOf(tester).state, isA<SlideshowPlaying>());
+  });
+
+  testWidgets('tag chip tap toggles selection on current media',
+      (tester) async {
+    final tag = TagEntity(
+      id: 't1',
+      name: 'Beach',
+      color: 0xFF000000,
+      createdAt: DateTime(2024, 1, 1),
+    );
+    final tagService = MockTagMutationService();
+    when(tagService.toggleTagForMedia(any, any)).thenAnswer((invocation) async {
+      final media =
+          invocation.positionalArguments[0] as MediaEntity;
+      return TagMutationResult(
+        outcome: TagMutationOutcome.added,
+        updatedMedia: media.copyWith(tagIds: <String>[tag.id]),
+      );
+    });
+    await pumpScreen(
+      tester,
+      tagRepository: _SingleTag(tag),
+      tagMutationService: tagService,
+    );
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    final chip = find.byKey(ValueKey<String>('tag_overlay_${tag.id}'));
+    expect(chip, findsOneWidget);
+    expect(tester.widget<TagChip>(chip).selected, isFalse);
+
+    await tester.tap(chip);
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(tester.widget<TagChip>(chip).selected, isTrue);
+    expect(viewModelOf(tester).currentMedia?.tagIds, contains(tag.id));
+    verify(tagService.toggleTagForMedia(any, any)).called(1);
+  });
+
+  testWidgets('still image carries viewport-aware decode sizing', (
+    tester,
+  ) async {
+    await pumpScreen(tester);
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    // This environment reports 800x600 @3.0: 800 * 3 * 4x headroom = 9600,
+    // capped at the 4096 bound.
+    final image = tester.widget<Image>(find.byType(Image));
+    expect(image.fit, equals(BoxFit.contain));
+    final provider = image.image as ResizeImage;
+    expect(provider.width, equals(4096));
+    // Zoom-quality evidence: far above the 1024px thumbnail ceiling, so a 4x
+    // pinch-zoom still resolves detail instead of magnifying a thumbnail.
+    expect(provider.width, greaterThan(1024));
+    // The policy agrees with the production decode width.
+    expect(
+      provider.width,
+      equals(
+        SlideshowImagePolicy.resolveCacheWidth(
+          const Size(800, 600),
+          tester.view.devicePixelRatio,
+        ),
+      ),
+    );
+  });
+
+  testWidgets('resize recomputes still-image decode width', (tester) async {
+    await pumpScreen(tester);
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    final before = tester.widget<Image>(find.byType(Image));
+    expect((before.image as ResizeImage).width, equals(4096));
+
+    // Widen (not narrow): 700px would overflow the pre-existing shared
+    // playback-controls row; production windows are wider than that.
+    tester.view.physicalSize = const Size(900, 500);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pump(const Duration(milliseconds: 100));
+
+    final after = tester.widget<Image>(find.byType(Image));
+    expect((after.image as ResizeImage).width, equals(900 * 4));
+    expect(identical(after, before), isFalse);
+    // The revision-sensitive key carries the decode width.
+    expect('${after.key}', contains(':3600'));
+  });
+
+  testWidgets('only the visible still is decoded (no whole-list prefetch)',
+      (tester) async {
+    PaintingBinding.instance.imageCache.clear();
+    await pumpScreen(tester);
+    for (var i = 0; i < 6; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    // Exactly one live image: the current still. The off-screen sibling is
+    // never resolved — no whole-list prefetch, single-image residency.
+    expect(
+      PaintingBinding.instance.imageCache.liveImageCount,
+      equals(1),
+    );
+  });
+
+  test('SlideshowImagePolicy bounds the decode width', () {
+    // Degenerate viewport during layout warm-up: floor, never zero/negative.
+    expect(
+      SlideshowImagePolicy.resolveCacheWidth(Size.zero, 1.0),
+      equals(SlideshowImagePolicy.minDecodeWidth),
+    );
+    // Typical 1x surface: viewport * DPR * 4x zoom headroom.
+    expect(
+      SlideshowImagePolicy.resolveCacheWidth(const Size(800, 600), 1.0),
+      equals(3200),
+    );
+    // High-DPR surface: capped at the memory bound.
+    expect(
+      SlideshowImagePolicy.resolveCacheWidth(const Size(800, 600), 3.0),
+      equals(SlideshowImagePolicy.maxDecodeExtent),
+    );
+    // Tiny surface: floored.
+    expect(
+      SlideshowImagePolicy.resolveCacheWidth(const Size(100, 100), 1.0),
+      equals(SlideshowImagePolicy.minDecodeWidth),
+    );
+  });
 }

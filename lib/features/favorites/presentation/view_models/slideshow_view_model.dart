@@ -201,15 +201,23 @@ class SlideshowViewModel extends StateNotifier<SlideshowState> {
       return const TagMutationResult(outcome: TagMutationOutcome.unchanged);
     }
 
-    final result = await _tagMutationService.toggleTagForMedia(media, tag);
-    final mediaIndex = _playOrder.isNotEmpty
-        ? _playOrder[currentIndex]
-        : currentIndex;
+    // Capture the target before the await: a concurrent deletion or
+    // navigation during the mutation must not retarget the in-place write.
+    final targetOrderIndex = currentIndex;
+    final targetMediaIndex = _playOrder.isNotEmpty
+        ? _playOrder[targetOrderIndex]
+        : targetOrderIndex;
+    final targetId = media.id;
 
+    final result = await _tagMutationService.toggleTagForMedia(media, tag);
+
+    // Only write back if the captured slot still identifies the same media.
+    // Otherwise drop the in-place write; the result is still returned.
     if (result.updatedMedia != null &&
-        mediaIndex >= 0 &&
-        mediaIndex < _mediaList.length) {
-      _mediaList[mediaIndex] = result.updatedMedia!;
+        targetMediaIndex >= 0 &&
+        targetMediaIndex < _mediaList.length &&
+        _mediaList[targetMediaIndex].id == targetId) {
+      _mediaList[targetMediaIndex] = result.updatedMedia!;
       _emitStateUpdate();
     }
 
@@ -551,12 +559,26 @@ class SlideshowViewModel extends StateNotifier<SlideshowState> {
     _mediaList.removeAt(mediaIndex);
 
     if (_mediaList.isEmpty) {
+      _playOrder = <int>[];
       _discardVideoPending();
       state = const SlideshowFinished();
       return false;
     }
 
-    _rebuildPlayOrder();
+    // Preserve the survivor order the user was seeing: drop only the removed
+    // play-order entry and shift indices above it down by one. A full rebuild
+    // (with reshuffle) is only a fallback for an inconsistent order.
+    _playOrder.removeAt(orderIndex);
+    for (var i = 0; i < _playOrder.length; i++) {
+      if (_playOrder[i] > mediaIndex) {
+        _playOrder[i] = _playOrder[i] - 1;
+      }
+    }
+    if (_playOrder.length != _mediaList.length ||
+        _playOrder.any((entry) => entry < 0 || entry >= _mediaList.length) ||
+        _playOrder.toSet().length != _playOrder.length) {
+      _rebuildPlayOrder();
+    }
     final newIndex = orderIndex.clamp(0, _playOrder.length - 1);
     _goToIndex(newIndex);
     return true;
@@ -820,6 +842,9 @@ class SlideshowViewModel extends StateNotifier<SlideshowState> {
   /// Updates the image display duration and restarts the timer if needed.
   void setImageDisplayDuration(Duration duration) {
     if (duration.inMilliseconds <= 0) return;
+    // Unchanged durations are a no-op: no timer restart, no pending-sample
+    // discard, no progress reset, no revision bump, no emission.
+    if (duration == _imageDisplayDuration) return;
 
     _imageDisplayDuration = duration;
     final wasPlaying = isPlaying;

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:fake_async/fake_async.dart';
 import 'package:mockito/annotations.dart';
 import 'package:mockito/mockito.dart';
@@ -472,6 +474,267 @@ void main() {
         async.elapse(const Duration(seconds: 10));
         expect(events, isEmpty);
       });
+    });
+  });
+
+  group('SlideshowViewModel P-showvm round-2 fixes', () {
+    late MockTagMutationService tagMutationService;
+
+    setUp(() {
+      tagMutationService = MockTagMutationService();
+    });
+
+    List<MediaEntity> imageMedia(int count) {
+      return List<MediaEntity>.generate(
+        count,
+        (i) => MediaEntity(
+          id: 'img-$i',
+          path: '/img-$i.jpg',
+          name: 'Img $i',
+          type: MediaType.image,
+          size: 1,
+          lastModified: DateTime(2024, 1, 1),
+          tagIds: const [],
+          directoryId: 'dir',
+          bookmarkData: null,
+        ),
+      );
+    }
+
+    SlideshowViewModel createVm(List<MediaEntity> list) {
+      final vm = SlideshowViewModel(
+        list,
+        tagMutationService: tagMutationService,
+        playbackSettings: const PlaybackSettings.initial(),
+      );
+      addTearDown(vm.dispose);
+      return vm;
+    }
+
+    test('unchanged duration is a no-op; changed duration resets', () {
+      fakeAsync((async) {
+        final list = imageMedia(2);
+        final viewModel = createVm(list);
+        final events = <SlideshowState>[];
+        viewModel.addListener(events.add);
+        events.clear();
+
+        viewModel.startSlideshow();
+        expect(events.length, equals(1));
+        events.clear();
+
+        async.elapse(const Duration(milliseconds: 300));
+        final before = viewModel.state as SlideshowPlaying;
+        expect(before.progress, greaterThan(0));
+        final revisionBefore = before.structureRevision;
+        events.clear();
+
+        // Unchanged (default 5s): no emission, progress + revision preserved.
+        viewModel.setImageDisplayDuration(const Duration(seconds: 5));
+        expect(events, isEmpty);
+        final afterNoop = viewModel.state as SlideshowPlaying;
+        expect(afterNoop.progress, equals(before.progress));
+        expect(afterNoop.structureRevision, equals(revisionBefore));
+        expect(
+          afterNoop.imageDisplayDuration,
+          equals(const Duration(seconds: 5)),
+        );
+
+        // Timer must still be running: progress advances without new input.
+        async.elapse(const Duration(milliseconds: 200));
+        expect(
+          (viewModel.state as SlideshowPlaying).progress,
+          greaterThan(afterNoop.progress),
+        );
+        expect(events.length, equals(2));
+        events.clear();
+
+        // Changed duration: resets progress, bumps revision, emits.
+        final revBeforeChange =
+            (viewModel.state as SlideshowPlaying).structureRevision;
+        viewModel.setImageDisplayDuration(const Duration(seconds: 10));
+        final changed = viewModel.state as SlideshowPlaying;
+        expect(changed.progress, equals(0.0));
+        expect(
+          changed.imageDisplayDuration,
+          equals(const Duration(seconds: 10)),
+        );
+        expect(changed.structureRevision, equals(revBeforeChange + 1));
+        expect(events.length, equals(1));
+        async.flushTimers();
+      });
+    });
+
+    test('unchanged duration preserves pending video sample', () {
+      fakeAsync((async) {
+        final viewModel = createVm(media);
+        viewModel.startSlideshow();
+        viewModel.goToIndex(1);
+        final events = <SlideshowState>[];
+        viewModel.addListener(events.add);
+        events.clear();
+
+        viewModel.updateVideoPosition(const Duration(seconds: 1));
+        expect(events.length, equals(1));
+        // Second sample inside the window buffers as pending.
+        viewModel.updateVideoPosition(const Duration(seconds: 2));
+        expect(events.length, equals(1));
+
+        // Unchanged duration must not discard the buffered 2s sample.
+        viewModel.setImageDisplayDuration(const Duration(seconds: 5));
+        expect(events.length, equals(1));
+        async.flushTimers();
+        expect(events.length, equals(2));
+        expect(
+          (viewModel.state as SlideshowPlaying).currentPosition,
+          equals(const Duration(seconds: 2)),
+        );
+      });
+    });
+
+    test('changed duration discards pending video sample', () {
+      fakeAsync((async) {
+        final viewModel = createVm(media);
+        viewModel.startSlideshow();
+        viewModel.goToIndex(1);
+        final events = <SlideshowState>[];
+        viewModel.addListener(events.add);
+        events.clear();
+
+        viewModel.updateVideoPosition(const Duration(seconds: 1));
+        expect(events.length, equals(1));
+        viewModel.updateVideoPosition(const Duration(seconds: 2));
+        expect(events.length, equals(1));
+
+        // Changed duration discards pending and resets progress state.
+        viewModel.setImageDisplayDuration(const Duration(seconds: 10));
+        expect(events.length, equals(2));
+        async.flushTimers();
+        expect(events.length, equals(2));
+        expect(
+          (viewModel.state as SlideshowPlaying).currentPosition,
+          equals(Duration.zero),
+        );
+      });
+    });
+
+    test('mid-shuffle removal preserves survivor order', () {
+      fakeAsync((async) {
+        final list = imageMedia(5);
+        final viewModel = createVm(list);
+        viewModel.toggleShuffle();
+        expect(viewModel.totalItems, equals(5));
+
+        List<String> orderIds() {
+          final ids = <String>[];
+          for (var i = 0; i < viewModel.totalItems; i++) {
+            viewModel.goToIndex(i);
+            ids.add(viewModel.currentMedia!.id);
+          }
+          return ids;
+        }
+
+        final before = orderIds();
+        expect(before.toSet().length, equals(5));
+
+        viewModel.goToIndex(1);
+        final removedId = viewModel.currentMedia!.id;
+        final ok = viewModel.removeCurrentItem();
+        expect(ok, isTrue);
+        expect(viewModel.totalItems, equals(4));
+
+        final after = orderIds();
+        expect(after, equals(before.where((id) => id != removedId).toList()));
+        async.flushTimers();
+      });
+    });
+
+    test('empty removal finishes with false; boundary clamping', () {
+      fakeAsync((async) {
+        final single = imageMedia(1);
+        final lone = createVm(single);
+        expect(lone.removeCurrentItem(), isFalse);
+        expect(lone.state, isA<SlideshowFinished>());
+
+        final pair = createVm(imageMedia(2));
+        pair.goToIndex(1);
+        expect(pair.currentMedia!.id, equals('img-1'));
+        expect(pair.removeCurrentItem(), isTrue);
+        expect(pair.totalItems, equals(1));
+        expect(pair.currentIndex, equals(0));
+        expect(pair.currentMedia!.id, equals('img-0'));
+
+        // Removing the first of two clamps to the new head.
+        final pair2 = createVm(imageMedia(2));
+        pair2.goToIndex(0);
+        expect(pair2.removeCurrentItem(), isTrue);
+        expect(pair2.currentIndex, equals(0));
+        expect(pair2.currentMedia!.id, equals('img-1'));
+        async.flushTimers();
+      });
+    });
+
+    test(
+      'tag race: deletion during await drops write, result passes through',
+      () async {
+        final list = imageMedia(2);
+        final viewModel = createVm(list);
+        final tag = TagEntity(
+          id: 't1',
+          name: 'Tag',
+          color: 0xFF000000,
+          createdAt: DateTime(2024, 1, 1),
+        );
+        final target = list[0];
+        final updatedTarget = target.copyWith(tagIds: const ['t1']);
+        final gate = Completer<TagMutationResult>();
+        when(
+          tagMutationService.toggleTagForMedia(target, tag),
+        ).thenAnswer((_) => gate.future);
+
+        final pending = viewModel.toggleTag(tag);
+        // Concurrent deletion of the target row while the mutation is in flight.
+        expect(viewModel.removeCurrentItem(), isTrue);
+
+        gate.complete(
+          TagMutationResult(
+            outcome: TagMutationOutcome.added,
+            updatedMedia: updatedTarget,
+          ),
+        );
+        final result = await pending;
+        expect(result.outcome, equals(TagMutationOutcome.added));
+        expect(result.updatedMedia?.tagIds, contains('t1'));
+
+        // Survivor row must not be corrupted by the stale write.
+        expect(viewModel.totalItems, equals(1));
+        expect(viewModel.currentMedia!.id, equals('img-1'));
+        expect(viewModel.currentMedia!.tagIds, isEmpty);
+        expect(viewModel.mediaList.single.tagIds, isEmpty);
+      },
+    );
+
+    test('tag success writes in place and returns result', () async {
+      final list = imageMedia(2);
+      final viewModel = createVm(list);
+      final tag = TagEntity(
+        id: 't1',
+        name: 'Tag',
+        color: 0xFF000000,
+        createdAt: DateTime(2024, 1, 1),
+      );
+      final updated = list[0].copyWith(tagIds: const ['t1']);
+      when(tagMutationService.toggleTagForMedia(list[0], tag)).thenAnswer(
+        (_) async => TagMutationResult(
+          outcome: TagMutationOutcome.added,
+          updatedMedia: updated,
+        ),
+      );
+
+      final result = await viewModel.toggleTag(tag);
+      expect(result.outcome, equals(TagMutationOutcome.added));
+      expect(viewModel.mediaList[0].tagIds, contains('t1'));
+      expect(viewModel.currentMedia?.tagIds, contains('t1'));
     });
   });
 }
