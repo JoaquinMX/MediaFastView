@@ -50,6 +50,39 @@ void main() {
       expect(idsOf(groups.single), {'a', 'b'});
     });
 
+    test('handles signed 64-bit hashes and threshold boundaries', () {
+      final hashes = <int>[-1, -2, 0x7FFFFFFFFFFFFFFF, 0];
+      expect(clusterHashIndexes(hashes, 0), isEmpty);
+      expect(clusterHashIndexes(hashes, 1), [
+        <int>[0, 1, 2],
+      ]);
+    });
+
+    test('reordered multisets preserve deterministic component membership', () {
+      final first = <int>[0, 1, 3, 0xFFFF, 0xFFFE, 27];
+      final reordered = <int>[0xFFFE, 3, 0xFFFF, 27, 1, 0];
+
+      List<List<int>> members(List<List<int>> groups, List<int> hashes) {
+        final result = <List<int>>[
+          for (final group in groups)
+            (group.map((index) => hashes[index]).toList()..sort()),
+        ];
+        result.sort((a, b) => a.first.compareTo(b.first));
+        return result;
+      }
+
+      for (final threshold in [0, 1, 2, 3, 4, 8, 12]) {
+        final actual = members(clusterHashIndexes(first, threshold), first);
+        final repeated = members(clusterHashIndexes(first, threshold), first);
+        final shuffled = members(
+          clusterHashIndexes(reordered, threshold),
+          reordered,
+        );
+        expect(repeated, actual);
+        expect(shuffled, actual);
+      }
+    });
+
     test('returns nothing for fewer than two candidates', () {
       expect(clusterer.cluster([buildCandidate('a', 0)], 8), isEmpty);
       expect(clusterer.cluster([], 8), isEmpty);
@@ -147,9 +180,11 @@ void main() {
 
       var state = 0x2545F4914F6CDD1D;
       int nextHash() {
-        state = (state * 0x5851F42D4C957F2D + 0x14057B7EF767814F) &
+        state =
+            (state * 0x5851F42D4C957F2D + 0x14057B7EF767814F) &
             0x7FFFFFFFFFFFFFFF;
-        state = (state * 0x5851F42D4C957F2D + 0x14057B7EF767814F) &
+        state =
+            (state * 0x5851F42D4C957F2D + 0x14057B7EF767814F) &
             0x7FFFFFFFFFFFFFFF;
         return state - (1 << 62);
       }
