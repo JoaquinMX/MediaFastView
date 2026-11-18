@@ -18,7 +18,6 @@
 // checker, halves, stripes) written to a temp dir, so the scan fixtures stay
 // inside test/features/duplicates. Each variant has a distinct byte length, so
 // overwriting a file with another variant also changes the size fingerprint.
-import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:typed_data';

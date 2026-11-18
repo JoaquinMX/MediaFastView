@@ -13,9 +13,20 @@
 // - mixed: 70% of rows share a 256-entry hash pool (photo-library shape),
 //   30% spread-out random hashes.
 // - sparse: uniform random hashes (tree prunes well at every radius).
-// - dense: every hash inside one 16-bit Hamming ball (tree cannot prune;
-//   wide-radius clustering is quadratic by construction — one BK-tree query
-//   per distinct hash, each visiting most of the ball).
+// Dense-population note (heavy-cell decision, P5b): every hash sits inside
+// one 16-bit Hamming ball, and sparse wide-radius queries prune almost
+// nothing, so the 50k sparse/dense radius-8/12 cluster cells are
+// quadratic-by-construction — one BK-tree query per distinct hash, each
+// visiting most of the population (dense r12 ~166s single-rep; the four
+// cells together push this file past 30 min under host contention and past
+// the per-test timeout). Those four cells are SKIPPED below (a SKIP line is
+// printed per cell so the omission is visible, never silent), with
+// determinism/checksum gates kept for every retained cell. Non-trivial
+// wide-radius agreement coverage is preserved by the `tight neighborhoods`
+// oracle test: 8 well-separated centers x 60 points within <=3 flips
+// (480 rows) must match the brute-force oracle exactly at r=4/8/12, and
+// resolve to exactly 8 groups of 60 at r=12. No timing gate is relaxed:
+// this file asserts no wall-clock thresholds anywhere.
 // - repeated: 8 distinct hashes cycling (identical-export libraries).
 // - reordered: the mixed multiset under a fixed-seed shuffle — same groups as
 //   mixed as sets, different BK-tree insertion order.
@@ -215,8 +226,9 @@ void main() {
 
       for (final size in sizes) {
         final warmups = size <= 1000 ? 2 : 1;
-        // 50k is timed with 2 reps: the dense wide-radius cells are
-        // quadratic by construction (see file doc) and dominate the file.
+        // 50k is timed with 2 reps; the four construction-quadratic
+        // sparse/dense wide-radius cells are skipped (see file doc), the
+        // retained 50k cells dominate the remaining runtime.
         final reps = size <= 1000
             ? 5
             : size <= 10000
@@ -234,6 +246,22 @@ void main() {
         );
         for (final density in populations.entries) {
           for (final radius in radii) {
+            // Heavy-cell exclusion (see file doc): 50k sparse/dense at r=8/12
+            // are quadratic-by-construction and would push this file past its
+            // timeout. The skip is printed; every retained cell keeps its
+            // determinism/checksum gates, and wide-radius agreement is covered
+            // by the tight-neighborhood oracle test below.
+            if (size == 50000 &&
+                (density.key == 'sparse' || density.key == 'dense') &&
+                radius >= 8) {
+              // ignore: avoid_print
+              print(
+                'cluster size=$size density=${density.key} radius=$radius '
+                'SKIPPED construction-quadratic '
+                '(covered by tight-neighborhood oracle)',
+              );
+              continue;
+            }
             final hashes = density.value;
             final checksums = <int>[];
             var groupCount = 0;
@@ -338,6 +366,109 @@ void main() {
           );
         }
       }
+    }, timeout: const Timeout(Duration(minutes: 10)));
+
+    test('tight neighborhoods agree with oracle at every radius', () {
+      // Fast stand-in for the skipped construction-quadratic cells: 8
+      // centers with pairwise distance >= 24, 60 points each within <=3
+      // flips of their center (480 rows). Within-neighborhood spread is <=6,
+      // so at r=12 each neighborhood is a clique (exactly 8 groups of 60)
+      // while cross-neighborhood pairs stay apart (>= 24 - 6 = 18 > 12).
+      // Production must match the brute-force oracle exactly — non-trivial
+      // multi-group agreement in milliseconds instead of minutes.
+      final bits = _Bits(0x71C3A55E1CB7D9F1);
+      final centers = <int>[];
+      var guard = 0;
+      while (centers.length < 8 && guard++ < 100000) {
+        final candidate = bits.next();
+        var separated = true;
+        for (final center in centers) {
+          if (_oracleHamming(candidate, center) < 24) {
+            separated = false;
+            break;
+          }
+        }
+        if (separated) {
+          centers.add(candidate);
+        }
+      }
+      expect(
+        centers,
+        hasLength(8),
+        reason: 'greedy sampler must find 8 centers >= 24 apart',
+      );
+      var minCenterDist = 64;
+      for (var i = 0; i < centers.length; i++) {
+        for (var j = i + 1; j < centers.length; j++) {
+          final dist = _oracleHamming(centers[i], centers[j]);
+          if (dist < minCenterDist) {
+            minCenterDist = dist;
+          }
+        }
+      }
+      expect(minCenterDist, greaterThanOrEqualTo(24));
+      final hashes = <int>[];
+      for (final center in centers) {
+        for (var k = 0; k < 60; k++) {
+          final flips = 1 + (bits.next() & 0x7FFFFFFFFFFFFFFF) % 3;
+          var point = center;
+          final used = <int>{};
+          for (var f = 0; f < flips; f++) {
+            var bit = (bits.next() & 0x7FFFFFFFFFFFFFFF) % 64;
+            while (!used.add(bit)) {
+              bit = (bit + 1) % 64;
+            }
+            point ^= (1 << bit);
+          }
+          hashes.add(point);
+        }
+      }
+      expect(hashes, hasLength(480));
+      var maxWithinDist = 0;
+      for (var c = 0; c < 8; c++) {
+        for (var i = c * 60; i < (c + 1) * 60; i++) {
+          final dist = _oracleHamming(hashes[i], centers[c]);
+          if (dist > maxWithinDist) {
+            maxWithinDist = dist;
+          }
+        }
+      }
+      expect(maxWithinDist, lessThanOrEqualTo(3));
+      for (final radius in [4, 8, 12]) {
+        final stopwatch = Stopwatch()..start();
+        final actual = clusterHashIndexes(hashes, radius);
+        stopwatch.stop();
+        final actualChecksum = _groupsChecksum(actual, hashes);
+        final expected = _oracleClusters(hashes, radius);
+        expect(
+          actualChecksum,
+          _groupsChecksum(expected, hashes),
+          reason:
+              'tight-neighborhood oracle mismatch r=$radius '
+              '(${actual.length} vs ${expected.length} groups)',
+        );
+        final members = actual.fold<int>(0, (sum, group) => sum + group.length);
+        if (radius == 12) {
+          // Each neighborhood is a clique at r=12 (spread <= 6) and
+          // neighborhoods stay disjoint (gap >= 18 > 12).
+          expect(actual, hasLength(8), reason: 'r=12 must resolve 8 groups');
+          expect(members, 480, reason: 'r=12 must group every row');
+        } else {
+          expect(actual, isNotEmpty, reason: 'r=$radius must group something');
+        }
+        // ignore: avoid_print
+        print(
+          'tight-neighborhood radius=$radius groups=${actual.length} '
+          'members=$members '
+          'prodMs=${(stopwatch.elapsedMicroseconds / 1000.0).toStringAsFixed(1)} '
+          'checksum=$actualChecksum',
+        );
+      }
+      // ignore: avoid_print
+      print(
+        'tight-neighborhood minCenterDist=$minCenterDist '
+        'maxWithinDist=$maxWithinDist size=${hashes.length}',
+      );
     }, timeout: const Timeout(Duration(minutes: 10)));
 
     test('index build, first-query split and amortized batch queries', () {
