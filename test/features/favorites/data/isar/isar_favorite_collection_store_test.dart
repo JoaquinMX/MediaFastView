@@ -78,15 +78,23 @@ void main() {
         final moment = DateTime.utc(2024, 3, 1);
         await store.writeTxn(() async {
           await store.putAll(<FavoriteCollection>[
-            favorite('m-new', FavoriteItemType.media, addedAt: moment)
-                .toCollection(),
-            favorite('m-old', FavoriteItemType.media,
-                    addedAt: moment.subtract(const Duration(days: 1)))
-                .toCollection(),
+            favorite(
+              'm-new',
+              FavoriteItemType.media,
+              addedAt: moment,
+            ).toCollection(),
+            favorite(
+              'm-old',
+              FavoriteItemType.media,
+              addedAt: moment.subtract(const Duration(days: 1)),
+            ).toCollection(),
             // Same item in another profile must not leak into this read.
-            favorite('m-new', FavoriteItemType.media,
-                    profileId: 'profile-b', addedAt: moment)
-                .toCollection(),
+            favorite(
+              'm-new',
+              FavoriteItemType.media,
+              profileId: 'profile-b',
+              addedAt: moment,
+            ).toCollection(),
           ]);
         });
 
@@ -96,9 +104,10 @@ void main() {
           rows.map((row) => row.itemId).toList(),
           equals(<String>['m-old', 'm-new']),
         );
-        expect(rows.map((row) => row.profileId).toSet(), equals(<String>{
-          'profile-a',
-        }));
+        expect(
+          rows.map((row) => row.profileId).toSet(),
+          equals(<String>{'profile-a'}),
+        );
       },
     );
 
@@ -113,12 +122,21 @@ void main() {
         final moment = DateTime.utc(2024, 3, 1);
         await store.writeTxn(() async {
           await store.putAll(<FavoriteCollection>[
-            favorite('m-b', FavoriteItemType.media, addedAt: moment)
-                .toCollection(),
-            favorite('m-a', FavoriteItemType.media, addedAt: moment)
-                .toCollection(),
-            favorite('m-c', FavoriteItemType.media, addedAt: moment)
-                .toCollection(),
+            favorite(
+              'm-b',
+              FavoriteItemType.media,
+              addedAt: moment,
+            ).toCollection(),
+            favorite(
+              'm-a',
+              FavoriteItemType.media,
+              addedAt: moment,
+            ).toCollection(),
+            favorite(
+              'm-c',
+              FavoriteItemType.media,
+              addedAt: moment,
+            ).toCollection(),
           ]);
         });
 
@@ -151,13 +169,22 @@ void main() {
         final moment = DateTime.utc(2024, 3, 1);
         await store.writeTxn(() async {
           await store.putAll(<FavoriteCollection>[
-            favorite('shared', FavoriteItemType.media, addedAt: moment)
-                .toCollection(),
-            favorite('shared', FavoriteItemType.directory, addedAt: moment)
-                .toCollection(),
-            favorite('shared', FavoriteItemType.media,
-                    profileId: 'profile-b', addedAt: moment)
-                .toCollection(),
+            favorite(
+              'shared',
+              FavoriteItemType.media,
+              addedAt: moment,
+            ).toCollection(),
+            favorite(
+              'shared',
+              FavoriteItemType.directory,
+              addedAt: moment,
+            ).toCollection(),
+            favorite(
+              'shared',
+              FavoriteItemType.media,
+              profileId: 'profile-b',
+              addedAt: moment,
+            ).toCollection(),
           ]);
         });
 
@@ -205,12 +232,21 @@ void main() {
         final late = DateTime.utc(2024, 3, 1);
         await store.writeTxn(() async {
           await store.putAll(<FavoriteCollection>[
-            favorite('m-early', FavoriteItemType.media, addedAt: early)
-                .toCollection(),
-            favorite('m-middle', FavoriteItemType.media, addedAt: middle)
-                .toCollection(),
-            favorite('d-late', FavoriteItemType.directory, addedAt: late)
-                .toCollection(),
+            favorite(
+              'm-early',
+              FavoriteItemType.media,
+              addedAt: early,
+            ).toCollection(),
+            favorite(
+              'm-middle',
+              FavoriteItemType.media,
+              addedAt: middle,
+            ).toCollection(),
+            favorite(
+              'd-late',
+              FavoriteItemType.directory,
+              addedAt: late,
+            ).toCollection(),
           ]);
         });
 
@@ -251,11 +287,17 @@ void main() {
         final moment = DateTime.utc(2024, 3, 1);
         await store.writeTxn(() async {
           await store.putAll(<FavoriteCollection>[
-            favorite('m-a', FavoriteItemType.media, addedAt: moment)
-                .toCollection(),
-            favorite('m-b', FavoriteItemType.media,
-                    profileId: 'profile-b', addedAt: moment)
-                .toCollection(),
+            favorite(
+              'm-a',
+              FavoriteItemType.media,
+              addedAt: moment,
+            ).toCollection(),
+            favorite(
+              'm-b',
+              FavoriteItemType.media,
+              profileId: 'profile-b',
+              addedAt: moment,
+            ).toCollection(),
           ]);
         });
 
@@ -280,10 +322,16 @@ void main() {
         final second = DateTime.utc(2024, 2, 1);
         await store.writeTxn(() async {
           await store.putAll(<FavoriteCollection>[
-            favorite('m-1', FavoriteItemType.media, addedAt: first)
-                .toCollection(),
-            favorite('m-1', FavoriteItemType.media, addedAt: second)
-                .toCollection(),
+            favorite(
+              'm-1',
+              FavoriteItemType.media,
+              addedAt: first,
+            ).toCollection(),
+            favorite(
+              'm-1',
+              FavoriteItemType.media,
+              addedAt: second,
+            ).toCollection(),
           ]);
         });
 
@@ -311,8 +359,11 @@ void main() {
         await expectLater(
           store.writeTxn(() async {
             await store.putAll(<FavoriteCollection>[
-              favorite('m-1', FavoriteItemType.media, addedAt: moment)
-                  .toCollection(),
+              favorite(
+                'm-1',
+                FavoriteItemType.media,
+                addedAt: moment,
+              ).toCollection(),
             ]);
             throw StateError('boom');
           }),
@@ -335,13 +386,21 @@ void main() {
         final moment = DateTime.utc(2024, 3, 1);
         await store.writeTxn(() async {
           await store.putAll(<FavoriteCollection>[
-            favorite('m-new', FavoriteItemType.media,
-                    addedAt: moment.add(const Duration(hours: 1)))
-                .toCollection(),
-            favorite('m-old', FavoriteItemType.media, addedAt: moment)
-                .toCollection(),
-            favorite('d-1', FavoriteItemType.directory, addedAt: moment)
-                .toCollection(),
+            favorite(
+              'm-new',
+              FavoriteItemType.media,
+              addedAt: moment.add(const Duration(hours: 1)),
+            ).toCollection(),
+            favorite(
+              'm-old',
+              FavoriteItemType.media,
+              addedAt: moment,
+            ).toCollection(),
+            favorite(
+              'd-1',
+              FavoriteItemType.directory,
+              addedAt: moment,
+            ).toCollection(),
           ]);
         });
 
@@ -452,10 +511,16 @@ void main() {
         await seedMediaAndDirectories(first);
         final writer = IsarFavoritesDataSource(first, profileId: 'profile-a');
         await writer.saveFavorites(<FavoriteModel>[
-          favorite('media-1', FavoriteItemType.media,
-              addedAt: DateTime.utc(2024, 3, 1)),
-          favorite('dir-1', FavoriteItemType.directory,
-              addedAt: DateTime.utc(2024, 3, 2)),
+          favorite(
+            'media-1',
+            FavoriteItemType.media,
+            addedAt: DateTime.utc(2024, 3, 1),
+          ),
+          favorite(
+            'dir-1',
+            FavoriteItemType.directory,
+            addedAt: DateTime.utc(2024, 3, 2),
+          ),
         ]);
         await first.close();
 
@@ -495,8 +560,11 @@ void main() {
         await dataSource.addFavorites(<FavoriteModel>[
           favorite('item-1', FavoriteItemType.media, addedAt: moment),
           // Repeat of the same key with newer metadata wins the batch.
-          favorite('item-1', FavoriteItemType.media,
-              addedAt: moment.add(const Duration(hours: 1))),
+          favorite(
+            'item-1',
+            FavoriteItemType.media,
+            addedAt: moment.add(const Duration(hours: 1)),
+          ),
           favorite('item-1', FavoriteItemType.directory, addedAt: moment),
         ]);
 
@@ -528,14 +596,15 @@ void main() {
           favorite('item-1', FavoriteItemType.directory, addedAt: moment),
         ]);
         await other.saveFavorites(<FavoriteModel>[
-          favorite('item-1', FavoriteItemType.media,
-              profileId: 'profile-b', addedAt: moment),
+          favorite(
+            'item-1',
+            FavoriteItemType.media,
+            profileId: 'profile-b',
+            addedAt: moment,
+          ),
         ]);
 
-        await dataSource.removeFavorite(
-          'item-1',
-          type: FavoriteItemType.media,
-        );
+        await dataSource.removeFavorite('item-1', type: FavoriteItemType.media);
 
         expect(
           (await dataSource.getFavorites()).map((f) => f.itemType).toList(),
@@ -558,8 +627,11 @@ void main() {
         );
         final moment = DateTime.utc(2024, 3, 1);
         await dataSource.saveFavorites(<FavoriteModel>[
-          favorite('m-new', FavoriteItemType.media,
-              addedAt: moment.add(const Duration(hours: 1))),
+          favorite(
+            'm-new',
+            FavoriteItemType.media,
+            addedAt: moment.add(const Duration(hours: 1)),
+          ),
           favorite('m-old', FavoriteItemType.media, addedAt: moment),
           favorite('d-1', FavoriteItemType.directory, addedAt: moment),
         ]);
@@ -607,6 +679,74 @@ void main() {
         await expectLater(
           dataSource.getFavorites(),
           throwsA(isA<PersistenceError>()),
+        );
+      },
+    );
+
+    test(
+      'duplicate-heavy addFavorites persists last-wins over native Isar',
+      skip: !canRun
+          ? 'requires macOS with the Isar native library present'
+          : false,
+      () async {
+        final database = await openDatabase();
+        final dataSource = IsarFavoritesDataSource(
+          database,
+          profileId: 'profile-a',
+        );
+        FavoriteModel versioned(String itemId, int version, DateTime addedAt) {
+          return FavoriteModel(
+            itemId: itemId,
+            profileId: 'profile-a',
+            itemType: FavoriteItemType.media,
+            addedAt: addedAt,
+            metadata: <String, dynamic>{'v': version},
+          );
+        }
+
+        final jan = DateTime.utc(2024, 1, 1);
+        final feb = DateTime.utc(2024, 2, 1);
+        await dataSource.addFavorites(<FavoriteModel>[
+          versioned('m-dup', 1, jan),
+          versioned('m-other', 1, jan),
+          versioned('m-dup', 2, jan),
+          versioned('m-dup', 3, feb),
+          versioned('m-dup', 3, feb),
+        ]);
+
+        final rows = await dataSource.getFavorites();
+        expect(rows, hasLength(2));
+        final dup = rows.firstWhere((fav) => fav.itemId == 'm-dup');
+        expect(dup.metadata, equals(<String, dynamic>{'v': 3}));
+      },
+    );
+
+    test(
+      'typeless removal dedupes repeats over native Isar',
+      skip: !canRun
+          ? 'requires macOS with the Isar native library present'
+          : false,
+      () async {
+        final database = await openDatabase();
+        final dataSource = IsarFavoritesDataSource(
+          database,
+          profileId: 'profile-a',
+        );
+        final moment = DateTime.utc(2024, 3, 1);
+        await dataSource.saveFavorites(<FavoriteModel>[
+          favorite('item-1', FavoriteItemType.media, addedAt: moment),
+          favorite('item-1', FavoriteItemType.directory, addedAt: moment),
+          favorite('item-2', FavoriteItemType.media, addedAt: moment),
+        ]);
+
+        await dataSource.removeFavorites(<String>['item-1', 'item-1']);
+        await dataSource.removeFavorites(<String>[]);
+
+        // Native Isar round-trips timestamps as local-zone DateTimes, so
+        // compare ids rather than full models (see the putAll test above).
+        expect(
+          (await dataSource.getFavorites()).map((fav) => fav.itemId).toList(),
+          equals(<String>['item-2']),
         );
       },
     );
