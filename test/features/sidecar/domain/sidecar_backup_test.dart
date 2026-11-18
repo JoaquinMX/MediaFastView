@@ -491,7 +491,9 @@ void main() {
       final typed = <String, dynamic>{'k': 'v'};
       expect(identical(asStringKeyedMap(typed), typed), isTrue,
           reason: 'typed maps pass through by reference');
-      expect(identical(converted, typed), isFalse,
+      final genericInput = <dynamic, dynamic>{'k': 'v'};
+      expect(identical(asStringKeyedMap(genericInput), genericInput),
+          isFalse,
           reason: 'generic maps are converted, not aliased');
     });
   });
