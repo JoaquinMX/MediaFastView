@@ -694,4 +694,39 @@ void main() {
     expect(result?['/old/c'], isNull);
     expect(tester.takeException(), isNull);
   });
+
+  test('reconcileRootSelections keeps only live, unreserved selections',
+      () {
+    final currents = <DirectoryEntity>[
+      _trackedRoot('c-0', '/cur/0', 'Zero'),
+      _trackedRoot('c-1', '/cur/1', 'One'),
+    ];
+    List<SidecarBackupRoot> unmatched(List<String> paths) =>
+        <SidecarBackupRoot>[
+          for (final path in paths) _savedRoot(path, 'Folder'),
+        ];
+
+    final reconciled = reconcileRootSelections(
+      previous: <String, String?>{
+        '/old/keep': 'c-0', // live root, not auto-mapped: retained.
+        '/old/gone': 'c-9', // target root vanished: reset.
+        '/old/auto': 'c-1', // target became auto-mapped: reset.
+        '/old/dropped': 'c-0', // path no longer unmatched: gone.
+      },
+      unmatchedRoots: unmatched(
+        <String>['/old/keep', '/old/gone', '/old/auto'],
+      ),
+      currentRoots: currents,
+      automaticRootMappings: <String, String?>{'/lib/old': 'c-1'},
+    );
+
+    expect(
+      reconciled,
+      <String, String?>{
+        '/old/keep': 'c-0',
+        '/old/gone': null,
+        '/old/auto': null,
+      },
+    );
+  });
 }

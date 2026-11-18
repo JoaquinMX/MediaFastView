@@ -1,7 +1,43 @@
 import 'package:flutter/material.dart';
 
 import '../../../media_library/domain/entities/directory_entity.dart';
+import '../../domain/entities/sidecar_backup.dart';
 import '../../domain/entities/sidecar_import_preparation.dart';
+
+/// Pure selection reconciliation for preparation changes.
+///
+/// Keeps a previous manual selection only when its saved path is still
+/// unmatched, its target root still exists, AND its target is not
+/// auto-mapped by the new preparation (an auto-mapped id is already
+/// reserved; keeping a manual selection on it would let Load submit the
+/// same root twice, which import rejects). Everything else resets to null
+/// (skip). Unit-tested directly: the widget's [didUpdateWidget] path is
+/// unreachable through showDialog since each preparation gets one dialog.
+///
+/// Callers must treat preparation lists as immutable snapshots: identity
+/// comparison drives invalidation, so in-place mutation of the same list
+/// would go stale undetected.
+@visibleForTesting
+Map<String, String?> reconcileRootSelections({
+  required Map<String, String?> previous,
+  required List<SidecarBackupRoot> unmatchedRoots,
+  required List<DirectoryEntity> currentRoots,
+  required Map<String, String?> automaticRootMappings,
+}) {
+  final validIds = <String>{for (final root in currentRoots) root.id};
+  final autoIds = automaticRootMappings.values.toSet();
+  final reconciled = <String, String?>{};
+  for (final root in unmatchedRoots) {
+    final selected = previous[root.originalPath];
+    reconciled[root.originalPath] =
+        (selected != null &&
+                validIds.contains(selected) &&
+                !autoIds.contains(selected))
+            ? selected
+            : null;
+  }
+  return reconciled;
+}
 
 /// Prompts for moved library-root mappings before a portable backup is loaded.
 Future<Map<String, String?>?> showSidecarRootMappingDialog(
@@ -105,55 +141,41 @@ class _SidecarRootMappingDialogState extends State<_SidecarRootMappingDialog> {
   @override
   void didUpdateWidget(covariant _SidecarRootMappingDialog oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!identical(
+    final rootsChanged = !identical(
       widget.preparation.currentRoots,
       oldWidget.preparation.currentRoots,
-    )) {
+    );
+    final unmatchedChanged = !identical(
+      widget.preparation.unmatchedRoots,
+      oldWidget.preparation.unmatchedRoots,
+    );
+    final automaticChanged = !identical(
+      widget.preparation.automaticRootMappings,
+      oldWidget.preparation.automaticRootMappings,
+    );
+    if (rootsChanged) {
       _currentRootsSnapshot = List<DirectoryEntity>.unmodifiable(
         widget.preparation.currentRoots,
       );
-      _cachedRootItems = _buildCachedRootItems(widget.preparation.currentRoots);
-      // Drop selections that point at roots which no longer exist: without
-      // this a removed root's id would survive in _selectedRootIds and be
-      // returned by Load, failing only later in import validation.
-      final validIds = <String>{
-        for (final root in _currentRootsSnapshot) root.id,
-      };
-      for (final path in _selectedRootIds.keys) {
-        if (_selectedRootIds[path] != null &&
-            !validIds.contains(_selectedRootIds[path])) {
-          _selectedRootIds[path] = null;
-        }
-      }
+      _cachedRootItems = _buildCachedRootItems(
+        widget.preparation.currentRoots,
+      );
     }
-    if (!identical(
-      widget.preparation.unmatchedRoots,
-      oldWidget.preparation.unmatchedRoots,
-    )) {
-      // Reconcile dialog-lifetime selections with the new unmatched identity:
-      // retain choices for paths that are still unmatched, default new paths
-      // to null (skip), and drop paths that are no longer unmatched so stale
-      // selections can never leak into Load results.
-      final reconciled = <String, String?>{
-        for (final root in widget.preparation.unmatchedRoots)
-          root.originalPath: _selectedRootIds[root.originalPath],
-      };
+    if (rootsChanged || unmatchedChanged || automaticChanged) {
+      // One reconciliation for any preparation-identity change: retains
+      // selections that are still unmatched, target live roots, and avoid
+      // auto-mapped ids; everything else (removed roots, auto-mapped
+      // targets, dropped paths) resets to skip so Load can never submit
+      // a duplicate or dangling mapping.
+      final reconciled = reconcileRootSelections(
+        previous: _selectedRootIds,
+        unmatchedRoots: widget.preparation.unmatchedRoots,
+        currentRoots: widget.preparation.currentRoots,
+        automaticRootMappings: widget.preparation.automaticRootMappings,
+      );
       _selectedRootIds
         ..clear()
         ..addAll(reconciled);
-    }
-    if (!identical(
-          widget.preparation.currentRoots,
-          oldWidget.preparation.currentRoots,
-        ) ||
-        !identical(
-          widget.preparation.unmatchedRoots,
-          oldWidget.preparation.unmatchedRoots,
-        ) ||
-        !identical(
-          widget.preparation.automaticRootMappings,
-          oldWidget.preparation.automaticRootMappings,
-        )) {
       _syncReservations();
     }
   }

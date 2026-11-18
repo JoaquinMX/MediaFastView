@@ -104,6 +104,37 @@ void main() {
     expect(serializer.decodeBackup(unsafe), isNull);
   });
 
+  test('rejects NUL bytes in folder keys and file names', () {
+    String backupWith(String folder, String file) {
+      return jsonEncode(<String, dynamic>{
+        'schema': kSidecarBackupSchema,
+        'version': kSidecarBackupVersion,
+        'generatedAt': DateTime.utc(2026).toIso8601String(),
+        'roots': <dynamic>[
+          <String, dynamic>{
+            'originalPath': '/library',
+            'name': 'library',
+            'manifests': <String, dynamic>{
+              folder: SidecarManifest(
+                generatedAt: DateTime(2026),
+                files: <String, SidecarFileEntry>{
+                  file: const SidecarFileEntry(size: 1, mtimeMs: 1),
+                },
+              ).toJson(),
+            },
+          },
+        ],
+      });
+    }
+
+    // NUL can never appear in a real path; both spots refuse it even
+    // though backslash (a legal macOS filename character) stays accepted.
+    expect(serializer.decodeBackup(backupWith('a\x00b', 'ok.jpg')), isNull,
+        reason: 'NUL folder key');
+    expect(serializer.decodeBackup(backupWith('.', 'a\x00b.jpg')), isNull,
+        reason: 'NUL file name');
+  });
+
   group('backup tolerant scalars and strict version', () {
     test('malformed generatedAt falls back to epoch without throwing', () {
       for (final bad in <dynamic>[123, true, 'not-a-date', <String>['x']]) {

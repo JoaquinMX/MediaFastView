@@ -15,6 +15,12 @@ import 'package:media_fast_view/features/sidecar/data/sidecar_backup_file_servic
 /// branches. The iOS branch hands pre-encoded bytes to the picker itself and
 /// cannot run under tests because `Platform.isIOS` is always false here; it
 /// is deliberately left unexecuted rather than misreported as covered.
+/// Groups below carry a declaration-time skip so non-macOS hosts report
+/// skipped (not failed): setUp-time markTestSkipped alone would not stop
+/// the bodies from running.
+String? get _unlessMacOS => Platform.isMacOS
+    ? null
+    : 'Sidecar backup picker paths require macOS (iOS is untestable here).';
 class _ScriptedFilePicker extends FilePicker {
   String? saveFileResult;
   FilePickerResult? pickFilesResult;
@@ -181,7 +187,7 @@ void main() {
         await tester.runAsync(() => dir.delete(recursive: true));
       }
     });
-  });
+  }, skip: _unlessMacOS);
 
   group('pickBackup', () {
     testWidgets('picker cancellation (null result) returns null',
@@ -293,5 +299,5 @@ void main() {
       // FormatException reaches the matcher.
       await expectLater(service.pickBackup(), throwsFormatException);
     });
-  });
+  }, skip: _unlessMacOS);
 }

@@ -23,7 +23,9 @@ class SidecarRepositoryImpl implements SidecarRepository {
   /// the next pending file via Future.any, so small folders overlap.
   /// Failure isolation and report ordering still match manifest iteration
   /// order because assembly (phase 3) is manifest-ordered regardless of
-  /// completion order.
+  /// completion order. Progress callbacks ([onFolderProcessed]) fire in
+  /// stat-completion order, not manifest order — only the count is
+  /// manifest-meaningful, which is all the import progress counter needs.
   static const int maxConcurrentStats = 8;
 
   @override

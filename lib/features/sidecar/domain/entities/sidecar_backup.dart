@@ -162,7 +162,11 @@ bool _isSafeRelativeFolder(String relativeFolder) {
   if (relativeFolder == '.') {
     return true;
   }
-  if (relativeFolder.isEmpty || p.posix.isAbsolute(relativeFolder)) {
+  // NUL can never appear in a real path (C-string terminator); rejecting it
+  // here keeps the guard total even for hostile backup payloads.
+  if (relativeFolder.isEmpty ||
+      relativeFolder.contains('\x00') ||
+      p.posix.isAbsolute(relativeFolder)) {
     return false;
   }
   final normalized = p.posix.normalize(relativeFolder);
@@ -172,8 +176,8 @@ bool _isSafeRelativeFolder(String relativeFolder) {
 }
 
 /// Accepts only a bare base name: non-empty, not `.`/`..`, not absolute,
-/// and unchanged by posix basename. The posix-only check is valid because
-/// the sidecar feature runs on macOS/iOS only (the file picker throws
+/// NUL-free, and unchanged by posix basename. The posix-only check is valid
+/// because the sidecar feature runs on macOS/iOS only (the file picker throws
 /// UnsupportedError elsewhere), where backslash is an ordinary filename
 /// character and `..` segments can only be introduced with `/` separators,
 /// which the basename comparison rejects. Do NOT reuse this guard under a
@@ -182,6 +186,7 @@ bool _isSafeFileName(String fileName) {
   return fileName.isNotEmpty &&
       fileName != '.' &&
       fileName != '..' &&
+      !fileName.contains('\x00') &&
       !p.posix.isAbsolute(fileName) &&
       p.posix.basename(fileName) == fileName;
 }
