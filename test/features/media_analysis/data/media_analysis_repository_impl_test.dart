@@ -1083,14 +1083,14 @@ void main() {
     );
     expect(native.describeCount, 1);
     expect(cache.descriptionWrites, 0);
+    expect(cache.failureWrites, 0);
 
-    // No description was cached for the failed preparation (only the failure
-    // record is written): restoring the file and preparing again is a fresh
-    // Vision call, not a cache hit.
+    // Neither a description nor a failure record is cached for the
+    // unavailable-source path (production rethrows before any cache write):
+    // restoring the file and preparing again is a fresh Vision call, not a
+    // cache hit, and the follow-up still consults the failure store.
     await file.writeAsBytes(<int>[1, 2, 3]);
-    final followUp = await repository.prepare(
-      _request(file.path, retryFailed: true),
-    );
+    final followUp = await repository.prepare(_request(file.path));
     expect(followUp.wasCached, isFalse);
     expect(native.describeCount, 2);
   });
@@ -1110,8 +1110,9 @@ void main() {
 
     // Phase 0 (cold): with a fresh cache root the muting reader fires on the
     // projection source revalidation (read 3 of the fresh path), so the
-    // description write lands but the upsert is skipped. This re-pins the
-    // post-write/pre-upsert ordering on the cold path.
+    // description write lands but the upsert is skipped. The counting cache
+    // proves the post-write/pre-upsert ordering on the cold path: the write
+    // landed (descriptionWrites == 1) and the upsert was skipped.
     final coldRoot = await Directory.systemTemp.createTemp(
       'media-analysis-source-before-projection-cold-',
     );
@@ -1123,15 +1124,20 @@ void main() {
       const LocalSimilarMediaFileMetadataReader(),
     )..mutateFromRead = 3;
     final coldSink = _FakeProjectionSink();
+    final coldCache = _CountingCache(
+      SimilarMediaCacheStore(rootDirectory: coldRoot),
+    );
     final coldRepository = _repository(
       coldRoot,
       coldNative,
+      cache: coldCache,
       metadataReader: coldChanging,
       projectionSink: coldSink,
     );
     final cold = await coldRepository.prepare(_request(coldFile.path));
     expect(cold.wasCached, isFalse);
     expect(coldChanging.reads, 3);
+    expect(coldCache.descriptionWrites, 1);
     expect(coldSink.upsertAttempts, 0);
     expect(coldSink.projections, isEmpty);
     expect(coldNative.describeCount, 1);
@@ -1504,7 +1510,7 @@ class _CountingMetadataReader implements MediaAnalysisFileMetadataReader {
 /// declared by the test rather than hardcoded in the reader. While
 /// [mutateFromRead] is null every read sees the real file. A silent
 /// early-returning source check cannot make the test pass vacuously — the
-/// phase-3 cache-hit assertion would fail.
+/// same-phase read counts and upsertAttempts pins would fail.
 class _SourceChangingMetadataReader
     implements MediaAnalysisFileMetadataReader {
   _SourceChangingMetadataReader(this.delegate);
@@ -1542,6 +1548,7 @@ class _CountingCache implements MediaAnalysisCache {
   int descriptionReads = 0;
   int failureReads = 0;
   int descriptionWrites = 0;
+  int failureWrites = 0;
 
   @override
   String? get storageWarning => delegate.storageWarning;
@@ -1604,12 +1611,15 @@ class _CountingCache implements MediaAnalysisCache {
     required MediaAnalysisCachedFailure failure,
     int? expectedGeneration,
     bool Function()? isStillValid,
-  }) => delegate.writeFailure(
-    profileId: profileId,
-    failure: failure,
-    expectedGeneration: expectedGeneration,
-    isStillValid: isStillValid,
-  );
+  }) {
+    failureWrites++;
+    return delegate.writeFailure(
+      profileId: profileId,
+      failure: failure,
+      expectedGeneration: expectedGeneration,
+      isStillValid: isStillValid,
+    );
+  }
 }
 
 class _SwitchableProjectionSink implements MediaAnalysisProjectionSink {
