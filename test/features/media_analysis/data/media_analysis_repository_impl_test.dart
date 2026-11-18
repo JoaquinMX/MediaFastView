@@ -1069,7 +1069,8 @@ void main() {
     final file = File('${root.path}/image.jpg');
     await file.writeAsBytes(<int>[1, 2, 3]);
     final native = _FakeNativeBridge()..holdDescription = true;
-    final repository = _repository(root, native);
+    final cache = _CountingCache(SimilarMediaCacheStore(rootDirectory: root));
+    final repository = _repository(root, native, cache: cache);
 
     final future = repository.prepare(_request(file.path));
     await native.started.future.timeout(const Duration(seconds: 15));
@@ -1081,11 +1082,15 @@ void main() {
       throwsA(isA<MediaAnalysisFileUnavailableException>()),
     );
     expect(native.describeCount, 1);
+    expect(cache.descriptionWrites, 0);
 
-    // Nothing was cached for the failed preparation: restoring the file and
-    // preparing again is a fresh Vision call, not a cache hit.
+    // No description was cached for the failed preparation (only the failure
+    // record is written): restoring the file and preparing again is a fresh
+    // Vision call, not a cache hit.
     await file.writeAsBytes(<int>[1, 2, 3]);
-    final followUp = await repository.prepare(_request(file.path));
+    final followUp = await repository.prepare(
+      _request(file.path, retryFailed: true),
+    );
     expect(followUp.wasCached, isFalse);
     expect(native.describeCount, 2);
   });
@@ -1102,6 +1107,34 @@ void main() {
       const LocalSimilarMediaFileMetadataReader(),
     );
     final sink = _FakeProjectionSink();
+
+    // Phase 0 (cold): with a fresh cache root the muting reader fires on the
+    // projection source revalidation (read 3 of the fresh path), so the
+    // description write lands but the upsert is skipped. This re-pins the
+    // post-write/pre-upsert ordering on the cold path.
+    final coldRoot = await Directory.systemTemp.createTemp(
+      'media-analysis-source-before-projection-cold-',
+    );
+    addTearDown(() => coldRoot.delete(recursive: true));
+    final coldFile = File('${coldRoot.path}/image.jpg');
+    await coldFile.writeAsBytes(<int>[1, 2, 3]);
+    final coldNative = _FakeNativeBridge();
+    final coldChanging = _SourceChangingMetadataReader(
+      const LocalSimilarMediaFileMetadataReader(),
+    )..mutateFromRead = 3;
+    final coldSink = _FakeProjectionSink();
+    final coldRepository = _repository(
+      coldRoot,
+      coldNative,
+      metadataReader: coldChanging,
+      projectionSink: coldSink,
+    );
+    final cold = await coldRepository.prepare(_request(coldFile.path));
+    expect(cold.wasCached, isFalse);
+    expect(coldChanging.reads, 3);
+    expect(coldSink.upsertAttempts, 0);
+    expect(coldSink.projections, isEmpty);
+    expect(coldNative.describeCount, 1);
 
     // Phase 1: seed the disk cache with a non-muting reader so the
     // description write provably happens before any mutation is armed.
@@ -1160,14 +1193,17 @@ void main() {
     final fresh = await repository.prepare(_request(file.path));
     final metadata = await reader.read(path: file.path);
     expect(metadata, isNotNull);
-    final expectedFull = mediaAnalysisFingerprint(
-      size: metadata!.size,
-      lastModified: metadata.lastModified,
-      timestampMs: null,
-    );
+    // Golden pin without the prod helper so format changes fail fast:
+    // '<size>:<microsecondsSinceEpoch>:<timestamp|all>'.
+    final expectedFull =
+        '${metadata!.size}:${metadata.lastModified.microsecondsSinceEpoch}:all';
     expect(fresh.wasCached, isFalse);
     expect(fresh.fingerprint, expectedFull);
-    expect(fresh.fingerprint, contains('${metadata.size}:'));
+    final freshParts = fresh.fingerprint.split(':');
+    expect(freshParts, hasLength(3));
+    expect(freshParts[0], '${metadata.size}');
+    expect(freshParts[1], '${metadata.lastModified.microsecondsSinceEpoch}');
+    expect(freshParts[2], 'all');
 
     final cached = await repository.prepare(_request(file.path));
     expect(cached.wasCached, isTrue);
@@ -1505,6 +1541,7 @@ class _CountingCache implements MediaAnalysisCache {
   final MediaAnalysisCache delegate;
   int descriptionReads = 0;
   int failureReads = 0;
+  int descriptionWrites = 0;
 
   @override
   String? get storageWarning => delegate.storageWarning;
@@ -1551,12 +1588,15 @@ class _CountingCache implements MediaAnalysisCache {
     required MediaAnalysisCachedDescription description,
     int? expectedGeneration,
     bool Function()? isStillValid,
-  }) => delegate.writeDescription(
-    profileId: profileId,
-    description: description,
-    expectedGeneration: expectedGeneration,
-    isStillValid: isStillValid,
-  );
+  }) {
+    descriptionWrites++;
+    return delegate.writeDescription(
+      profileId: profileId,
+      description: description,
+      expectedGeneration: expectedGeneration,
+      isStillValid: isStillValid,
+    );
+  }
 
   @override
   Future<void> writeFailure({

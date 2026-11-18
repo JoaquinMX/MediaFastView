@@ -13,13 +13,17 @@ void main() {
       // stop is only correct while foreground remains the minimal enum
       // value. Pin the invariant here so reordering the enum fails fast.
       expect(MediaAnalysisPriority.foreground.index, 0);
-      for (final priority in MediaAnalysisPriority.values) {
-        expect(
-          priority.index,
-          greaterThanOrEqualTo(MediaAnalysisPriority.foreground.index),
-          reason: '$priority must not outrank foreground',
-        );
-      }
+      expect(
+        MediaAnalysisPriority.values,
+        <MediaAnalysisPriority>[
+          MediaAnalysisPriority.foreground,
+          MediaAnalysisPriority.background,
+        ],
+      );
+      expect(
+        MediaAnalysisPriority.values.map((priority) => priority.index).toList(),
+        <int>[0, 1],
+      );
     },
   );
 
@@ -375,8 +379,9 @@ void main() {
   test('all-foreground burst early-stop scan evaluates once per task', () async {
     // Exact-count note: this pins the early-stop scan implementation (the
     // first foreground in insertion order wins each dispatch, so each
-    // dispatch evaluates exactly one callback). The dispatch contract is
-    // order + results + an upper bound, asserted alongside below.
+    // dispatch evaluates exactly one callback). Order + results are
+    // asserted here; the scan-cost range is pinned by the parameterized
+    // alternating-burst test below.
     const taskCount = 16;
     final scheduler = MediaAnalysisInferenceScheduler();
     final gate = Completer<void>();
@@ -410,9 +415,6 @@ void main() {
     expect(results.first, -1);
     expect(results.sublist(1), <int>[for (var i = 0; i < taskCount; i++) i]);
     expect(order, <int>[for (var i = 0; i < taskCount; i++) i]);
-    // Dispatch contract: the scan never costs more than one evaluation per
-    // queued task here; the exact pin below is the implementation invariant.
-    expect(evaluations, lessThanOrEqualTo(taskCount));
     // Early stop: the first foreground in insertion order wins each
     // dispatch, so each dispatch evaluates exactly one callback.
     expect(evaluations, taskCount);
@@ -482,8 +484,9 @@ void main() {
   test('later queued foreground wins over earlier background (scan invariant)',
       () async {
     // Exact-count note: `3` pins the early-stop scan implementation (first
-    // dispatch visits both tasks, second visits the survivor). The dispatch
-    // contract is order + results + an upper bound, asserted alongside.
+    // dispatch visits both tasks, second visits the survivor). Order +
+    // results are asserted here; the scan-cost range is pinned by the
+    // parameterized alternating-burst test.
     final scheduler = MediaAnalysisInferenceScheduler();
     final gate = Completer<void>();
     final order = <String>[];
@@ -519,15 +522,17 @@ void main() {
       },
     );
     gate.complete();
-    await Future.wait(<Future<int>>[gateFuture, earlyFuture, lateFuture]);
+    final results = await Future.wait(<Future<int>>[
+      gateFuture,
+      earlyFuture,
+      lateFuture,
+    ]);
 
     // The scan must look past the earlier background to find the later
     // foreground: first dispatch visits both, second visits the survivor.
     expect(order, <String>['late-foreground', 'early-background']);
-    // Dispatch contract: without an early stop the two dispatches could
-    // evaluate at most 2 + 1 callbacks; the exact pin below is the
-    // implementation invariant.
-    expect(evaluations, lessThanOrEqualTo(3));
+    expect(results, <int>[-1, 0, 1]);
+    // Dispatch 1 visits both; dispatch 2 visits the survivor.
     expect(evaluations, 3);
   });
 
@@ -535,9 +540,9 @@ void main() {
       () async {
     // Exact-count note: `4` pins the early-stop scan implementation
     // (dispatch 1 visits one, dispatch 2 visits two, dispatch 3 visits
-    // one). The dispatch contract is order + results + an upper bound
-    // (full scan without the early stop would cost 3 + 2 + 1 = 6),
-    // asserted alongside.
+    // one). Order + results are asserted here; the scan-cost range
+    // (full scan without the early stop would cost 3 + 2 + 1 = 6) is
+    // pinned by the parameterized alternating-burst test.
     final scheduler = MediaAnalysisInferenceScheduler();
     final gate = Completer<void>();
     final order = <String>[];
@@ -588,13 +593,12 @@ void main() {
       },
     );
     gate.complete();
-    await Future.wait(
+    final results = await Future.wait(
       <Future<int>>[gateFuture, firstFuture, backgroundFuture, mutableFuture],
     );
 
     expect(order, <String>['first-foreground', 'promoted', 'background']);
-    // Dispatch contract upper bound (full scan without the early stop).
-    expect(evaluations, lessThanOrEqualTo(6));
+    expect(results, <int>[-1, 0, 1, 2]);
     // Dispatch 1 visits only the first foreground; dispatch 2 visits the
     // earlier background then stops at the promoted foreground; dispatch 3
     // visits the survivor.
