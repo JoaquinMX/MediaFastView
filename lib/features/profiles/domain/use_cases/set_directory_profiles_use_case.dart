@@ -42,7 +42,13 @@ class SetDirectoryProfilesUseCase {
       );
     }
 
-    final removed = existing.profileIds.toSet().difference(requested);
+    final current = existing.profileIds.toSet();
+    if (current.length == requested.length &&
+        current.containsAll(requested)) {
+      return;
+    }
+
+    final removed = current.difference(requested);
 
     await reader.directories.updateDirectory(
       existing.copyWith(profileIds: requested.toList(growable: false)),
