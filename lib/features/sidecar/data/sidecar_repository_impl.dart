@@ -7,6 +7,7 @@ import '../domain/entities/sidecar_file_stat.dart';
 import '../domain/entities/sidecar_folder_data.dart';
 import '../domain/entities/sidecar_read_report.dart';
 import '../domain/repositories/sidecar_repository.dart';
+import '../domain/entities/sidecar_manifest.dart';
 import 'sidecar_file_service.dart';
 
 /// [SidecarRepository] backed by scoped filesystem metadata reads.
@@ -30,7 +31,16 @@ class SidecarRepositoryImpl implements SidecarRepository {
     final failures = <String>[];
     final normalizedRoot = p.normalize(currentRoot.path);
     await fileService.withAccess(currentRoot.bookmarkData, () async {
-      for (final entry in backupRoot.manifestsByRelativeFolder.entries) {
+      // Phase 1: resolve every folder path and fully validate its file names
+      // before launching any stat, so an unsafe name never causes IO.
+      final entries = backupRoot.manifestsByRelativeFolder.entries.toList(
+        growable: false,
+      );
+      final folderPaths = <String>[];
+      final manifests = <SidecarManifest?>[];
+      final fileNameLists = <List<String>?>[];
+      final validationErrors = <Object?>[];
+      for (final entry in entries) {
         final relativeFolder = entry.key;
         final folderPath = relativeFolder == '.'
             ? normalizedRoot
@@ -40,79 +50,146 @@ class SidecarRepositoryImpl implements SidecarRepository {
                   ...relativeFolder.split('/'),
                 ]),
               );
-        try {
-          final staysInsideRoot =
-              p.equals(normalizedRoot, folderPath) ||
-              p.isWithin(normalizedRoot, folderPath);
-          if (!SidecarBackupRoot.isSafeRelativeFolder(relativeFolder) ||
-              !staysInsideRoot) {
-            failures.add(folderPath);
-            continue;
+        folderPaths.add(folderPath);
+        final staysInsideRoot =
+            p.equals(normalizedRoot, folderPath) ||
+            p.isWithin(normalizedRoot, folderPath);
+        if (!SidecarBackupRoot.isSafeRelativeFolder(relativeFolder) ||
+            !staysInsideRoot) {
+          manifests.add(null);
+          fileNameLists.add(null);
+          validationErrors.add(null);
+          continue;
+        }
+        final fileNames = entry.value.files.keys.toList(growable: false);
+        var unsafe = false;
+        for (final fileName in fileNames) {
+          if (!SidecarBackupRoot.isSafeFileName(fileName)) {
+            unsafe = true;
+            break;
           }
+        }
+        if (unsafe) {
+          manifests.add(null);
+          fileNameLists.add(null);
+          validationErrors.add(
+            const FormatException(
+              'A backup file name contains an unsafe path.',
+            ),
+          );
+          continue;
+        }
+        manifests.add(entry.value);
+        fileNameLists.add(fileNames);
+        validationErrors.add(null);
+      }
 
-          // Validate every file name before issuing any stat so an unsafe
-          // name never causes a stat request outside the mapped root.
-          final fileNames = entry.value.files.keys.toList(growable: false);
-          for (final fileName in fileNames) {
-            if (!SidecarBackupRoot.isSafeFileName(fileName)) {
-              throw const FormatException(
-                'A backup file name contains an unsafe path.',
+      // Phase 2: rolling scheduler over one aggregate eight-stat budget.
+      // Tasks launch in manifest order; each completion frees a slot for the
+      // next pending file (same or later folder), so small folders overlap
+      // instead of waiting for full per-folder waves.
+      final liveStatsByFolder = List<Map<String, SidecarFileStat>>.generate(
+        entries.length,
+        (_) => <String, SidecarFileStat>{},
+      );
+      final missingByFolder = List<Set<String>>.generate(
+        entries.length,
+        (_) => <String>{},
+      );
+      final failed = List<bool>.filled(entries.length, false);
+      final firstErrors = List<Object?>.filled(entries.length, null);
+      final pendingFolder = <int>[];
+      final pendingName = <String>[];
+      final pendingPath = <String>[];
+      for (var i = 0; i < entries.length; i++) {
+        final fileNames = fileNameLists[i];
+        if (fileNames == null) {
+          continue;
+        }
+        final folderPath = folderPaths[i];
+        for (final fileName in fileNames) {
+          pendingFolder.add(i);
+          pendingName.add(fileName);
+          pendingPath.add(p.join(folderPath, fileName));
+        }
+      }
+      if (pendingFolder.isNotEmpty) {
+        var next = 0;
+        final inFlight = <Future<void>>{};
+        Future<void> runOne(int index) async {
+          final folderIndex = pendingFolder[index];
+          final fileName = pendingName[index];
+          final filePath = pendingPath[index];
+          try {
+            final stat = await fileService.statFile(filePath);
+            if (failed[folderIndex]) {
+              return;
+            }
+            if (stat == null) {
+              missingByFolder[folderIndex].add(fileName);
+            } else {
+              liveStatsByFolder[folderIndex][fileName] = stat;
+            }
+          } catch (error) {
+            if (!failed[folderIndex]) {
+              failed[folderIndex] = true;
+              firstErrors[folderIndex] = error;
+            }
+          }
+        }
+
+        while (next < pendingFolder.length || inFlight.isNotEmpty) {
+          while (next < pendingFolder.length &&
+              inFlight.length < maxConcurrentStatsPerFolder) {
+            final taskIndex = next++;
+            final task = runOne(taskIndex);
+            inFlight.add(task);
+            task.whenComplete(() => inFlight.remove(task));
+          }
+          if (inFlight.isNotEmpty) {
+            await Future.any(inFlight.toList(growable: false));
+          }
+        }
+      }
+
+      // Phase 3: assemble in manifest order; discard partial results for
+      // failed folders, keep going after errors, one callback per folder.
+      for (var i = 0; i < entries.length; i++) {
+        try {
+          final fileNames = fileNameLists[i];
+          if (fileNames == null) {
+            final validationError = validationErrors[i];
+            if (validationError != null) {
+              LoggingService.instance.warning(
+                '[Sidecar] Failed to resolve backup folder '
+                '"${folderPaths[i]}": $validationError',
               );
             }
+            failures.add(folderPaths[i]);
+            continue;
           }
-
-          final liveStats = <String, SidecarFileStat>{};
-          final missing = <String>{};
-          // Bounded concurrency: at most eight stats in flight per folder,
-          // issued in ceil(n/8) waves. eagerError:false drains the in-flight
-          // wave before the folder-level catch records the failure, so no
-          // stat outlives the bookmark scope held by withAccess.
-          for (
-            var offset = 0;
-            offset < fileNames.length;
-            offset += maxConcurrentStatsPerFolder
-          ) {
-            final end =
-                offset + maxConcurrentStatsPerFolder > fileNames.length
-                    ? fileNames.length
-                    : offset + maxConcurrentStatsPerFolder;
-            final wave = fileNames.sublist(offset, end);
-            final results = await Future.wait(
-              <Future<MapEntry<String, SidecarFileStat?>>>[
-                for (final fileName in wave)
-                  fileService
-                      .statFile(p.join(folderPath, fileName))
-                      .then<MapEntry<String, SidecarFileStat?>>(
-                        (stat) => MapEntry<String, SidecarFileStat?>(
-                          fileName,
-                          stat,
-                        ),
-                      ),
-              ],
-              eagerError: false,
+          if (failed[i]) {
+            LoggingService.instance.warning(
+              '[Sidecar] Failed to resolve backup folder '
+              '"${folderPaths[i]}": ${firstErrors[i]}',
             );
-            for (final result in results) {
-              if (result.value == null) {
-                missing.add(result.key);
-              } else {
-                liveStats[result.key] = result.value!;
-              }
-            }
+            failures.add(folderPaths[i]);
+            continue;
           }
-
           folders.add(
             SidecarFolderData(
-              folderPath: folderPath,
-              manifest: entry.value,
-              liveStats: liveStats,
-              missingFileNames: missing,
+              folderPath: folderPaths[i],
+              manifest: manifests[i]!,
+              liveStats: liveStatsByFolder[i],
+              missingFileNames: missingByFolder[i],
             ),
           );
         } catch (error) {
           LoggingService.instance.warning(
-            '[Sidecar] Failed to resolve backup folder "$folderPath": $error',
+            '[Sidecar] Failed to resolve backup folder '
+            '"${folderPaths[i]}": $error',
           );
-          failures.add(folderPath);
+          failures.add(folderPaths[i]);
         } finally {
           onFolderProcessed?.call();
         }
