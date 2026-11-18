@@ -375,7 +375,8 @@ class _FullScreenViewerScreenState
   /// position/duration, so ticks rebuild only the timeline overlay.
   /// Same-ID path or tag changes still rebuild: a path change swaps the
   /// path value and every tag mutation installs a new tagIds list instance
-  /// (see TagMutationService/setTagsForCurrentMedia), while position-only
+  /// (see TagMutationService.toggleTagForMedia and
+  /// FullScreenViewModel.setTagsForCurrentMedia), while position-only
   /// updates reuse the identical list via copyWith — so selecting the list
   /// itself (identity equality) fires exactly when tags change and costs no
   /// per-tick join allocation.

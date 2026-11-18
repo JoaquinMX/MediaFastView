@@ -372,11 +372,14 @@ void main() {
     TagChip chip() =>
         tester.widget<TagChip>(find.byKey(const ValueKey('tag_overlay_tag-1')));
     expect(chip().selected, isFalse);
+    final chipBeforeTicks = chip();
 
     viewModel.updateVideoPosition(const Duration(seconds: 1));
     viewModel.updateVideoPosition(const Duration(seconds: 2));
     await tester.pump();
     expect(chip().selected, isFalse);
+    // No metadata rebuild across ticks: the same chip instance survives.
+    expect(identical(chip(), chipBeforeTicks), isTrue);
 
     await tester.runAsync(
       () => viewModel.setTagsForCurrentMedia(const ['tag-1']),
