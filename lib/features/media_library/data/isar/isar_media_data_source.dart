@@ -15,6 +15,7 @@ import '../../domain/entities/media_query.dart';
 import '../../domain/repositories/paged_media_repository.dart';
 import '../models/media_model.dart';
 import 'isar_directory_data_source.dart';
+import 'directory_collection.dart';
 import 'isar_media_query.dart';
 import 'media_collection.dart';
 import 'package:media_fast_view/shared/utils/directory_id_utils.dart';
@@ -173,9 +174,7 @@ class IsarMediaDataSource {
         return;
       }
       await _mediaStore.writeTxn(() async {
-        for (final collection in collections) {
-          await _mediaStore.put(collection);
-        }
+        await _mediaStore.putAll(collections);
       });
       wrote = true;
     }, 'Failed to upsert media');
@@ -254,9 +253,18 @@ class IsarMediaDataSource {
       if (roots.isEmpty) {
         return const <MediaModel>[];
       }
+      // First-occurrence order: duplicates collapse to their first slot.
+      final orderedUnique = <String>[];
+      final seen = <String>{};
+      for (final mediaId in mediaIds) {
+        if (seen.add(mediaId)) {
+          orderedUnique.add(mediaId);
+        }
+      }
+      final rowsById = await _getRowsByMediaIds(orderedUnique);
       final found = <MediaCollection>[];
-      for (final mediaId in mediaIds.toSet()) {
-        final collection = await _mediaStore.getByMediaId(mediaId);
+      for (final mediaId in orderedUnique) {
+        final collection = rowsById[mediaId];
         if (collection != null && _isUnderRoots(collection.path, roots)) {
           found.add(collection);
         }
@@ -661,20 +669,35 @@ class IsarMediaDataSource {
     await _ensureReady();
 
     try {
+      // Bulk read the requested rows first (primary keys in bounded chunks
+      // for native stores, one mirrored fetch for compatible stores), then
+      // resolve tag ownership for the union once instead of once per row.
+      final keys = mediaTags.keys.toList(growable: false);
+      final rowsById = await _getRowsByMediaIds(keys);
+      final persistedUnion = <String>{};
+      for (final key in keys) {
+        final row = rowsById[key];
+        if (row != null) {
+          persistedUnion.addAll(row.tagIds);
+        }
+      }
+      final foreign = await _foreignTagIds(persistedUnion);
+
       final successes = <String>[];
       final failures = <String, String>{};
       final updatedCollections = <MediaCollection>[];
 
       for (final entry in mediaTags.entries) {
-        final collection = await _mediaStore.getByMediaId(entry.key);
+        final collection = rowsById[entry.key];
         if (collection == null) {
           failures[entry.key] = 'Media not found';
           continue;
         }
 
-        collection.tagIds = await _mergeTagIds(
+        collection.tagIds = _mergeWithForeign(
           persisted: collection.tagIds,
           incoming: entry.value,
+          foreign: foreign,
         );
         updatedCollections.add(collection);
         successes.add(entry.key);
@@ -682,9 +705,7 @@ class IsarMediaDataSource {
 
       if (updatedCollections.isNotEmpty) {
         await _mediaStore.writeTxn(() async {
-          for (final collection in updatedCollections) {
-            await _mediaStore.put(collection);
-          }
+          await _mediaStore.putAll(updatedCollections);
         });
         _bumpGeneration();
       }
@@ -721,21 +742,31 @@ class IsarMediaDataSource {
       final ids = mediaIds
           .map(mediaCollectionIdFromMediaId)
           .toList(growable: false);
-      // Probe first so a delete of nothing stays generation-neutral. The
-      // probe-then-delete pair is not atomic, but the cost of a spurious
-      // generation bump (a needless window refetch) outweighs the race here:
-      // at worst a concurrent insert of the same id is deleted anyway.
-      final existing = <Id>[];
-      for (final id in ids.toSet()) {
-        if (await _mediaStore.getById(id) != null) {
-          existing.add(id);
-        }
+      final uniqueIds = ids.toSet().toList(growable: false);
+      final store = _mediaStore;
+      if (store is IsarMediaCollectionStore) {
+        // Native deletion reports how many rows vanished, so no existence
+        // probe is needed to keep a delete of nothing generation-neutral.
+        var deleted = 0;
+        await store.writeTxn(() async {
+          deleted = await store.deleteByIdsReturningCount(uniqueIds);
+        });
+        removedAny = deleted > 0;
+        return;
       }
+      // Compatible fallback: one mirrored read finds the existing keys so a
+      // delete of nothing stays generation-neutral without per-row probes.
+      final wanted = uniqueIds.toSet();
+      final all = await store.getAll();
+      final existing = <Id>[
+        for (final row in all)
+          if (wanted.contains(row.id)) row.id,
+      ];
       if (existing.isEmpty) {
         return;
       }
-      await _mediaStore.writeTxn(() async {
-        await _mediaStore.deleteByIds(existing);
+      await store.writeTxn(() async {
+        await store.deleteByIds(existing);
       });
       removedAny = true;
     }, 'Failed to remove media by id');
@@ -830,38 +861,28 @@ class IsarMediaDataSource {
     }
 
     await _executeSafely(() async {
-      if (_mediaStore is IsarMediaCollectionStore) {
-        final records = _database.instance.collection<MediaCollection>();
+      final store = _mediaStore;
+      if (store is IsarMediaCollectionStore) {
         final stableDirectory = await _directoryStore.getByDirectoryId(
           stableDirectoryId,
         );
-        int? cursor;
+        // Drain the legacy bucket by repeatedly rewriting its first 256 rows.
+        // Each batch leaves the index bucket, so the next first-256 read
+        // makes progress with no offset and no skipped rows.
         while (true) {
-          final page = cursor == null
-              ? await records
-                    .where()
-                    .anyId()
-                    .filter()
-                    .directoryIdEqualTo(legacyDirectoryId)
-                    .limit(256)
-                    .findAll()
-              : await records
-                    .where()
-                    .idGreaterThan(cursor)
-                    .filter()
-                    .directoryIdEqualTo(legacyDirectoryId)
-                    .limit(256)
-                    .findAll();
+          final page = await store.fetchFirstByDirectoryId(
+            legacyDirectoryId,
+            limit: 256,
+          );
           if (page.isEmpty) {
             return;
           }
-          cursor = page.last.id;
-          await _mediaStore.writeTxn(() async {
+          await store.writeTxn(() async {
             for (final collection in page) {
               collection.directoryId = stableDirectoryId;
               collection.directory.value = stableDirectory;
-              await _mediaStore.put(collection);
             }
+            await store.putAll(page);
           });
           if (page.length < 256) {
             return;
@@ -883,8 +904,8 @@ class IsarMediaDataSource {
         for (final collection in legacyCollections) {
           collection.directoryId = stableDirectoryId;
           collection.directory.value = stableDirectory;
-          await _mediaStore.put(collection);
         }
+        await _mediaStore.putAll(legacyCollections);
       });
     }, 'Failed to migrate media directory references');
     _bumpGeneration();
@@ -952,28 +973,52 @@ class IsarMediaDataSource {
     }
 
     await _executeSafely(() async {
+      // Bulk inputs, operation-local caches: one media fetch for both the
+      // old and new keys, one path-occupancy fetch for the collision
+      // warnings, one tag-ownership union and one directory fetch per
+      // distinct id — then a single delete plus a single putAll.
+      final wantedIds = <String>{};
+      for (final entry in entries) {
+        wantedIds.add(entry.oldMediaId);
+        wantedIds.add(entry.newMedia.id);
+      }
+      final rowsById = await _getRowsByMediaIds(wantedIds.toList());
+      final persistedUnion = <String>{};
+      for (final row in rowsById.values) {
+        persistedUnion.addAll(row.tagIds);
+      }
+      final foreign = await _foreignTagIds(persistedUnion);
+      final occupantByPath = await _occupantsByLowerPath(
+        <String>[for (final entry in entries) entry.newMedia.path],
+        rowsById,
+      );
+      final directories = await _getDirectoriesByIds(
+        <String>{for (final entry in entries) entry.newMedia.directoryId},
+      );
+
       final collections = <MediaCollection>[];
       final staleIds = <Id>[];
-
       for (final entry in entries) {
-        await _warnIfPathTaken(
-          entry.newMedia.path,
-          byMediaId: entry.newMedia.id,
-        );
+        final occupant = occupantByPath[entry.newMedia.path.toLowerCase()];
+        if (occupant != null && occupant.mediaId != entry.newMedia.id) {
+          LoggingService.instance.warning(
+            'Writing media ${entry.newMedia.id} to ${entry.newMedia.path} '
+            'will replace existing record ${occupant.mediaId} held at the '
+            'same path',
+          );
+        }
 
         final collection = entry.newMedia.toCollection();
         final existing =
-            await _mediaStore.getByMediaId(entry.oldMediaId) ??
-            await _mediaStore.getByMediaId(entry.newMedia.id);
+            rowsById[entry.oldMediaId] ?? rowsById[entry.newMedia.id];
         if (existing != null) {
-          collection.tagIds = await _mergeTagIds(
+          collection.tagIds = _mergeWithForeign(
             persisted: existing.tagIds,
             incoming: entry.newMedia.tagIds,
+            foreign: foreign,
           );
         }
-        collection.directory.value = await _directoryStore.getByDirectoryId(
-          entry.newMedia.directoryId,
-        );
+        collection.directory.value = directories[entry.newMedia.directoryId];
         collections.add(collection);
 
         // When the id survived the transfer the old and new rows are the same
@@ -985,9 +1030,7 @@ class IsarMediaDataSource {
 
       await _mediaStore.writeTxn(() async {
         await _mediaStore.deleteByIds(staleIds);
-        for (final collection in collections) {
-          await _mediaStore.put(collection);
-        }
+        await _mediaStore.putAll(collections);
       });
       _bumpGeneration();
     }, 'Failed to replace media');
@@ -1173,6 +1216,24 @@ class IsarMediaDataSource {
       return const <MediaCollection>[];
     }
 
+    // Bulk, operation-local caches: one media fetch for every incoming id,
+    // one tag-ownership union for every persisted id, one directory fetch
+    // per distinct id — then join everything in input order.
+    final rowsById = await _getRowsByMediaIds(
+      <String>[for (final model in media) model.id],
+    );
+    final persistedUnion = <String>{};
+    for (final model in media) {
+      final existing = rowsById[model.id];
+      if (existing != null) {
+        persistedUnion.addAll(existing.tagIds);
+      }
+    }
+    final foreign = await _foreignTagIds(persistedUnion);
+    final directories = await _getDirectoriesByIds(
+      <String>{for (final model in media) model.directoryId},
+    );
+
     final collections = <MediaCollection>[];
     for (final model in media) {
       final collection = model.toCollection();
@@ -1180,20 +1241,141 @@ class IsarMediaDataSource {
       // scoped. Persisting them as-is would drop the ids belonging to any other
       // profile that shares this media's directory, so merge against what is
       // already on the row.
-      final existing = await _mediaStore.getByMediaId(model.id);
+      final existing = rowsById[model.id];
       if (existing != null) {
-        collection.tagIds = await _mergeTagIds(
+        collection.tagIds = _mergeWithForeign(
           persisted: existing.tagIds,
           incoming: model.tagIds,
+          foreign: foreign,
         );
       }
-      final directory = await _directoryStore.getByDirectoryId(
-        model.directoryId,
-      );
-      collection.directory.value = directory;
+      collection.directory.value = directories[model.directoryId];
       collections.add(collection);
     }
     return collections;
+  }
+
+  /// Bulk media fetch keyed by media id, preserving no order (callers join).
+  ///
+  /// Native stores read primary keys in bounded chunks through the bulk
+  /// index path (signed-key safe: the chunk goes through the same primary
+  /// key derivation as [MediaCollectionStore.getByMediaId]). Compatible
+  /// stores mirror one full fetch and filter locally, so every caller still
+  /// issues O(1) media reads instead of one per row.
+  Future<Map<String, MediaCollection>> _getRowsByMediaIds(
+    List<String> mediaIds,
+  ) async {
+    final unique = mediaIds.toSet().toList(growable: false);
+    if (unique.isEmpty) {
+      return <String, MediaCollection>{};
+    }
+    final store = _mediaStore;
+    if (store is IsarMediaCollectionStore) {
+      const int chunkSize = 100;
+      final result = <String, MediaCollection>{};
+      for (var index = 0; index < unique.length; index += chunkSize) {
+        final end = (index + chunkSize).clamp(0, unique.length);
+        final chunk = unique.sublist(index, end);
+        final rows = await store.getByMediaIds(chunk);
+        for (var i = 0; i < chunk.length; i++) {
+          final row = rows[i];
+          if (row != null) {
+            result[chunk[i]] = row;
+          }
+        }
+      }
+      return result;
+    }
+    final wanted = unique.toSet();
+    final all = await store.getAll();
+    return <String, MediaCollection>{
+      for (final row in all)
+        if (wanted.contains(row.mediaId)) row.mediaId: row,
+    };
+  }
+
+  /// One directory fetch per distinct id, shared by the whole operation.
+  Future<Map<String, DirectoryCollection?>> _getDirectoriesByIds(
+    Set<String> directoryIds,
+  ) async {
+    final result = <String, DirectoryCollection?>{};
+    for (final directoryId in directoryIds) {
+      result[directoryId] = await _directoryStore.getByDirectoryId(
+        directoryId,
+      );
+    }
+    return result;
+  }
+
+  /// Path-occupancy snapshot for the unique-path replacement warnings.
+  ///
+  /// Returns occupants keyed by lower-cased path. Native stores resolve the
+  /// requested paths in one indexed union; compatible stores reuse the media
+  /// rows already fetched for the operation, so no extra reads are needed.
+  Future<Map<String, MediaCollection>> _occupantsByLowerPath(
+    List<String> paths,
+    Map<String, MediaCollection> prefetched,
+  ) async {
+    final unique = paths.toSet().toList(growable: false);
+    if (unique.isEmpty) {
+      return <String, MediaCollection>{};
+    }
+    final store = _mediaStore;
+    if (store is IsarMediaCollectionStore) {
+      final rows = await store.getByPaths(unique);
+      final result = <String, MediaCollection>{};
+      for (final row in rows) {
+        result[row.path.toLowerCase()] = row;
+      }
+      // Index-normalization fallback for paths the bulk where missed:
+      // single-row case-insensitive probe, matching getByPath semantics.
+      for (final path in unique) {
+        if (!result.containsKey(path.toLowerCase())) {
+          final fallback = await store.getByPath(path);
+          if (fallback != null &&
+              fallback.path.toLowerCase() == path.toLowerCase()) {
+            result[path.toLowerCase()] = fallback;
+          }
+        }
+      }
+      return result;
+    }
+    final wanted = <String>{for (final path in unique) path.toLowerCase()};
+    final result = <String, MediaCollection>{};
+    // Prefer the already-fetched rows; fall back to one mirrored scan only
+    // when a requested path is not among them.
+    for (final row in prefetched.values) {
+      final key = row.path.toLowerCase();
+      if (wanted.contains(key)) {
+        result[key] = row;
+      }
+    }
+    if (result.length < wanted.length) {
+      final all = await store.getAll();
+      for (final row in all) {
+        final key = row.path.toLowerCase();
+        if (wanted.contains(key) && !result.containsKey(key)) {
+          result[key] = row;
+        }
+      }
+    }
+    return result;
+  }
+
+  /// Pure join of [_mergeTagIds]: [foreign] is the pre-resolved union of
+  /// foreign-owned ids, so per-row merges need no further I/O.
+  List<String> _mergeWithForeign({
+    required List<String> persisted,
+    required List<String> incoming,
+    required Set<String> foreign,
+  }) {
+    if (persisted.isEmpty) {
+      return List<String>.from(incoming);
+    }
+    return <String>[
+      ...persisted.where(foreign.contains),
+      ...incoming.where((tagId) => !foreign.contains(tagId)),
+    ];
   }
 
   /// Rewrites [persisted] so this profile's tag ids become [incoming], leaving
@@ -1461,6 +1643,73 @@ class IsarMediaCollectionStore implements MediaCollectionStore {
         ? _collection.where().anyId()
         : _collection.where().idGreaterThan(afterId);
     return base.limit(limit).findAll();
+  }
+
+  /// Bulk primary-key read aligned with the input media ids.
+  ///
+  /// Optional native capability (not on [MediaCollectionStore] so compatible
+  /// fakes keep working): one `getAll` per chunk instead of one `get` per
+  /// row. Signed-key safe — the chunk goes through the same
+  /// [mediaCollectionIdFromMediaId] derivation as [getByMediaId]. The
+  /// returned list aligns with [mediaIds] with nulls for missing rows.
+  Future<List<MediaCollection?>> getByMediaIds(List<String> mediaIds) {
+    if (mediaIds.isEmpty) {
+      return Future.value(const <MediaCollection?>[]);
+    }
+    final ids = <Id>[
+      for (final mediaId in mediaIds) mediaCollectionIdFromMediaId(mediaId),
+    ];
+    return _collection.getAll(ids);
+  }
+
+  /// Bulk primary-key read aligned with [ids], with nulls for missing rows.
+  Future<List<MediaCollection?>> getByIds(List<Id> ids) {
+    if (ids.isEmpty) {
+      return Future.value(const <MediaCollection?>[]);
+    }
+    return _collection.getAll(ids);
+  }
+
+  /// Bulk path-occupancy read for the unique-path replacement warnings.
+  ///
+  /// One indexed union instead of one lookup per path. Case-insensitive
+  /// through the `path` index, matching [getByPath]; callers apply the same
+  /// single-row filter fallback for values the index normalizes differently.
+  Future<List<MediaCollection>> getByPaths(List<String> paths) {
+    if (paths.isEmpty) {
+      return Future.value(const <MediaCollection>[]);
+    }
+    return _collection
+        .where()
+        .anyOf(paths, (query, path) => query.pathEqualTo(path))
+        .findAll();
+  }
+
+  /// First [limit] rows carrying [directoryId] in index order.
+  ///
+  /// Rewriting each returned batch drains the bucket, so repeated calls make
+  /// progress with no offset and no skipped rows even as rows leave the
+  /// bucket mid-migration.
+  Future<List<MediaCollection>> fetchFirstByDirectoryId(
+    String directoryId, {
+    required int limit,
+  }) {
+    return _collection
+        .where()
+        .directoryIdEqualTo(directoryId)
+        .limit(limit)
+        .findAll();
+  }
+
+  /// Deletes [ids] returning how many rows vanished.
+  ///
+  /// Lets callers skip existence probes: a zero count keeps the operation
+  /// generation-neutral without a separate read.
+  Future<int> deleteByIdsReturningCount(List<Id> ids) {
+    if (ids.isEmpty) {
+      return Future.value(0);
+    }
+    return _collection.deleteAll(ids);
   }
 
   @override

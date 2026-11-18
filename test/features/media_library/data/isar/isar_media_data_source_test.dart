@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:isar/isar.dart';
 import 'package:media_fast_view/features/media_library/data/isar/directory_collection.dart';
 import 'package:media_fast_view/features/media_library/data/isar/isar_media_data_source.dart';
 import 'package:media_fast_view/features/media_library/data/isar/isar_media_query.dart';
@@ -839,6 +840,340 @@ void main() {
         hasLength(IsarMediaDataSource.writeBatchSize + 1),
       );
     });
+
+    test('resolveMediaByIds keeps first-occurrence order and scoping',
+        () async {
+      await _seedDirectories(<DirectoryModel>[_buildDirectory('dir-1')]);
+      await tagStore.put(
+        TagModel(
+          id: 'foreign-1',
+          profileId: 'profile-2',
+          name: 'foreign-1',
+          color: 0xFF000000,
+          createdAt: DateTime.utc(2024, 1, 1),
+        ).toCollection(),
+      );
+      final visibleA = _buildMedia(
+        id: 'bulk-a',
+        directoryId: 'dir-1',
+        tagIds: const <String>['tag-1', 'foreign-1'],
+      );
+      final visibleB = _buildMedia(id: 'bulk-b', directoryId: 'dir-1');
+      await mediaStore.put(visibleA.toCollection());
+      await mediaStore.put(visibleB.toCollection());
+      // A row carrying a known directory id but living outside every root
+      // stays invisible, exactly like getMedia.
+      final stray = visibleB.toCollection()
+        ..mediaId = 'bulk-stray'
+        ..path = '/elsewhere/bulk-stray'
+        ..name = 'bulk-stray';
+      await mediaStore.put(stray);
+
+      final resolved = await dataSource.resolveMediaByIds(<String>[
+        'bulk-b',
+        'missing-1',
+        'bulk-a',
+        'bulk-b',
+        'bulk-stray',
+        'missing-1',
+      ]);
+      // Exact first-occurrence order, missing and invisible skipped,
+      // duplicates collapsed — a real path through the store, not a mock.
+      expect(
+        <String>[for (final model in resolved) model.id],
+        <String>['bulk-b', 'bulk-a'],
+      );
+      // Foreign tags are scoped away on read; the stored row still has them.
+      expect(resolved[1].tagIds, <String>['tag-1']);
+      final stored = await mediaStore.getByMediaId('bulk-a');
+      expect(stored!.tagIds, containsAll(<String>['tag-1', 'foreign-1']));
+
+      expect(await dataSource.resolveMediaByIds(const <String>[]), isEmpty);
+      expect(
+        () => dataSource.resolveMediaByIds(
+          List<String>.generate(
+            PagedMediaRepository.maxResolvedIds + 1,
+            (index) => 'bulk-$index',
+          ),
+        ),
+        throwsArgumentError,
+      );
+    });
+
+    test('resolveMediaByIds resolves signed primary keys', () async {
+      await _seedDirectories(<DirectoryModel>[_buildDirectory('dir-1')]);
+      var signedId = 'signed-candidate-0';
+      for (var index = 0; index < 10000; index += 1) {
+        final candidate = 'signed-$index';
+        if (mediaCollectionIdFromMediaId(candidate) < 0) {
+          signedId = candidate;
+          break;
+        }
+      }
+      expect(mediaCollectionIdFromMediaId(signedId), lessThan(0));
+      await mediaStore.put(
+        _buildMedia(id: signedId, directoryId: 'dir-1').toCollection(),
+      );
+      final resolved = await dataSource.resolveMediaByIds(<String>[signedId]);
+      expect(
+        <String>[for (final model in resolved) model.id],
+        <String>[signedId],
+      );
+    });
+
+    test('shared-directory save batches media reads, tags and links',
+        () async {
+      await _seedDirectories(<DirectoryModel>[_buildDirectory('dir-1')]);
+      await tagStore.put(
+        TagModel(
+          id: 'foreign-shared',
+          profileId: 'profile-2',
+          name: 'foreign-shared',
+          color: 0xFF000000,
+          createdAt: DateTime.utc(2024, 1, 1),
+        ).toCollection(),
+      );
+      // One persisted row carries a foreign tag plus a ghost (deleted tag).
+      await mediaStore.put(
+        _buildMedia(
+          id: 'shared-0',
+          directoryId: 'dir-1',
+          tagIds: const <String>['foreign-shared', 'ghost'],
+        ).toCollection(),
+      );
+      final media = _BulkCountingMediaStore(mediaStore);
+      final tags = _BulkCountingTagStore(tagStore);
+      final directories = _BulkCountingDirectoryStore(directoryStore);
+      final batched = IsarMediaDataSource(
+        database,
+        profileId: _profile,
+        mediaStoreBuilder: (_) => media,
+        directoryStoreBuilder: (_) => directories,
+        tagStoreBuilder: (_) => tags,
+      );
+
+      final incoming = <MediaModel>[
+        for (var i = 0; i < 10; i++)
+          _buildMedia(
+            id: 'shared-$i',
+            directoryId: 'dir-1',
+            tagIds: const <String>['tag-1'],
+          ),
+      ];
+      media.resetCounts();
+      tags.getByTagIdsCount = 0;
+      directories.getByDirectoryIdCount = 0;
+      await batched.saveMedia(incoming);
+
+      // Bulk, not per-row: one mirrored media read, one tag union, one
+      // directory lookup for the shared id, one bulk write in one txn.
+      expect(media.getByMediaIdCount, 0);
+      expect(media.getAllCount, 1);
+      expect(tags.getByTagIdsCount, 1);
+      expect(directories.getByDirectoryIdCount, 1);
+      expect(media.putCount, 0);
+      expect(media.putAllCount, 1);
+
+      final reread = await batched.getMediaById('shared-0');
+      // Own tags replaced, foreign hidden on scoped read, ghost (missing)
+      // dropped from the persisted row — verified on the actual stored row.
+      expect(reread!.tagIds, <String>['tag-1']);
+      final stored = await mediaStore.getByMediaId('shared-0');
+      expect(stored!.tagIds, containsAll(<String>['tag-1', 'foreign-shared']));
+      expect(stored.tagIds, isNot(contains('ghost')));
+      expect(stored.directory.value, isNotNull);
+    });
+
+    test('shared-tag batch update resolves ownership once and writes once',
+        () async {
+      await _seedDirectories(<DirectoryModel>[_buildDirectory('dir-1')]);
+      await tagStore.put(
+        TagModel(
+          id: 'foreign-batch',
+          profileId: 'profile-2',
+          name: 'foreign-batch',
+          color: 0xFF000000,
+          createdAt: DateTime.utc(2024, 1, 1),
+        ).toCollection(),
+      );
+      for (var i = 0; i < 8; i++) {
+        await mediaStore.put(
+          _buildMedia(
+            id: 'batch-$i',
+            directoryId: 'dir-1',
+            tagIds: i == 0
+                ? const <String>['foreign-batch', 'tag-1']
+                : const <String>['tag-1'],
+          ).toCollection(),
+        );
+      }
+      final media = _BulkCountingMediaStore(mediaStore);
+      final tags = _BulkCountingTagStore(tagStore);
+      final batched = IsarMediaDataSource(
+        database,
+        profileId: _profile,
+        mediaStoreBuilder: (_) => media,
+        directoryStoreBuilder: (_) => directoryStore,
+        tagStoreBuilder: (_) => tags,
+      );
+
+      media.resetCounts();
+      tags.getByTagIdsCount = 0;
+      final result = await batched.updateMediaTagsBatch(<String, List<String>>{
+        for (var i = 0; i < 8; i++) 'batch-$i': const <String>['tag-2'],
+        'batch-missing': const <String>['tag-2'],
+      });
+
+      expect(result.successfulIds, hasLength(8));
+      expect(result.failureReasons.keys, <String>['batch-missing']);
+      expect(media.getByMediaIdCount, 0);
+      expect(media.getAllCount, 1);
+      expect(tags.getByTagIdsCount, 1);
+      expect(media.putCount, 0);
+      expect(media.putAllCount, 1);
+      expect(media.writeTxnCount, 1);
+
+      // Own-tag replacement, foreign-tag preservation and missing-tag
+      // semantics on the actual rows: the missing id failed, the foreign
+      // id survived on row 0, own tags became tag-2 everywhere.
+      final first = await mediaStore.getByMediaId('batch-0');
+      expect(first!.tagIds, containsAll(<String>['tag-2', 'foreign-batch']));
+      expect(first.tagIds, isNot(contains('tag-1')));
+      final second = await mediaStore.getByMediaId('batch-1');
+      expect(second!.tagIds, <String>['tag-2']);
+    });
+
+    test('replace batch reuses links and warns once per path bucket',
+        () async {
+      await _seedDirectories(<DirectoryModel>[_buildDirectory('dir-1')]);
+      await tagStore.put(
+        TagModel(
+          id: 'foreign-replace',
+          profileId: 'profile-2',
+          name: 'foreign-replace',
+          color: 0xFF000000,
+          createdAt: DateTime.utc(2024, 1, 1),
+        ).toCollection(),
+      );
+      for (var i = 0; i < 6; i++) {
+        await mediaStore.put(
+          _buildMedia(
+            id: 'old-$i',
+            directoryId: 'dir-1',
+            tagIds: i == 0
+                ? const <String>['foreign-replace', 'tag-1', 'ghost']
+                : const <String>['tag-1'],
+          ).toCollection(),
+        );
+      }
+      final media = _BulkCountingMediaStore(mediaStore);
+      final tags = _BulkCountingTagStore(tagStore);
+      final directories = _BulkCountingDirectoryStore(directoryStore);
+      final batched = IsarMediaDataSource(
+        database,
+        profileId: _profile,
+        mediaStoreBuilder: (_) => media,
+        directoryStoreBuilder: (_) => directories,
+        tagStoreBuilder: (_) => tags,
+      );
+
+      media.resetCounts();
+      tags.getByTagIdsCount = 0;
+      directories.getByDirectoryIdCount = 0;
+      await batched.replaceMediaBatch(<({String oldMediaId, MediaModel newMedia})>[
+        for (var i = 0; i < 6; i++)
+          (
+            oldMediaId: 'old-$i',
+            newMedia: _buildMedia(
+              id: 'new-$i',
+              directoryId: 'dir-1',
+              tagIds: const <String>['tag-2'],
+            ),
+          ),
+      ]);
+
+      expect(media.getByMediaIdCount, 0);
+      expect(tags.getByTagIdsCount, 1);
+      // One directory lookup for the shared id, one bulk write.
+      expect(directories.getByDirectoryIdCount, 1);
+      expect(media.putCount, 0);
+      expect(media.putAllCount, 1);
+
+      for (var i = 0; i < 6; i++) {
+        expect(await mediaStore.getByMediaId('old-$i'), isNull);
+      }
+      final moved = await mediaStore.getByMediaId('new-0');
+      expect(moved, isNotNull);
+      expect(moved!.tagIds, containsAll(<String>['tag-2', 'foreign-replace']));
+      expect(moved.directory.value, isNotNull);
+      // Same-id transfer keeps the row instead of deleting it.
+      await batched.replaceMediaBatch(<({String oldMediaId, MediaModel newMedia})>[
+        (
+          oldMediaId: 'new-0',
+          newMedia: _buildMedia(
+            id: 'new-0',
+            directoryId: 'dir-1',
+            tagIds: const <String>['tag-1'],
+          ),
+        ),
+      ]);
+      final kept = await mediaStore.getByMediaId('new-0');
+      expect(kept, isNotNull);
+      expect(kept!.tagIds, containsAll(<String>['tag-1', 'foreign-replace']));
+    });
+
+    test('removeMediaByIds is generation-neutral when nothing matches',
+        () async {
+      await _seedDirectories(<DirectoryModel>[_buildDirectory('dir-1')]);
+      await dataSource.saveMedia(<MediaModel>[
+        _buildMedia(id: 'keep-1', directoryId: 'dir-1'),
+        _buildMedia(id: 'keep-2', directoryId: 'dir-1'),
+      ]);
+      final before = dataSource.generation;
+
+      await dataSource.removeMediaByIds(const <String>['absent-1', 'absent-2']);
+      expect(dataSource.generation, before);
+      expect(await dataSource.getMediaById('keep-1'), isNotNull);
+
+      final media = _BulkCountingMediaStore(mediaStore);
+      final countingSource = IsarMediaDataSource(
+        database,
+        profileId: _profile,
+        mediaStoreBuilder: (_) => media,
+        directoryStoreBuilder: (_) => directoryStore,
+        tagStoreBuilder: (_) => tagStore,
+      );
+      media.resetCounts();
+      final countingBefore = countingSource.generation;
+      await countingSource.removeMediaByIds(
+        const <String>['keep-1', 'missing-3', 'keep-1'],
+      );
+      // Duplicates collapse: precisely the existing row vanishes.
+      expect(await mediaStore.getByMediaId('keep-1'), isNull);
+      expect(await mediaStore.getByMediaId('keep-2'), isNotNull);
+      expect(countingSource.generation, greaterThan(countingBefore));
+    });
+
+    test('fallback migrate moves legacy rows without touching others',
+        () async {
+      await _seedDirectories(<DirectoryModel>[
+        _buildDirectory('legacy-fb'),
+        _buildDirectory('stable-fb'),
+      ]);
+      await mediaStore.put(
+        _buildMedia(id: 'fb-keep', directoryId: 'stable-fb').toCollection(),
+      );
+      await mediaStore.put(
+        _buildMedia(id: 'fb-move', directoryId: 'legacy-fb').toCollection(),
+      );
+      await dataSource.migrateDirectoryId('legacy-fb', 'stable-fb');
+      final moved = await mediaStore.getByMediaId('fb-move');
+      expect(moved!.directoryId, 'stable-fb');
+      expect(moved.directory.value, isNotNull);
+      final kept = await mediaStore.getByMediaId('fb-keep');
+      expect(kept!.directoryId, 'stable-fb');
+      expect(await mediaStore.getByDirectoryId('legacy-fb'), isEmpty);
+    });
   });
 }
 
@@ -889,6 +1224,187 @@ class _CountingMediaStore implements MediaCollectionStore {
     writeTxnCount += 1;
     return _inner.writeTxn(action);
   }
+}
+
+/// Delegating counter proving bulk operation counts without mocks.
+///
+/// Extends the real in-memory store so every asserted row is a genuine
+/// persisted row; the counters only observe how many bulk vs per-row calls
+/// the data source issued.
+class _BulkCountingMediaStore extends InMemoryMediaCollectionStore {
+  _BulkCountingMediaStore(this._innerSource);
+
+  final InMemoryMediaCollectionStore _innerSource;
+
+  int getAllCount = 0;
+  int getByMediaIdCount = 0;
+  int getByIdCount = 0;
+  int getByPathCount = 0;
+  int getByDirectoryIdCount = 0;
+  int putCount = 0;
+  int putAllCount = 0;
+  int deleteByIdsCount = 0;
+  int writeTxnCount = 0;
+
+  void resetCounts() {
+    getAllCount = 0;
+    getByMediaIdCount = 0;
+    getByIdCount = 0;
+    getByPathCount = 0;
+    getByDirectoryIdCount = 0;
+    putCount = 0;
+    putAllCount = 0;
+    deleteByIdsCount = 0;
+    writeTxnCount = 0;
+  }
+
+  @override
+  Future<List<MediaCollection>> getAll() {
+    getAllCount += 1;
+    return _innerSource.getAll();
+  }
+
+  @override
+  Future<MediaCollection?> getByMediaId(String mediaId) {
+    getByMediaIdCount += 1;
+    return _innerSource.getByMediaId(mediaId);
+  }
+
+  @override
+  Future<MediaCollection?> getById(int id) {
+    getByIdCount += 1;
+    return _innerSource.getById(id);
+  }
+
+  @override
+  Future<MediaCollection?> getByPath(String path) {
+    getByPathCount += 1;
+    return _innerSource.getByPath(path);
+  }
+
+  @override
+  Future<List<MediaCollection>> getByDirectoryId(String directoryId) {
+    getByDirectoryIdCount += 1;
+    return _innerSource.getByDirectoryId(directoryId);
+  }
+
+  @override
+  Future<void> put(MediaCollection media) {
+    putCount += 1;
+    return _innerSource.put(media);
+  }
+
+  @override
+  Future<void> putAll(List<MediaCollection> media) {
+    putAllCount += 1;
+    return _innerSource.putAll(media);
+  }
+
+  @override
+  Future<void> deleteByIds(List<int> ids) {
+    deleteByIdsCount += 1;
+    return _innerSource.deleteByIds(ids);
+  }
+
+  @override
+  Future<void> clear() => _innerSource.clear();
+
+  @override
+  Future<T> writeTxn<T>(Future<T> Function() action) {
+    writeTxnCount += 1;
+    return _innerSource.writeTxn(action);
+  }
+}
+
+class _BulkCountingTagStore extends InMemoryTagCollectionStore {
+  _BulkCountingTagStore(this._innerSource);
+
+  final InMemoryTagCollectionStore _innerSource;
+
+  int getByTagIdsCount = 0;
+
+  @override
+  Future<List<TagCollection>> getByTagIds(List<String> tagIds) {
+    getByTagIdsCount += 1;
+    return _innerSource.getByTagIds(tagIds);
+  }
+
+  @override
+  Future<void> put(TagCollection tag) => _innerSource.put(tag);
+
+  @override
+  Future<void> putAll(List<TagCollection> tags) => _innerSource.putAll(tags);
+
+  @override
+  Future<void> clear() => _innerSource.clear();
+
+  @override
+  Future<void> deleteById(Id id) => _innerSource.deleteById(id);
+
+  @override
+  Future<void> deleteByProfileId(String profileId) =>
+      _innerSource.deleteByProfileId(profileId);
+
+  @override
+  Future<TagCollection?> getById(Id id) => _innerSource.getById(id);
+
+  @override
+  Future<List<TagCollection>> getAll() => _innerSource.getAll();
+
+  @override
+  Future<List<TagCollection>> getByProfileId(String profileId) =>
+      _innerSource.getByProfileId(profileId);
+
+  @override
+  Future<TagCollection?> getByTagId(String tagId) =>
+      _innerSource.getByTagId(tagId);
+
+  @override
+  Future<T> writeTxn<T>(Future<T> Function() action) =>
+      _innerSource.writeTxn(action);
+}
+
+class _BulkCountingDirectoryStore extends InMemoryDirectoryCollectionStore {
+  _BulkCountingDirectoryStore(this._innerSource);
+
+  final InMemoryDirectoryCollectionStore _innerSource;
+
+  int getByDirectoryIdCount = 0;
+
+  @override
+  Future<DirectoryCollection?> getByDirectoryId(String directoryId) {
+    getByDirectoryIdCount += 1;
+    return _innerSource.getByDirectoryId(directoryId);
+  }
+
+  @override
+  Future<void> put(DirectoryCollection directory) =>
+      _innerSource.put(directory);
+
+  @override
+  Future<void> putAll(List<DirectoryCollection> directories) =>
+      _innerSource.putAll(directories);
+
+  @override
+  Future<void> clear() => _innerSource.clear();
+
+  @override
+  Future<void> deleteById(Id id) => _innerSource.deleteById(id);
+
+  @override
+  Future<List<DirectoryCollection>> getAll() => _innerSource.getAll();
+
+  @override
+  Future<DirectoryCollection?> getByPath(String path) =>
+      _innerSource.getByPath(path);
+
+  @override
+  Future<List<DirectoryCollection>> getByProfileId(String profileId) =>
+      _innerSource.getByProfileId(profileId);
+
+  @override
+  Future<T> writeTxn<T>(Future<T> Function() action) =>
+      _innerSource.writeTxn(action);
 }
 
 /// [MediaCollectionStore] decorator failing one write transaction to prove
@@ -956,12 +1472,19 @@ class _FakeNativeStore extends IsarMediaCollectionStore {
   @override
   Future<void> putAll(List<MediaCollection> media) async {
     for (final item in media) {
-      _rows[item.mediaId] = _clone(item);
+      await put(item);
     }
   }
 
   @override
   Future<void> put(MediaCollection media) async {
+    // Mirror the unique-path `replace: true` contract like the in-memory
+    // store so collision tests catch destructive destinations.
+    _rows.removeWhere(
+      (mediaId, existing) =>
+          mediaId != media.mediaId &&
+          existing.path.toLowerCase() == media.path.toLowerCase(),
+    );
     _rows[media.mediaId] = _clone(media);
   }
 
@@ -1074,6 +1597,54 @@ class _FakeNativeStore extends IsarMediaCollectionStore {
     _rows.removeWhere(
       (key, _) => ids.contains(mediaCollectionIdFromMediaId(key)),
     );
+  }
+
+  @override
+  Future<List<MediaCollection?>> getByMediaIds(List<String> mediaIds) async {
+    return <MediaCollection?>[
+      for (final mediaId in mediaIds)
+        _rows[mediaId] == null ? null : _clone(_rows[mediaId]!),
+    ];
+  }
+
+  @override
+  Future<List<MediaCollection?>> getByIds(List<int> ids) async {
+    final byId = <int, MediaCollection>{
+      for (final row in _rows.values) mediaCollectionIdFromMediaId(row.mediaId): row,
+    };
+    return <MediaCollection?>[
+      for (final id in ids) byId[id] == null ? null : _clone(byId[id]!),
+    ];
+  }
+
+  @override
+  Future<List<MediaCollection>> getByPaths(List<String> paths) async {
+    final wanted = <String>{for (final path in paths) path.toLowerCase()};
+    return _rows.values
+        .where((row) => wanted.contains(row.path.toLowerCase()))
+        .map(_clone)
+        .toList(growable: false);
+  }
+
+  @override
+  Future<List<MediaCollection>> fetchFirstByDirectoryId(
+    String directoryId, {
+    required int limit,
+  }) async {
+    return _rows.values
+        .where((row) => row.directoryId == directoryId)
+        .take(limit)
+        .map(_clone)
+        .toList(growable: false);
+  }
+
+  @override
+  Future<int> deleteByIdsReturningCount(List<int> ids) async {
+    final before = _rows.length;
+    _rows.removeWhere(
+      (key, _) => ids.contains(mediaCollectionIdFromMediaId(key)),
+    );
+    return before - _rows.length;
   }
 
   @override
