@@ -374,10 +374,15 @@ class _FullScreenViewerScreenState
     });
   }
 
-  /// Media surface subtree. Selects identity (id/path/type/tag list) plus the
-  /// playback settings the player must observe — never position/duration, so
-  /// ticks rebuild only the timeline overlay. Same-ID path or tag changes
-  /// still rebuild via the path and tag key (not MediaEntity equality).
+  /// Media surface subtree. Selects identity (id/path/type/tag-list
+  /// instance) plus the playback settings the player must observe — never
+  /// position/duration, so ticks rebuild only the timeline overlay.
+  /// Same-ID path or tag changes still rebuild: a path change swaps the
+  /// path value and every tag mutation installs a new tagIds list instance
+  /// (see TagMutationService/setTagsForCurrentMedia), while position-only
+  /// updates reuse the identical list via copyWith — so selecting the list
+  /// itself (identity equality) fires exactly when tags change and costs no
+  /// per-tick join allocation.
   Widget _buildMediaContent() {
     return Consumer(
       builder: (context, ref, _) {
@@ -388,7 +393,7 @@ class _FullScreenViewerScreenState
                     id: state.currentMedia.id,
                     path: state.currentMedia.path,
                     type: state.currentMedia.type,
-                    tagKey: state.currentMedia.tagIds.join('\x1f'),
+                    tagIds: state.currentMedia.tagIds,
                     isPlaying: state.isPlaying,
                     isMuted: state.isMuted,
                     isLooping: state.isLooping,
