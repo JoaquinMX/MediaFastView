@@ -368,4 +368,28 @@
 26. Data models should not be mocked if they can be constructed with stubbed data.
 27. Only use mocks if your test asserts on interactions (calls to `verify`); otherwise, prefer real or fake objects.
 
+# Media Fast View — Harness Optimization Lessons (2026-11-10)
+
+Provenance: 12-feature optimization sweep (collections, duplicates,
+favorites, full_screen, media_analysis, media_library, profiles, settings,
+sidecar, similar_media, tagging, thumbnails) + consolidation into
+`opt/all-features-20261109`. Keep these rules for every harness track in
+this repo.
+
+### Environment preflight (fresh worktrees)
+1. Run tests with `NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost` — the egress proxy otherwise breaks `flutter_tester`'s localhost websocket (HTTP 502, all suites fail to load).
+2. Always pass `--no-pub` (no pub.dev network). If `.dart_tool` is missing, reuse `package_config.json` from the main checkout + `flutter pub get --offline`; never modify `pubspec.lock` to fix the env.
+3. Fresh worktrees lack the Isar native lib: copy `macos/Flutter/ephemeral/.symlinks` (gitignored) from the main checkout before running Isar tests, else `No Isar core library found (libisar.dylib)`.
+4. Fresh worktrees also lack gitignored `*.g.dart` / `*.freezed.dart`: copy them from the main checkout (or a generated-artifacts tarball), never regenerate blindly (see codegen rule below).
+
+### Codegen (never destructive)
+1. NEVER run `build_runner --delete-conflicting-outputs` — it deletes tracked generated files (28 in one incident) plus all untracked ones. Restore via the track's `env-restore.sh`, never that flag.
+2. Generated `.g.dart` formatter-only churn (e.g. `image_lookup_history_collection.g.dart`) is expected from newer generators; verify with `dart format` comparison before committing.
+3. Regenerated `.mocks.dart` after cross-feature merges are substantive and required (e.g. tagging mocks gaining the `media_query.dart` import from media_library) — stale committed mocks will not match combined sources, so commit them as part of consolidation.
+
+### Test discipline
+1. FakeAsync teardown: always `unawaited(close())` in `addTearDown`, NEVER `await` a `StreamController.close()` there — awaiting deadlocks when no pump follows (cost several cycles when it bit twice).
+2. `VisibilityDetector` in widget tests: set `VisibilityDetectorController.instance.updateInterval = Duration.zero` in `setUp` and restore the previous interval in `addTearDown`. The package's 500 ms debounce timer otherwise leaks across tests (`A Timer is still pending even after the widget tree was disposed`) — this caused the tagging/media_library cross-feature failures.
+3. Real file/platform IO in `testWidgets` only via `tester.runAsync`; no unbounded `pumpAndSettle`; drive dialog tests with fixed pump ticks.
+
 
