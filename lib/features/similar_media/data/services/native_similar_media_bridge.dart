@@ -286,10 +286,14 @@ class NativeSimilarMediaBridge implements SimilarMediaNativeBridge {
       return value.isEmpty ? null : value;
     }
     if (value is List && value.isNotEmpty) {
-      // Validate element types before allocating: a malformed frame must
-      // reject without forcing a full-size Uint8List allocation first.
-      if (!value.every((item) => item is int)) {
-        return null;
+      // Validate element types AND byte range before allocating: a malformed
+      // frame must reject without forcing a full-size Uint8List allocation
+      // first. Out-of-range ints reject as malformed frames (null →
+      // FormatException) rather than truncating on store.
+      for (final item in value) {
+        if (item is! int || item < 0 || item > 255) {
+          return null;
+        }
       }
       final bytes = Uint8List(value.length);
       for (var i = 0; i < value.length; i++) {

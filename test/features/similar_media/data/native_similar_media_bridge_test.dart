@@ -534,4 +534,61 @@ void main() {
       );
     },
   );
+
+  test('rejects out-of-range descriptor bytes as malformed frames', () async {
+    // Boundary control: 0 and 255 are valid byte values and must parse.
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+          return <String, dynamic>{
+            'recipe': similarMediaNativeRecipe,
+            'frames': <Map<String, dynamic>>[
+              <String, dynamic>{
+                'visualDescriptor': <int>[0, 255],
+                'subjects': <String, double>{'coast': 0.5},
+              },
+            ],
+          };
+        });
+    final bridge = NativeSimilarMediaBridge(channel: channel);
+
+    final boundary = await bridge.describeMedia(
+      requestId: 'describe-byte-boundary',
+      path: '/source.mp4',
+      mediaType: MediaType.video,
+    );
+    expect(boundary.visualDescriptors.single.toList(), [0, 255]);
+
+    // Out-of-range ints must reject as FormatException (malformed frame),
+    // never surface a RangeError nor silently truncate on store.
+    final outOfRangePayloads = <String, List<Object>>{
+      'above range': <Object>[1, 256],
+      'below range': <Object>[1, -1],
+      'both bounds breached': <Object>[256, -1],
+    };
+    for (final entry in outOfRangePayloads.entries) {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+            return <String, dynamic>{
+              'recipe': similarMediaNativeRecipe,
+              'frames': <Map<String, dynamic>>[
+                <String, dynamic>{
+                  'visualDescriptor': entry.value,
+                  'subjects': <String, double>{'coast': 0.5},
+                },
+              ],
+            };
+          });
+      await expectLater(
+        bridge.describeMedia(
+          requestId: 'describe-out-of-range-${entry.key}',
+          path: '/source.mp4',
+          mediaType: MediaType.video,
+        ),
+        throwsA(
+          allOf(isA<FormatException>(), isNot(isA<RangeError>())),
+        ),
+        reason: entry.key,
+      );
+    }
+  });
 }
