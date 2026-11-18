@@ -75,6 +75,13 @@ class IsarMediaDataSource {
   /// Visible for tests asserting batch boundaries.
   static const int writeBatchSize = 500;
 
+  /// Maximum tag ids resolved per tag lookup. Bounds the `anyOf` condition
+  /// count in [_resolveTags] no matter how large the incoming ownership
+  /// union is (tag batches can carry tens of thousands of ids); chunks are
+  /// merged back into one resolved set. Visible for tests asserting
+  /// bounded condition sizes.
+  static const int tagResolveBatchSize = 256;
+
   final IsarMediaQuery _queryExecutor = const IsarMediaQuery();
 
   /// Current cache generation. Mainly for tests asserting that writes move
@@ -166,6 +173,9 @@ class IsarMediaDataSource {
   }
 
   /// Upserts the provided [media] while keeping unmatched entries intact.
+  ///
+  /// Writes in batches of at most [writeBatchSize] rows so a library-scale
+  /// upsert never holds one giant transaction open.
   Future<void> upsertMedia(List<MediaModel> media) async {
     var wrote = false;
     await _executeSafely(() async {
@@ -173,9 +183,13 @@ class IsarMediaDataSource {
       if (collections.isEmpty) {
         return;
       }
-      await _mediaStore.writeTxn(() async {
-        await _mediaStore.putAll(collections);
-      });
+      for (var index = 0; index < collections.length; index += writeBatchSize) {
+        final end = (index + writeBatchSize).clamp(0, collections.length);
+        final batch = collections.sublist(index, end);
+        await _mediaStore.writeTxn(() async {
+          await _mediaStore.putAll(batch);
+        });
+      }
       wrote = true;
     }, 'Failed to upsert media');
     if (wrote) {
@@ -704,8 +718,21 @@ class IsarMediaDataSource {
       }
 
       if (updatedCollections.isNotEmpty) {
+        // One transaction for atomicity, but the writes themselves stay
+        // bounded: each putAll carries at most [writeBatchSize] rows no
+        // matter how large the tag batch is.
         await _mediaStore.writeTxn(() async {
-          await _mediaStore.putAll(updatedCollections);
+          for (
+            var index = 0;
+            index < updatedCollections.length;
+            index += writeBatchSize
+          ) {
+            final end = (index + writeBatchSize).clamp(
+              0,
+              updatedCollections.length,
+            );
+            await _mediaStore.putAll(updatedCollections.sublist(index, end));
+          }
         });
         _bumpGeneration();
       }
@@ -1030,7 +1057,20 @@ class IsarMediaDataSource {
 
       await _mediaStore.writeTxn(() async {
         await _mediaStore.deleteByIds(staleIds);
-        await _mediaStore.putAll(collections);
+        // Bounded writes inside the single delete+insert transaction: each
+        // putAll carries at most [writeBatchSize] rows however large the
+        // moved subtree is.
+        for (
+          var index = 0;
+          index < collections.length;
+          index += writeBatchSize
+        ) {
+          final end = (index + writeBatchSize).clamp(0, collections.length);
+          final batch = collections.sublist(index, end);
+          if (batch.isNotEmpty) {
+            await _mediaStore.putAll(batch);
+          }
+        }
       });
       _bumpGeneration();
     }, 'Failed to replace media');
@@ -1327,14 +1367,23 @@ class IsarMediaDataSource {
       for (final row in rows) {
         result[row.path.toLowerCase()] = row;
       }
-      // Index-normalization fallback for paths the bulk where missed:
-      // single-row case-insensitive probe, matching getByPath semantics.
-      for (final path in unique) {
-        if (!result.containsKey(path.toLowerCase())) {
-          final fallback = await store.getByPath(path);
-          if (fallback != null &&
-              fallback.path.toLowerCase() == path.toLowerCase()) {
-            result[path.toLowerCase()] = fallback;
+      // Index-normalization fallback for paths the bulk where missed: one
+      // batched case-insensitive filter instead of one full-scan filter
+      // probe per miss, so the normal case (unoccupied destinations) costs
+      // a bounded query count however large the batch is.
+      final missing = <String>[
+        for (final path in unique)
+          if (!result.containsKey(path.toLowerCase())) path,
+      ];
+      if (missing.isNotEmpty) {
+        final wanted = <String>{
+          for (final path in missing) path.toLowerCase(),
+        };
+        final fallback = await store.getByPathsFilter(missing);
+        for (final row in fallback) {
+          final key = row.path.toLowerCase();
+          if (wanted.contains(key)) {
+            result.putIfAbsent(key, () => row);
           }
         }
       }
@@ -1421,7 +1470,15 @@ class IsarMediaDataSource {
     if (unique.isEmpty) {
       return const <TagCollection>[];
     }
-    return _tagStore.getByTagIds(unique);
+    if (unique.length <= tagResolveBatchSize) {
+      return _tagStore.getByTagIds(unique);
+    }
+    final resolved = <TagCollection>[];
+    for (var index = 0; index < unique.length; index += tagResolveBatchSize) {
+      final end = (index + tagResolveBatchSize).clamp(0, unique.length);
+      resolved.addAll(await _tagStore.getByTagIds(unique.sublist(index, end)));
+    }
+    return resolved;
   }
 
   /// Maps [collections] to models with other profiles' tag ids hidden.
@@ -1652,6 +1709,8 @@ class IsarMediaCollectionStore implements MediaCollectionStore {
   /// row. Signed-key safe — the chunk goes through the same
   /// [mediaCollectionIdFromMediaId] derivation as [getByMediaId]. The
   /// returned list aligns with [mediaIds] with nulls for missing rows.
+  /// Implemented through [getByIds] so the delete/probe bulk path shares
+  /// the one aligned primitive.
   Future<List<MediaCollection?>> getByMediaIds(List<String> mediaIds) {
     if (mediaIds.isEmpty) {
       return Future.value(const <MediaCollection?>[]);
@@ -1659,7 +1718,7 @@ class IsarMediaCollectionStore implements MediaCollectionStore {
     final ids = <Id>[
       for (final mediaId in mediaIds) mediaCollectionIdFromMediaId(mediaId),
     ];
-    return _collection.getAll(ids);
+    return getByIds(ids);
   }
 
   /// Bulk primary-key read aligned with [ids], with nulls for missing rows.
@@ -1673,8 +1732,9 @@ class IsarMediaCollectionStore implements MediaCollectionStore {
   /// Bulk path-occupancy read for the unique-path replacement warnings.
   ///
   /// One indexed union instead of one lookup per path. Case-insensitive
-  /// through the `path` index, matching [getByPath]; callers apply the same
-  /// single-row filter fallback for values the index normalizes differently.
+  /// through the `path` index, matching [getByPath]; callers apply the
+  /// batched [getByPathsFilter] fallback for values the index normalizes
+  /// differently.
   Future<List<MediaCollection>> getByPaths(List<String> paths) {
     if (paths.isEmpty) {
       return Future.value(const <MediaCollection>[]);
@@ -1682,6 +1742,24 @@ class IsarMediaCollectionStore implements MediaCollectionStore {
     return _collection
         .where()
         .anyOf(paths, (query, path) => query.pathEqualTo(path))
+        .findAll();
+  }
+
+  /// Bulk case-insensitive path-occupancy read for the replacement warnings.
+  ///
+  /// One filter union instead of one full-scan filter probe per miss: union
+  /// of the per-path [getByPath] filter fallbacks (same case-insensitive
+  /// predicate) with a bounded query count.
+  Future<List<MediaCollection>> getByPathsFilter(List<String> paths) {
+    if (paths.isEmpty) {
+      return Future.value(const <MediaCollection>[]);
+    }
+    return _collection
+        .filter()
+        .anyOf(
+          paths,
+          (query, path) => query.pathEqualTo(path, caseSensitive: false),
+        )
         .findAll();
   }
 

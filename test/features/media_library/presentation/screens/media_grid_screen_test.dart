@@ -15,9 +15,11 @@ import 'package:media_fast_view/features/media_library/domain/repositories/media
 import 'package:media_fast_view/features/media_library/domain/repositories/paged_media_repository.dart';
 import 'package:media_fast_view/features/media_library/domain/use_cases/get_media_use_case.dart';
 import 'package:media_fast_view/features/media_library/domain/use_cases/update_directory_access_use_case.dart';
+import 'package:media_fast_view/features/media_library/presentation/models/directory_navigation_target.dart';
 import 'package:media_fast_view/features/media_library/presentation/screens/media_grid_screen.dart';
 import 'package:media_fast_view/features/media_library/presentation/view_models/media_grid_view_model.dart';
 import 'package:media_fast_view/features/media_library/presentation/widgets/media_grid_item.dart';
+import 'package:media_fast_view/shared/providers/settings_providers.dart';
 import 'package:media_fast_view/shared/providers/active_profile_provider.dart';
 import 'package:media_fast_view/shared/providers/repository_providers.dart';
 import 'package:mockito/mockito.dart';
@@ -214,8 +216,17 @@ MediaEntity _item(String id, String name) {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  late Duration previousVisibilityUpdateInterval;
+
   setUp(() {
+    previousVisibilityUpdateInterval =
+        VisibilityDetectorController.instance.updateInterval;
     VisibilityDetectorController.instance.updateInterval = Duration.zero;
+  });
+
+  tearDown(() {
+    VisibilityDetectorController.instance.updateInterval =
+        previousVisibilityUpdateInterval;
   });
 
   Future<ProviderContainer> pumpScreen(
@@ -670,5 +681,176 @@ void main() {
     });
     expect(viewModel.residentCount, lessThanOrEqualTo(residentBound));
     expect(tester.takeException(), isNull);
+  });
+
+  group('siblingNavigationAfterDelete (F2 sibling-after-delete navigation)', () {
+    List<DirectoryNavigationTarget> siblingsOf(List<String> ids) => [
+      for (final id in ids) DirectoryNavigationTarget(path: '/$id', name: id),
+    ];
+
+    test('first of three navigates to the next sibling and drops the deleted', () {
+      final target = siblingNavigationAfterDelete(
+        siblings: siblingsOf(['a', 'b', 'c']),
+        currentIndex: 0,
+      );
+      expect(target, isNotNull);
+      expect(target!.path, '/b');
+      expect(target.name, 'b');
+      expect(
+        target.siblings.map((sibling) => sibling.path).toList(),
+        ['/b', '/c'],
+      );
+      expect(target.index, 0);
+    });
+
+    test('middle navigates to the next sibling with a remapped index', () {
+      final target = siblingNavigationAfterDelete(
+        siblings: siblingsOf(['a', 'b', 'c', 'd']),
+        currentIndex: 1,
+      );
+      expect(target, isNotNull);
+      expect(target!.path, '/c');
+      expect(
+        target.siblings.map((sibling) => sibling.path).toList(),
+        ['/a', '/c', '/d'],
+      );
+      expect(target.index, 1);
+    });
+
+    test('last navigates to the previous sibling with a remapped index', () {
+      final target = siblingNavigationAfterDelete(
+        siblings: siblingsOf(['a', 'b', 'c']),
+        currentIndex: 2,
+      );
+      expect(target, isNotNull);
+      expect(target!.path, '/b');
+      expect(
+        target.siblings.map((sibling) => sibling.path).toList(),
+        ['/a', '/b'],
+      );
+      expect(target.index, 1);
+    });
+
+    test('two siblings from the first navigate to the survivor at index 0', () {
+      final target = siblingNavigationAfterDelete(
+        siblings: siblingsOf(['a', 'b']),
+        currentIndex: 0,
+      );
+      expect(target, isNotNull);
+      expect(target!.path, '/b');
+      expect(
+        target.siblings.map((sibling) => sibling.path).toList(),
+        ['/b'],
+      );
+      expect(target.index, 0);
+    });
+
+    test('two siblings from the last navigate to the survivor at index 0', () {
+      final target = siblingNavigationAfterDelete(
+        siblings: siblingsOf(['a', 'b']),
+        currentIndex: 1,
+      );
+      expect(target, isNotNull);
+      expect(target!.path, '/a');
+      expect(
+        target.siblings.map((sibling) => sibling.path).toList(),
+        ['/a'],
+      );
+      expect(target.index, 0);
+    });
+
+    test('single sibling returns null so the caller pops', () {
+      expect(
+        siblingNavigationAfterDelete(
+          siblings: siblingsOf(['a']),
+          currentIndex: 0,
+        ),
+        isNull,
+      );
+    });
+
+    test('empty sibling list returns null so the caller pops', () {
+      expect(
+        siblingNavigationAfterDelete(
+          siblings: const <DirectoryNavigationTarget>[],
+          currentIndex: 0,
+        ),
+        isNull,
+      );
+    });
+
+    test('out-of-range index returns null so the caller pops', () {
+      final siblings = siblingsOf(['a', 'b', 'c']);
+      expect(
+        siblingNavigationAfterDelete(siblings: siblings, currentIndex: -1),
+        isNull,
+      );
+      expect(
+        siblingNavigationAfterDelete(siblings: siblings, currentIndex: 3),
+        isNull,
+      );
+      expect(
+        siblingNavigationAfterDelete(siblings: siblings, currentIndex: 99),
+        isNull,
+      );
+    });
+
+    test('bookmark data survives the sibling handoff', () {
+      const siblings = [
+        DirectoryNavigationTarget(path: '/a', name: 'a', bookmarkData: 'bm-a'),
+        DirectoryNavigationTarget(path: '/b', name: 'b', bookmarkData: 'bm-b'),
+      ];
+      final target = siblingNavigationAfterDelete(
+        siblings: siblings,
+        currentIndex: 0,
+      );
+      expect(target, isNotNull);
+      expect(target!.path, '/b');
+      expect(target.bookmarkData, 'bm-b');
+      expect(target.siblings, hasLength(1));
+      expect(target.siblings.single.bookmarkData, 'bm-b');
+    });
+
+    test('preference provider carries the setting the delete path branches on', () {
+      // The screen reads navigateToSiblingAfterDirectoryDeleteProvider and
+      // only attempts the sibling navigation above when it is true; a null
+      // helper result always falls back to pop. Driving
+      // _deleteCurrentDirectory itself in a pump test is too entangled (it
+      // awaits a confirm dialog, trashes files on real IO, and touches the
+      // directory repository), so the branch is pinned here: the provider
+      // wiring plus the helper outcomes that select each route.
+      final on = ProviderContainer(
+        overrides: [
+          navigateToSiblingAfterDirectoryDeleteProvider.overrideWithValue(true),
+        ],
+      );
+      final off = ProviderContainer(
+        overrides: [
+          navigateToSiblingAfterDirectoryDeleteProvider.overrideWithValue(
+            false,
+          ),
+        ],
+      );
+      addTearDown(on.dispose);
+      addTearDown(off.dispose);
+      expect(on.read(navigateToSiblingAfterDirectoryDeleteProvider), isTrue);
+      expect(off.read(navigateToSiblingAfterDirectoryDeleteProvider), isFalse);
+      // Preference on + siblings available -> helper yields a target (navigate).
+      expect(
+        siblingNavigationAfterDelete(
+          siblings: siblingsOf(['a', 'b']),
+          currentIndex: 0,
+        ),
+        isNotNull,
+      );
+      // Preference on but no other sibling -> null (pop despite the setting).
+      expect(
+        siblingNavigationAfterDelete(
+          siblings: siblingsOf(['a']),
+          currentIndex: 0,
+        ),
+        isNull,
+      );
+    });
   });
 }

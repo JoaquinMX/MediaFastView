@@ -311,6 +311,12 @@ class MediaViewModel extends StateNotifier<MediaState> {
   Set<MediaType> _visibleMediaTypes = <MediaType>{...MediaType.values};
   Map<String, DirectoryMediaCounts> _directoryMediaCounts =
       const <String, DirectoryMediaCounts>{};
+  // Whether [_directoryMediaCounts] may be stale for the current contents.
+  // Tag/file writes under a non-counts sort skip the eager refresh (the map
+  // is only consumed by the tagged-percentage comparisons), so switching to
+  // a counts-dependent sort afterwards must refresh before sorting instead
+  // of emitting a stale-counts order. Cleared by every successful refresh.
+  bool _directoryCountsDirty = true;
   int _lastAppliedMutation = 0;
   final List<MediaMutation> _deferredMutations = <MediaMutation>[];
 
@@ -715,6 +721,10 @@ class MediaViewModel extends StateNotifier<MediaState> {
         if (!mounted) {
           return;
         }
+      } else {
+        // The write landed but the counts were not refreshed: a later
+        // switch to a counts-dependent sort must refresh first.
+        _directoryCountsDirty = true;
       }
       if (!mounted) {
         return;
@@ -779,6 +789,8 @@ class MediaViewModel extends StateNotifier<MediaState> {
       if (!mounted) {
         return;
       }
+    } else {
+      _directoryCountsDirty = true;
     }
     if (!mounted) {
       return;
@@ -1263,7 +1275,16 @@ class MediaViewModel extends StateNotifier<MediaState> {
       // still completes; it simply does not join or populate the registry.
       bypassed = true;
     } else {
-      final fetched = _getMediaUseCase.page(query);
+      // Created inside the try: [GetMediaUseCase.page] throws
+      // synchronously for non-paged repositories, and that must map to a
+      // silent return like the async UnsupportedError below — not to a
+      // failed future escaping through the unawaited scroll call sites.
+      late final Future<MediaPage> fetched;
+      try {
+        fetched = _getMediaUseCase.page(query);
+      } on UnsupportedError {
+        return;
+      }
       _inflightPageFetches[key] = fetched;
       shared = fetched;
       isOwner = true;
@@ -1945,6 +1966,7 @@ class MediaViewModel extends StateNotifier<MediaState> {
   Future<void> applyMutation(MediaMutation mutation) async {
     // Nothing to reconcile against — these states carry no cache.
     if (state is MediaError || state is MediaPermissionRevoked) {
+      _directoryCountsDirty = true;
       return;
     }
 
@@ -1963,6 +1985,8 @@ class MediaViewModel extends StateNotifier<MediaState> {
       if (!mounted) {
         return;
       }
+    } else {
+      _directoryCountsDirty = true;
     }
 
     if (_legacyMode) {
@@ -2840,6 +2864,13 @@ class MediaViewModel extends StateNotifier<MediaState> {
   }
 
   /// Updates the active sort option and reapplies sorting and filtering.
+  ///
+  /// Stays synchronous so existing [PopupMenuButton.onSelected] call sites
+  /// and immediate legacy assertions keep working. When the new option is
+  /// counts-dependent, legacy retention holds a stale counts map (a tag/file
+  /// write landed under a non-counts sort without refreshing it), the
+  /// sort+emit waits for a refresh in [_refreshCountsThenResortLegacy]
+  /// instead of emitting a stale-counts order.
   void changeSortOption(MediaSortOption option) {
     if (_currentSortOption == option) {
       return;
@@ -2847,6 +2878,12 @@ class MediaViewModel extends StateNotifier<MediaState> {
 
     _currentSortOption = option;
     if (_legacyMode || _isTaggedSort) {
+      if (_legacyMode &&
+          _sortDependsOnDirectoryCounts &&
+          _directoryCountsDirty) {
+        unawaited(_refreshCountsThenResortLegacy());
+        return;
+      }
       _legacyCache = _sortMedia(_legacyCache, _currentSortOption);
       if (state is MediaLoaded || state is MediaEmpty) {
         if (_legacyMode) {
@@ -2859,6 +2896,31 @@ class MediaViewModel extends StateNotifier<MediaState> {
     }
 
     unawaited(_reloadPagedPreservingState());
+  }
+
+  /// Refreshes directory counts before sorting the legacy cache for a
+  /// counts-dependent sort.
+  ///
+  /// The async fallback for [changeSortOption] when the counts map is dirty:
+  /// sorting synchronously would emit a stale-counts order, so the sort and
+  /// the emission wait for fresh counts. Never emits the stale order; a
+  /// mode change mid-refresh falls back to the regular reload path.
+  Future<void> _refreshCountsThenResortLegacy() async {
+    final myRequest = _requestGen;
+    final epoch = _queryEpoch;
+    _ref.invalidate(directoryMediaCountsProvider);
+    await _refreshDirectoryMediaCounts();
+    if (!mounted || myRequest != _requestGen || epoch != _queryEpoch) {
+      return;
+    }
+    if (!_legacyMode) {
+      unawaited(_reloadPagedPreservingState());
+      return;
+    }
+    _legacyCache = _sortMedia(_legacyCache, _currentSortOption);
+    if (state is MediaLoaded || state is MediaEmpty) {
+      _emitLoadedFromLegacy();
+    }
   }
 
   List<MediaEntity> _sortMedia(
@@ -2904,6 +2966,7 @@ class MediaViewModel extends StateNotifier<MediaState> {
     _directoryMediaCounts = await _ref
         .read(mediaRepositoryProvider)
         .getDirectoryMediaCounts();
+    _directoryCountsDirty = false;
   }
 
   int _compareByTaggedPercentage(

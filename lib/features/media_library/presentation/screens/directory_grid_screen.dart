@@ -141,7 +141,7 @@ class _DirectoryGridScreenState extends ConsumerState<DirectoryGridScreen> {
           autofocus: true,
           onKeyEvent: _handleKeyEvent,
           child: Scaffold(
-            appBar: const _DirectoryScreenAppBar(),
+            appBar: _DirectoryScreenAppBar(onShowHelp: _showShortcutHelp),
             body: DropTarget(
               onDragDone: (details) => _onDragDone(details, viewModel),
               onDragEntered: (_) => setState(() => _isDragging = true),
@@ -478,22 +478,32 @@ class _DirectoryGridScreenState extends ConsumerState<DirectoryGridScreen> {
 
   void _pruneDirectoryItemKeys(Iterable<DirectoryEntity> directories) {
     final validIds = directories.map((directory) => directory.id).toSet();
-    final removed = <String>[];
-    _directoryItemKeys.removeWhere((id, _) {
-      final drop = !validIds.contains(id);
-      if (drop) {
-        removed.add(id);
+    // Deferred: this runs inside _DirectorySharedGrid.build, and pruning the
+    // selection view model synchronously would mutate a provider mid-build.
+    // The post-frame callback keeps the same pruning, just outside the build.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) {
+        return;
       }
-      return drop;
+      final removed = <String>[];
+      _directoryItemKeys.removeWhere((id, _) {
+        final drop = !validIds.contains(id);
+        if (drop) {
+          removed.add(id);
+        }
+        return drop;
+      });
+      for (final id in removed) {
+        _marqueeRectCache.remove(id);
+      }
+      if (removed.isNotEmpty) {
+        _marqueeGeometryKey = '';
+        final notifier = ref.read(
+          directorySelectionViewModelProvider.notifier,
+        );
+        notifier.pruneCachedRects(validIds);
+      }
     });
-    for (final id in removed) {
-      _marqueeRectCache.remove(id);
-    }
-    if (removed.isNotEmpty) {
-      _marqueeGeometryKey = '';
-      final notifier = ref.read(directorySelectionViewModelProvider.notifier);
-      notifier.pruneCachedRects(validIds);
-    }
   }
 
   bool _isPointInsideAnyRect(Offset point, Iterable<Rect> rects) {
@@ -696,7 +706,10 @@ class _DirectoryMarqueeOverlay extends ConsumerWidget {
 /// AppBar boundary: watches only selection mode.
 class _DirectoryScreenAppBar extends ConsumerWidget
     implements PreferredSizeWidget {
-  const _DirectoryScreenAppBar();
+  const _DirectoryScreenAppBar({required this.onShowHelp});
+
+  /// Shows the shortcut help and refocuses the grid on close.
+  final Future<void> Function() onShowHelp;
 
   @override
   Size get preferredSize => const Size.fromHeight(kToolbarHeight);
@@ -705,16 +718,19 @@ class _DirectoryScreenAppBar extends ConsumerWidget
   Widget build(BuildContext context, WidgetRef ref) {
     final isSelectionMode = ref.watch(directorySelectionModeProvider);
     if (isSelectionMode) {
-      return const _DirectorySelectionAppBar();
+      return _DirectorySelectionAppBar(onShowHelp: onShowHelp);
     }
-    return const _DirectoryNormalAppBar();
+    return _DirectoryNormalAppBar(onShowHelp: onShowHelp);
   }
 }
 
 /// Normal toolbar boundary: watches only sort + lookup/busy slices.
 class _DirectoryNormalAppBar extends ConsumerWidget
     implements PreferredSizeWidget {
-  const _DirectoryNormalAppBar();
+  const _DirectoryNormalAppBar({required this.onShowHelp});
+
+  /// Shows the shortcut help and refocuses the grid on close.
+  final Future<void> Function() onShowHelp;
 
   @override
   Size get preferredSize => const Size.fromHeight(kToolbarHeight);
@@ -804,7 +820,7 @@ class _DirectoryNormalAppBar extends ConsumerWidget
         IconButton(
           icon: const Icon(Icons.help_outline),
           tooltip: 'Keyboard shortcuts (?)',
-          onPressed: () => ShortcutHelpOverlay.show(context),
+          onPressed: () => unawaited(onShowHelp()),
         ),
       ],
     );
@@ -869,7 +885,10 @@ void _showColumns(BuildContext context, WidgetRef ref) {
 /// Selection toolbar boundary: watches only count + ids + accessible list.
 class _DirectorySelectionAppBar extends ConsumerWidget
     implements PreferredSizeWidget {
-  const _DirectorySelectionAppBar();
+  const _DirectorySelectionAppBar({required this.onShowHelp});
+
+  /// Shows the shortcut help and refocuses the grid on close.
+  final Future<void> Function() onShowHelp;
 
   @override
   Size get preferredSize => const Size.fromHeight(kToolbarHeight);
@@ -925,7 +944,7 @@ class _DirectorySelectionAppBar extends ConsumerWidget
           ),
         ),
         IconButton(
-          onPressed: () => ShortcutHelpOverlay.show(context),
+          onPressed: () => unawaited(onShowHelp()),
           icon: const Icon(Icons.help_outline),
           tooltip: 'Keyboard shortcuts (?)',
         ),

@@ -14,6 +14,7 @@ import '../../../../core/utils/file_size_formatter.dart';
 import '../../../../core/services/directory_picker_service.dart';
 import '../../../../shared/providers/grid_columns_provider.dart';
 import '../../../../shared/providers/repository_providers.dart';
+import '../../../../shared/providers/settings_providers.dart';
 import '../../../../shared/utils/directory_id_utils.dart';
 import '../../../../shared/utils/grid_scroll_offset.dart';
 import '../../../../core/services/file_transfer_result.dart';
@@ -97,6 +98,53 @@ class MediaGridScreen extends ConsumerStatefulWidget {
 
   @override
   ConsumerState<MediaGridScreen> createState() => _MediaGridScreenState();
+}
+
+/// Sibling target for navigating away after the current directory is deleted.
+///
+/// Returns the sibling to replace the deleted directory with (the next one,
+/// or the previous one when already at the end) along with the sibling list
+/// minus the deleted entry, or null when there are no other siblings and the
+/// caller must pop instead. Pure so the preference-gated navigation decision
+/// is unit-testable without driving a real delete.
+@visibleForTesting
+({String path, String name, String? bookmarkData, List<DirectoryNavigationTarget> siblings, int index})?
+siblingNavigationAfterDelete({
+  required List<DirectoryNavigationTarget> siblings,
+  required int currentIndex,
+}) {
+  if (siblings.length < 2 ||
+      currentIndex < 0 ||
+      currentIndex >= siblings.length) {
+    return null;
+  }
+
+  final int targetIndex;
+  if (currentIndex + 1 < siblings.length) {
+    targetIndex = currentIndex + 1;
+  } else if (currentIndex - 1 >= 0) {
+    targetIndex = currentIndex - 1;
+  } else {
+    return null;
+  }
+
+  final target = siblings[targetIndex];
+  // Hand the next screen a sibling list without the just-deleted directory.
+  final updatedSiblings = <DirectoryNavigationTarget>[
+    for (var i = 0; i < siblings.length; i++)
+      if (i != currentIndex) siblings[i],
+  ];
+  final updatedIndex = updatedSiblings.indexWhere(
+    (directory) => directory.path == target.path,
+  );
+
+  return (
+    path: target.path,
+    name: target.name,
+    bookmarkData: target.bookmarkData,
+    siblings: updatedSiblings,
+    index: updatedIndex == -1 ? 0 : updatedIndex,
+  );
 }
 
 class _MediaGridScreenState extends ConsumerState<MediaGridScreen> {
@@ -397,7 +445,10 @@ class _MediaGridScreenState extends ConsumerState<MediaGridScreen> {
           autofocus: true,
           onKeyEvent: _handleKeyEvent,
           child: Scaffold(
-            appBar: _MediaGridAppBar(params: _params!),
+            appBar: _MediaGridAppBar(
+              params: _params!,
+              onDeleteCurrentDirectory: _deleteCurrentDirectory,
+            ),
             body: Stack(
               children: [
                 Column(
@@ -664,6 +715,67 @@ class _MediaGridScreenState extends ConsumerState<MediaGridScreen> {
     );
   }
 
+  /// Moves the directory currently being viewed to the Trash, cleans up any
+  /// dangling library/cache state, and either moves to a sibling directory
+  /// (when the preference is on) or pops back to the previous route.
+  Future<void> _deleteCurrentDirectory() async {
+    final params = _params!;
+    final media = _currentDirectoryAsMedia(params);
+    final container = ProviderScope.containerOf(context, listen: false);
+    final directoryRepository = container.read(directoryRepositoryProvider);
+
+    // Determine up front whether this is a tracked library root (vs. a
+    // subdirectory), while the folder still exists on disk.
+    final trackedRoot = await directoryRepository.getDirectoryById(media.id);
+    if (!mounted) return;
+
+    final deleted = await confirmAndDeleteMedia(context, media);
+    if (!deleted || !mounted) return;
+
+    // The folder is now in the Trash. Its cached rows were purged by the delete
+    // itself, and the parent grid drops its tile from the mutation that was
+    // published — so the only thing left is the library entry, if it was one.
+    if (trackedRoot != null) {
+      await directoryRepository.removeDirectory(trackedRoot.id);
+      container.invalidate(directoryViewModelProvider);
+    }
+    if (!mounted) return;
+
+    // Optionally move to a sibling directory instead of going back.
+    final goToSibling = container.read(
+      navigateToSiblingAfterDirectoryDeleteProvider,
+    );
+    final navigatedToSibling = goToSibling && _navigateToSiblingAfterDelete();
+
+    if (!navigatedToSibling) {
+      if (!mounted) return;
+      Navigator.of(context).pop();
+    }
+  }
+
+  /// Replaces the current route with a sibling directory — the next one, or
+  /// the previous one when already at the end. Returns false when there are
+  /// no other siblings (the caller then falls back to popping).
+  bool _navigateToSiblingAfterDelete() {
+    final target = siblingNavigationAfterDelete(
+      siblings: _siblingNavigationTargets,
+      currentIndex: _currentDirectoryNavigationIndex,
+    );
+    if (target == null || _viewModel == null) {
+      return false;
+    }
+
+    _viewModel!.navigateToDirectory(
+      target.path,
+      target.name,
+      bookmarkData: target.bookmarkData,
+      siblingDirectories: target.siblings.isEmpty ? null : target.siblings,
+      currentIndex: target.index,
+      replaceCurrentRoute: true,
+    );
+    return true;
+  }
+
   void _handleSiblingSwipe(DragEndDetails details) {
     final velocity = details.primaryVelocity ?? 0;
     if (velocity < -100) {
@@ -922,9 +1034,13 @@ class _MediaGridScreenState extends ConsumerState<MediaGridScreen> {
 /// The screen scope no longer watches selection, so toggling a tile does not
 /// rebuild this boundary's parent.
 class _MediaGridAppBar extends ConsumerWidget implements PreferredSizeWidget {
-  const _MediaGridAppBar({required this.params});
+  const _MediaGridAppBar({
+    required this.params,
+    required this.onDeleteCurrentDirectory,
+  });
 
   final MediaViewModelParams params;
+  final VoidCallback onDeleteCurrentDirectory;
 
   @override
   Size get preferredSize => const Size.fromHeight(kToolbarHeight);
@@ -935,15 +1051,22 @@ class _MediaGridAppBar extends ConsumerWidget implements PreferredSizeWidget {
     if (isSelectionMode) {
       return _MediaSelectionAppBar(params: params);
     }
-    return _MediaNormalAppBar(params: params);
+    return _MediaNormalAppBar(
+      params: params,
+      onDeleteCurrentDirectory: onDeleteCurrentDirectory,
+    );
   }
 }
 
 /// Normal toolbar boundary: watches only sort + cover-presence.
 class _MediaNormalAppBar extends ConsumerWidget implements PreferredSizeWidget {
-  const _MediaNormalAppBar({required this.params});
+  const _MediaNormalAppBar({
+    required this.params,
+    required this.onDeleteCurrentDirectory,
+  });
 
   final MediaViewModelParams params;
+  final VoidCallback onDeleteCurrentDirectory;
 
   @override
   Size get preferredSize => const Size.fromHeight(kToolbarHeight);
@@ -1038,8 +1161,7 @@ class _MediaNormalAppBar extends ConsumerWidget implements PreferredSizeWidget {
           IconButton(
             icon: const Icon(Icons.delete_outline),
             tooltip: 'Delete this folder',
-            onPressed: () =>
-                unawaited(_deleteCurrentDirectory(context, ref, params)),
+            onPressed: onDeleteCurrentDirectory,
           ),
       ],
     );
@@ -1129,26 +1251,6 @@ Future<void> _moveCurrentDirectory(
         bookmarkData: trackedRoot?.bookmarkData ?? params.bookmarkData,
         replaceCurrentRoute: true,
       );
-}
-
-Future<void> _deleteCurrentDirectory(
-  BuildContext context,
-  WidgetRef ref,
-  MediaViewModelParams params,
-) async {
-  final media = _currentDirectoryAsMedia(params);
-  final container = ProviderScope.containerOf(context, listen: false);
-  final directoryRepository = container.read(directoryRepositoryProvider);
-  final trackedRoot = await directoryRepository.getDirectoryById(media.id);
-  if (!context.mounted) return;
-  final deleted = await confirmAndDeleteMedia(context, media);
-  if (!deleted || !context.mounted) return;
-  if (trackedRoot != null) {
-    await directoryRepository.removeDirectory(trackedRoot.id);
-    container.invalidate(directoryViewModelProvider);
-  }
-  if (!context.mounted) return;
-  Navigator.of(context).pop();
 }
 
 /// Selection toolbar boundary: watches only count + ids + resident media +
