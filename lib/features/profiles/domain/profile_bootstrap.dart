@@ -45,12 +45,12 @@ class ProfileBootstrap {
   Future<String> resolve() async {
     await _database.open();
 
-    final results = await Future.wait(<Future<Object?>>[
-      _ensureAtLeastOneProfile(),
-      _store.read(),
-    ]);
-    final profiles = results[0] as List<ProfileModel>;
-    final stored = results[1] as String?;
+    final profilesFuture = _ensureAtLeastOneProfile();
+    final storedFuture = _store.read();
+    await Future.wait(<Future<void>>[profilesFuture, storedFuture],
+        eagerError: false);
+    final profiles = await profilesFuture;
+    final stored = await storedFuture;
 
     // `getProfiles` is sorted by switcher order, so `first` is a stable choice.
     final resolved =
