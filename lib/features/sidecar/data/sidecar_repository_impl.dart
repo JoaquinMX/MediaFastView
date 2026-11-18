@@ -124,19 +124,19 @@ class SidecarRepositoryImpl implements SidecarRepository {
           onFolderProcessed?.call();
         }
       }
+      // Queue positions only: folder paths are joined at launch from the
+      // already-retained folderPaths, so no per-file absolute path string
+      // is held for the whole phase.
       final pendingFolder = <int>[];
       final pendingName = <String>[];
-      final pendingPath = <String>[];
       for (var i = 0; i < entries.length; i++) {
         final fileNames = fileNameLists[i];
         if (fileNames == null) {
           continue;
         }
-        final folderPath = folderPaths[i];
         for (final fileName in fileNames) {
           pendingFolder.add(i);
           pendingName.add(fileName);
-          pendingPath.add(p.join(folderPath, fileName));
         }
       }
       for (final folderIndex in pendingFolder) {
@@ -148,7 +148,7 @@ class SidecarRepositoryImpl implements SidecarRepository {
         Future<void> runOne(int index) async {
           final folderIndex = pendingFolder[index];
           final fileName = pendingName[index];
-          final filePath = pendingPath[index];
+          final filePath = p.join(folderPaths[folderIndex], fileName);
           try {
             final stat = await fileService.statFile(filePath);
             if (failed[folderIndex]) {
@@ -172,7 +172,12 @@ class SidecarRepositoryImpl implements SidecarRepository {
           }
         }
 
-        while (next < pendingFolder.length || inFlight.isNotEmpty) {
+        // A throwing progress callback must not strand in-flight stats
+        // outside the bookmark scope: contain their errors and drain every
+        // launched request before the scope releases, then rethrow so the
+        // failure stays loud.
+        try {
+          while (next < pendingFolder.length || inFlight.isNotEmpty) {
           while (next < pendingFolder.length &&
               inFlight.length < maxConcurrentStats) {
             final taskIndex = next++;
@@ -195,6 +200,14 @@ class SidecarRepositoryImpl implements SidecarRepository {
           }
           if (inFlight.isNotEmpty) {
             await Future.any(inFlight.toList(growable: false));
+          }
+        }
+        } finally {
+          if (inFlight.isNotEmpty) {
+            await Future.wait(<Future<void>>[
+              for (final task in inFlight.toList(growable: false))
+                task.then<void>((_) {}, onError: (_) {}),
+            ]);
           }
         }
       }

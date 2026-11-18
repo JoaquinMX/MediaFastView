@@ -34,8 +34,9 @@ class SidecarExportResult {
     }
     if (manifestsSaved == 0) {
       return 'No backup was saved. ${failures.length} '
-          'folder${failures.length == 1 ? ' was' : 's were'} skipped (no '
-          'covering library root, or unsafe file names).';
+          'folder${failures.length == 1 ? ' was' : 's were'} partially '
+          'or fully skipped (no covering library root, or unsafe '
+          'file names).';
     }
     final buffer = StringBuffer(
       'Saved one backup with $manifestsSaved '
@@ -52,8 +53,9 @@ class SidecarExportResult {
     if (hasFailures) {
       buffer.write(
         ' ${failures.length} '
-        'folder${failures.length == 1 ? ' was' : 's were'} skipped (no '
-        'covering library root, or unsafe file names).',
+        'folder${failures.length == 1 ? ' was' : 's were'} partially '
+        'or fully skipped (no covering library root, or unsafe '
+        'file names).',
       );
     }
     return buffer.toString();

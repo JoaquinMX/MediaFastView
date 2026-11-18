@@ -889,4 +889,95 @@ void main() {
       expect(processed, 2);
     },
   );
+
+  test(
+    'a throwing progress callback still drains before scope release',
+    () async {
+      // Ten gated files over the 8-slot budget plus one ungated file in a
+      // second folder. The second folder settles first and its callback
+      // throws; the drain in the scheduler's finally must still wait out
+      // the remaining gated stats before the bookmark scope releases.
+      final fileService = _InstrumentedFileService();
+      final repository = SidecarRepositoryImpl(fileService: fileService);
+      final crowded = await Directory(
+        p.join(tempRoot.path, 'crowded'),
+      ).create();
+      final names = <String>[
+        for (var i = 0; i < 10; i++) 'c$i.jpg',
+      ];
+      for (final name in names) {
+        await File(p.join(crowded.path, name)).writeAsBytes(<int>[0]);
+        fileService.gates[name] = Completer<void>();
+      }
+      final quick = await Directory(p.join(tempRoot.path, 'quick')).create();
+      await File(p.join(quick.path, 'q0.jpg')).writeAsBytes(<int>[1]);
+      final backupRoot = SidecarBackupRoot(
+        originalPath: '/old/library',
+        name: 'library',
+        manifestsByRelativeFolder: <String, SidecarManifest>{
+          'crowded': _manifestWithFiles(<String, SidecarFileEntry>{
+            for (final name in names)
+              name: const SidecarFileEntry(
+                size: 1,
+                mtimeMs: 2,
+                tags: <String>['T'],
+              ),
+          }),
+          'quick': _manifestWithFiles(<String, SidecarFileEntry>{
+            'q0.jpg': const SidecarFileEntry(
+              size: 1,
+              mtimeMs: 2,
+              tags: <String>['T'],
+            ),
+          }),
+        },
+      );
+      var calls = 0;
+      var finished = false;
+      Object? thrown;
+      final pending = repository.resolveBackupRoot(
+        backupRoot,
+        _rootFor(tempRoot.path),
+        onFolderProcessed: () {
+          calls++;
+          if (calls == 1) {
+            throw StateError('progress consumer blew up');
+          }
+        },
+      );
+      unawaited(
+        pending.then((_) {
+          finished = true;
+        }, onError: (Object error) {
+          thrown = error;
+          finished = true;
+        }),
+      );
+      // Drive the first burst, then free two slots so the tail of the
+      // crowd plus the quick folder launch. The quick file settles first
+      // and its callback throws while the gated crowd is still in flight.
+      await _waitFor(() => fileService.launched == 8);
+      fileService.gates['c0.jpg']!.complete();
+      await _waitFor(() => fileService.launched == 9);
+      fileService.gates['c1.jpg']!.complete();
+      fileService.gates['c2.jpg']!.complete();
+      await _waitFor(() => fileService.launched == 11);
+      await _waitFor(() => fileService.completed == 4);
+      expect(calls, 1);
+      // Release the rest; the drain must wait them out before scope exit,
+      // then the callback error surfaces instead of a report.
+      for (final name in names) {
+        final gate = fileService.gates[name];
+        if (gate != null && !gate.isCompleted) {
+          gate.complete();
+        }
+      }
+      await _waitFor(() => finished);
+      expect(thrown, isStateError);
+      expect(fileService.scopeReleased, isTrue);
+      // Nothing stranded: every launched stat settled before release.
+      expect(fileService.completed, fileService.launched);
+      expect(fileService.launched, 11);
+    },
+  );
 }

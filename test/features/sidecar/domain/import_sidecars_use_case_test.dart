@@ -1654,19 +1654,19 @@ void main() {
       );
       final tagRepository = FakeTagRepository();
       final failingTags = _AlwaysFailingTagRepository(tagRepository);
+      final directoryRepository = FakeDirectoryRepository(<DirectoryEntity>[
+        root,
+      ]);
+      final mediaRepository = FakeMediaRepository();
       final useCase = ImportSidecarsUseCase(
-        directoryRepository: FakeDirectoryRepository(<DirectoryEntity>[
-          root,
-        ]),
-        mediaRepository: FakeMediaRepository(),
+        directoryRepository: directoryRepository,
+        mediaRepository: mediaRepository,
         favoritesRepository: FakeFavoritesRepository(),
         tagRepository: failingTags,
         createTagUseCase: CreateTagUseCase(failingTags),
         assignTagUseCase: AssignTagUseCase(
-          directoryRepository: FakeDirectoryRepository(<DirectoryEntity>[
-            root,
-          ]),
-          mediaRepository: FakeMediaRepository(),
+          directoryRepository: directoryRepository,
+          mediaRepository: mediaRepository,
         ),
         sidecarRepository: FakeSidecarRepository(
           readData: <String, List<SidecarFolderData>>{
