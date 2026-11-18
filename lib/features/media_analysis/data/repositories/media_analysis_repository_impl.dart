@@ -592,49 +592,11 @@ class MediaAnalysisRepositoryImpl implements MediaAnalysisRepository {
       recipe: request.recipe,
       description: preparation.description,
     );
-    final key = projection.idempotencyKey;
-    final previous = _pendingProjections[key];
-    Object? persistenceError;
-    final persistenceAttempts = requiresPersistence
-        ? _requiredProjectionDeliveryAttempts
-        : 1;
-    for (var attempt = 0; attempt < persistenceAttempts; attempt++) {
-      if (!isStillCurrent() ||
-          !await _sourceStillMatches(
-            preparation,
-            isStillCurrent,
-            normalizedRequestPath,
-          )) {
-        return;
-      }
-      try {
-        await sink.upsert(projection);
-        // The fresh projection supersedes a pre-existing stale entry.
-        // Drop it only when it has not been replaced concurrently.
-        if (previous != null && identical(_pendingProjections[key], previous)) {
-          _pendingProjections.remove(key);
-        }
-        return;
-      } catch (error) {
-        persistenceError = error;
-        if (attempt + 1 < persistenceAttempts && isStillCurrent()) {
-          await Future<void>.delayed(_projectionRetryDelay);
-        }
-      }
-    }
-    if (requiresPersistence) {
-      // Required mode must throw, never silently populate-or-drop via the
-      // pending map: the throw precedes the stale-scope early return below.
-      throw MediaAnalysisProjectionPersistenceException(
-        'Could not persist the indexed subject projection after '
-        '$persistenceAttempts attempts: $persistenceError',
-      );
-    }
-    if (!isStillCurrent()) {
-      return;
-    }
-    _pendingProjections[key] = _PendingProjection(
+    await _persistProjection(
       projection: projection,
+      requiresPersistence: requiresPersistence,
+      preparation: preparation,
+      normalizedRequestPath: normalizedRequestPath,
       isStillCurrent: isStillCurrent,
     );
   }
@@ -653,6 +615,12 @@ class MediaAnalysisRepositoryImpl implements MediaAnalysisRepository {
     bool Function() isStillCurrent,
   ) async {
     final request = preparation.request;
+    // Parity with [_deliverProjection]: frame queries never persist
+    // projections. Unreachable today (prepare returns before dispatching
+    // timestamped requests), but kept so the two entry guards cannot drift.
+    if (request.timestampMs != null) {
+      return;
+    }
     final requiresPersistence =
         request.requireProjectionPersistence &&
         _hasStableProjectionIdentity(request);
@@ -689,6 +657,39 @@ class MediaAnalysisRepositoryImpl implements MediaAnalysisRepository {
       recipe: request.recipe,
       description: preparation.description,
     );
+    await _persistProjection(
+      projection: projection,
+      requiresPersistence: requiresPersistence,
+      preparation: preparation,
+      normalizedRequestPath: normalizedRequestPath,
+      isStillCurrent: isStillCurrent,
+    );
+  }
+
+  /// Shared persistence section for both projection delivery paths.
+  ///
+  /// [_deliverProjection] (resolver path) and
+  /// [_deliverRequestDerivedProjection] (request-derived path) share this one
+  /// helper so the 3-attempt budget, previous/stale supersede-removal,
+  /// pending-map fallback, and throw-before-stale ordering cannot drift
+  /// apart. Callers perform their own sink-null and identity checks first;
+  /// the sink re-read below is only defensive.
+  Future<void> _persistProjection({
+    required MediaAnalysisProjection projection,
+    required bool requiresPersistence,
+    required MediaAnalysisPreparation preparation,
+    required String normalizedRequestPath,
+    required bool Function() isStillCurrent,
+  }) async {
+    final sink = _projectionSink;
+    if (sink == null) {
+      if (requiresPersistence) {
+        throw const MediaAnalysisProjectionPersistenceException(
+          'No subject projection store is available.',
+        );
+      }
+      return;
+    }
     final key = projection.idempotencyKey;
     final previous = _pendingProjections[key];
     Object? persistenceError;
@@ -785,6 +786,16 @@ class MediaAnalysisRepositoryImpl implements MediaAnalysisRepository {
     }
   }
 
+  /// Revalidates the source file before a projection upsert.
+  ///
+  /// Derivation invariant: [mediaAnalysisFingerprint] is fully determined by
+  /// `(size, lastModified, timestampMs)`. `timestampMs` is request-constant
+  /// (it participates in the in-flight key, so it cannot change under a
+  /// shared preparation), which leaves `size` and `lastModified` as the only
+  /// file-varying inputs. Comparing just those two against
+  /// [preparation.metadata] is therefore equivalent to re-deriving and
+  /// comparing the fingerprint string, without rebuilding it on every
+  /// persistence attempt.
   Future<bool> _sourceStillMatches(
     MediaAnalysisPreparation preparation,
     bool Function() isStillCurrent,

@@ -6,6 +6,23 @@ import 'package:media_fast_view/features/media_analysis/domain/entities/media_an
 import 'package:media_fast_view/features/media_analysis/domain/entities/media_analysis_request.dart';
 
 void main() {
+  test(
+    'foreground is the minimal priority index (early-stop invariant)',
+    () {
+      // The dispatch scan stops at the first foreground task; that early
+      // stop is only correct while foreground remains the minimal enum
+      // value. Pin the invariant here so reordering the enum fails fast.
+      expect(MediaAnalysisPriority.foreground.index, 0);
+      for (final priority in MediaAnalysisPriority.values) {
+        expect(
+          priority.index,
+          greaterThanOrEqualTo(MediaAnalysisPriority.foreground.index),
+          reason: '$priority must not outrank foreground',
+        );
+      }
+    },
+  );
+
   test('foreground runs before background even when enqueued later', () async {
     final scheduler = MediaAnalysisInferenceScheduler();
     final gate = Completer<void>();
@@ -355,7 +372,11 @@ void main() {
     await gateFuture;
   });
 
-  test('all-foreground burst evaluates once per task', () async {
+  test('all-foreground burst early-stop scan evaluates once per task', () async {
+    // Exact-count note: this pins the early-stop scan implementation (the
+    // first foreground in insertion order wins each dispatch, so each
+    // dispatch evaluates exactly one callback). The dispatch contract is
+    // order + results + an upper bound, asserted alongside below.
     const taskCount = 16;
     final scheduler = MediaAnalysisInferenceScheduler();
     final gate = Completer<void>();
@@ -389,6 +410,9 @@ void main() {
     expect(results.first, -1);
     expect(results.sublist(1), <int>[for (var i = 0; i < taskCount; i++) i]);
     expect(order, <int>[for (var i = 0; i < taskCount; i++) i]);
+    // Dispatch contract: the scan never costs more than one evaluation per
+    // queued task here; the exact pin below is the implementation invariant.
+    expect(evaluations, lessThanOrEqualTo(taskCount));
     // Early stop: the first foreground in insertion order wins each
     // dispatch, so each dispatch evaluates exactly one callback.
     expect(evaluations, taskCount);
@@ -455,8 +479,11 @@ void main() {
     }
   });
 
-  test('later queued task becoming foreground wins over earlier background',
+  test('later queued foreground wins over earlier background (scan invariant)',
       () async {
+    // Exact-count note: `3` pins the early-stop scan implementation (first
+    // dispatch visits both tasks, second visits the survivor). The dispatch
+    // contract is order + results + an upper bound, asserted alongside.
     final scheduler = MediaAnalysisInferenceScheduler();
     final gate = Completer<void>();
     final order = <String>[];
@@ -497,11 +524,20 @@ void main() {
     // The scan must look past the earlier background to find the later
     // foreground: first dispatch visits both, second visits the survivor.
     expect(order, <String>['late-foreground', 'early-background']);
+    // Dispatch contract: without an early stop the two dispatches could
+    // evaluate at most 2 + 1 callbacks; the exact pin below is the
+    // implementation invariant.
+    expect(evaluations, lessThanOrEqualTo(3));
     expect(evaluations, 3);
   });
 
-  test('promotion after an earlier dispatch promotes a later queued task',
+  test('promotion after an earlier dispatch promotes a later queued task (scan invariant)',
       () async {
+    // Exact-count note: `4` pins the early-stop scan implementation
+    // (dispatch 1 visits one, dispatch 2 visits two, dispatch 3 visits
+    // one). The dispatch contract is order + results + an upper bound
+    // (full scan without the early stop would cost 3 + 2 + 1 = 6),
+    // asserted alongside.
     final scheduler = MediaAnalysisInferenceScheduler();
     final gate = Completer<void>();
     final order = <String>[];
@@ -557,6 +593,8 @@ void main() {
     );
 
     expect(order, <String>['first-foreground', 'promoted', 'background']);
+    // Dispatch contract upper bound (full scan without the early stop).
+    expect(evaluations, lessThanOrEqualTo(6));
     // Dispatch 1 visits only the first foreground; dispatch 2 visits the
     // earlier background then stops at the promoted foreground; dispatch 3
     // visits the survivor.

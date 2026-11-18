@@ -1081,6 +1081,13 @@ void main() {
       throwsA(isA<MediaAnalysisFileUnavailableException>()),
     );
     expect(native.describeCount, 1);
+
+    // Nothing was cached for the failed preparation: restoring the file and
+    // preparing again is a fresh Vision call, not a cache hit.
+    await file.writeAsBytes(<int>[1, 2, 3]);
+    final followUp = await repository.prepare(_request(file.path));
+    expect(followUp.wasCached, isFalse);
+    expect(native.describeCount, 2);
   });
 
   test('source change between cache write and projection skips upsert', () async {
@@ -1095,20 +1102,128 @@ void main() {
       const LocalSimilarMediaFileMetadataReader(),
     );
     final sink = _FakeProjectionSink();
+
+    // Phase 1: seed the disk cache with a non-muting reader so the
+    // description write provably happens before any mutation is armed.
+    final seeding = _repository(root, native, projectionSink: sink);
+    final seeded = await seeding.prepare(_request(file.path));
+    expect(seeded.wasCached, isFalse);
+    expect(sink.upsertAttempts, 1);
+    expect(sink.projections, hasLength(1));
+    expect(native.describeCount, 1);
+
+    // Phase 2: arm the mutation explicitly, then prepare through the muting
+    // reader. The cache-hit path re-reads the source only for the
+    // projection check, so the armed mutation skips the upsert without a
+    // second Vision call.
+    changing.reads = 0;
+    changing.mutateFromRead = 2;
     final repository = _repository(
       root,
       native,
       metadataReader: changing,
       projectionSink: sink,
     );
-
     final preparation = await repository.prepare(_request(file.path));
 
-    expect(preparation.wasCached, isFalse);
-    expect(changing.reads, 3);
-    expect(sink.upsertAttempts, 0);
-    expect(sink.projections, isEmpty);
+    expect(preparation.wasCached, isTrue);
+    expect(changing.reads, 2);
+    expect(sink.upsertAttempts, 1);
+    expect(sink.projections, hasLength(1));
     expect(native.describeCount, 1);
+
+    // Phase 3: the description write from phase 1 actually landed — a
+    // follow-up prepare against a non-muting reader is a cache hit.
+    final restored = _repository(root, native, projectionSink: sink);
+    final reread = await restored.prepare(_request(file.path));
+    expect(reread.wasCached, isTrue);
+    expect(native.describeCount, 1);
+  });
+
+  test('preparation fingerprint derives from file metadata and timestamp',
+      () async {
+    // Pins the `_sourceStillMatches` derivation invariant: the fingerprint
+    // is fully determined by (size, lastModified, timestampMs), so the
+    // simplified size+lastModified comparison covers every file-varying
+    // input. Exercised across fresh, cache-hit, frame-query, and re-keyed
+    // preparation paths.
+    final root = await Directory.systemTemp.createTemp(
+      'media-analysis-fingerprint-derivation-',
+    );
+    addTearDown(() => root.delete(recursive: true));
+    final file = File('${root.path}/image.jpg');
+    await file.writeAsBytes(<int>[1, 2, 3]);
+    final native = _FakeNativeBridge();
+    final repository = _repository(root, native);
+    const reader = LocalSimilarMediaFileMetadataReader();
+
+    final fresh = await repository.prepare(_request(file.path));
+    final metadata = await reader.read(path: file.path);
+    expect(metadata, isNotNull);
+    final expectedFull = mediaAnalysisFingerprint(
+      size: metadata!.size,
+      lastModified: metadata.lastModified,
+      timestampMs: null,
+    );
+    expect(fresh.wasCached, isFalse);
+    expect(fresh.fingerprint, expectedFull);
+    expect(fresh.fingerprint, contains('${metadata.size}:'));
+
+    final cached = await repository.prepare(_request(file.path));
+    expect(cached.wasCached, isTrue);
+    expect(cached.fingerprint, expectedFull);
+
+    final frame = await repository.prepare(
+      _request(file.path, timestampMs: 1200),
+    );
+    final expectedFrame = mediaAnalysisFingerprint(
+      size: metadata.size,
+      lastModified: metadata.lastModified,
+      timestampMs: 1200,
+    );
+    expect(frame.fingerprint, expectedFrame);
+    expect(frame.fingerprint, isNot(expectedFull));
+
+    // Re-keyed path: concurrent subscribers with distinct identity fields
+    // share one in-flight task; the second keeps its own request instance
+    // but inherits the shared fingerprint.
+    final rekeyRoot = await Directory.systemTemp.createTemp(
+      'media-analysis-fingerprint-rekey-',
+    );
+    addTearDown(() => rekeyRoot.delete(recursive: true));
+    final rekeyFile = File('${rekeyRoot.path}/image.jpg');
+    await rekeyFile.writeAsBytes(<int>[1, 2, 3]);
+    final rekeyNative = _FakeNativeBridge()..holdDescription = true;
+    final rekeyRepository = _repository(rekeyRoot, rekeyNative);
+    final requestA = _requestFull(
+      rekeyFile.path,
+      assetId: 'asset-a',
+      mediaId: 'media-a',
+    );
+    final requestB = _requestFull(
+      rekeyFile.path,
+      assetId: 'asset-b',
+      mediaId: 'media-b',
+    );
+    final futureA = rekeyRepository.prepare(requestA);
+    await rekeyNative.started.future.timeout(const Duration(seconds: 15));
+    final futureB = rekeyRepository.prepare(requestB);
+    rekeyNative.completeDescription();
+    final results = await Future.wait(<Future<MediaAnalysisPreparation>>[
+      futureA,
+      futureB,
+    ]);
+    final rekeyMetadata = await reader.read(path: rekeyFile.path);
+    expect(rekeyMetadata, isNotNull);
+    final expectedRekey = mediaAnalysisFingerprint(
+      size: rekeyMetadata!.size,
+      lastModified: rekeyMetadata.lastModified,
+      timestampMs: null,
+    );
+    expect(identical(results[1].request, requestB), isTrue);
+    expect(results[0].fingerprint, expectedRekey);
+    expect(results[1].fingerprint, expectedRekey);
+    expect(rekeyNative.describeCount, 1);
   });
 
   test(
@@ -1347,14 +1462,19 @@ class _CountingMetadataReader implements MediaAnalysisFileMetadataReader {
 
 /// Returns mutated metadata once the projection source revalidation runs.
 ///
-/// Reads 1-2 (initial read plus pre-write source check) see the real file;
-/// read 3+ (the projection source check) reports a larger size so the
-/// preparation still succeeds but the projection upsert is skipped.
+/// The mutation is armed explicitly per phase: the test sets
+/// [mutateFromRead] to the 1-based read ordinal (within [reads]) from which
+/// reads report a larger size, resetting [reads] first so the phase is
+/// declared by the test rather than hardcoded in the reader. While
+/// [mutateFromRead] is null every read sees the real file. A silent
+/// early-returning source check cannot make the test pass vacuously — the
+/// phase-3 cache-hit assertion would fail.
 class _SourceChangingMetadataReader
     implements MediaAnalysisFileMetadataReader {
   _SourceChangingMetadataReader(this.delegate);
 
   final MediaAnalysisFileMetadataReader delegate;
+  int? mutateFromRead;
   int reads = 0;
 
   @override
@@ -1367,7 +1487,9 @@ class _SourceChangingMetadataReader
       path: path,
       bookmarkData: bookmarkData,
     );
-    if (metadata != null && reads >= 3) {
+    if (metadata != null &&
+        mutateFromRead != null &&
+        reads >= mutateFromRead!) {
       return MediaAnalysisFileMetadata(
         size: metadata.size + 1,
         lastModified: metadata.lastModified,
