@@ -1093,6 +1093,7 @@ void main() {
     final followUp = await repository.prepare(_request(file.path));
     expect(followUp.wasCached, isFalse);
     expect(native.describeCount, 2);
+    expect(cache.failureReads, 2);
   });
 
   test('source change between cache write and projection skips upsert', () async {
