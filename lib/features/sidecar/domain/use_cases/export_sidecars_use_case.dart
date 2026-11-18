@@ -187,7 +187,10 @@ class ExportSidecarsUseCase {
         }
         // Later entries overwrite earlier ones sharing a basename; the
         // final map is authoritative and the summary below aggregates
-        // from it, so no per-record counting is needed here.
+        // from it, so no per-record counting is needed here. Same folder
+        // + same basename implies the same file, so last-writer-wins is
+        // by design (mirrors import, where same-run duplicate ids are
+        // counted via duplicateMediaIds).
         files[media.name] = SidecarFileEntry(
           size: media.size,
           mtimeMs: media.lastModified.millisecondsSinceEpoch,

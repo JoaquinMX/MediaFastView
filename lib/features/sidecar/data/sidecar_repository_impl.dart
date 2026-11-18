@@ -126,6 +126,7 @@ class SidecarRepositoryImpl implements SidecarRepository {
           onFolderProcessed?.call();
         }
       }
+
       // Queue positions only: folder paths are joined at launch from the
       // already-retained folderPaths, so no per-file absolute path string
       // is held for the whole phase.
@@ -180,30 +181,30 @@ class SidecarRepositoryImpl implements SidecarRepository {
         // failure stays loud.
         try {
           while (next < pendingFolder.length || inFlight.isNotEmpty) {
-          while (next < pendingFolder.length &&
-              inFlight.length < maxConcurrentStats) {
-            final taskIndex = next++;
-            // A folder that already failed stops competing for the shared
-            // budget: its remaining queued files are skipped at dequeue
-            // time instead of consuming slots whose results would be
-            // discarded. Skipped entries still count down the folder so its
-            // callback fires when the last one is passed over.
-            if (failed[pendingFolder[taskIndex]]) {
-              final skippedFolder = pendingFolder[taskIndex];
-              remaining[skippedFolder]--;
-              if (remaining[skippedFolder] == 0) {
-                fireCallbackOnce(skippedFolder);
+            while (next < pendingFolder.length &&
+                inFlight.length < maxConcurrentStats) {
+              final taskIndex = next++;
+              // A folder that already failed stops competing for the shared
+              // budget: its remaining queued files are skipped at dequeue
+              // time instead of consuming slots whose results would be
+              // discarded. Skipped entries still count down the folder so its
+              // callback fires when the last one is passed over.
+              if (failed[pendingFolder[taskIndex]]) {
+                final skippedFolder = pendingFolder[taskIndex];
+                remaining[skippedFolder]--;
+                if (remaining[skippedFolder] == 0) {
+                  fireCallbackOnce(skippedFolder);
+                }
+                continue;
               }
-              continue;
+              final task = runOne(taskIndex);
+              inFlight.add(task);
+              task.whenComplete(() => inFlight.remove(task)).ignore();
             }
-            final task = runOne(taskIndex);
-            inFlight.add(task);
-            task.whenComplete(() => inFlight.remove(task)).ignore();
+            if (inFlight.isNotEmpty) {
+              await Future.any(inFlight.toList(growable: false));
+            }
           }
-          if (inFlight.isNotEmpty) {
-            await Future.any(inFlight.toList(growable: false));
-          }
-        }
         } finally {
           if (inFlight.isNotEmpty) {
             await Future.wait(<Future<void>>[

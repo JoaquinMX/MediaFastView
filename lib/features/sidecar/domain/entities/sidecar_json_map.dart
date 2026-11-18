@@ -5,7 +5,9 @@
 /// observable result as `Map.from`.
 ///
 /// Read-only contract: the by-reference fast path aliases the decoder's
-/// input map. Callers must not mutate the returned map; every current
-/// caller only reads from it while building entities.
+/// input map. Callers must not mutate the returned map, must not store it
+/// on an entity, and must only use it for the duration of the enclosing
+/// fromJson call; every current caller copies scalars/lists out while
+/// building entities.
 Map<String, dynamic> asStringKeyedMap(Map map) =>
     map is Map<String, dynamic> ? map : Map<String, dynamic>.from(map);

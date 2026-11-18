@@ -23,6 +23,8 @@ class SidecarExportResult {
 
   /// Folders that could not be exported: either no tracked library root
   /// covers them, or their manifest lost entries to unsafe file names.
+  /// Reason-agnostic by design: one path list and one summary sentence
+  /// cover both loss modes (both stay loud via this list + describe()).
   final List<String> failures;
 
   bool get hasFailures => failures.isNotEmpty;
