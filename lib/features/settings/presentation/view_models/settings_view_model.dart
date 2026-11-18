@@ -52,6 +52,15 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
   /// Mutations published optimistically but not yet confirmed by persistence.
   final List<_PendingSettingsMutation> _pendingMutations = [];
 
+  /// Whether the platform store may hold a value rejected by a failed write.
+  ///
+  /// Set only when a persist fails and both repair attempts fail, meaning
+  /// the store could still surface the rejected value on the next load.
+  /// While set, same-value updates are not skipped: re-persisting the
+  /// confirmed value is the only in-scope path that can reconverge the
+  /// store. Cleared by any successful persist or reload.
+  bool _storeDiverged = false;
+
   /// The last settings snapshot known to be persisted (or freshly loaded).
   AppSettings? _confirmedSettings;
 
@@ -183,6 +192,7 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
       _rebasePublished();
       return;
     }
+    _storeDiverged = false;
     _confirmedSettings = loaded;
   }
 
@@ -503,6 +513,17 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
       );
       return Future.value();
     }
+    final candidate = builder(current.playbackSettings);
+    if (_pendingMutations.isEmpty &&
+        !_storeDiverged &&
+        candidate == current.playbackSettings) {
+      // No-op (e.g. a redundant programmatic call): skip the queue and the
+      // platform write entirely instead of persisting an identical value.
+      // Pending mutations disable the skip: an in-flight write for the same
+      // key may still fail and roll back, so the seemingly redundant update
+      // must stay queued to converge the store.
+      return Future.value();
+    }
     AppSettings mapper(AppSettings settings) => settings.copyWith(
       playbackSettings: builder(settings.playbackSettings),
     );
@@ -516,7 +537,7 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
           _updatePlaybackSettingsUseCase(builder(persistBase.playbackSettings)),
       repair: (persistBase) =>
           _updatePlaybackSettingsUseCase(persistBase.playbackSettings),
-      candidate: mapper(current),
+      candidate: current.copyWith(playbackSettings: candidate),
     );
     return _enqueueMutation(mutation);
   }
@@ -537,6 +558,18 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
       );
       return Future.value();
     }
+    final candidate = mapper(current);
+    if (_pendingMutations.isEmpty &&
+        !_storeDiverged &&
+        readValue(candidate) == readValue(current)) {
+      // No-op commit (e.g. a slider released on its starting value): the
+      // confirmed snapshot already holds this value, so skip the queue and
+      // the platform write entirely. Pending mutations disable the skip:
+      // an in-flight write for the same key may still fail and roll back,
+      // so the seemingly redundant update must stay queued to converge
+      // the store.
+      return Future.value();
+    }
     final mutation = _PendingSettingsMutation(
       keys: keys,
       mapper: mapper,
@@ -551,7 +584,7 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
         }
         await repair(confirmed);
       },
-      candidate: mapper(current),
+      candidate: candidate,
     );
     return _enqueueMutation(mutation);
   }
@@ -587,6 +620,9 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
       if (repair != null) {
         try {
           await repair(persistBase);
+          // Repair re-persisted the confirmed snapshot (or verified the
+          // store already agrees), so the store is reconverged.
+          _storeDiverged = false;
         } catch (firstRepairError, firstRepairStack) {
           LoggingService.instance.debug(
             'Settings repair attempt failed (${mutation.keys}): '
@@ -598,6 +634,7 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
           // torn state. Log-and-continue if the retry also fails.
           try {
             await repair(persistBase);
+            _storeDiverged = false;
           } catch (repairError, repairStack) {
             LoggingService.instance.error(
               'Failed to repair settings after failed write '
@@ -605,6 +642,10 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
               'value: $repairError',
             );
             LoggingService.instance.debug('$repairStack');
+            // Both repair attempts failed: the store may resurface the
+            // rejected value, so same-value updates must not be skipped
+            // until a persist or reload reconverges it.
+            _storeDiverged = true;
           }
         }
       }
@@ -613,6 +654,7 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
       return;
     }
     _confirmedSettings = mutation.candidate;
+    _storeDiverged = false;
     _pendingMutations.remove(mutation);
     if (state.hasError ||
         (state.valueOrNull == null && _confirmedSettings != null)) {

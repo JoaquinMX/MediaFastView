@@ -713,4 +713,110 @@ void main() {
     expect(fake.persisted.themeMode, ThemeMode.dark);
     expect(_published(container).themeMode, ThemeMode.dark);
   });
+
+  test('same-value single-key update skips the queue and the write',
+      () async {
+    final fake = _FakeSettingsRepository();
+    final container = _makeContainer(fake);
+    final notifier = await _readyNotifier(container);
+    fake.events.clear();
+
+    // Theme is already system: re-setting it must not touch the store.
+    await notifier.updateThemeMode(ThemeMode.system);
+    expect(
+      fake.events.where((event) => event.startsWith('saveThemeMode')),
+      isEmpty,
+      reason: 'no-op update must not persist',
+    );
+    expect(_published(container).themeMode, ThemeMode.system);
+    expect(fake.persisted.themeMode, ThemeMode.system);
+  });
+
+  test('same-value playback update skips the write', () async {
+    final fake = _FakeSettingsRepository();
+    final container = _makeContainer(fake);
+    final notifier = await _readyNotifier(container);
+
+    // Change once so the flag differs from the default, then clear the log.
+    await notifier.updateAutoplayVideos(true);
+    expect(_published(container).playbackSettings.autoplayVideos, isTrue);
+    fake.events.clear();
+    fake.playbackPayloads.clear();
+
+    // Re-setting the current playback snapshot must not persist again.
+    await notifier.updateAutoplayVideos(true);
+    expect(
+      fake.events.where(
+        (event) => event.startsWith('savePlaybackSettings'),
+      ),
+      isEmpty,
+      reason: 'no-op playback update must not persist',
+    );
+    expect(fake.playbackPayloads, isEmpty);
+  });
+
+  test('same-value update still enqueues while a write is pending',
+      () async {
+    final fake = _FakeSettingsRepository();
+    final container = _makeContainer(fake);
+    final notifier = await _readyNotifier(container);
+
+    // Gate the first write so it stays pending while the second is issued.
+    fake.saveGates['saveThemeMode'] = Completer<void>();
+    final first = notifier.updateThemeMode(ThemeMode.dark);
+    // Optimistic value is now dark; the seemingly redundant second update
+    // must stay queued because the in-flight write may still fail.
+    final second = notifier.updateThemeMode(ThemeMode.dark);
+    fake.saveGates['saveThemeMode']!.complete();
+    await Future.wait([first, second]);
+
+    expect(fake.themeStarted, [ThemeMode.dark, ThemeMode.dark]);
+    expect(fake.persisted.themeMode, ThemeMode.dark);
+  });
+
+  test(
+      'same-value update persists again after double repair failure '
+      'and skips once reconverged', () async {
+    final fake = _FakeSettingsRepository()..partialPlaybackFailure = true;
+    final container = _makeContainer(fake);
+    final notifier = await _readyNotifier(container);
+
+    // The persist fails after landing on disk and both unconditional
+    // playback repairs fail too: the store may still hold the rejected
+    // value, so the tracker must treat it as diverged.
+    fake.failures['savePlaybackSettings'] = 3;
+    await notifier.updateAutoplayVideos(true);
+    // One persist plus two unconditional repairs, all failing: the store is
+    // treated as diverged even though the last partial repair payload
+    // happens to match confirmed again.
+    expect(fake.playbackPayloads.length, 3);
+    expect(_published(container).playbackSettings.autoplayVideos, isFalse);
+
+    // Same value as confirmed must still be re-persisted: it reconverges
+    // the store instead of being skipped.
+    fake.events.clear();
+    await notifier.updateAutoplayVideos(false);
+    expect(
+      fake.events.where(
+        (event) => event.startsWith('savePlaybackSettings'),
+      ),
+      isNotEmpty,
+      reason: 'diverged store must be reconverged, not skipped',
+    );
+    expect(fake.persisted.playbackSettings.autoplayVideos, isFalse);
+
+    // The successful persist reconverged the store: the next same-value
+    // update is a genuine no-op and skips the write.
+    fake.events.clear();
+    fake.playbackPayloads.clear();
+    await notifier.updateAutoplayVideos(false);
+    expect(
+      fake.events.where(
+        (event) => event.startsWith('savePlaybackSettings'),
+      ),
+      isEmpty,
+      reason: 'reconverged store allows the skip again',
+    );
+    expect(fake.playbackPayloads, isEmpty);
+  });
 }
