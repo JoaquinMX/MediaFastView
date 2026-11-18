@@ -1,12 +1,7 @@
 import 'package:path/path.dart' as p;
 
+import 'sidecar_json_map.dart';
 import 'sidecar_manifest.dart';
-
-/// Returns [map] unchanged when it is already keyed by strings, avoiding a
-/// copy. Other map implementations are eagerly converted with the same
-/// observable result as `Map.from`.
-Map<String, dynamic> _asStringKeyedMap(Map map) =>
-    map is Map<String, dynamic> ? map : Map<String, dynamic>.from(map);
 
 /// Schema identifier for portable Media Fast View metadata backups.
 const String kSidecarBackupSchema = 'media-fast-view/backup';
@@ -62,7 +57,7 @@ class SidecarBackupRoot {
         return null;
       }
       final manifest = SidecarManifest.fromJson(
-        _asStringKeyedMap(manifestJson),
+        asStringKeyedMap(manifestJson),
       );
       if (manifest == null ||
           manifest.files.keys.any((fileName) => !_isSafeFileName(fileName))) {
@@ -132,7 +127,7 @@ class SidecarBackup {
         return null;
       }
       final root = SidecarBackupRoot.fromJson(
-        _asStringKeyedMap(rootJson),
+        asStringKeyedMap(rootJson),
       );
       if (root == null) {
         return null;

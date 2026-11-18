@@ -113,6 +113,18 @@ class _SidecarRootMappingDialogState extends State<_SidecarRootMappingDialog> {
         widget.preparation.currentRoots,
       );
       _cachedRootItems = _buildCachedRootItems(widget.preparation.currentRoots);
+      // Drop selections that point at roots which no longer exist: without
+      // this a removed root's id would survive in _selectedRootIds and be
+      // returned by Load, failing only later in import validation.
+      final validIds = <String>{
+        for (final root in _currentRootsSnapshot) root.id,
+      };
+      for (final path in _selectedRootIds.keys) {
+        if (_selectedRootIds[path] != null &&
+            !validIds.contains(_selectedRootIds[path])) {
+          _selectedRootIds[path] = null;
+        }
+      }
     }
     if (!identical(
       widget.preparation.unmatchedRoots,

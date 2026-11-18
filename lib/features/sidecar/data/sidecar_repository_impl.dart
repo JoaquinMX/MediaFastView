@@ -103,6 +103,19 @@ class SidecarRepositoryImpl implements SidecarRepository {
       );
       final failed = List<bool>.filled(entries.length, false);
       final firstErrors = List<Object?>.filled(entries.length, null);
+      // Settle tracking so progress callbacks fire incrementally during the
+      // stat phase (restoring per-folder progress) instead of bunching at
+      // the end: each folder fires exactly once — when its last queued stat
+      // settles in phase 2, or in phase 3 when it had nothing queued
+      // (validation failures, empty folders).
+      final remaining = List<int>.filled(entries.length, 0);
+      final callbackFired = List<bool>.filled(entries.length, false);
+      void fireCallbackOnce(int i) {
+        if (!callbackFired[i]) {
+          callbackFired[i] = true;
+          onFolderProcessed?.call();
+        }
+      }
       final pendingFolder = <int>[];
       final pendingName = <String>[];
       final pendingPath = <String>[];
@@ -117,6 +130,9 @@ class SidecarRepositoryImpl implements SidecarRepository {
           pendingName.add(fileName);
           pendingPath.add(p.join(folderPath, fileName));
         }
+      }
+      for (final folderIndex in pendingFolder) {
+        remaining[folderIndex]++;
       }
       if (pendingFolder.isNotEmpty) {
         var next = 0;
@@ -140,6 +156,11 @@ class SidecarRepositoryImpl implements SidecarRepository {
               failed[folderIndex] = true;
               firstErrors[folderIndex] = error;
             }
+          } finally {
+            remaining[folderIndex]--;
+            if (remaining[folderIndex] == 0) {
+              fireCallbackOnce(folderIndex);
+            }
           }
         }
 
@@ -150,8 +171,14 @@ class SidecarRepositoryImpl implements SidecarRepository {
             // A folder that already failed stops competing for the shared
             // budget: its remaining queued files are skipped at dequeue
             // time instead of consuming slots whose results would be
-            // discarded.
+            // discarded. Skipped entries still count down the folder so its
+            // callback fires when the last one is passed over.
             if (failed[pendingFolder[taskIndex]]) {
+              final skippedFolder = pendingFolder[taskIndex];
+              remaining[skippedFolder]--;
+              if (remaining[skippedFolder] == 0) {
+                fireCallbackOnce(skippedFolder);
+              }
               continue;
             }
             final task = runOne(taskIndex);
@@ -165,7 +192,9 @@ class SidecarRepositoryImpl implements SidecarRepository {
       }
 
       // Phase 3: assemble in manifest order; discard partial results for
-      // failed folders, keep going after errors, one callback per folder.
+      // failed folders, keep going after errors. Folders whose stats all
+      // settled already fired in phase 2; the rest (validation failures,
+      // empty folders) fire here, exactly once each.
       for (var i = 0; i < entries.length; i++) {
         try {
           final fileNames = fileNameLists[i];
@@ -203,7 +232,7 @@ class SidecarRepositoryImpl implements SidecarRepository {
           );
           failures.add(folderPaths[i]);
         } finally {
-          onFolderProcessed?.call();
+          fireCallbackOnce(i);
         }
       }
     });

@@ -11,12 +11,7 @@
 library;
 
 import 'sidecar_file_entry.dart';
-
-/// Returns [map] unchanged when it is already keyed by strings, avoiding a
-/// copy. Other map implementations are eagerly converted with the same
-/// observable result as `Map.from`.
-Map<String, dynamic> _asStringKeyedMap(Map map) =>
-    map is Map<String, dynamic> ? map : Map<String, dynamic>.from(map);
+import 'sidecar_json_map.dart';
 
 /// The schema tag written into every manifest, used to reject foreign JSON.
 const String kSidecarManifestSchema = 'media-fast-view/tags';
@@ -100,7 +95,7 @@ class SidecarManifest {
     if (tagsRaw is Map) {
       tagsRaw.forEach((key, value) {
         if (key is String && value is Map) {
-          tags[key] = SidecarTagDef.fromJson(_asStringKeyedMap(value));
+          tags[key] = SidecarTagDef.fromJson(asStringKeyedMap(value));
         }
       });
     }
@@ -111,7 +106,7 @@ class SidecarManifest {
       filesRaw.forEach((key, value) {
         if (key is String && value is Map) {
           files[key] = SidecarFileEntry.fromJson(
-            _asStringKeyedMap(value),
+            asStringKeyedMap(value),
           );
         }
       });
