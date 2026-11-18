@@ -93,6 +93,9 @@ class SidecarManifest {
   ///
   /// Returns `null` when [json] is not a Media Fast View manifest at all (wrong
   /// or absent [schema]), so a stray JSON file in a library folder is ignored.
+  ///
+  /// The decoded maps may be aliased by reference (see [asStringKeyedMap]):
+  /// do not retain or mutate [json]; copy out what is needed.
   static SidecarManifest? fromJson(Map<String, dynamic> json) {
     if (json['schema'] != kSidecarManifestSchema) {
       return null;

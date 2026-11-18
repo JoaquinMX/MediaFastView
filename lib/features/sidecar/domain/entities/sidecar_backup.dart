@@ -38,6 +38,8 @@ class SidecarBackupRoot {
     },
   };
 
+  /// Decodes one saved library root. The input map may be aliased by
+  /// reference (see [asStringKeyedMap]): do not retain or mutate [json].
   static SidecarBackupRoot? fromJson(Map<String, dynamic> json) {
     final originalPath = json['originalPath'];
     final manifestsRaw = json['manifests'];
@@ -76,7 +78,10 @@ class SidecarBackupRoot {
     );
   }
 
-  /// Whether [relativeFolder] stays beneath its mapped library root.
+  /// Whether [relativeFolder] stays lexically beneath its mapped library
+  /// root (normalized string comparison; symlinks are not resolved — a
+  /// subfolder that is a symlink pointing outside still passes, and is
+  /// only ever read for metadata, never written through).
   static bool isSafeRelativeFolder(String relativeFolder) =>
       _isSafeRelativeFolder(relativeFolder);
 
@@ -84,12 +89,13 @@ class SidecarBackupRoot {
   static bool isSafeFileName(String fileName) => _isSafeFileName(fileName);
 }
 
-/// Replaces C0/C1 control characters (including newlines) and DEL with
-/// `?` so backup-controlled folder/file names cannot forge or garble log
-/// lines when interpolated into diagnostics. The structured `failures`
-/// lists always carry the authoritative value; this is only for log text.
+/// Replaces C0/C1 control characters (including newlines), DEL, and
+/// U+2028/U+2029 line/paragraph separators with `?` so backup-controlled
+/// folder/file names cannot forge or garble log lines when interpolated
+/// into diagnostics. The structured `failures` lists always carry the
+/// authoritative value; this is only for log text.
 String sanitizeForLog(String value) {
-  return value.replaceAll(RegExp('[\x00-\x1F\x7F]'), '?');
+  return value.replaceAll(RegExp('[\x00-\x1F\x7F-\x9F\u2028\u2029]'), '?');
 }
 
 /// A portable single-file backup of the active profile's sidecar metadata.
@@ -117,6 +123,8 @@ class SidecarBackup {
     'roots': roots.map((root) => root.toJson()).toList(growable: false),
   };
 
+  /// Decodes a portable backup. The input map may be aliased by reference
+  /// (see [asStringKeyedMap]): do not retain or mutate [json].
   static SidecarBackup? fromJson(Map<String, dynamic> json) {
     if (json['schema'] != kSidecarBackupSchema ||
         json['version'] != kSidecarBackupVersion) {

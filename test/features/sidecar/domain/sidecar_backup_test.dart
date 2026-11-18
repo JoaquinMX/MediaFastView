@@ -462,7 +462,12 @@ void main() {
     test('sanitizeForLog replaces control characters', () {
       expect(sanitizeForLog('/lib/photos'), '/lib/photos');
       expect(sanitizeForLog('ok.jpg'), 'ok.jpg');
-      expect(sanitizeForLog('a\nb\x1Bc\x7Fd'), 'a?b?c?d');
+      expect(sanitizeForLog('a\nb\x1Bc\x7Fd\x85e'), 'a?b?c?d?e');
+      expect(
+        sanitizeForLog('a\u2028b\u2029c'),
+        'a?b?c',
+        reason: 'U+2028/U+2029 break log lines on some sinks',
+      );
       expect(sanitizeForLog('back\\s.jpg'), 'back\\s.jpg',
           reason: 'backslash is legal on macOS and stays untouched');
     });
