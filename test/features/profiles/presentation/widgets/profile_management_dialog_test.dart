@@ -21,6 +21,7 @@ import 'package:media_fast_view/features/profiles/domain/use_cases/rename_profil
 import 'package:media_fast_view/core/error/app_error.dart';
 import 'package:media_fast_view/core/services/logging_service.dart';
 import 'package:media_fast_view/features/profiles/presentation/widgets/profile_management_dialog.dart';
+import 'package:media_fast_view/features/profiles/presentation/widgets/profile_switcher.dart';
 import 'package:media_fast_view/features/tagging/data/isar/isar_saved_filter_data_source.dart';
 import 'package:media_fast_view/features/tagging/data/isar/isar_tag_data_source.dart';
 import 'package:media_fast_view/shared/providers/active_profile_provider.dart';
@@ -44,6 +45,19 @@ class _MemoryActiveProfileStore extends ActiveProfileStore {
   Future<void> write(String profileId) async {
     events.add('activeWrite:$profileId');
     stored = profileId;
+  }
+}
+
+/// Fails every active write, so the post-delete switch and the row/menu
+/// switch paths fail through the real notifier while the writes above them
+/// still run against the real stores.
+class _FailingWriteActiveProfileStore extends ActiveProfileStore {
+  @override
+  Future<String?> read() async => null;
+
+  @override
+  Future<void> write(String profileId) async {
+    throw Exception('simulated active write failure');
   }
 }
 
@@ -442,14 +456,71 @@ void main() {
       expect(find.text('Beta'), findsOneWidget);
       expect(find.text('Gamma'), findsOneWidget);
 
+      // Test-only mirror of this row's own three selects (name string, own
+      // active bit, list length for the delete guard) sharing ONE
+      // notification counter. It observes the same notifications the
+      // production row receives: an unrelated change must not change any
+      // rendered value, and only this row's own name/active flips may.
+      // Selecting entities or unfiltered state here would fire on unrelated
+      // reloads. Transitional loading emissions carry no value and never
+      // render, so only changed rendered values count.
+      var rowNotifications = 0;
+      String? lastName = 'Alpha';
+      final nameSub = container.listen(
+        profilesProvider.select(
+          (profiles) => profiles.whenData((list) {
+            for (final profile in list) {
+              if (profile.id == 'pa') {
+                return profile.name;
+              }
+            }
+            return null;
+          }),
+        ),
+        (_, next) {
+          final value = next.valueOrNull;
+          if (value == null || value == lastName) {
+            return;
+          }
+          lastName = value;
+          rowNotifications += 1;
+        },
+      );
+      addTearDown(nameSub.close);
+      final activeSub = container.listen(
+        activeProfileIdProvider.select((activeId) => activeId == 'pa'),
+        (_, __) {
+          rowNotifications += 1;
+        },
+      );
+      addTearDown(activeSub.close);
+      int? lastCount = 3;
+      final countSub = container.listen(
+        profilesProvider.select(
+          (profiles) => profiles.whenData((list) => list.length),
+        ),
+        (_, next) {
+          final value = next.valueOrNull;
+          if (value == null || value == lastCount) {
+            return;
+          }
+          lastCount = value;
+          rowNotifications += 1;
+        },
+      );
+      addTearDown(countSub.close);
+
       // Rename of another row through the real path: this row's rendered
-      // values stay put while the renamed row follows.
+      // values stay put while the renamed row follows. None of this row's
+      // own selects reports a changed rendered value for the unrelated
+      // reload.
       await container.read(renameProfileUseCaseProvider)('pb', 'Beta2');
       container.invalidate(profilesProvider);
       await tester.pumpAndSettle();
       expect(find.text('Alpha'), findsOneWidget);
       expect(find.text('Beta2'), findsOneWidget);
       expect(find.text('Beta'), findsNothing);
+      expect(rowNotifications, 0);
 
       // Positive control for the active bit: tapping this row's own tile
       // moves the check to it through the production notifier.
@@ -479,10 +550,14 @@ void main() {
       );
 
       // Active switches between two other rows leave this row's title in
-      // place; the check follows the newly active row.
+      // place; the check follows the newly active row. None of this row's
+      // selects reports a changed rendered value for a switch between other
+      // rows, so the counter holds at its two own-change notifications (own
+      // active flip, own rename).
       await container.read(activeProfileIdProvider.notifier).switchTo('pc');
       await tester.pumpAndSettle();
       expect(find.text('Alpha2'), findsOneWidget);
+      expect(rowNotifications, 2);
       final movedCheck = find.ancestor(
         of: find.byIcon(Icons.radio_button_checked),
         matching: find.byType(ListTile),
@@ -1023,6 +1098,231 @@ void main() {
         logs.messages.any((message) => message.contains('no remaining')),
         isTrue,
       );
+    });
+
+    testWidgets(
+        'a failed post-delete switch still reports the committed delete',
+        (tester) async {
+      final fixture = _ManagementFixture();
+      await fixture.seed([
+        _profile('pa', 'Alpha'),
+        _profile('pb', 'Beta'),
+      ]);
+      final container = fixture.container(
+        activeId: 'pa',
+        extra: <Override>[
+          activeProfileStoreProvider.overrideWithValue(
+            _FailingWriteActiveProfileStore(),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      final logs = _CapturingLogOutput();
+      LoggingService.instance.addOutput(logs);
+      addTearDown(() => LoggingService.instance.removeOutput(logs));
+
+      await fixture.pumpDialog(tester, container);
+      await tester.pumpAndSettle();
+
+      await tester.tap(_deleteButtonFor('Alpha'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+      await tester.pumpAndSettle();
+
+      // The switch failure is contained: the committed delete is still
+      // reported, the list still refreshes, and the failure is logged.
+      expect(tester.takeException(), isNull);
+      expect(find.textContaining('Deleted "Alpha"'), findsOneWidget);
+      expect(find.text('Beta'), findsOneWidget);
+      expect(find.text('Alpha'), findsNothing);
+      expect(container.read(activeProfileIdProvider), 'pa');
+      final stored = await fixture.storedProfiles();
+      expect(stored.map((profile) => profile.id), <String>['pb']);
+      expect(
+        logs.messages.any(
+          (message) => message.contains('switch after delete failed'),
+        ),
+        isTrue,
+      );
+
+      // The queued generic retry follows once the delete report dismisses.
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Could not save changes. Please try again.'),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets('a validation failure surfaces its message and logs it',
+        (tester) async {
+      final fixture = _ManagementFixture();
+      await fixture.seed([_profile('pa', 'Alpha')]);
+      final container = fixture.container(activeId: 'pa');
+      addTearDown(container.dispose);
+      final logs = _CapturingLogOutput();
+      LoggingService.instance.addOutput(logs);
+      addTearDown(() => LoggingService.instance.removeOutput(logs));
+
+      await fixture.pumpDialog(tester, container);
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('New profile'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'Alpha');
+      await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+      await tester.pumpAndSettle();
+
+      // The validation message reaches the user instead of dying silently,
+      // and the failure is logged before any mounted check.
+      expect(tester.takeException(), isNull);
+      expect(
+        find.text('A profile named "Alpha" already exists'),
+        findsOneWidget,
+      );
+      expect(
+        logs.messages.any(
+          (message) =>
+              message.contains('Profile validation failed') &&
+              message.contains('already exists'),
+        ),
+        isTrue,
+      );
+      expect((await fixture.storedProfiles()), hasLength(1));
+    });
+
+    testWidgets('a row-switch store failure shows a retry snackbar and logs',
+        (tester) async {
+      final fixture = _ManagementFixture();
+      await fixture.seed([
+        _profile('pa', 'Alpha'),
+        _profile('pb', 'Beta'),
+      ]);
+      final container = fixture.container(
+        activeId: 'pa',
+        extra: <Override>[
+          activeProfileStoreProvider.overrideWithValue(
+            _FailingWriteActiveProfileStore(),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      final logs = _CapturingLogOutput();
+      LoggingService.instance.addOutput(logs);
+      addTearDown(() => LoggingService.instance.removeOutput(logs));
+
+      await fixture.pumpDialog(tester, container);
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Beta'));
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(
+        find.text('Could not switch profile. Please try again.'),
+        findsOneWidget,
+      );
+      expect(
+        logs.messages.any(
+          (message) => message.contains('Profile switch failed'),
+        ),
+        isTrue,
+      );
+      expect(container.read(activeProfileIdProvider), 'pa');
+    });
+
+    testWidgets(
+        'a switcher menu switch failure shows a retry snackbar and logs',
+        (tester) async {
+      final fixture = _ManagementFixture();
+      await fixture.seed([
+        _profile('pa', 'Alpha'),
+        _profile('pb', 'Beta'),
+      ]);
+      final container = fixture.container(
+        activeId: 'pa',
+        extra: <Override>[
+          activeProfileStoreProvider.overrideWithValue(
+            _FailingWriteActiveProfileStore(),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      final logs = _CapturingLogOutput();
+      LoggingService.instance.addOutput(logs);
+      addTearDown(() => LoggingService.instance.removeOutput(logs));
+
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: const MaterialApp(
+            home: Scaffold(
+              body: Center(
+                child: ProfileSwitcher(fallbackTitle: 'Library'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Alpha'), findsOneWidget);
+
+      await tester.tap(find.byType(ProfileSwitcher));
+      await tester.pumpAndSettle();
+      // The tap lands on the menu item backing the text; silence the
+      // hit-test warning for the inner Text span.
+      await tester.tap(find.text('Beta'), warnIfMissed: false);
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(
+        find.text('Could not switch profile. Please try again.'),
+        findsOneWidget,
+      );
+      expect(
+        logs.messages.any(
+          (message) => message.contains('Profile switch failed'),
+        ),
+        isTrue,
+      );
+      expect(container.read(activeProfileIdProvider), 'pa');
+    });
+
+    testWidgets('unavailable switcher state opens profile management on tap',
+        (tester) async {
+      final fixture = _ManagementFixture();
+      await fixture.seed([
+        _profile('pa', 'Alpha'),
+        _profile('pb', 'Beta'),
+      ]);
+      // The active id names no profile: the switcher renders its _unavailable
+      // fallback instead of a menu.
+      final container = fixture.container(activeId: 'px');
+      addTearDown(container.dispose);
+
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: const MaterialApp(
+            home: Scaffold(
+              body: Center(
+                child: ProfileSwitcher(fallbackTitle: 'Library'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Library'), findsOneWidget);
+      expect(find.byIcon(Icons.cloud_off_outlined), findsOneWidget);
+
+      // The recovery route: tapping the unavailable affordance opens profile
+      // management instead of leaving the app with no way back.
+      await tester.tap(find.text('Library'));
+      await tester.pumpAndSettle();
+      expect(find.byType(ProfileManagementDialog), findsOneWidget);
+      expect(find.text('Alpha'), findsOneWidget);
     });
   });
 }

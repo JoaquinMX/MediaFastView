@@ -13,6 +13,27 @@ import '../../domain/profile_validation.dart';
 /// This is how a folder is shared: ticking another profile makes it appear there
 /// with no folder picker and no rescan, because it is the same row underneath —
 /// same bookmark, same scan cache.
+/// Basename of [path] (the last non-empty `/`- or `\`-separated segment),
+/// used to redact absolute directory paths out of device logs.
+String _basename(String path) {
+  final parts = path
+      .split(RegExp(r'[/\\]'))
+      .where((segment) => segment.isNotEmpty)
+      .toList(growable: false);
+  return parts.isEmpty ? path : parts.last;
+}
+
+/// Redacts occurrences of the absolute [directoryPath] in [message], replacing
+/// them with its basename. Log lines stay greppable without carrying the home
+/// directory (and username) into device logs. The user-facing snackbar keeps
+/// the full message.
+String _redactDirectoryPath(String message, String directoryPath) {
+  if (directoryPath.isEmpty) {
+    return message;
+  }
+  return message.replaceAll(directoryPath, _basename(directoryPath));
+}
+
 class DirectoryProfileDialog extends ConsumerStatefulWidget {
   const DirectoryProfileDialog({super.key, required this.directory});
 
@@ -119,13 +140,14 @@ class _DirectoryProfileDialogState
     final container = ProviderScope.containerOf(context, listen: false);
     setState(() => _saving = true);
     try {
-      await ref.read(setDirectoryProfilesUseCaseProvider)(
+      await container.read(setDirectoryProfilesUseCaseProvider)(
         widget.directory.path,
         submitted,
       );
     } on ProfileValidationException catch (error) {
       LoggingService.instance.warning(
-        'Directory profiles validation failed: $error',
+        'Directory profiles validation failed: '
+        '${_redactDirectoryPath('$error', widget.directory.path)}',
       );
       // The dialog may have been dismissed mid-save, which disposes ref:
       // never touch ref (or setState) once unmounted.

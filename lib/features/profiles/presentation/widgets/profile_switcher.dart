@@ -2,6 +2,7 @@ import 'package:collection/collection.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../../core/services/logging_service.dart';
 import '../../../../shared/providers/active_profile_provider.dart';
 import '../../../../shared/providers/profile_providers.dart';
 import '../../domain/entities/profile_entity.dart';
@@ -39,10 +40,10 @@ class ProfileSwitcher extends ConsumerWidget {
 
     return activeName.when(
       loading: () => Text(fallbackTitle),
-      error: (_, __) => _unavailable(fallbackTitle),
+      error: (_, __) => _unavailable(context, fallbackTitle),
       data: (name) {
         if (name == null) {
-          return _unavailable(fallbackTitle);
+          return _unavailable(context, fallbackTitle);
         }
 
         return PopupMenuButton<_SwitcherAction>(
@@ -93,9 +94,20 @@ class ProfileSwitcher extends ConsumerWidget {
   ) async {
     switch (action) {
       case _Switch(:final profileId):
-        await ref
-            .read(activeProfileIdProvider.notifier)
-            .switchTo(profileId);
+        try {
+          await ref
+              .read(activeProfileIdProvider.notifier)
+              .switchTo(profileId);
+        } catch (error) {
+          LoggingService.instance.warning('Profile switch failed: $error');
+          if (context.mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(
+                content: Text('Could not switch profile. Please try again.'),
+              ),
+            );
+          }
+        }
       case _Manage():
         await ProfileManagementDialog.show(context);
     }
@@ -109,29 +121,36 @@ sealed class _SwitcherAction {
 /// Fallback with an accessible unavailable signal.
 ///
 /// Keeps the fallback text verbatim (loading/error/missing-active all show it)
-/// while exposing that profiles could not be resolved: a non-tappable
-/// indicator with a semantic label, so screen readers announce the outage
-/// instead of reading a plain title. Loading keeps the bare text; only error
-/// and missing-active states use this.
-Widget _unavailable(String fallbackTitle) {
+/// while exposing that profiles could not be resolved: a tappable indicator
+/// with a semantic label, so screen readers announce the outage instead of
+/// reading a plain title, and tapping it opens profile management so the app
+/// is never left without an in-app recovery route. Loading keeps the bare
+/// text; only error and missing-active states use this.
+Widget _unavailable(
+  BuildContext context,
+  String fallbackTitle,
+) {
   return Semantics(
     label: '$fallbackTitle (profiles unavailable)',
-    button: false,
-    enabled: false,
+    button: true,
+    enabled: true,
     excludeSemantics: false,
-    child: Row(
-      mainAxisSize: MainAxisSize.min,
-      children: <Widget>[
-        Flexible(
-          child: Text(fallbackTitle, overflow: TextOverflow.ellipsis),
-        ),
-        const SizedBox(width: 4),
-        const Icon(
-          Icons.cloud_off_outlined,
-          size: 16,
-          semanticLabel: 'Profiles unavailable',
-        ),
-      ],
+    child: InkWell(
+      onTap: () => ProfileManagementDialog.show(context),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Flexible(
+            child: Text(fallbackTitle, overflow: TextOverflow.ellipsis),
+          ),
+          const SizedBox(width: 4),
+          const Icon(
+            Icons.cloud_off_outlined,
+            size: 16,
+            semanticLabel: 'Profiles unavailable',
+          ),
+        ],
+      ),
     ),
   );
 }

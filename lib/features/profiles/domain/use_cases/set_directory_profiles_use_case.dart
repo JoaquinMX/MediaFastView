@@ -30,8 +30,10 @@ class SetDirectoryProfilesUseCase {
       );
     }
 
-    // Any profile will do to read the row: the lookup is unscoped, and the
-    // membership list it carries is the same whoever asks.
+    // Check-then-act on the membership row. This assumes a single modal
+    // writer: the directory dialog is the only writer of the membership list,
+    // so no other writer can slip in between the lookup above and the update
+    // below. (The dialog serializes saves with its _saving guard.)
     final reader = _sourcesFor(requested.first);
     final existing = await reader.directories.getDirectoryByPathUnscoped(
       directoryPath,
@@ -43,8 +45,12 @@ class SetDirectoryProfilesUseCase {
     }
 
     final current = existing.profileIds.toSet();
-    if (current.length == requested.length &&
-        current.containsAll(requested)) {
+    // Compare the STORED list length (not the deduped set length) against the
+    // requested set: duplicate-id rows are not producible by current writers,
+    // but a duplicates-bearing row must still proceed to the normalising write
+    // below instead of early-outing as "unchanged".
+    if (existing.profileIds.length == requested.length &&
+        requested.containsAll(existing.profileIds)) {
       return;
     }
 

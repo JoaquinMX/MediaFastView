@@ -686,5 +686,84 @@ void main() {
         isTrue,
       );
     });
+
+    testWidgets(
+        'a missing-directory validation failure logs a redacted path and '
+        'keeps the full message in the snackbar', (tester) async {
+      final fixture = _DirectoryFixture();
+      await fixture.seedProfiles([
+        _profile('pa', 'Alpha'),
+        _profile('pb', 'Beta'),
+      ]);
+      // No directory row is seeded: the save below runs the real use case
+      // against the real (empty) store and fails its missing-row validation.
+      final container = fixture.container(activeId: 'pa');
+      addTearDown(container.dispose);
+      final logs = _CapturingLogOutput();
+      LoggingService.instance.addOutput(logs);
+      addTearDown(() => LoggingService.instance.removeOutput(logs));
+
+      // A non-empty selection keeps Save enabled; the failure comes from the
+      // missing row, not the empty-selection guard.
+      await fixture.pumpDialog(tester, container, _directory(<String>['pa']));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+      await tester.pumpAndSettle();
+
+      // The validation failure is reported in place: the dialog stays open
+      // with saving reset, so the user can retry.
+      expect(tester.takeException(), isNull);
+      expect(find.byType(DirectoryProfileDialog), findsOneWidget);
+      expect(_saveEnabled(tester), isTrue);
+      // The user-facing message keeps the full path ...
+      expect(
+        find.text('No directory in the library at /library/dir1'),
+        findsOneWidget,
+      );
+      // ... while the log carries only the basename, never the absolute path.
+      expect(
+        logs.messages.any(
+          (message) =>
+              message.contains('Directory profiles validation failed') &&
+              message.contains('dir1'),
+        ),
+        isTrue,
+      );
+      expect(
+        logs.messages.any(
+          (message) => message.contains('/library/dir1'),
+        ),
+        isFalse,
+      );
+    });
+
+    testWidgets('a duplicate-id row proceeds to the normalising write',
+        (tester) async {
+      final fixture = _DirectoryFixture();
+      await fixture.seedProfiles([
+        _profile('pa', 'Alpha'),
+        _profile('pb', 'Beta'),
+      ]);
+      // A duplicates-bearing row: not producible by current writers, but the
+      // early-out must not treat it as unchanged.
+      await fixture.seedDirectory(
+        path: '/library/dir1',
+        profileIds: <String>['pa', 'pa'],
+      );
+      final container = fixture.container(activeId: 'pa');
+      addTearDown(container.dispose);
+
+      await fixture.pumpDialog(tester, container, _directory(<String>['pa']));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(find.byType(DirectoryProfileDialog), findsNothing);
+      final row = await fixture.directoryStore.getByDirectoryId('dir1');
+      expect(row!.profileIds, <String>['pa']);
+    });
   });
 }

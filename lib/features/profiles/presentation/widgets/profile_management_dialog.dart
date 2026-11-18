@@ -180,21 +180,11 @@ class ProfileManagementDialog extends ConsumerStatefulWidget {
       final report =
           await container.read(deleteProfileUseCaseProvider)(profileId);
 
-      // Deleting the active profile leaves nothing scoped, so move first, then
-      // refresh the list the switcher reads.
-      if (container.read(activeProfileIdProvider) == profileId) {
-        final remaining = await container.read(getProfilesUseCaseProvider)();
-        if (remaining.isEmpty) {
-          LoggingService.instance.warning(
-            'Deleted active profile $profileId with no remaining profiles; '
-            'keeping the active id and refreshing the list',
-          );
-        } else {
-          await container
-              .read(activeProfileIdProvider.notifier)
-              .switchTo(remaining.first.id);
-        }
-      }
+      // The membership write above is committed at this point. Report it first
+      // and independently of the active-switch below: a failed switch must
+      // never leave a committed delete unreported with a stale list.
+      final wasActive =
+          container.read(activeProfileIdProvider) == profileId;
       container.invalidate(profilesProvider);
 
       if (context.mounted) {
@@ -208,6 +198,58 @@ class ProfileManagementDialog extends ConsumerStatefulWidget {
           ),
         );
       }
+
+      // Deleting the active profile leaves nothing scoped, so move to a
+      // remaining one. This step has its own guard: the switch persists
+      // through SharedPreferences (which can throw non-AppError failures),
+      // and a failure here must not un-report the committed delete above.
+      if (wasActive) {
+        try {
+          final remaining =
+              await container.read(getProfilesUseCaseProvider)();
+          if (remaining.isEmpty) {
+            // Defensive-only: the domain guard refuses to delete the last
+            // profile and the dialog disables that delete button, so
+            // production cannot reach this branch. It exists so a committed
+            // delete is still reported instead of throwing on `.first`,
+            // keeping the stale active id rather than switching nowhere.
+            LoggingService.instance.warning(
+              'Deleted active profile $profileId with no remaining profiles; '
+              'keeping the active id and refreshing the list',
+            );
+          } else {
+            await container
+                .read(activeProfileIdProvider.notifier)
+                .switchTo(remaining.first.id);
+          }
+        } catch (error) {
+          LoggingService.instance.warning(
+            'Profile switch after delete failed: $error',
+          );
+          if (context.mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(
+                content: Text('Could not save changes. Please try again.'),
+              ),
+            );
+          }
+        }
+      }
+    });
+  }
+
+  /// Redacts absolute-path-looking segments (`/...`) down to their basename,
+  /// so directory paths (home directory/username) never reach device logs.
+  /// Rename messages carry names only; delete/set_directory messages can carry
+  /// paths, so the same redaction applies wherever a message may hold one.
+  static String _redactPaths(String message) {
+    return message.replaceAllMapped(RegExp("/[^ \\n'\"]+"), (match) {
+      final path = match.group(0)!;
+      final parts = path
+          .split('/')
+          .where((segment) => segment.isNotEmpty)
+          .toList(growable: false);
+      return parts.isEmpty ? path : parts.last;
     });
   }
 
@@ -222,6 +264,9 @@ class ProfileManagementDialog extends ConsumerStatefulWidget {
     try {
       await action();
     } on ProfileValidationException catch (error) {
+      LoggingService.instance.warning(
+        'Profile validation failed: ${_redactPaths('$error')}',
+      );
       if (context.mounted) {
         ScaffoldMessenger.of(
           context,
@@ -237,6 +282,12 @@ class ProfileManagementDialog extends ConsumerStatefulWidget {
         );
       }
     } on StateError catch (error) {
+      // StateError here means post-dispose provider use: the dialog was
+      // dismissed mid-save and the write touched a disposed container/scope.
+      // Anything else (a genuine programming error) is rethrown to stay loud.
+      if (!error.message.contains('dispos')) {
+        rethrow;
+      }
       LoggingService.instance.warning('Profile operation failed: $error');
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -262,6 +313,8 @@ class ProfileManagementDialog extends ConsumerStatefulWidget {
     );
   }
 
+  // Serializes overlapping saves within one dialog instance; the static
+  // fallback below covers stray out-of-dialog callers with no dialog state.
   static bool _staticBusy = false;
 
   static bool _staticAcquire() {
@@ -408,8 +461,26 @@ class _ProfileRow extends ConsumerWidget {
       title: Text(currentName),
       onTap: busy
           ? null
-          : () =>
-              ref.read(activeProfileIdProvider.notifier).switchTo(profileId),
+          : () async {
+              try {
+                await ref
+                    .read(activeProfileIdProvider.notifier)
+                    .switchTo(profileId);
+              } catch (error) {
+                LoggingService.instance.warning(
+                  'Profile switch failed: $error',
+                );
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text(
+                        'Could not switch profile. Please try again.',
+                      ),
+                    ),
+                  );
+                }
+              }
+            },
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
