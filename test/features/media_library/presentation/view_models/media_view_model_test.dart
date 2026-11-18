@@ -3045,11 +3045,14 @@ void main() {
       final beforeTotal = vm.totalCount;
       // Direct notifier listener stays attached across the container disposal
       // below (container listens drive auto-dispose; a notifier addListener
-      // does not), so any post-dispose emission attempt on the dead instance
-      // is observed here instead of being silently dropped by closing the
-      // container probe before disposal. Removing the post-fetch
-      // mounted/epoch/generation guard must make this test fail (via an
-      // emission here or a resident/total advance below).
+      // does not). It only covers the pre-dispose window: StateNotifier
+      // clears listeners at dispose, so a post-dispose emission cannot land
+      // here — it surfaces as a thrown StateError on `await parked` or as
+      // a resident/total advance below. The post-dispose discriminator is
+      // therefore the thrown error plus the resident/total equality, not
+      // this list. Removing the post-fetch mounted/epoch/generation guard
+      // must make this test fail (via the error path or a resident/total
+      // advance below).
       final directEmits = <MediaState>[];
       final removeDirect = vm.addListener(
         directEmits.add,
@@ -4044,9 +4047,6 @@ class _TagCallCounter extends InMemoryTagCollectionStore {
 /// Native-path fake: an [IsarMediaCollectionStore] backed by memory so the
 /// indexed bulk paths (not just the compatible fallbacks) run for real,
 /// with counters proving bounded query counts.
-/// Native-path fake: an [IsarMediaCollectionStore] backed by memory so the
-/// indexed bulk paths (not just the compatible fallbacks) run for real,
-/// with counters proving bounded query counts.
 ///
 /// Bounded-query counts here run against this native-path fake (which is an
 /// [IsarMediaCollectionStore], so the data source takes the native bulk
@@ -4190,7 +4190,9 @@ class _NativeChunkCounter extends IsarMediaCollectionStore {
 /// (the layout every other native test in this repo probes), then the
 /// pub-cache copy so the gated tests run on checkouts without a macOS
 /// build. Null when neither exists, in which case native-gated tests skip
-/// with the probed locations as evidence.
+/// with the probed locations as evidence. Twin of the probes in
+/// isar_query_integration_test.dart and tagging's real_isar_test_support.dart:
+/// keep all three in sync when layouts change.
 String? _nativeIsarCorePath() {
   const String symlink =
       'macos/Flutter/ephemeral/.symlinks/plugins/'

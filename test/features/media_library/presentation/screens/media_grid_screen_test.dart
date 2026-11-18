@@ -811,7 +811,7 @@ void main() {
       expect(target.siblings.single.bookmarkData, 'bm-b');
     });
 
-    test('preference-gated delete branch selects navigate vs pop', () {
+    test('siblingNavigationAfterDelete selects navigate vs pop targets', () {
       // The screen reads navigateToSiblingAfterDirectoryDeleteProvider and
       // only attempts the sibling navigation above when it is true; a null
       // helper result always falls back to pop. Driving
