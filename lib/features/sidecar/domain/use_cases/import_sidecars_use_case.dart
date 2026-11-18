@@ -238,6 +238,10 @@ class ImportSidecarsUseCase {
 
     final now = DateTime.now();
     var tagsCreated = 0;
+    // Canonical keys of tags whose creation failed and which no later
+    // reference recovered: reported via tagsSkipped so a partial import
+    // never reads as fully successful.
+    final unrestoredTagKeys = <String>{};
     var filesLinked = 0;
     var filesNotFound = 0;
     var favoritesApplied = 0;
@@ -262,6 +266,7 @@ class ImportSidecarsUseCase {
       }
       final hit = tagIdByKey[key];
       if (hit != null) {
+        unrestoredTagKeys.remove(key);
         return hit;
       }
       try {
@@ -270,12 +275,14 @@ class ImportSidecarsUseCase {
           color: color,
         );
         tagIdByKey[key] = created.id;
+        unrestoredTagKeys.remove(key);
         tagsCreated++;
         return created.id;
       } catch (error) {
         LoggingService.instance.warning(
           '[Sidecar] Skipping tag "$name": $error',
         );
+        unrestoredTagKeys.add(key);
         return null;
       }
     }
@@ -419,6 +426,7 @@ class ImportSidecarsUseCase {
             filesLinked: filesLinked,
             tagsCreated: tagsCreated,
             favoritesApplied: 0,
+            tagsSkipped: unrestoredTagKeys.length,
             filesNotFound: filesNotFound,
             rootsSkipped: rootsSkipped,
             failures: failures,
@@ -436,6 +444,7 @@ class ImportSidecarsUseCase {
       filesLinked: filesLinked,
       tagsCreated: tagsCreated,
       favoritesApplied: favoritesApplied,
+      tagsSkipped: unrestoredTagKeys.length,
       filesNotFound: filesNotFound,
       rootsSkipped: rootsSkipped,
       failures: failures,

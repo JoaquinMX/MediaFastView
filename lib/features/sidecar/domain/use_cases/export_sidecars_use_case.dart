@@ -1,5 +1,6 @@
 import 'package:path/path.dart' as p;
 
+import '../../../../core/services/logging_service.dart';
 import '../../../favorites/domain/entities/favorite_entity.dart';
 import '../../../favorites/domain/entities/favorite_item_type.dart';
 import '../../../favorites/domain/repositories/favorites_repository.dart';
@@ -272,10 +273,19 @@ class ExportSidecarsUseCase {
         root.id,
         () => <String, SidecarManifest>{},
       )[portableRelativeFolder] = entry.value;
+      // The lockstep side table is written together with the manifest map
+      // above, but a missing total must never abort the whole export: count
+      // zero and log loudly instead.
+      final folderFavorites = favoritesByFolder[entry.key];
+      if (folderFavorites == null) {
+        LoggingService.instance.warning(
+          '[Sidecar] Missing favorite total for folder "${entry.key}".',
+        );
+      }
       favoritesByRootRelative.putIfAbsent(
         root.id,
         () => <String, int>{},
-      )[portableRelativeFolder] = favoritesByFolder[entry.key]!;
+      )[portableRelativeFolder] = folderFavorites ?? 0;
     }
 
     // Folders rejected for unsafe file names are reported even when their
@@ -309,11 +319,19 @@ class ExportSidecarsUseCase {
     var filesCovered = 0;
     var favoritesCovered = 0;
     for (final entry in manifestsByRootId.entries) {
-      final favoritesByRelative = favoritesByRootRelative[entry.key]!;
+      final favoritesByRelative =
+          favoritesByRootRelative[entry.key] ?? const <String, int>{};
       for (final relativeEntry in entry.value.entries) {
         manifestsSaved++;
         filesCovered += relativeEntry.value.files.length;
-        favoritesCovered += favoritesByRelative[relativeEntry.key]!;
+        final relativeFavorites = favoritesByRelative[relativeEntry.key];
+        if (relativeFavorites == null) {
+          LoggingService.instance.warning(
+            '[Sidecar] Missing favorite total for "'
+            '${entry.key}/${relativeEntry.key}".',
+          );
+        }
+        favoritesCovered += relativeFavorites ?? 0;
       }
     }
 

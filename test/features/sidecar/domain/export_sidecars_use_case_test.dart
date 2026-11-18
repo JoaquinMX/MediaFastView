@@ -1084,7 +1084,8 @@ void main() {
       expect(
         preparation.result.describe(),
         'Saved one backup with 2 folder records covering 2 files. '
-        '3 folders could not be assigned to a tracked library root.',
+        '3 folders were skipped (no covering library root, or unsafe '
+        'file names).',
       );
       expect(directories.calls, 1);
       expect(media.calls, 1);
@@ -1126,8 +1127,8 @@ void main() {
     expect(failedPreparation.result.failures, <String>['/other/x']);
     expect(
       failedPreparation.result.describe(),
-      'No backup was saved. 1 folder could not be assigned to '
-      'a tracked library root.',
+      'No backup was saved. 1 folder was skipped (no covering library '
+      'root, or unsafe file names).',
     );
   });
 

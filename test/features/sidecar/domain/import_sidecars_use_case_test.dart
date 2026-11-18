@@ -1601,6 +1601,96 @@ void main() {
       expect(mediaRepository.upserted[2].tagIds, <String>['t-retry']);
       expect(result.filesLinked, 3);
       expect(result.failures, isEmpty);
+      // Every reference eventually resolved, so nothing stays unrestored.
+      expect(result.tagsSkipped, 0);
+    },
+  );
+
+  test(
+    'permanent creation failure surfaces tagsSkipped instead of silent success',
+    () async {
+      const rootPath = '/lib';
+      final rootId = generateDirectoryId(rootPath);
+      final root = DirectoryEntity(
+        id: rootId,
+        path: rootPath,
+        name: 'lib',
+        thumbnailPath: null,
+        tagIds: const <String>[],
+        lastModified: DateTime(2020),
+      );
+      final manifest = SidecarManifest(
+        generatedAt: DateTime(2026),
+        tags: <String, SidecarTagDef>{
+          'Doomed': SidecarTagDef(color: 0xFF111111),
+        },
+        files: <String, SidecarFileEntry>{
+          'F1.jpg': SidecarFileEntry(
+            size: 10,
+            mtimeMs: 1000,
+            tags: <String>['Doomed'],
+          ),
+        },
+      );
+      final folder = SidecarFolderData(
+        folderPath: '/lib/a',
+        manifest: manifest,
+        liveStats: const <String, SidecarFileStat>{
+          'F1.jpg': SidecarFileStat(size: 10, mtimeMs: 1000),
+        },
+        missingFileNames: const <String>{},
+      );
+      final backup = SidecarBackup(
+        generatedAt: DateTime(2026),
+        roots: <SidecarBackupRoot>[
+          SidecarBackupRoot(
+            originalPath: '/old/library',
+            name: 'library',
+            manifestsByRelativeFolder: <String, SidecarManifest>{
+              'a': manifest,
+            },
+          ),
+        ],
+      );
+      final tagRepository = FakeTagRepository();
+      final failingTags = _AlwaysFailingTagRepository(tagRepository);
+      final useCase = ImportSidecarsUseCase(
+        directoryRepository: FakeDirectoryRepository(<DirectoryEntity>[
+          root,
+        ]),
+        mediaRepository: FakeMediaRepository(),
+        favoritesRepository: FakeFavoritesRepository(),
+        tagRepository: failingTags,
+        createTagUseCase: CreateTagUseCase(failingTags),
+        assignTagUseCase: AssignTagUseCase(
+          directoryRepository: FakeDirectoryRepository(<DirectoryEntity>[
+            root,
+          ]),
+          mediaRepository: FakeMediaRepository(),
+        ),
+        sidecarRepository: FakeSidecarRepository(
+          readData: <String, List<SidecarFolderData>>{
+            rootId: <SidecarFolderData>[folder],
+          },
+        ),
+        mediaTypeResolver: (_) => MediaType.image,
+      );
+
+      final result = await useCase(
+        backup: backup,
+        rootMappings: <String, String?>{'/old/library': rootId},
+      );
+
+      // The file still links (untagged) and the folder reads fine, but the
+      // loss is counted and described instead of reading as success.
+      expect(result.filesLinked, 1);
+      expect(result.tagsCreated, 0);
+      expect(result.failures, isEmpty);
+      expect(result.tagsSkipped, 1);
+      expect(
+        result.describe(),
+        contains('1 tag could not be restored.'),
+      );
     },
   );
 
@@ -2314,6 +2404,25 @@ class _FlakyTagRepository implements TagRepository {
       throw StateError('transient creation failure');
     }
     return _inner.createTag(tag);
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+/// Tag repository whose creation always fails, so the import's permanent-
+/// failure path is exercised through the real [CreateTagUseCase].
+class _AlwaysFailingTagRepository implements TagRepository {
+  _AlwaysFailingTagRepository(this._inner);
+
+  final FakeTagRepository _inner;
+
+  @override
+  Future<List<TagEntity>> getTags() => _inner.getTags();
+
+  @override
+  Future<void> createTag(TagEntity tag) async {
+    throw StateError('permanent creation failure');
   }
 
   @override

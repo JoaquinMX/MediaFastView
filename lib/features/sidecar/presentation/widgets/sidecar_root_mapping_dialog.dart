@@ -167,10 +167,13 @@ class _SidecarRootMappingDialogState extends State<_SidecarRootMappingDialog> {
     final pathStyle = textTheme.bodySmall;
     // Explicitly bounded viewport height: keeps the lazy list bounded inside
     // the dialog on large screens while still fitting small screens without
-    // overflow. The ListView below is bounded by Expanded inside this box, so
-    // it never hits an unbounded-height viewport exception.
-    final viewportHeight = (MediaQuery.sizeOf(context).height * 0.6)
-        .clamp(240.0, 520.0)
+    // overflow. The reserve covers title, actions, and dialog padding, so
+    // the box plus chrome always fits the available height on realistic
+    // surfaces (short landscape phones included). The ListView below is
+    // bounded by Expanded inside this box, so it never hits an
+    // unbounded-height viewport exception.
+    final viewportHeight = (MediaQuery.sizeOf(context).height - 200)
+        .clamp(120.0, 520.0)
         .toDouble();
     final unmatched = widget.preparation.unmatchedRoots;
     return AlertDialog(

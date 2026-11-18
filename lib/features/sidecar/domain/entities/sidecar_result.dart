@@ -21,7 +21,8 @@ class SidecarExportResult {
   /// Number of favorite entries written (media + folder).
   final int favoritesCovered;
 
-  /// Cached folders that could not be assigned to a tracked library root.
+  /// Folders that could not be exported: either no tracked library root
+  /// covers them, or their manifest lost entries to unsafe file names.
   final List<String> failures;
 
   bool get hasFailures => failures.isNotEmpty;
@@ -33,8 +34,8 @@ class SidecarExportResult {
     }
     if (manifestsSaved == 0) {
       return 'No backup was saved. ${failures.length} '
-          'folder${failures.length == 1 ? '' : 's'} could not be assigned to '
-          'a tracked library root.';
+          'folder${failures.length == 1 ? ' was' : 's were'} skipped (no '
+          'covering library root, or unsafe file names).';
     }
     final buffer = StringBuffer(
       'Saved one backup with $manifestsSaved '
@@ -51,8 +52,8 @@ class SidecarExportResult {
     if (hasFailures) {
       buffer.write(
         ' ${failures.length} '
-        'folder${failures.length == 1 ? '' : 's'} could not be assigned to '
-        'a tracked library root.',
+        'folder${failures.length == 1 ? ' was' : 's were'} skipped (no '
+        'covering library root, or unsafe file names).',
       );
     }
     return buffer.toString();
@@ -74,6 +75,7 @@ class SidecarImportResult {
     this.filesLinked = 0,
     this.tagsCreated = 0,
     this.favoritesApplied = 0,
+    this.tagsSkipped = 0,
     this.filesNotFound = 0,
     this.rootsSkipped = 0,
     this.failures = const <String>[],
@@ -91,6 +93,11 @@ class SidecarImportResult {
 
   /// Number of favorite entries applied (media + folder).
   final int favoritesApplied;
+
+  /// Number of distinct tags that could not be restored because creation
+  /// failed on every reference (files still link; the loss is reported
+  /// here instead of reading as success).
+  final int tagsSkipped;
 
   /// Number of file entries whose file was not found on disk (renamed, moved
   /// away, or its metadata changed) and were skipped.
@@ -129,6 +136,12 @@ class SidecarImportResult {
       );
     }
     buffer.write('.');
+    if (tagsSkipped > 0) {
+      buffer.write(
+        ' $tagsSkipped tag${tagsSkipped == 1 ? '' : 's'} '
+        'could not be restored.',
+      );
+    }
     if (filesNotFound > 0) {
       buffer.write(
         ' $filesNotFound '

@@ -655,4 +655,43 @@ void main() {
     expect(result?['/old/0'], isNull);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('fits a short landscape surface without overflow',
+      (tester) async {
+    // 800x360: 60% of the height alone would overflow once title, actions,
+    // and dialog padding are added, so the viewport reserves chrome space.
+    await tester.binding.setSurfaceSize(const Size(800, 360));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+
+    final unmatched = <SidecarBackupRoot>[
+      _savedRoot('/old/a', 'Folder A'),
+      _savedRoot('/old/b', 'Folder B'),
+      _savedRoot('/old/c', 'Folder C'),
+    ];
+    final currents = <DirectoryEntity>[
+      _trackedRoot('c-0', '/cur/0', 'Zero'),
+      _trackedRoot('c-1', '/cur/1', 'One'),
+    ];
+    final preparation = _multiPreparation(
+      unmatched: unmatched,
+      currents: currents,
+    );
+    Map<String, String?>? result;
+    await _pumpDialog(tester, preparation, (value) => result = value);
+    expect(tester.takeException(), isNull);
+
+    // Only the first row is instantiated in the short viewport; scroll the
+    // target row into view with small drags (one big jump would clamp at
+    // the end and skip the middle row's visibility window) before
+    // selecting through its dropdown.
+    await _scrollToRow(tester, '/old/b', 50);
+    expect(tester.takeException(), isNull);
+    await _selectMappingOption(tester, '/old/b', _label(currents[0]));
+    await tester.tap(find.widgetWithText(FilledButton, 'Load'));
+    await _settle(tester);
+    expect(result?['/old/b'], 'c-0');
+    expect(result?['/old/a'], isNull);
+    expect(result?['/old/c'], isNull);
+    expect(tester.takeException(), isNull);
+  });
 }

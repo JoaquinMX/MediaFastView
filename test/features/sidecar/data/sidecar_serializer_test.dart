@@ -393,60 +393,42 @@ void main() {
     });
 
     test('backup tolerates non-String-parameterized nested root maps', () {
-      Map<String, dynamic> rootJson() => <String, dynamic>{
-        'originalPath': '/library',
-        'name': 'library',
-        'manifests': <String, dynamic>{
-          '.': <String, dynamic>{
-            'schema': kSidecarManifestSchema,
-            'version': kSidecarManifestVersion,
-            'generatedAt': DateTime.utc(2026).toIso8601String(),
-            'tags': <String, dynamic>{
-              'T': <String, dynamic>{'color': 9},
-            },
-            'files': <String, dynamic>{
-              'a.jpg': <String, dynamic>{'size': 1, 'mtimeMs': 2},
-            },
-          },
+      // NOTE: these maps go DIRECTLY to SidecarBackupRoot.fromJson. A JSON
+      // string round-trip would erase the dynamic type arguments
+      // (jsonDecode always yields Map<String, dynamic>), so only the
+      // direct call exercises the asStringKeyedMap conversion branch.
+      Map<String, dynamic> manifestFields() => <String, dynamic>{
+        'schema': kSidecarManifestSchema,
+        'version': kSidecarManifestVersion,
+        'generatedAt': DateTime.utc(2026).toIso8601String(),
+        'tags': <String, dynamic>{
+          'T': <String, dynamic>{'color': 9},
+        },
+        'files': <String, dynamic>{
+          'a.jpg': <String, dynamic>{'size': 1, 'mtimeMs': 2},
         },
       };
-      String wrap(Map Function() makeRoot) {
-        return jsonEncode(<String, dynamic>{
-          'schema': kSidecarBackupSchema,
-          'version': kSidecarBackupVersion,
-          'generatedAt': DateTime.utc(2026).toIso8601String(),
-          // The roots list is dynamic-typed, so a runtime-generic map here
-          // exercises the eager-conversion branch for whole roots.
-          'roots': <dynamic>[makeRoot()],
-        });
-      }
+      Map<String, dynamic> rootWith(dynamic manifests) =>
+          <String, dynamic>{
+            'originalPath': '/library',
+            'name': 'library',
+            'manifests': manifests,
+          };
 
-      final fromTyped = serializer.decodeBackup(wrap(rootJson))!;
-      final fromGeneric = serializer.decodeBackup(wrap(() {
-        final root = <dynamic, dynamic>{
-          'originalPath': '/library',
-          'name': 'library',
-          'manifests': <dynamic, dynamic>{
-            '.': <dynamic, dynamic>{
-              'schema': kSidecarManifestSchema,
-              'version': kSidecarManifestVersion,
-              'generatedAt': DateTime.utc(2026).toIso8601String(),
-              'tags': <dynamic, dynamic>{
-                'T': <dynamic, dynamic>{'color': 9},
-              },
-              'files': <dynamic, dynamic>{
-                'a.jpg': <dynamic, dynamic>{'size': 1, 'mtimeMs': 2},
-              },
-            },
-          },
-        };
-        return root;
-      }))!;
+      final fromTyped = SidecarBackupRoot.fromJson(
+        rootWith(<String, dynamic>{
+          '.': manifestFields(),
+        }),
+      )!;
+      final fromGeneric = SidecarBackupRoot.fromJson(
+        rootWith(<dynamic, dynamic>{
+          '.': <dynamic, dynamic>{...manifestFields()},
+        }),
+      )!;
 
       expect(fromGeneric.toJson(), equals(fromTyped.toJson()));
       expect(
-        fromGeneric.roots.single.manifestsByRelativeFolder['.']!
-            .tags['T']!.color,
+        fromGeneric.manifestsByRelativeFolder['.']!.tags['T']!.color,
         9,
       );
     });
