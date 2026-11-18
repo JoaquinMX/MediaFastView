@@ -188,11 +188,13 @@ class _FullScreenViewerScreenState
       ),
     );
     // Neighbor precache trigger: identity key only. Position ticks and hover
-    // leave the key unchanged, so they never reschedule precache.
-    ref.listen<String?>(
+    // leave the key unchanged, so they never reschedule precache. The key is
+    // a record (value equality, no per-evaluation string interpolation) since
+    // this select re-evaluates on every state emission including ticks.
+    ref.listen<({String id, String path})?>(
       fullScreenViewModelProvider.select(
         (state) => state is FullScreenLoaded
-            ? '${state.currentMedia.id}\n${state.currentMedia.path}'
+            ? (id: state.currentMedia.id, path: state.currentMedia.path)
             : null,
       ),
       (previous, next) {
