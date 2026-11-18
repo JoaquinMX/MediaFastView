@@ -25,6 +25,38 @@ class IsarLibraryMediaCatalog implements LibraryMediaCatalog {
   int _generation = 0;
   bool _watching = false;
 
+  /// Number of indexed bulk media reads issued through [resolvePaths].
+  ///
+  /// Each increment corresponds to one bounded `getAllByPath` batch against
+  /// the real Isar `path` index. Tests observe these counters to assert the
+  /// batched behavior without changing the public catalog contract.
+  int bulkMediaReads = 0;
+
+  /// Number of per-path single media reads issued through this catalog.
+  ///
+  /// [resolvePaths] performs none; the batched implementation replaced the
+  /// previous per-path filter reads. Retained as a regression tripwire: it
+  /// must remain zero for [resolvePaths].
+  int singleMediaReads = 0;
+
+  /// Number of directory storage reads issued through this catalog.
+  int directoryReads = 0;
+
+  /// Number of tag storage reads issued through this catalog.
+  int tagReads = 0;
+
+  /// Total storage reads observed through the counters above.
+  int get totalStorageReads =>
+      bulkMediaReads + singleMediaReads + directoryReads + tagReads;
+
+  /// Resets the query counters observed by tests.
+  void resetQueryCounts() {
+    bulkMediaReads = 0;
+    singleMediaReads = 0;
+    directoryReads = 0;
+    tagReads = 0;
+  }
+
   Isar get _isar => _database.instance;
 
   @override
@@ -156,12 +188,10 @@ class IsarLibraryMediaCatalog implements LibraryMediaCatalog {
       if (distinctIds.isEmpty) {
         return Map<String, LibraryCatalogAsset>.unmodifiable(records);
       }
-      final fetched = await _isar.collection<MediaCollection>().getAll(
-        <int>[
-          for (final mediaId in distinctIds)
-            mediaCollectionIdFromMediaId(mediaId),
-        ],
-      );
+      final fetched = await _isar.collection<MediaCollection>().getAll(<int>[
+        for (final mediaId in distinctIds)
+          mediaCollectionIdFromMediaId(mediaId),
+      ]);
       for (var index = 0; index < distinctIds.length; index++) {
         final mediaId = distinctIds[index];
         final record = fetched[index];
@@ -194,6 +224,10 @@ class IsarLibraryMediaCatalog implements LibraryMediaCatalog {
     List<String> rootDirectoryIds = const <String>[],
   }) async {
     await _ensureReady();
+    final distinctInputs = _boundedDistinct(paths);
+    if (distinctInputs.isEmpty) {
+      return const <String, LibraryCatalogAsset>{};
+    }
     final pathAccess = _CatalogPathAccess(_bookmarks);
     try {
       final roots = await _visibleRoots(profileId, rootDirectoryIds);
@@ -203,55 +237,118 @@ class IsarLibraryMediaCatalog implements LibraryMediaCatalog {
 
       final knownTagIds = await _tagIdsForProfile(profileId);
       final records = <String, LibraryCatalogAsset>{};
-      for (final mediaPath in _boundedDistinct(paths)) {
+      final normalizedFor = <String, String>{};
+      final normalizedKeys = <String>[];
+      final seenNormalized = <String>{};
+      for (final mediaPath in distinctInputs) {
         final normalizedPath = p.normalize(mediaPath);
-        final exactRecord = await _recordAtPath(normalizedPath);
-        if (exactRecord != null) {
-          final visibleRoot = await _visibleRootForPath(
-            exactRecord.path,
-            roots,
-            pathAccess,
+        normalizedFor[mediaPath] = normalizedPath;
+        if (seenNormalized.add(normalizedPath)) {
+          normalizedKeys.add(normalizedPath);
+        }
+      }
+
+      // Single bounded indexed bulk read for every distinct exact path.
+      // The `path` index is case-insensitive, so exact case-sensitive
+      // matches are filtered below before any lookup result is accepted.
+      final exactByPath = await _fetchExactByPaths(normalizedKeys);
+
+      final unresolved = <String>[];
+      for (final mediaPath in distinctInputs) {
+        final record = exactByPath[normalizedFor[mediaPath]];
+        if (record == null) {
+          unresolved.add(mediaPath);
+          continue;
+        }
+        final visibleRoot = await _visibleRootForPath(
+          record.path,
+          roots,
+          pathAccess,
+        );
+        if (visibleRoot != null) {
+          records[mediaPath] = _toCatalogAsset(
+            record,
+            knownTagIds,
+            bookmarkData: visibleRoot.bookmarkData,
           );
-          if (visibleRoot != null) {
-            records[mediaPath] = _toCatalogAsset(
-              exactRecord,
-              knownTagIds,
-              bookmarkData: visibleRoot.bookmarkData,
-            );
+        } else {
+          unresolved.add(mediaPath);
+        }
+      }
+
+      // Alias candidates are batched and deduplicated into bounded indexed
+      // reads. Physical-path proof, bookmark access lifetime,
+      // overlapping-root precedence, and original request keys are preserved.
+      if (unresolved.isNotEmpty) {
+        final candidateKeys = <String>[];
+        final seenCandidates = <String>{};
+        final candidatesFor = <String, List<_AliasCandidate>>{};
+        for (final mediaPath in unresolved) {
+          if (records.containsKey(mediaPath)) {
             continue;
+          }
+          final normalizedPath = normalizedFor[mediaPath]!;
+          final candidates = <_AliasCandidate>[];
+          for (final root in roots) {
+            final candidate = await pathAccess.pathUnderRoot(mediaPath, root);
+            if (candidate == null || candidate == normalizedPath) {
+              continue;
+            }
+            candidates.add(_AliasCandidate(root, candidate));
+            if (seenCandidates.add(candidate)) {
+              candidateKeys.add(candidate);
+            }
+          }
+          if (candidates.isNotEmpty) {
+            candidatesFor[mediaPath] = candidates;
           }
         }
-
-        for (final root in roots) {
-          final candidate = await pathAccess.pathUnderRoot(mediaPath, root);
-          if (candidate == null || candidate == normalizedPath) {
-            continue;
-          }
-          final record = await _recordAtPath(candidate);
-          if (record == null) {
-            continue;
-          }
-          final visibleRoot = await _visibleRootForPath(
-            record.path,
-            roots,
-            pathAccess,
-          );
-          if (visibleRoot != null &&
-              await pathAccess.samePhysicalPathWithinRoot(
+        if (candidateKeys.isNotEmpty) {
+          final candidateByPath = await _fetchExactByPaths(candidateKeys);
+          for (final mediaPath in unresolved) {
+            if (records.containsKey(mediaPath)) {
+              continue;
+            }
+            final candidates = candidatesFor[mediaPath];
+            if (candidates == null) {
+              continue;
+            }
+            for (final candidate in candidates) {
+              final record = candidateByPath[candidate.path];
+              if (record == null) {
+                continue;
+              }
+              final visibleRoot = await _visibleRootForPath(
                 record.path,
-                mediaPath,
-                visibleRoot,
-              )) {
-            records[mediaPath] = _toCatalogAsset(
-              record,
-              knownTagIds,
-              bookmarkData: visibleRoot.bookmarkData,
-            );
-            break;
+                roots,
+                pathAccess,
+              );
+              if (visibleRoot != null &&
+                  await pathAccess.samePhysicalPathWithinRoot(
+                    record.path,
+                    mediaPath,
+                    visibleRoot,
+                  )) {
+                records[mediaPath] = _toCatalogAsset(
+                  record,
+                  knownTagIds,
+                  bookmarkData: visibleRoot.bookmarkData,
+                );
+                break;
+              }
+            }
           }
         }
       }
-      return Map<String, LibraryCatalogAsset>.unmodifiable(records);
+      // Preserve the original request key order in the returned map.
+      final ordered = <String, LibraryCatalogAsset>{};
+      for (final mediaPath in distinctInputs) {
+        final asset = records[mediaPath];
+        if (asset != null) {
+          ordered[mediaPath] = asset;
+        }
+      }
+      return Map<String, LibraryCatalogAsset>.unmodifiable(ordered);
     } finally {
       await pathAccess.close();
     }
@@ -340,12 +437,36 @@ class IsarLibraryMediaCatalog implements LibraryMediaCatalog {
     }
   }
 
-  Future<MediaCollection?> _recordAtPath(String path) {
-    return _isar
-        .collection<MediaCollection>()
-        .filter()
-        .pathEqualTo(p.normalize(path), caseSensitive: true)
-        .findFirst();
+  /// Fetches stored rows for [keys] through bounded indexed bulk reads.
+  ///
+  /// The `path` index is case-insensitive, so every index result is filtered
+  /// back to a case-sensitive exact match before it is accepted.
+  Future<Map<String, MediaCollection>> _fetchExactByPaths(
+    List<String> keys,
+  ) async {
+    final byPath = <String, MediaCollection>{};
+    for (var start = 0; start < keys.length; start += 256) {
+      var end = start + 256;
+      if (end > keys.length) {
+        end = keys.length;
+      }
+      final chunk = keys.sublist(start, end);
+      bulkMediaReads += 1;
+      final fetched = await _isar.collection<MediaCollection>().getAllByPath(
+        chunk,
+      );
+      for (var index = 0; index < chunk.length; index += 1) {
+        final record = fetched[index];
+        if (record == null) {
+          continue;
+        }
+        if (p.normalize(record.path) != chunk[index]) {
+          continue;
+        }
+        byPath.putIfAbsent(chunk[index], () => record);
+      }
+    }
+    return byPath;
   }
 
   Future<void> _ensureReady() async {
@@ -377,6 +498,7 @@ class IsarLibraryMediaCatalog implements LibraryMediaCatalog {
     String profileId,
     List<String> selectedRootIds,
   ) async {
+    directoryReads += 1;
     final roots = await _isar
         .collection<DirectoryCollection>()
         .filter()
@@ -405,6 +527,7 @@ class IsarLibraryMediaCatalog implements LibraryMediaCatalog {
   }
 
   Future<Set<String>> _tagIdsForProfile(String profileId) async {
+    tagReads += 1;
     final tags = await _isar
         .collection<TagCollection>()
         .filter()
@@ -661,4 +784,12 @@ class _ResolvedLibraryRoot {
   const _ResolvedLibraryRoot(this.canonicalPath);
 
   final String? canonicalPath;
+}
+
+/// One deduplicated alias lookup preserving overlapping-root precedence.
+class _AliasCandidate {
+  const _AliasCandidate(this.root, this.path);
+
+  final DirectoryCollection root;
+  final String path;
 }

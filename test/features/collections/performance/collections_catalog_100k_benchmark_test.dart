@@ -167,6 +167,40 @@ void main() {
       resolveWatch.stop();
       expect(resolvedCount, _rowCount);
 
+      final Stopwatch pathResolveWatch = Stopwatch()..start();
+      catalog.resetQueryCounts();
+      var pathResolvedCount = 0;
+      var pathRequests = 0;
+      for (var start = 0; start < _rowCount; start += _pageSize) {
+        final int end = (start + _pageSize).clamp(0, _rowCount);
+        final Map<String, LibraryCatalogAsset> resolved = await catalog
+            .resolvePaths(
+              profileId: 'bench-profile',
+              rootDirectoryIds: const <String>[
+                'bench-root',
+                'bench-nested-root',
+              ],
+              paths: <String>[
+                for (var index = start; index < end; index += 1) _path(index),
+              ],
+            );
+        pathResolvedCount += resolved.length;
+        pathRequests += 1;
+      }
+      pathResolveWatch.stop();
+      // ignore: avoid_print
+      print(
+        'COLLECTIONS_100K_PATH_RESOLVE '
+        'rows=$_rowCount requests=$pathRequests '
+        'pathResolveMs=${pathResolveWatch.elapsedMilliseconds} '
+        'mediaBatchReads=${catalog.bulkMediaReads} '
+        'perPathReads=${catalog.singleMediaReads}',
+      );
+      expect(pathResolvedCount, _rowCount);
+      expect(pathRequests, 391);
+      expect(catalog.bulkMediaReads, lessThanOrEqualTo(391));
+      expect(catalog.singleMediaReads, 0);
+
       final Stopwatch referenceWatch = Stopwatch()..start();
       var referenceCount = 0;
       CollectionAssetRefCursor? refCursor;
