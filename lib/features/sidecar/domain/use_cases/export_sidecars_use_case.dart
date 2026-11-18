@@ -172,6 +172,10 @@ class ExportSidecarsUseCase {
     for (final folder in sortedCandidateFolders) {
       final vocab = <String, SidecarTagDef>{};
       final files = <String, SidecarFileEntry>{};
+      // Same-folder basename collisions overwritten below; counted per
+      // folder and reported once so pathological duplicates cannot flood
+      // the log with one warning per record.
+      var folderDuplicates = 0;
 
       for (final retained in mediaByFolder[folder] ??
           const <_RetainedMedia>[]) {
@@ -191,24 +195,25 @@ class ExportSidecarsUseCase {
         }
         // Later entries overwrite earlier ones sharing a basename; the
         // final map is authoritative and the summary below aggregates
-        // from it, so no per-record counting is needed here. Same folder
-        // + same basename implies the same file, so last-writer-wins is
-        // by design (mirrors import, where same-run duplicate ids are
-        // counted via duplicateMediaIds). The overwrite is logged so it
-        // is not silent.
+        // from it. Same folder + same basename implies the same file, so
+        // last-writer-wins is by design (mirrors import, where same-run
+        // duplicate ids are counted via duplicateMediaIds).
         if (files.containsKey(media.name)) {
           duplicateBasenames++;
-          LoggingService.instance.warning(
-            '[Sidecar] Duplicate file name "${sanitizeForLog(media.name)}" '
-            'in folder "${sanitizeForLog(folder)}": later entry '
-            'overwrites the earlier one.',
-          );
+          folderDuplicates++;
         }
         files[media.name] = SidecarFileEntry(
           size: media.size,
           mtimeMs: media.lastModified.millisecondsSinceEpoch,
           tags: tagNames,
           favorite: isFavorite,
+        );
+      }
+      if (folderDuplicates > 0) {
+        LoggingService.instance.warning(
+          '[Sidecar] $folderDuplicates duplicate file name(s) in folder '
+          '"${sanitizeForLog(folder)}": later entries overwrote the '
+          'earlier ones.',
         );
       }
 
@@ -250,6 +255,14 @@ class ExportSidecarsUseCase {
     final manifestsByRootId = <String, Map<String, SidecarManifest>>{};
     final rootsById = <String, DirectoryEntity>{};
     final failures = <String>{};
+    // No duplicate-normalized-roots guard is needed here: p.equals and
+    // p.isWithin compare by normalized equality on POSIX, so every root
+    // sharing one normalized identity covers exactly the same folders and
+    // longest-raw-path-first always elects the same winner. Exactly one
+    // root id per normalized path can therefore reach manifestsByRootId,
+    // and the emitted archive always passes the strict decoder's
+    // duplicate-root rejection. (Verified: equals('/lib/','/lib') and
+    // isWithin with dot segments are all normalize-equal.)
     for (final entry in manifestsByFolder.entries) {
       final root = _deepestRootCoveringOrdered(entry.key, orderedRoots);
       if (root == null) {

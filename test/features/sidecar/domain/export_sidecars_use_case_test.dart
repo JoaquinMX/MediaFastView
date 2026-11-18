@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_fast_view/features/favorites/domain/entities/favorite_entity.dart';
@@ -10,6 +11,7 @@ import 'package:media_fast_view/features/media_library/domain/entities/tag_entit
 import 'package:media_fast_view/features/media_library/domain/repositories/directory_repository.dart';
 import 'package:media_fast_view/features/media_library/domain/repositories/media_repository.dart';
 import 'package:media_fast_view/features/media_library/domain/repositories/tag_repository.dart';
+import 'package:media_fast_view/features/sidecar/data/sidecar_serializer.dart';
 import 'package:media_fast_view/features/sidecar/domain/entities/sidecar_backup.dart';
 import 'package:media_fast_view/features/sidecar/domain/use_cases/export_sidecars_use_case.dart';
 
@@ -925,6 +927,49 @@ void main() {
       expect(media.calls, 1);
       expect(favorites.calls, 1);
       expect(tags.calls, 1);
+    },
+  );
+
+  test(
+    'duplicate normalized root paths still emit one decodable root',
+    () async {
+      // Two tracked roots whose raw paths differ only by redundant
+      // separators share one normalized identity. Because p.equals and
+      // p.isWithin compare by normalized equality, every folder is
+      // covered by both and longest-raw-first always elects the same
+      // winner — so exactly one root reaches the archive and the strict
+      // decoder's duplicate-root rejection can never trigger.
+      const serializer = SidecarSerializer();
+      final directories = _LocalDirectoryRepository([
+        _root('/lib', id: 'root-plain', name: 'lib'),
+        _root('/lib/', id: 'root-slashed', name: 'lib-slashed'),
+      ]);
+      final media = _LocalMediaRepository([
+        _media('m0', '/lib', 'ROOT.jpg', tagIds: ['t-family']),
+        _media('m1', '/lib/a', 'IMG1.jpg', tagIds: ['t-family']),
+      ]);
+      final preparation = await makeUseCase(
+        media: media,
+        directories: directories,
+        favorites: _LocalFavoritesRepository(const []),
+        tags: _LocalTagRepository([family]),
+      )();
+
+      // Longest raw path wins both folders; a single root is saved.
+      expect(preparation.result.rootsSaved, 1);
+      expect(preparation.backup.roots.single.originalPath, '/lib/');
+      expect(preparation.result.manifestsSaved, 2);
+      expect(preparation.result.failures, isEmpty);
+      // The emitted archive passes the strict decoder unchanged.
+      final decoded = serializer.decodeBackup(
+        jsonEncode(preparation.backup.toJson()),
+      );
+      expect(decoded, isNotNull);
+      expect(decoded!.roots.single.originalPath, '/lib/');
+      expect(
+        decoded.roots.single.manifestsByRelativeFolder.keys.toSet(),
+        <String>{'.', 'a'},
+      );
     },
   );
 

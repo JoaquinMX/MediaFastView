@@ -120,10 +120,25 @@ class SidecarRepositoryImpl implements SidecarRepository {
       // (validation failures, empty folders).
       final remaining = List<int>.filled(entries.length, 0);
       final callbackFired = List<bool>.filled(entries.length, false);
+      // A throwing progress callback is captured, not thrown inline: a
+      // second error in the same completion window would otherwise be
+      // swallowed by an already-resolved Future.any (which ignores
+      // post-completion errors) and the run would wrongly complete
+      // normally. Capturing stops new launches, drains in flight, then
+      // rethrows the FIRST failure with its stack after the drain.
+      Object? callbackError;
+      StackTrace? callbackStack;
       void fireCallbackOnce(int i) {
         if (!callbackFired[i]) {
           callbackFired[i] = true;
-          onFolderProcessed?.call();
+          if (callbackError == null) {
+            try {
+              onFolderProcessed?.call();
+            } catch (error, stack) {
+              callbackError = error;
+              callbackStack = stack;
+            }
+          }
         }
       }
 
@@ -176,13 +191,17 @@ class SidecarRepositoryImpl implements SidecarRepository {
         }
 
         // A throwing progress callback must not strand in-flight stats
-        // outside the bookmark scope: contain their errors and drain every
-        // launched request before the scope releases, then rethrow so the
-        // failure stays loud.
+        // outside the bookmark scope, and a second error in the same
+        // completion window must not be swallowed by an already-resolved
+        // Future.any: callbacks are captured, launching stops, in-flight
+        // requests drain, and the first failure is rethrown with its
+        // original stack after the drain.
         try {
-          while (next < pendingFolder.length || inFlight.isNotEmpty) {
+          while ((next < pendingFolder.length || inFlight.isNotEmpty) &&
+              callbackError == null) {
             while (next < pendingFolder.length &&
-                inFlight.length < maxConcurrentStats) {
+                inFlight.length < maxConcurrentStats &&
+                callbackError == null) {
               final taskIndex = next++;
               // A folder that already failed stops competing for the shared
               // budget: its remaining queued files are skipped at dequeue
@@ -207,11 +226,11 @@ class SidecarRepositoryImpl implements SidecarRepository {
           }
         } finally {
           if (inFlight.isNotEmpty) {
-            await Future.wait(<Future<void>>[
-              for (final task in inFlight.toList(growable: false))
-                task.then<void>((_) {}, onError: (_) {}),
-            ]);
+            await Future.wait(inFlight.toList(growable: false));
           }
+        }
+        if (callbackError != null) {
+          Error.throwWithStackTrace(callbackError!, callbackStack!);
         }
       }
 

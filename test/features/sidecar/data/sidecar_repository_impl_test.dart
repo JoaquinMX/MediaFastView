@@ -980,4 +980,67 @@ void main() {
       expect(fileService.launched, 11);
     },
   );
+
+  test(
+    'a second callback failure in the same window still surfaces loudly',
+    () async {
+      // Two single-file folders whose stats settle back-to-back: the first
+      // callback succeeds, the second throws. A naive Future.any drain
+      // would swallow an error arriving after the first completion; the
+      // scheduler captures it instead and rethrows after draining.
+      final fileService = _InstrumentedFileService();
+      final repository = SidecarRepositoryImpl(fileService: fileService);
+      final first = await Directory(p.join(tempRoot.path, 'first')).create();
+      await File(p.join(first.path, 'a.jpg')).writeAsBytes(<int>[0]);
+      final second = await Directory(
+        p.join(tempRoot.path, 'second'),
+      ).create();
+      await File(p.join(second.path, 'b.jpg')).writeAsBytes(<int>[1]);
+      fileService.gates['a.jpg'] = Completer<void>();
+      fileService.gates['b.jpg'] = Completer<void>();
+      final backupRoot = SidecarBackupRoot(
+        originalPath: '/old/library',
+        name: 'library',
+        manifestsByRelativeFolder: <String, SidecarManifest>{
+          'first': _manifestWithFiles(<String, SidecarFileEntry>{
+            'a.jpg': const SidecarFileEntry(
+              size: 1,
+              mtimeMs: 2,
+              tags: <String>['T'],
+            ),
+          }),
+          'second': _manifestWithFiles(<String, SidecarFileEntry>{
+            'b.jpg': const SidecarFileEntry(
+              size: 1,
+              mtimeMs: 2,
+              tags: <String>['T'],
+            ),
+          }),
+        },
+      );
+      var calls = 0;
+      final pending = repository.resolveBackupRoot(
+        backupRoot,
+        _rootFor(tempRoot.path),
+        onFolderProcessed: () {
+          calls++;
+          if (calls == 2) {
+            throw StateError('second callback blew up');
+          }
+        },
+      );
+      unawaited(pending.then((_) {}, onError: (_) {}));
+      await _waitFor(() => fileService.launched == 2);
+      // Release both stats back-to-back so their callbacks fire in the
+      // same completion window.
+      fileService.gates['a.jpg']!.complete();
+      fileService.gates['b.jpg']!.complete();
+      await expectLater(pending, throwsStateError);
+      expect(calls, 2);
+      // Both stats settled before the scope released: nothing stranded.
+      expect(fileService.scopeReleased, isTrue);
+      expect(fileService.completed, 2);
+      expect(fileService.completed, fileService.launched);
+    },
+  );
 }
