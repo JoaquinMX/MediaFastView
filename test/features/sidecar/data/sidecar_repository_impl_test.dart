@@ -1043,4 +1043,70 @@ void main() {
       expect(fileService.completed, fileService.launched);
     },
   );
+
+  test(
+    'a throwing callback on a validation-failed folder still propagates',
+    () async {
+      // The good folder settles and fires first; the unsafe folder never
+      // launches a stat (phase-1 validation) and fires only in phase 3.
+      // Without a post-assembly rethrow that second failure would be
+      // swallowed and the run would complete normally.
+      final fileService = _InstrumentedFileService();
+      final repository = SidecarRepositoryImpl(fileService: fileService);
+      final good = await Directory(p.join(tempRoot.path, 'good')).create();
+      await File(p.join(good.path, 'fine.jpg')).writeAsBytes(<int>[1]);
+      final backupRoot = SidecarBackupRoot(
+        originalPath: '/old/library',
+        name: 'library',
+        manifestsByRelativeFolder: <String, SidecarManifest>{
+          'good': _manifestWithFiles(<String, SidecarFileEntry>{
+            'fine.jpg': const SidecarFileEntry(
+              size: 1,
+              mtimeMs: 2,
+              tags: <String>['T'],
+            ),
+          }),
+          '../outside': _manifestWithFiles(<String, SidecarFileEntry>{
+            'evil.jpg': const SidecarFileEntry(
+              size: 1,
+              mtimeMs: 2,
+              tags: <String>['T'],
+            ),
+          }),
+        },
+      );
+      var calls = 0;
+      Object? thrown;
+      var finished = false;
+      final pending = repository.resolveBackupRoot(
+        backupRoot,
+        _rootFor(tempRoot.path),
+        onFolderProcessed: () {
+          calls++;
+          if (calls == 2) {
+            throw StateError('phase-3 consumer blew up');
+          }
+        },
+      );
+      unawaited(
+        pending.then((_) {
+          finished = true;
+        }, onError: (Object error) {
+          thrown = error;
+          finished = true;
+        }),
+      );
+      await _waitFor(() => finished);
+      expect(thrown, isStateError);
+      expect(calls, 2);
+      expect(fileService.scopeReleased, isTrue);
+      // The good folder's stat settled and drained before release; the
+      // unsafe folder never issued any stat.
+      expect(fileService.completed, fileService.launched);
+      expect(
+        fileService.requestedPaths,
+        <String>[p.join(good.path, 'fine.jpg')],
+      );
+    },
+  );
 }

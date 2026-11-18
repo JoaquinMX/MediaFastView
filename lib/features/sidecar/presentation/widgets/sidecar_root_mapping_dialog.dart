@@ -338,10 +338,15 @@ class _SidecarRootMappingRow extends StatelessWidget {
           const SizedBox(height: 8),
           DropdownButtonFormField<String>(
             key: fieldKey,
-            // FormField syncs internal state from a changed initialValue in
-            // didUpdateWidget, so each parent rebuild pushes the centralized
-            // selection into the instantiated row. (The deprecated `value`
-            // alias maps to initialValue; pass initialValue directly.)
+            // FormField reads initialValue only at initState (and reset),
+            // so each instantiated row keeps its own display state.
+            // Selections stay consistent because a row's id changes only
+            // through that row's own onChanged (the field already shows
+            // the picked value); cross-preparation resets go through
+            // didUpdateWidget reconciliation (unreachable in the
+            // single-preparation showDialog flow). (The deprecated
+            // `value` alias maps to initialValue; pass initialValue
+            // directly.)
             initialValue: fieldValue,
             isExpanded: true,
             decoration: const InputDecoration(

@@ -278,6 +278,13 @@ class SidecarRepositoryImpl implements SidecarRepository {
           fireCallbackOnce(i);
         }
       }
+      // A callback that throws on a validation-failed or empty folder
+      // is captured, not propagated, by the assembly loop above — rethrow
+      // it here so phase-3-only failures propagate exactly like phase-2
+      // ones (still inside withAccess, after every launched stat drained).
+      if (callbackError != null) {
+        Error.throwWithStackTrace(callbackError!, callbackStack!);
+      }
     });
     return SidecarReadReport(folders: folders, failures: failures);
   }
