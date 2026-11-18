@@ -114,6 +114,53 @@ void main() {
       expect(await reopened.loadLastMode('profile-a'), SimilarMediaMode.visual);
     },
   );
+
+  test(
+    'same-mode saveLastMode retries a snapshot flush lost to a failed save',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'similar-history-snapshot-retry-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      var failPersistence = false;
+      var resolutions = 0;
+      final store = SimilarMediaHistoryStore(
+        directoryResolver: () async {
+          resolutions++;
+          if (failPersistence) {
+            throw StateError('history unavailable');
+          }
+          return root;
+        },
+      );
+
+      await store.saveLastMode('profile-a', SimilarMediaMode.subject);
+      expect(store.warningFor('profile-a'), isNull);
+
+      // The snapshot reaches memory but its flush fails, leaving the
+      // previous history file on disk with the same persisted mode.
+      failPersistence = true;
+      await store.save(_snapshot('profile-a'));
+      expect(store.warningFor('profile-a'), isNotNull);
+
+      // Storage recovers, but the mode is unchanged: without payload
+      // dirtiness tracking this call would hit the exists-check fast path
+      // and the memory-only snapshot would be lost on restart.
+      failPersistence = false;
+      await store.saveLastMode('profile-a', SimilarMediaMode.subject);
+
+      final reopened = SimilarMediaHistoryStore(rootDirectory: root);
+      expect(await reopened.load('profile-a'), hasLength(1));
+      expect(
+        await reopened.loadLastMode('profile-a'),
+        SimilarMediaMode.subject,
+      );
+      // The retry persisted, so a further unchanged save skips IO again.
+      final afterRetry = resolutions;
+      await store.saveLastMode('profile-a', SimilarMediaMode.subject);
+      expect(resolutions, afterRetry);
+    },
+  );
 }
 
 SimilarMediaHistorySnapshot _snapshot(String profileId) {

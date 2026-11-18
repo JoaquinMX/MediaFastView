@@ -232,6 +232,14 @@ class SimilarMediaHistoryStore {
       _persistedModes[profileId] = _lastModes[profileId];
       _storageWarnings.remove(profileId);
     } catch (error) {
+      // A failed flush may leave snapshots memory-only while the on-disk
+      // file (and its mode) is unchanged: invalidate the persisted-mode
+      // record so a later saveLastMode with the unchanged mode retries the
+      // flush instead of hitting the exists-check fast path. Only the
+      // failure path invalidates, so the hot-path skip still avoids
+      // redundant writes and a successful retry re-arms it exactly once.
+      _persistedModes[profileId] = null;
+      _confirmedHistoryPaths.remove(profileId);
       _warn(profileId, 'Could not persist similar-media history: $error');
     }
   }

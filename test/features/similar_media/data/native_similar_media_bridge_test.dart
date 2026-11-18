@@ -423,8 +423,7 @@ void main() {
     expect(description.visualDescriptors.single.toList(), [1, 2, 3]);
   });
 
-  test('stored descriptor owns a copy of a generic int-list payload', () async {
-    final wireList = <int>[4, 5, 6];
+  test('stored descriptor owns a copy of a generic int-list payload', () async {    final wireList = <int>[4, 5, 6];
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, (call) async {
           return <String, dynamic>{
@@ -451,4 +450,37 @@ void main() {
     wireList[2] = 9;
     expect(description.visualDescriptors.single.toList(), [4, 5, 6]);
   });
+
+  test(
+    'rejects a large generic descriptor list with a trailing non-int element',
+    () async {
+      // Allocation avoidance is by construction (the element-type gate in
+      // _bytes runs before any Uint8List allocation); this test pins the
+      // rejection outcome for a malformed frame that would otherwise force
+      // a full-size allocation before failing.
+      final wireList = <Object>[...List<int>.filled(4096, 1), 'x'];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+            return <String, dynamic>{
+              'recipe': similarMediaNativeRecipe,
+              'frames': <Map<String, dynamic>>[
+                <String, dynamic>{
+                  'visualDescriptor': wireList,
+                  'subjects': <String, double>{'coast': 0.5},
+                },
+              ],
+            };
+          });
+      final bridge = NativeSimilarMediaBridge(channel: channel);
+
+      await expectLater(
+        bridge.describeMedia(
+          requestId: 'describe-malformed-large-list',
+          path: '/source.mp4',
+          mediaType: MediaType.video,
+        ),
+        throwsA(isA<FormatException>()),
+      );
+    },
+  );
 }

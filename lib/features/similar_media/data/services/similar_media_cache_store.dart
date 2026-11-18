@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:isolate';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
@@ -24,7 +25,8 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
     Directory? rootDirectory,
     Future<Directory> Function()? directoryResolver,
     this.maximumEntries = 32,
-    Future<String> Function(Map<String, dynamic>)? encodeForTest,
+    @visibleForTesting Future<String> Function(Map<String, dynamic>)?
+    encodeForTest,
   }) : assert(maximumEntries > 0),
        _rootDirectory = rootDirectory,
        _directoryResolver = directoryResolver ?? getApplicationSupportDirectory,
@@ -38,6 +40,10 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
   /// Test hook observing persistence serialization. Typed validation rejects
   /// incomplete descriptors before [_commit], so a counting wrapper here
   /// proves the rejection path performs no serialization work.
+  ///
+  /// Test-only: must stay null outside tests. Production code never passes
+  /// a serializer; the default isolate-aware encoder is the only supported
+  /// persistence path.
   final Future<String> Function(Map<String, dynamic>)? _encodeForTest;
 
   /// Single bounded working set of validated typed outcomes. Resident reads

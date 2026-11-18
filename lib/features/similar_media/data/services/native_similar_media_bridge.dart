@@ -286,14 +286,14 @@ class NativeSimilarMediaBridge implements SimilarMediaNativeBridge {
       return value.isEmpty ? null : value;
     }
     if (value is List && value.isNotEmpty) {
-      // Validate and copy generic integer lists in a single traversal.
+      // Validate element types before allocating: a malformed frame must
+      // reject without forcing a full-size Uint8List allocation first.
+      if (!value.every((item) => item is int)) {
+        return null;
+      }
       final bytes = Uint8List(value.length);
       for (var i = 0; i < value.length; i++) {
-        final item = value[i];
-        if (item is! int) {
-          return null;
-        }
-        bytes[i] = item;
+        bytes[i] = value[i] as int;
       }
       return bytes;
     }
