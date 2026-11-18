@@ -429,13 +429,8 @@ void main() {
     });
 
     test('runtime-generic root map decodes without copying', () {
-      // A non-Map manifests value is rejected (see the loop above); here a
-      // runtime-generic map (dynamic type arguments, string content)
-      // decodes identically through the shared asStringKeyedMap fast path.
-      // (JSON object keys are always strings, so non-string folder keys
-      // cannot arrive via decodeBackup; the generic-map case below covers
-      // the conversion branch instead.)
-      String backupWithManifests(dynamic manifests) {
+      // A non-Map manifests value is rejected outright.
+      String badManifests(dynamic manifests) {
         return jsonEncode(<String, dynamic>{
           'schema': kSidecarBackupSchema,
           'version': kSidecarBackupVersion,
@@ -451,37 +446,47 @@ void main() {
       }
 
       for (final bad in <dynamic>[<dynamic>[], 'x', 42, null]) {
-        expect(serializer.decodeBackup(backupWithManifests(bad)), isNull,
+        expect(serializer.decodeBackup(badManifests(bad)), isNull,
             reason: 'manifests=$bad');
       }
-      // Non-string folder keys and non-map manifest values are rejected.
-      expect(
-        serializer.decodeBackup(
-          jsonEncode(<String, dynamic>{
+      // Runtime-generic maps (dynamic type arguments, string content) are
+      // passed DIRECTLY to fromJson — no JSON string round-trip, which
+      // would erase type arguments — so the asStringKeyedMap conversion
+      // branch is genuinely exercised at both the backup root level and
+      // the embedded manifest level. (JSON object keys are always
+      // strings, so non-string folder keys cannot arrive via decodeBackup.)
+      Map<String, dynamic> manifestFields() => <String, dynamic>{
+        'schema': kSidecarManifestSchema,
+        'version': kSidecarManifestVersion,
+        'generatedAt': DateTime.utc(2026).toIso8601String(),
+        'tags': <String, dynamic>{},
+        'files': <String, dynamic>{},
+      };
+      Map<String, dynamic> backupWithManifests(dynamic manifests) =>
+          <String, dynamic>{
             'schema': kSidecarBackupSchema,
             'version': kSidecarBackupVersion,
             'generatedAt': DateTime.utc(2026).toIso8601String(),
             'roots': <dynamic>[
-              <dynamic, dynamic>{
+              <String, dynamic>{
                 'originalPath': '/library',
                 'name': 'library',
-                'manifests': <dynamic, dynamic>{
-                  '.': <String, dynamic>{
-                    'schema': kSidecarManifestSchema,
-                    'version': kSidecarManifestVersion,
-                    'generatedAt':
-                        DateTime.utc(2026).toIso8601String(),
-                    'tags': <String, dynamic>{},
-                    'files': <String, dynamic>{},
-                  },
-                },
+                'manifests': manifests,
               },
             ],
-          }),
-        ),
-        isNotNull,
-        reason: 'runtime-generic root map decodes identically',
-      );
+          };
+
+      final fromTyped = SidecarBackup.fromJson(
+        backupWithManifests(<String, dynamic>{
+          '.': manifestFields(),
+        }),
+      )!;
+      final fromGeneric = SidecarBackup.fromJson(
+        backupWithManifests(<dynamic, dynamic>{
+          '.': <dynamic, dynamic>{...manifestFields()},
+        }),
+      )!;
+      expect(fromGeneric.toJson(), equals(fromTyped.toJson()));
       // The shared helper converts runtime-generic maps branch-for-branch
       // with the old eager Map.from behavior, and returns typed maps by
       // reference (the zero-copy fast path).

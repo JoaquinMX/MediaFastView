@@ -19,7 +19,20 @@ abstract interface class SidecarBackupFileService {
 
 /// [SidecarBackupFileService] backed by `file_picker`.
 class FilePickerSidecarBackupFileService implements SidecarBackupFileService {
-  const FilePickerSidecarBackupFileService();
+  const FilePickerSidecarBackupFileService() : _encodeUtf8 = null;
+
+  /// Test seam for the UTF-8 encoding step: lets tests count or stub
+  /// encoding so deferral-until-selection is provable without timing.
+  /// Production behavior is unchanged (defaults to [utf8.encode]).
+  /// (Test-only constructor; the default constructor stays const.)
+  FilePickerSidecarBackupFileService.withEncoder(
+    List<int> Function(String contents) encodeUtf8,
+  ) : _encodeUtf8 = encodeUtf8;
+
+  final List<int> Function(String contents)? _encodeUtf8;
+
+  List<int> _encode(String contents) =>
+      (_encodeUtf8 ?? utf8.encode)(contents);
 
   @override
   Future<bool> saveBackup(
@@ -27,7 +40,7 @@ class FilePickerSidecarBackupFileService implements SidecarBackupFileService {
     required String suggestedName,
   }) async {
     if (Platform.isIOS) {
-      final bytes = Uint8List.fromList(utf8.encode(contents));
+      final bytes = Uint8List.fromList(_encode(contents));
       final path = await FilePicker.platform.saveFile(
         dialogTitle: 'Save Tags & Favorites Backup',
         fileName: suggestedName,
@@ -52,7 +65,7 @@ class FilePickerSidecarBackupFileService implements SidecarBackupFileService {
       // canceled dialog returns above and performs no encoding work at all.
       // The iOS branch above keeps encoding first because its bytes are
       // handed to the picker itself.
-      final bytes = Uint8List.fromList(utf8.encode(contents));
+      final bytes = Uint8List.fromList(_encode(contents));
       await File(path).writeAsBytes(bytes, flush: true);
       return true;
     }

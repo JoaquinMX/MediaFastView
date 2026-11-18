@@ -114,22 +114,32 @@ void main() {
       }
     });
 
-    testWidgets('canceled save bypasses UTF-8 encoding entirely',
+    testWidgets('canceled save performs zero UTF-8 encoding work',
         (tester) async {
-      // A 16 MB payload makes eager encoding cost real work. Cancellation
-      // must return before any of it: no bytes reach the picker and no file
-      // appears. (No wall-clock threshold is asserted; the structure under
-      // test is that cancel returns before encode/write work happens.)
-      final huge = 'é🎄' * (4 * 1024 * 1024);
+      // A counting encoder makes deferral observable without timing: the
+      // old eager implementation encoded before picker selection, so it
+      // would record one call even on cancellation and fail this test.
+      var encodeCalls = 0;
+      final counting = FilePickerSidecarBackupFileService.withEncoder(
+        (contents) {
+          encodeCalls++;
+          return utf8.encode(contents);
+        },
+      );
       picker.saveFileResult = null;
 
       final saved = await tester.runAsync(
-        () => service.saveBackup(huge, suggestedName: 'big.json'),
+        () => counting.saveBackup(
+          '{"schema":"media-fast-view/backup"}',
+          suggestedName: 'backup.json',
+        ),
       );
 
       expect(saved, isFalse);
       expect(picker.saveFileCalls, 1);
-      expect(picker.lastSaveFileBytes, isNull);
+      expect(encodeCalls, 0,
+          reason: 'encoding is deferred until after a destination '
+              'is selected');
     });
 
     testWidgets('selected save writes exact Unicode UTF-8 bytes',
@@ -142,12 +152,21 @@ void main() {
             'tags: Familia 🎄, 日本語, café "quoted" \\ ✓\nsecond line 💾';
         final dest = '${dir.path}/backup.json';
         picker.saveFileResult = dest;
+        // The success path encodes exactly once, after selection.
+        var encodeCalls = 0;
+        final counting = FilePickerSidecarBackupFileService.withEncoder(
+          (payload) {
+            encodeCalls++;
+            return utf8.encode(payload);
+          },
+        );
 
         final saved = await tester.runAsync(
-          () => service.saveBackup(contents, suggestedName: 'backup.json'),
+          () => counting.saveBackup(contents, suggestedName: 'backup.json'),
         );
 
         expect(saved, isTrue);
+        expect(encodeCalls, 1);
         expect(picker.saveFileCalls, 1);
         // Encoding happens after selection, into the file — never via the
         // picker on macOS.
