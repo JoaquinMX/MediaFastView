@@ -128,6 +128,67 @@ class _SequentialMediaTagSource extends IsarMediaDataSource {
   }
 }
 
+/// Counts membership writes and ancillary tag cleanup without changing
+/// behavior: every override delegates to super after bumping its counter.
+class _WriteCounters {
+  int updateDirectoryCalls = 0;
+  int directoryTagsBatchCalls = 0;
+  int mediaTagsBatchCalls = 0;
+
+  void reset() {
+    updateDirectoryCalls = 0;
+    directoryTagsBatchCalls = 0;
+    mediaTagsBatchCalls = 0;
+  }
+}
+
+class _CountingDirectoryDataSource extends IsarDirectoryDataSource {
+  _CountingDirectoryDataSource(
+    super.database, {
+    required super.profileId,
+    required super.directoryStoreBuilder,
+    required super.tagStoreBuilder,
+    required this.counters,
+  });
+
+  final _WriteCounters counters;
+
+  @override
+  Future<void> updateDirectory(DirectoryModel updatedDirectory) async {
+    counters.updateDirectoryCalls++;
+    return super.updateDirectory(updatedDirectory);
+  }
+
+  @override
+  Future<BatchUpdateResult> updateDirectoryTagsBatch(
+    Map<String, List<String>> directoryTags,
+  ) async {
+    counters.directoryTagsBatchCalls++;
+    return super.updateDirectoryTagsBatch(directoryTags);
+  }
+}
+
+class _CountingMediaDataSource extends IsarMediaDataSource {
+  _CountingMediaDataSource(
+    super.database, {
+    required super.profileId,
+    required super.mediaStoreBuilder,
+    required super.directoryStoreBuilder,
+    required super.tagStoreBuilder,
+    required this.counters,
+  });
+
+  final _WriteCounters counters;
+
+  @override
+  Future<BatchUpdateResult> updateMediaTagsBatch(
+    Map<String, List<String>> mediaTags,
+  ) async {
+    counters.mediaTagsBatchCalls++;
+    return super.updateMediaTagsBatch(mediaTags);
+  }
+}
+
 void main() {
   late FakeIsarDatabase database;
   late InMemoryDirectoryCollectionStore directoryStore;
@@ -495,6 +556,158 @@ void main() {
       final media = await mediaStore.getByMediaId('media-1');
       expect(media, isNotNull);
       expect(media!.tagIds, equals(<String>['tag-c']));
+    },
+  );
+
+  test(
+    'identical membership in a different insertion order performs zero '
+    'writes, notifications, and cleanup',
+    () async {
+      await seedTag('tag-a', 'profile-a');
+      await seedTag('tag-b', 'profile-b');
+      await seedDirectory(
+        id: 'dir1',
+        path: '/library/dir1',
+        profileIds: <String>['profile-a', 'profile-b'],
+        tagIds: <String>['tag-a', 'tag-b'],
+      );
+      await seedMedia(
+        'media-1',
+        'dir1',
+        tagIds: <String>['tag-a', 'tag-b'],
+      );
+
+      final counters = _WriteCounters();
+      ProfileScopedSources countingSources(String profileId) {
+        final intact = sourcesFor(profileId);
+        return ProfileScopedSources(
+          directories: _CountingDirectoryDataSource(
+            database,
+            profileId: profileId,
+            directoryStoreBuilder: (_) => directoryStore,
+            tagStoreBuilder: (_) => tagStore,
+            counters: counters,
+          ),
+          media: _CountingMediaDataSource(
+            database,
+            profileId: profileId,
+            mediaStoreBuilder: (_) => mediaStore,
+            directoryStoreBuilder: (_) => directoryStore,
+            tagStoreBuilder: (_) => tagStore,
+            counters: counters,
+          ),
+          tags: intact.tags,
+          favorites: intact.favorites,
+          filters: intact.filters,
+        );
+      }
+      // Seeding writes straight to the stores, bypassing the counting
+      // wrappers; reset anyway so the assertions below measure only the
+      // use-case invocation.
+      counters.reset();
+
+      final notified = <Set<String>>[];
+      await SetDirectoryProfilesUseCase(
+        countingSources,
+        onScopeChanged: notified.add,
+      )('/library/dir1', <String>{'profile-b', 'profile-a'});
+
+      expect(counters.updateDirectoryCalls, isZero);
+      expect(notified, isEmpty);
+      expect(counters.directoryTagsBatchCalls, isZero);
+      expect(counters.mediaTagsBatchCalls, isZero);
+
+      final persisted = await directoryStore.getByDirectoryId('dir1');
+      expect(persisted, isNotNull);
+      expect(
+        persisted!.profileIds.toSet(),
+        equals(<String>{'profile-a', 'profile-b'}),
+      );
+      expect(persisted.tagIds.toSet(), equals(<String>{'tag-a', 'tag-b'}));
+      expect(persisted.bookmarkData, 'bookmark-dir1');
+      expect(persisted.lastScanAt, DateTime(2024, 2, 1));
+      final media = await mediaStore.getByMediaId('media-1');
+      expect(media, isNotNull);
+      expect(media!.tagIds.toSet(), equals(<String>{'tag-a', 'tag-b'}));
+    },
+  );
+
+  test(
+    'same-cardinality membership replacement still persists, notifies, '
+    'and cleans removed-profile tags',
+    () async {
+      await seedTag('tag-a', 'profile-a');
+      await seedTag('tag-b', 'profile-b');
+      await seedTag('tag-c', 'profile-c');
+      await seedDirectory(
+        id: 'dir1',
+        path: '/library/dir1',
+        profileIds: <String>['profile-a', 'profile-b'],
+        tagIds: <String>['tag-a', 'tag-b'],
+      );
+      await seedMedia(
+        'media-1',
+        'dir1',
+        tagIds: <String>['tag-a', 'tag-b'],
+      );
+
+      final counters = _WriteCounters();
+      ProfileScopedSources countingSources(String profileId) {
+        final intact = sourcesFor(profileId);
+        return ProfileScopedSources(
+          directories: _CountingDirectoryDataSource(
+            database,
+            profileId: profileId,
+            directoryStoreBuilder: (_) => directoryStore,
+            tagStoreBuilder: (_) => tagStore,
+            counters: counters,
+          ),
+          media: _CountingMediaDataSource(
+            database,
+            profileId: profileId,
+            mediaStoreBuilder: (_) => mediaStore,
+            directoryStoreBuilder: (_) => directoryStore,
+            tagStoreBuilder: (_) => tagStore,
+            counters: counters,
+          ),
+          tags: intact.tags,
+          favorites: intact.favorites,
+          filters: intact.filters,
+        );
+      }
+      counters.reset();
+
+      final notified = <Set<String>>[];
+      await SetDirectoryProfilesUseCase(
+        countingSources,
+        onScopeChanged: notified.add,
+      )('/library/dir1', <String>{'profile-b', 'profile-c'});
+
+      expect(counters.updateDirectoryCalls, 1);
+      expect(notified, hasLength(1));
+      expect(
+        notified.single,
+        equals(<String>{'profile-a', 'profile-b', 'profile-c'}),
+      );
+      expect(counters.directoryTagsBatchCalls, greaterThanOrEqualTo(1));
+      expect(counters.mediaTagsBatchCalls, greaterThanOrEqualTo(1));
+
+      final persisted = await directoryStore.getByDirectoryId('dir1');
+      expect(persisted, isNotNull);
+      expect(
+        persisted!.profileIds.toSet(),
+        equals(<String>{'profile-b', 'profile-c'}),
+      );
+      expect(
+        persisted.tagIds,
+        equals(<String>['tag-b']),
+        reason: 'profile-a loses its tag assignments; survivor keeps its own',
+      );
+      expect(persisted.bookmarkData, 'bookmark-dir1');
+      expect(persisted.lastScanAt, DateTime(2024, 2, 1));
+      final media = await mediaStore.getByMediaId('media-1');
+      expect(media, isNotNull);
+      expect(media!.tagIds, equals(<String>['tag-b']));
     },
   );
 }

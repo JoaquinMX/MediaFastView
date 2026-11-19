@@ -317,5 +317,109 @@ void main() {
       );
       await _dismissMenu(tester);
     });
+
+    testWidgets(
+        'load error keeps the fallback text and exposes an unavailable '
+        'affordance', (tester) async {
+      final fixture = _SwitcherFixture();
+      final container = fixture.container(
+        activeId: 'pa',
+        extra: <Override>[
+          profilesProvider.overrideWith(
+            (ref) => Future<List<ProfileEntity>>.error(
+              StateError('simulated load failure'),
+            ),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      await fixture.pump(
+        tester,
+        container,
+        const ProfileSwitcher(fallbackTitle: 'Library'),
+      );
+      await tester.pumpAndSettle();
+
+      // The fallback text is unchanged, with a non-tappable unavailable
+      // signal beside it instead of a switcher menu.
+      expect(find.text('Library'), findsOneWidget);
+      expect(find.byIcon(Icons.cloud_off_outlined), findsOneWidget);
+      expect(find.byTooltip('Switch profile'), findsNothing);
+      final icon = tester.widget<Icon>(find.byIcon(Icons.cloud_off_outlined));
+      expect(icon.semanticLabel, 'Profiles unavailable');
+      expect(
+        find.byWidgetPredicate(
+          (widget) =>
+              widget is Semantics &&
+              (widget.properties.label ?? '').contains(
+                'profiles unavailable',
+              ),
+          description: 'unavailable semantics',
+        ),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets(
+        'missing active profile keeps the fallback text and exposes an '
+        'unavailable affordance', (tester) async {
+      final fixture = _SwitcherFixture();
+      await fixture.seed([
+        _profile('pa', 'Alpha'),
+        _profile('pb', 'Beta'),
+      ]);
+      final container = fixture.container(activeId: 'px');
+      addTearDown(container.dispose);
+
+      await fixture.pump(
+        tester,
+        container,
+        const ProfileSwitcher(fallbackTitle: 'Library'),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Library'), findsOneWidget);
+      expect(find.byIcon(Icons.cloud_off_outlined), findsOneWidget);
+      expect(find.byTooltip('Switch profile'), findsNothing);
+      final missingIcon = tester.widget<Icon>(
+        find.byIcon(Icons.cloud_off_outlined),
+      );
+      expect(missingIcon.semanticLabel, 'Profiles unavailable');
+      expect(
+        find.byWidgetPredicate(
+          (widget) =>
+              widget is Semantics &&
+              (widget.properties.label ?? '').contains(
+                'profiles unavailable',
+              ),
+          description: 'unavailable semantics',
+        ),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets('loading keeps the bare fallback with no menu yet',
+        (tester) async {
+      final fixture = _SwitcherFixture();
+      await fixture.seed([
+        _profile('pa', 'Alpha'),
+        _profile('pb', 'Beta'),
+      ]);
+      final container = fixture.container(activeId: 'pa');
+      addTearDown(container.dispose);
+
+      await fixture.pump(
+        tester,
+        container,
+        const ProfileSwitcher(fallbackTitle: 'Library'),
+      );
+
+      expect(find.text('Library'), findsOneWidget);
+      expect(find.byIcon(Icons.cloud_off_outlined), findsNothing);
+
+      await tester.pumpAndSettle();
+      expect(find.text('Alpha'), findsOneWidget);
+    });
   });
 }

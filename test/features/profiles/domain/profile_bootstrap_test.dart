@@ -471,5 +471,154 @@ void main() {
       );
       expect(harness.store.writeCalls, 0);
     });
+
+    test('a profiles failure waits for a gated store read before surfacing',
+        () async {
+      final harness = _Harness(stored: 'p-second');
+      addTearDown(() {
+        unawaited(harness.database.close());
+      });
+      await harness.seedTwoProfiles();
+      harness.collectionStore.getAllError = StateError('profiles unavailable');
+      final storeRelease = Completer<void>();
+      harness.store.readGate = storeRelease;
+
+      final pending = harness.bootstrap.resolve();
+      var settled = false;
+      unawaited(
+        pending.then<void>(
+          (_) => settled = true,
+          onError: (Object error, StackTrace stack) => settled = true,
+        ),
+      );
+      await _yield(10);
+      expect(
+        harness.collectionStore.getAllFinished,
+        isTrue,
+        reason: 'the profiles branch already failed fast',
+      );
+      expect(harness.store.readFinished, isFalse);
+      expect(settled, isFalse);
+      expect(harness.store.writeCalls, 0);
+
+      storeRelease.complete();
+      await expectLater(pending, throwsA(isA<PersistenceError>()));
+      expect(settled, isTrue);
+      expect(harness.store.readFinished, isTrue);
+      expect(harness.store.writeCalls, 0);
+      expect(
+        harness.collectionStore.rows,
+        hasLength(2),
+        reason: 'the failed resolve must not add or drop rows',
+      );
+    });
+
+    test('a store failure waits for a gated profile load before surfacing',
+        () async {
+      final harness = _Harness();
+      addTearDown(() {
+        unawaited(harness.database.close());
+      });
+      await harness.seedTwoProfiles();
+      final storeFailure = StateError('preferences unavailable');
+      harness.store.readError = storeFailure;
+      final profilesRelease = Completer<void>();
+      harness.collectionStore.getAllGate = profilesRelease;
+
+      final pending = harness.bootstrap.resolve();
+      var settled = false;
+      unawaited(
+        pending.then<void>(
+          (_) => settled = true,
+          onError: (Object error, StackTrace stack) => settled = true,
+        ),
+      );
+      await _yield(10);
+      expect(
+        harness.store.readFinished,
+        isTrue,
+        reason: 'the store branch already failed fast',
+      );
+      expect(harness.collectionStore.getAllFinished, isFalse);
+      expect(settled, isFalse);
+      expect(harness.store.writeCalls, 0);
+
+      profilesRelease.complete();
+      await expectLater(pending, throwsA(same(storeFailure)));
+      expect(settled, isTrue);
+      expect(harness.collectionStore.getAllFinished, isTrue);
+      expect(harness.store.writeCalls, 0);
+      expect(
+        harness.collectionStore.rows,
+        hasLength(2),
+        reason: 'the failed resolve must not add or drop rows',
+      );
+    });
+
+    test('dual failure surfacing the profiles failure when it is first in time',
+        () async {
+      final harness = _Harness();
+      addTearDown(() {
+        unawaited(harness.database.close());
+      });
+      await harness.seedTwoProfiles();
+      harness.collectionStore.getAllError = StateError('profiles unavailable');
+      final storeRelease = Completer<void>();
+      harness.store.readGate = storeRelease;
+      harness.store.readError = StateError('preferences unavailable');
+
+      final pending = harness.bootstrap.resolve();
+      var settled = false;
+      unawaited(
+        pending.then<void>(
+          (_) => settled = true,
+          onError: (Object error, StackTrace stack) => settled = true,
+        ),
+      );
+      await _yield(10);
+      expect(harness.collectionStore.getAllFinished, isTrue);
+      expect(harness.store.readFinished, isFalse);
+      expect(settled, isFalse);
+
+      storeRelease.complete();
+      await expectLater(pending, throwsA(isA<PersistenceError>()));
+      expect(settled, isTrue);
+      expect(harness.store.readFinished, isTrue);
+      expect(harness.collectionStore.getAllFinished, isTrue);
+      expect(harness.store.writeCalls, 0);
+    });
+
+    test('dual failure surfacing the store failure when it is first in time',
+        () async {
+      final harness = _Harness();
+      addTearDown(() {
+        unawaited(harness.database.close());
+      });
+      await harness.seedTwoProfiles();
+      final storeFailure = StateError('preferences unavailable');
+      harness.store.readError = storeFailure;
+      final profilesRelease = Completer<void>();
+      harness.collectionStore.getAllGate = profilesRelease;
+      harness.collectionStore.getAllError = StateError('profiles unavailable');
+
+      final pending = harness.bootstrap.resolve();
+      var settled = false;
+      unawaited(
+        pending.then<void>(
+          (_) => settled = true,
+          onError: (Object error, StackTrace stack) => settled = true,
+        ),
+      );
+      await _yield(10);
+      expect(harness.store.readFinished, isTrue);
+      expect(harness.collectionStore.getAllFinished, isFalse);
+      expect(settled, isFalse);
+
+      profilesRelease.complete();
+      await expectLater(pending, throwsA(same(storeFailure)));
+      expect(settled, isTrue);
+      expect(harness.collectionStore.getAllFinished, isTrue);
+      expect(harness.store.writeCalls, 0);
+    });
   });
 }

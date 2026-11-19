@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../../core/error/app_error.dart';
+import '../../../../core/services/logging_service.dart';
 import '../../../../shared/providers/profile_providers.dart';
 import '../../../../shared/providers/repository_providers.dart';
 import '../../../media_library/domain/entities/directory_entity.dart';
@@ -12,6 +13,48 @@ import '../../domain/profile_validation.dart';
 /// This is how a folder is shared: ticking another profile makes it appear there
 /// with no folder picker and no rescan, because it is the same row underneath —
 /// same bookmark, same scan cache.
+/// Basename of [path] (the last non-empty `/`- or `\`-separated segment).
+String _basenameOf(String path) {
+  final parts = path
+      .split(RegExp(r'[/\\]'))
+      .where((segment) => segment.isNotEmpty)
+      .toList(growable: false);
+  return parts.isEmpty ? path : parts.last;
+}
+
+/// One path segment: no separators, whitespace limited to interior single
+/// spaces, and no `:;,()[]` or quotes, so a trailing `: cause` or
+/// `, path = '...'` never merges into the redacted span while
+/// `My Photos`-style interior spaces stay one segment.
+const String _pathSegment =
+    "[^/\\\\\\s:'\";,\\[\\]()]+(?: +[^/\\\\\\s:'\";,\\[\\]()]+)*";
+
+/// Matches `C:\...`, `C:/...`, `\\server\share\...` and `\rooted\...` forms.
+final RegExp _windowsAbsolutePattern = RegExp(
+  "(?:[A-Za-z]:[\\\\/]|\\\\\\\\|\\\\)"
+  "(?:$_pathSegment)"
+  "(?:[\\\\/](?:$_pathSegment))*",
+);
+
+/// Matches `/`-rooted runs, including segments with interior spaces.
+final RegExp _unixAbsolutePattern = RegExp(
+  "/(?:$_pathSegment)(?:/(?:$_pathSegment))*",
+);
+
+/// Redacts absolute paths in [message] down to their basenames. Log lines
+/// stay greppable without carrying the home directory (and username) into
+/// device logs. The user-facing snackbar keeps the full message.
+String _redactPaths(String message) {
+  final withoutWindows = message.replaceAllMapped(
+    _windowsAbsolutePattern,
+    (match) => _basenameOf(match.group(0)!),
+  );
+  return withoutWindows.replaceAllMapped(
+    _unixAbsolutePattern,
+    (match) => _basenameOf(match.group(0)!),
+  );
+}
+
 class DirectoryProfileDialog extends ConsumerStatefulWidget {
   const DirectoryProfileDialog({super.key, required this.directory});
 
@@ -78,7 +121,7 @@ class _DirectoryProfileDialogState
       ),
       actions: <Widget>[
         TextButton(
-          onPressed: () => Navigator.of(context).pop(),
+          onPressed: _saving ? null : () => Navigator.of(context).pop(),
           child: const Text('Cancel'),
         ),
         FilledButton(
@@ -118,11 +161,18 @@ class _DirectoryProfileDialogState
     final container = ProviderScope.containerOf(context, listen: false);
     setState(() => _saving = true);
     try {
-      await ref.read(setDirectoryProfilesUseCaseProvider)(
+      await container.read(setDirectoryProfilesUseCaseProvider)(
         widget.directory.path,
         submitted,
       );
     } on ProfileValidationException catch (error) {
+      LoggingService.instance.warning(
+        'Directory profiles validation failed: '
+        '${_redactPaths('$error')}',
+      );
+      // Refresh even though nothing committed: the row may have been removed
+      // concurrently, so converge the library instead of leaving it stale.
+      container.invalidate(trackedDirectoriesProvider);
       // The dialog may have been dismissed mid-save, which disposes ref:
       // never touch ref (or setState) once unmounted.
       if (!mounted) {
@@ -132,7 +182,34 @@ class _DirectoryProfileDialogState
         context,
       ).showSnackBar(SnackBar(content: Text(error.message)));
       return;
-    } on PersistenceError {
+    } on PersistenceError catch (error) {
+      LoggingService.instance.warning(
+        'Directory profiles save failed: ${_redactPaths('$error')}',
+      );
+      // The membership may already be committed below the storage failure, so
+      // refresh through the captured container even on this path.
+      container.invalidate(trackedDirectoriesProvider);
+      if (!mounted) {
+        return;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Could not save changes. Please try again.'),
+        ),
+      );
+      return;
+    } catch (error, stackTrace) {
+      // Any other throw (a raw Isar open error from `_ensureReady()` before
+      // the data-source try, or a scope notification after the committed
+      // write): an unawaited onPressed future must not die as an unhandled
+      // zone error with zero feedback. The membership may already be
+      // committed, so refresh through the captured container even here.
+      LoggingService.instance.error(
+        'Directory profiles save failed (${error.runtimeType}): '
+        '${_redactPaths('$error')}',
+        <String, dynamic>{'stackTrace': _redactPaths('$stackTrace')},
+      );
+      container.invalidate(trackedDirectoriesProvider);
       if (!mounted) {
         return;
       }
