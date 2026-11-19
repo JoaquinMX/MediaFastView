@@ -2,12 +2,12 @@ import 'package:media_fast_view/features/media_library/domain/entities/directory
 import 'package:media_fast_view/features/media_library/domain/entities/media_entity.dart';
 import 'package:media_fast_view/features/media_library/domain/repositories/directory_repository.dart';
 import 'package:media_fast_view/features/media_library/domain/repositories/media_repository.dart';
+import 'package:path/path.dart' as p;
 import 'package:media_fast_view/features/thumbnails/data/thumbnail_coordinator.dart';
 import 'package:media_fast_view/features/thumbnails/data/thumbnail_disk_cache.dart';
 import 'package:media_fast_view/features/thumbnails/domain/thumbnail_batch_progress.dart';
 import 'package:media_fast_view/features/thumbnails/domain/thumbnail_request.dart';
 import 'package:media_fast_view/features/thumbnails/domain/thumbnail_result.dart';
-import 'package:media_fast_view/shared/utils/bookmark_resolver.dart';
 
 typedef ThumbnailBatchProgressCallback =
     void Function(ThumbnailBatchProgress progress);
@@ -43,14 +43,21 @@ class GenerateThumbnailsUseCase {
     } on ThumbnailCancelledException {
       return _finishCancelled(total: 0, onProgress: onProgress);
     }
+
+    // Single pass: filtering builds the work list and its size together
+    // (previously one pass to count the cancelled total, another to list).
+    // No awaits land inside, so the cancellation check below observes the
+    // same state as before.
+    final media = <MediaEntity>[];
+    for (final item in allMedia) {
+      if (_supportsThumbnails(item)) {
+        media.add(item);
+      }
+    }
     if (cancellationToken.isCancelled) {
-      return _finishCancelled(
-        total: allMedia.where(_supportsThumbnails).length,
-        onProgress: onProgress,
-      );
+      return _finishCancelled(total: media.length, onProgress: onProgress);
     }
 
-    final media = allMedia.where(_supportsThumbnails).toList(growable: false);
     if (media.isEmpty) {
       return _finishEmpty(
         cancellationToken: cancellationToken,
@@ -83,6 +90,36 @@ class GenerateThumbnailsUseCase {
     );
     onProgress?.call(progress);
 
+    // Index bookmarked roots once (deepest first, stable on ties) instead
+    // of scanning every directory — including bookmark-less ones — per item.
+    // Semantics match resolveBookmarkForPath: the longest covering root wins,
+    // ties keep directory order, and the first covering root short-circuits.
+    final bookmarkedRoots = <_BookmarkedRoot>[];
+    for (var i = 0; i < directories.length; i++) {
+      final bookmark = directories[i].bookmarkData;
+      if (bookmark != null) {
+        bookmarkedRoots.add(
+          _BookmarkedRoot(
+            path: directories[i].path,
+            bookmarkData: bookmark,
+            index: i,
+          ),
+        );
+      }
+    }
+    bookmarkedRoots.sort((left, right) {
+      final byLength = right.path.length.compareTo(left.path.length);
+      return byLength != 0 ? byLength : left.index.compareTo(right.index);
+    });
+    String? resolveBookmark(String path) {
+      for (final root in bookmarkedRoots) {
+        if (path == root.path || p.isWithin(root.path, path)) {
+          return root.bookmarkData;
+        }
+      }
+      return null;
+    }
+
     for (final item in media) {
       if (cancellationToken.isCancelled) {
         break;
@@ -91,8 +128,7 @@ class GenerateThumbnailsUseCase {
       onProgress?.call(progress);
 
       try {
-        final bookmark =
-            item.bookmarkData ?? resolveBookmarkForPath(item.path, directories);
+        final bookmark = item.bookmarkData ?? resolveBookmark(item.path);
         attemptedAny = true;
         final result = await _coordinator.load(
           ThumbnailRequest.fromMedia(
@@ -204,4 +240,18 @@ class GenerateThumbnailsUseCase {
   bool _supportsThumbnails(MediaEntity media) {
     return media.type == MediaType.image || media.type == MediaType.video;
   }
+}
+
+/// A library root carrying a security-scoped bookmark, with its original
+/// directory order for stable tie-breaking between equal-length paths.
+class _BookmarkedRoot {
+  const _BookmarkedRoot({
+    required this.path,
+    required this.bookmarkData,
+    required this.index,
+  });
+
+  final String path;
+  final String bookmarkData;
+  final int index;
 }

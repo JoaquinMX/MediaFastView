@@ -591,4 +591,54 @@ void main() {
     expect(result.generated, 1);
     expect(countingCache.trims, 1);
   });
+
+  test('resolves the deepest bookmarked root for nested libraries', () async {
+    DirectoryEntity directory(
+      String id,
+      String path, {
+      String? bookmark,
+    }) {
+      return DirectoryEntity(
+        id: id,
+        path: path,
+        name: id,
+        thumbnailPath: null,
+        tagIds: const <String>[],
+        lastModified: DateTime.utc(2025),
+        bookmarkData: bookmark,
+      );
+    }
+
+    final useCase = GenerateThumbnailsUseCase(
+      mediaRepository: _MediaRepositoryFake(<MediaEntity>[
+        _media('/Photos/2024/nested.jpg', MediaType.image),
+        _media('/Photos/top.jpg', MediaType.image),
+        _media('/Unrelated/outside.jpg', MediaType.image),
+      ]),
+      directoryRepository: _DirectoryRepositoryFake(<DirectoryEntity>[
+        directory('root', '/Photos', bookmark: 'root-bookmark'),
+        directory('nested', '/Photos/2024', bookmark: 'nested-bookmark'),
+        // Bookmark-less directories never resolve, however deep.
+        directory('plain', '/Unrelated'),
+      ]),
+      coordinator: coordinator,
+      cache: cache,
+    );
+
+    final result = await useCase(
+      cancellationToken: ThumbnailCancellationToken(),
+    );
+
+    expect(result.status, ThumbnailBatchStatus.completed);
+    expect(result.total, 3);
+    expect(generator.requests, hasLength(3));
+    final bookmarksByPath = <String, String?>{
+      for (final request in generator.requests)
+        request.path: request.bookmarkData,
+    };
+    // Deepest covering root wins; uncovered paths resolve to null.
+    expect(bookmarksByPath['/Photos/2024/nested.jpg'], 'nested-bookmark');
+    expect(bookmarksByPath['/Photos/top.jpg'], 'root-bookmark');
+    expect(bookmarksByPath['/Unrelated/outside.jpg'], isNull);
+  });
 }
