@@ -342,7 +342,9 @@ class MaximumPrecisionIndexTile extends ConsumerWidget {
       await ref
           .read(settingsViewModelProvider.notifier)
           .clearMaximumPrecisionIndex();
-      ref.invalidate(maximumPrecisionCacheSizeProvider);
+      // No extra invalidate here: the view model already invalidates
+      // [maximumPrecisionCacheSizeProvider] after clearing, and a second
+      // invalidate would recompute the cache size twice.
       if (!context.mounted) {
         return;
       }

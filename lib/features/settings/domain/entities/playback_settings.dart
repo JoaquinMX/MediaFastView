@@ -29,4 +29,17 @@ class PlaybackSettings {
       startMuted: startMuted ?? this.startMuted,
     );
   }
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        (other is PlaybackSettings &&
+            other.autoplayVideos == autoplayVideos &&
+            other.loopVideos == loopVideos &&
+            other.startMuted == startMuted);
+  }
+
+  @override
+  int get hashCode =>
+      Object.hash(autoplayVideos, loopVideos, startMuted);
 }

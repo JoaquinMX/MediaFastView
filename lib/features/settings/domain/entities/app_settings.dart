@@ -9,6 +9,7 @@ const int slideshowControlsHideDelayMinSeconds = 1;
 const int slideshowControlsHideDelayMaxSeconds = 30;
 
 /// Aggregates user preferences that can be configured from the settings UI.
+@immutable
 class AppSettings {
   const AppSettings({
     required this.themeMode,
@@ -95,4 +96,39 @@ class AppSettings {
           slideshowControlsHideDelay ?? this.slideshowControlsHideDelay,
     );
   }
+
+  @override
+  bool operator ==(Object other) {
+    return identical(this, other) ||
+        (other is AppSettings &&
+            other.themeMode == themeMode &&
+            other.thumbnailDiskCacheEnabled == thumbnailDiskCacheEnabled &&
+            other.imageLookupHistoryEnabled == imageLookupHistoryEnabled &&
+            other.mediaLookupMode == mediaLookupMode &&
+            other.videoFrameLookupPrecision == videoFrameLookupPrecision &&
+            other.deleteFromSourceEnabled == deleteFromSourceEnabled &&
+            other.playbackSettings == playbackSettings &&
+            other.autoNavigateSiblingDirectories ==
+                autoNavigateSiblingDirectories &&
+            other.navigateToSiblingAfterDirectoryDelete ==
+                navigateToSiblingAfterDirectoryDelete &&
+            other.showDirectoryTaggedMediaCounts ==
+                showDirectoryTaggedMediaCounts &&
+            other.slideshowControlsHideDelay == slideshowControlsHideDelay);
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    themeMode,
+    thumbnailDiskCacheEnabled,
+    imageLookupHistoryEnabled,
+    mediaLookupMode,
+    videoFrameLookupPrecision,
+    deleteFromSourceEnabled,
+    playbackSettings,
+    autoNavigateSiblingDirectories,
+    navigateToSiblingAfterDirectoryDelete,
+    showDirectoryTaggedMediaCounts,
+    slideshowControlsHideDelay,
+  );
 }
