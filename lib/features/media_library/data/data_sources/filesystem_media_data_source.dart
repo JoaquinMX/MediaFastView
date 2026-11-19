@@ -12,6 +12,7 @@ import '../../../../shared/utils/bookmark_resolver.dart';
 import '../../../../shared/utils/media_id_utils.dart';
 import '../models/media_model.dart';
 import '../../domain/entities/media_entity.dart';
+import '../../domain/repositories/paged_media_repository.dart';
 import '../isar/isar_media_data_source.dart';
 
 /// Result of permission validation for directory access
@@ -702,14 +703,27 @@ class FilesystemMediaDataSource {
     );
 
     // If we have a shared preferences data source, merge tagIds from persisted data
+    // through bounded primary-key lookups: one resolve per 256 scanned ids,
+    // merged back in scan order. Never loads the whole profile library.
     List<MediaModel> mediaWithTags = allMedia;
-    if (mediaPersistence != null) {
-      final existingMedia = await mediaPersistence.getMedia();
-      final existingMediaMap = {for (final m in existingMedia) m.id: m};
+    if (mediaPersistence != null && allMedia.isNotEmpty) {
+      final scannedIds = <String>[for (final m in allMedia) m.id];
+      final persistedById = <String, MediaModel>{};
+      for (var index = 0;
+          index < scannedIds.length;
+          index += PagedMediaRepository.maxResolvedIds) {
+        final end = (index + PagedMediaRepository.maxResolvedIds)
+            .clamp(0, scannedIds.length);
+        final chunk = scannedIds.sublist(index, end);
+        final resolved = await mediaPersistence.resolveMediaByIds(chunk);
+        for (final m in resolved) {
+          persistedById[m.id] = m;
+        }
+      }
 
       // Convert entities back to models for persistence, merging tagIds from persisted data
       mediaWithTags = allMedia.map((entity) {
-        final existing = existingMediaMap[entity.id];
+        final existing = persistedById[entity.id];
         return MediaModel(
           id: entity.id,
           path: entity.path,
@@ -726,9 +740,10 @@ class FilesystemMediaDataSource {
       }).toList();
     }
 
-    if (tagIds.isEmpty) return mediaWithTags;
+    final requestedTags = tagIds.toSet();
+    if (requestedTags.isEmpty) return mediaWithTags;
     return mediaWithTags
-        .where((media) => media.tagIds.any((tagId) => tagIds.contains(tagId)))
+        .where((media) => media.tagIds.any(requestedTags.contains))
         .toList();
   }
 }

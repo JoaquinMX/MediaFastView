@@ -2,6 +2,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_fast_view/core/services/bookmark_service.dart';
@@ -18,6 +19,7 @@ import 'package:media_fast_view/features/media_library/domain/entities/tag_entit
 import 'package:media_fast_view/features/media_library/domain/repositories/directory_repository.dart';
 import 'package:media_fast_view/features/media_library/domain/repositories/media_repository.dart';
 import 'package:media_fast_view/features/media_library/domain/repositories/tag_repository.dart';
+import 'package:media_fast_view/features/media_library/domain/use_cases/remove_directory_use_case.dart';
 import 'package:media_fast_view/features/media_library/presentation/models/directory_preview.dart';
 import 'package:media_fast_view/features/media_library/presentation/providers/directory_cover_providers.dart';
 import 'package:media_fast_view/features/media_library/presentation/providers/directory_preview_providers.dart';
@@ -181,8 +183,7 @@ class _ScreenMediaRepository implements MediaRepository {
   @override
   Future<BatchUpdateResult> updateMediaTagsBatch(
     Map<String, List<String>> mediaTags,
-  ) async =>
-      BatchUpdateResult(successfulIds: mediaTags.keys.toList());
+  ) async => BatchUpdateResult(successfulIds: mediaTags.keys.toList());
 
   @override
   Future<void> removeMediaNotInDirectories(List<String> directoryIds) async {}
@@ -289,6 +290,12 @@ Future<ProviderContainer> _pumpDirectoryGridScreen(
   Set<String> inaccessiblePaths = const {},
 }) async {
   SharedPreferences.setMockInitialValues(const <String, Object>{});
+  // Hoisted so the remove-directory use case below shares the same fakes.
+  // The fake use case keeps directory removal hermetic: the production
+  // wiring would consult FakeIsarDatabase-backed stores (database.open() +
+  // security-scope scans) that never complete in widget tests.
+  final screenMediaRepository = _ScreenMediaRepository();
+  final screenFavoritesRepository = _ScreenFavoritesRepository();
   final container = ProviderContainer(
     overrides: [
       isarDatabaseProvider.overrideWithValue(FakeIsarDatabase()),
@@ -313,13 +320,23 @@ Future<ProviderContainer> _pumpDirectoryGridScreen(
         (ref) => DirectoryRepositoryNotifier(directoryRepository),
       ),
       mediaRepositoryProvider.overrideWith(
-        (ref) => MediaRepositoryNotifier(_ScreenMediaRepository()),
+        (ref) => MediaRepositoryNotifier(screenMediaRepository),
       ),
       favoritesRepositoryProvider.overrideWith(
-        (ref) => FavoritesRepositoryNotifier(_ScreenFavoritesRepository()),
+        (ref) => FavoritesRepositoryNotifier(screenFavoritesRepository),
       ),
       tagRepositoryProvider.overrideWith(
         (ref) => TagRepositoryNotifier(_ScreenTagRepository()),
+      ),
+      removeDirectoryUseCaseProvider.overrideWith(
+        (ref) => RemoveDirectoryUseCase(
+          directoryRepository,
+          screenMediaRepository,
+          screenFavoritesRepository,
+          null,
+          null,
+          (_) async => true,
+        ),
       ),
       showDirectoryTaggedMediaCountsProvider.overrideWith((ref) => false),
     ],
@@ -343,8 +360,9 @@ void main() {
   });
 
   tearDown(() {
-    VisibilityDetectorController.instance.updateInterval =
-        const Duration(milliseconds: 500);
+    VisibilityDetectorController.instance.updateInterval = const Duration(
+      milliseconds: 500,
+    );
   });
 
   test('marquee coalesces N same-frame moves into one emission', () {
@@ -355,9 +373,7 @@ void main() {
     var emissions = 0;
     // No immediate fire: every emission below maps to exactly one operation.
     viewModel.addListener((_) => emissions++, fireImmediately: false);
-    final geometry = <String, Rect>{
-      '1': const Rect.fromLTWH(0, 0, 100, 100),
-    };
+    final geometry = <String, Rect>{'1': const Rect.fromLTWH(0, 0, 100, 100)};
     viewModel.startMarquee(
       baseSelection: const <String>{},
       dragStart: Offset.zero,
@@ -398,8 +414,9 @@ void main() {
     expect(emissions, 6);
   });
 
-  testWidgets('renders directories in sibling order from the real view model',
-      (tester) async {
+  testWidgets('renders directories in sibling order from the real view model', (
+    tester,
+  ) async {
     final directoryRepository = _ScreenDirectoryRepository([
       _directory('1', 'Directory 1', '/dir1'),
       _directory('2', 'Directory 2', '/dir2'),
@@ -419,13 +436,13 @@ void main() {
         .toList();
     expect(tiles.map((tile) => tile.directory.id).toList(), ['1', '2', '3']);
 
-    final state =
-        container.read(directoryViewModelProvider) as DirectoryLoaded;
+    final state = container.read(directoryViewModelProvider) as DirectoryLoaded;
     expect(state.directories.map((dir) => dir.id).toList(), ['1', '2', '3']);
   });
 
-  testWidgets('selection survives sort without a catalog refetch',
-      (tester) async {
+  testWidgets('selection survives sort without a catalog refetch', (
+    tester,
+  ) async {
     final directoryRepository = _ScreenDirectoryRepository([
       _directory('1', 'Directory 1', '/dir1'),
       _directory('2', 'Directory 2', '/dir2'),
@@ -438,17 +455,16 @@ void main() {
     await tester.pump(const Duration(milliseconds: 100));
     final callsAfterLoad = directoryRepository.getDirectoriesCallCount;
 
-    container
-        .read(directoryViewModelProvider.notifier)
-        .selectDirectoryRange(const ['1']);
+    container.read(directoryViewModelProvider.notifier).selectDirectoryRange(
+      const ['1'],
+    );
     await tester.pump();
     expect(find.text('1 selected'), findsOneWidget);
 
     // The tile element for the selected directory is reused (keyed by id).
     final tileBefore = tester.element(
       find.byWidgetPredicate(
-        (widget) =>
-            widget is DirectoryGridItem && widget.directory.id == '1',
+        (widget) => widget is DirectoryGridItem && widget.directory.id == '1',
       ),
     );
 
@@ -459,8 +475,7 @@ void main() {
 
     final tileAfter = tester.element(
       find.byWidgetPredicate(
-        (widget) =>
-            widget is DirectoryGridItem && widget.directory.id == '1',
+        (widget) => widget is DirectoryGridItem && widget.directory.id == '1',
       ),
     );
     expect(identical(tileBefore, tileAfter), isTrue);
@@ -472,8 +487,9 @@ void main() {
     );
   });
 
-  testWidgets('permission panel keeps recovery controls and sibling order',
-      (tester) async {
+  testWidgets('permission panel keeps recovery controls and sibling order', (
+    tester,
+  ) async {
     final directoryRepository = _ScreenDirectoryRepository([
       _directory('1', 'Directory 1', '/dir1'),
       _directory('2', 'Directory 2', '/dir2'),
@@ -500,8 +516,9 @@ void main() {
     expect(state, isA<DirectoryPermissionRevoked>());
   });
 
-  testWidgets('marquee overlay shows and clears; scroll and resize keep state',
-      (tester) async {
+  testWidgets('marquee overlay shows and clears; scroll and resize keep state', (
+    tester,
+  ) async {
     Set<String> selectedIds(ProviderContainer container) {
       final state = container.read(directoryViewModelProvider);
       return switch (state) {
@@ -571,10 +588,7 @@ void main() {
       final active = selectionState as DirectorySelectionActive;
       // Real geometry check: cached rects are the laid-out tiles translated
       // into overlay coordinates (one shared offset for every tile).
-      expect(
-        active.cachedItemRects.keys.toSet(),
-        containsAll(expectedTileIds),
-      );
+      expect(active.cachedItemRects.keys.toSet(), containsAll(expectedTileIds));
       Offset? overlayOrigin;
       for (var i = 0; i < expectedTileIds.length; i++) {
         final Rect? maybeCached = active.cachedItemRects[expectedTileIds[i]];
@@ -622,11 +636,7 @@ void main() {
 
     /// Global rects of the currently laid-out tiles, in grid order.
     List<Rect> laidOutTileRects() => <Rect>[
-      for (
-        var i = 0;
-        i < find.byType(DirectoryGridItem).evaluate().length;
-        i++
-      )
+      for (var i = 0; i < find.byType(DirectoryGridItem).evaluate().length; i++)
         tester.getRect(find.byType(DirectoryGridItem).at(i)),
     ];
 
@@ -672,8 +682,9 @@ void main() {
           continue;
         }
         final sharedTop = first.top > second.top ? first.top : second.top;
-        final sharedBottom =
-            first.bottom < second.bottom ? first.bottom : second.bottom;
+        final sharedBottom = first.bottom < second.bottom
+            ? first.bottom
+            : second.bottom;
         if (sharedBottom <= sharedTop + 2.0) {
           continue;
         }
@@ -798,4 +809,447 @@ void main() {
       isTrue,
     );
   });
+
+  testWidgets('membership change rebuilds only changed tile and toolbar', (
+    tester,
+  ) async {
+    var catalogBuilds = 0;
+    Future<ProviderContainer> pumpCounting(
+      WidgetTester tester, {
+      required _ScreenDirectoryRepository directoryRepository,
+    }) async {
+      SharedPreferences.setMockInitialValues(const <String, Object>{});
+      final container = ProviderContainer(
+        overrides: [
+          isarDatabaseProvider.overrideWithValue(FakeIsarDatabase()),
+          activeProfileIdProvider.overrideWith(
+            () => ActiveProfileIdNotifier('profile-1'),
+          ),
+          directoryCoverProvider.overrideWith((ref, path) => null),
+          directoryCoverCandidatesProvider.overrideWith(
+            (ref, query) => const [],
+          ),
+          directoryPreviewCatalogProvider.overrideWith((ref, query) {
+            catalogBuilds++;
+            return const DirectoryPreviewCatalog(
+              previews: <DirectoryPreview>[],
+            );
+          }),
+          localDirectoryDataSourceProvider.overrideWithValue(
+            _ScreenDataSource(inaccessiblePaths: const {}),
+          ),
+          permissionServiceProvider.overrideWithValue(
+            _ScreenPermissionService(),
+          ),
+          directoryRepositoryProvider.overrideWith(
+            (ref) => DirectoryRepositoryNotifier(directoryRepository),
+          ),
+          mediaRepositoryProvider.overrideWith(
+            (ref) => MediaRepositoryNotifier(_ScreenMediaRepository()),
+          ),
+          favoritesRepositoryProvider.overrideWith(
+            (ref) => FavoritesRepositoryNotifier(_ScreenFavoritesRepository()),
+          ),
+          tagRepositoryProvider.overrideWith(
+            (ref) => TagRepositoryNotifier(_ScreenTagRepository()),
+          ),
+          showDirectoryTaggedMediaCountsProvider.overrideWith((ref) => false),
+        ],
+      );
+      addTearDown(container.dispose);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: const MaterialApp(home: DirectoryGridScreen()),
+        ),
+      );
+      return container;
+    }
+
+    final directoryRepository = _ScreenDirectoryRepository([
+      _directory('1', 'Directory 1', '/dir1'),
+      _directory('2', 'Directory 2', '/dir2'),
+      _directory('3', 'Directory 3', '/dir3'),
+      _directory('4', 'Directory 4', '/dir4'),
+    ]);
+    final container = await pumpCounting(
+      tester,
+      directoryRepository: directoryRepository,
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.byType(GridView), findsOneWidget);
+
+    // Establish selection mode before measuring another membership change.
+    container
+        .read(directoryViewModelProvider.notifier)
+        .toggleDirectorySelection('1');
+    await tester.pump();
+    expect(find.text('1 selected'), findsOneWidget);
+    final catalogBuildsAfterEnter = catalogBuilds;
+
+    DirectoryGridItem tileWidget(String id) => tester.widget<DirectoryGridItem>(
+      find.byWidgetPredicate(
+        (widget) => widget is DirectoryGridItem && widget.directory.id == id,
+      ),
+    );
+    Element tileElement(String id) => tester.element(
+      find.byWidgetPredicate(
+        (widget) => widget is DirectoryGridItem && widget.directory.id == id,
+      ),
+    );
+
+    final tile1Before = tileWidget('1');
+    final tile2Before = tileWidget('2');
+    final tile3Before = tileWidget('3');
+    final tile4Before = tileWidget('4');
+    final element1Before = tileElement('1');
+    final element2Before = tileElement('2');
+    final element3Before = tileElement('3');
+    final element4Before = tileElement('4');
+    final tileKeys = <String, GlobalKey>{};
+    for (final id in <String>['1', '2', '3', '4']) {
+      tileElement(id).visitAncestorElements((element) {
+        if (element.widget.runtimeType.toString() == '_DirectoryGridTile') {
+          tileKeys[id] = element.widget.key! as GlobalKey;
+          return false;
+        }
+        return true;
+      });
+    }
+    expect(tileKeys.keys, containsAll(<String>['1', '2', '3', '4']));
+    final gridWidgetBefore = tester.widget<GridView>(find.byType(GridView));
+    final gridElementBefore = tester.element(find.byType(GridView));
+    final accessibleBefore = container
+        .read(directoryGridSliceProvider)
+        .accessible;
+    expect(find.byIcon(Icons.check), findsOneWidget);
+
+    // Per-tile select emissions: provider-call evidence combined below with
+    // widget/element identity and visible affordances (no single signal alone).
+    var tile2Emissions = 0;
+    var tile3Emissions = 0;
+    final sub2 = container.listen<bool>(
+      selectedDirectoryIdsProvider.select((ids) => ids.contains('2')),
+      (_, _) => tile2Emissions++,
+    );
+    final sub3 = container.listen<bool>(
+      selectedDirectoryIdsProvider.select((ids) => ids.contains('3')),
+      (_, _) => tile3Emissions++,
+    );
+    addTearDown(sub2.close);
+    addTearDown(sub3.close);
+
+    // Count rebuilds at the real keyed tile and selection-toolbar elements.
+    final tileBuilds = <String, int>{};
+    var toolbarBuilds = 0;
+    final previousRebuildCallback = debugOnRebuildDirtyWidget;
+    debugOnRebuildDirtyWidget = (element, _) {
+      for (final entry in tileKeys.entries) {
+        if (identical(element.widget.key, entry.value)) {
+          tileBuilds.update(entry.key, (count) => count + 1, ifAbsent: () => 1);
+        }
+      }
+      if (element.widget.runtimeType.toString() ==
+          '_DirectorySelectionAppBar') {
+        toolbarBuilds++;
+      }
+    };
+
+    // Toggle one more tile: changed tile + toolbar count update.
+    try {
+      container
+          .read(directoryViewModelProvider.notifier)
+          .toggleDirectorySelection('2');
+      await tester.pump();
+    } finally {
+      debugOnRebuildDirtyWidget = previousRebuildCallback;
+    }
+
+    // Toolbar reflects the new count (selection boundary rebuilt).
+    expect(find.text('2 selected'), findsOneWidget);
+    expect(find.byIcon(Icons.check), findsNWidgets(2));
+    expect(tileBuilds, <String, int>{'2': 1});
+    expect(toolbarBuilds, 1);
+    expect(tile2Emissions, 1);
+    expect(tile3Emissions, 0);
+
+    // Changed tile rebuilt in place (new widget, same element, flipped flag).
+    final tile2After = tileWidget('2');
+    expect(tile2After.isSelected, isTrue);
+    expect(identical(tile2Before, tile2After), isFalse);
+    expect(identical(element2Before, tileElement('2')), isTrue);
+
+    // Previously selected tile stays selected without rebuilding.
+    final tile1After = tileWidget('1');
+    expect(tile1After.isSelected, isTrue);
+    expect(identical(tile1Before, tile1After), isTrue);
+    expect(identical(element1Before, tileElement('1')), isTrue);
+
+    // Untouched visible tiles do not rebuild or remount.
+    expect(tileWidget('3').isSelected, isFalse);
+    expect(tileWidget('4').isSelected, isFalse);
+    expect(identical(tile3Before, tileWidget('3')), isTrue);
+    expect(identical(tile4Before, tileWidget('4')), isTrue);
+    expect(identical(element3Before, tileElement('3')), isTrue);
+    expect(identical(element4Before, tileElement('4')), isTrue);
+
+    // Grid parent stays quiet and preview catalogs are not refetched:
+    // same GridView widget/element, same accessible list instance, and no
+    // additional catalog builds beyond the selection-mode entry above.
+    expect(
+      identical(
+        gridWidgetBefore,
+        tester.widget<GridView>(find.byType(GridView)),
+      ),
+      isTrue,
+    );
+    expect(
+      identical(gridElementBefore, tester.element(find.byType(GridView))),
+      isTrue,
+    );
+    expect(
+      identical(
+        accessibleBefore,
+        container.read(directoryGridSliceProvider).accessible,
+      ),
+      isTrue,
+    );
+    expect(catalogBuilds, catalogBuildsAfterEnter);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('entering and leaving selection mode updates all checkboxes', (
+    tester,
+  ) async {
+    final directoryRepository = _ScreenDirectoryRepository([
+      _directory('1', 'Directory 1', '/dir1'),
+      _directory('2', 'Directory 2', '/dir2'),
+      _directory('3', 'Directory 3', '/dir3'),
+    ]);
+    final container = await _pumpDirectoryGridScreen(
+      tester,
+      directoryRepository: directoryRepository,
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pump(const Duration(milliseconds: 100));
+
+    DirectoryGridItem tileWidget(String id) => tester.widget<DirectoryGridItem>(
+      find.byWidgetPredicate(
+        (widget) => widget is DirectoryGridItem && widget.directory.id == id,
+      ),
+    );
+
+    // At rest there are no checkbox affordances.
+    expect(find.byIcon(Icons.check), findsNothing);
+    expect(find.byIcon(Icons.circle_outlined), findsNothing);
+    for (final id in <String>['1', '2', '3']) {
+      expect(tileWidget(id).isSelectionMode, isFalse);
+      expect(tileWidget(id).isSelected, isFalse);
+    }
+
+    // Entering selection mode shows a checkbox on every tile.
+    container
+        .read(directoryViewModelProvider.notifier)
+        .toggleDirectorySelection('1');
+    await tester.pump();
+    expect(find.text('1 selected'), findsOneWidget);
+    expect(find.byIcon(Icons.check), findsOneWidget);
+    expect(find.byIcon(Icons.circle_outlined), findsNWidgets(2));
+    for (final id in <String>['1', '2', '3']) {
+      expect(tileWidget(id).isSelectionMode, isTrue);
+    }
+    expect(tileWidget('1').isSelected, isTrue);
+
+    // Leaving selection mode clears every checkbox affordance.
+    container
+        .read(directoryViewModelProvider.notifier)
+        .clearDirectorySelection();
+    await tester.pump();
+    expect(find.text('1 selected'), findsNothing);
+    expect(find.byIcon(Icons.check), findsNothing);
+    expect(find.byIcon(Icons.circle_outlined), findsNothing);
+    for (final id in <String>['1', '2', '3']) {
+      expect(tileWidget(id).isSelectionMode, isFalse);
+      expect(tileWidget(id).isSelected, isFalse);
+    }
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'removal during selection prunes keys post-frame without a build-time provider mutation',
+    (tester) async {
+      final directoryRepository = _ScreenDirectoryRepository([
+        _directory('1', 'Directory 1', '/dir1'),
+        _directory('2', 'Directory 2', '/dir2'),
+        _directory('3', 'Directory 3', '/dir3'),
+      ]);
+      final container = await _pumpDirectoryGridScreen(
+        tester,
+        directoryRepository: directoryRepository,
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.byType(DirectoryGridItem), findsNWidgets(3));
+
+      // Selection active, with marquee geometry cached for every tile.
+      container
+          .read(directoryViewModelProvider.notifier)
+          .toggleDirectorySelection('1');
+      await tester.pump();
+      expect(find.text('1 selected'), findsOneWidget);
+      container
+          .read(directorySelectionViewModelProvider.notifier)
+          .startMarquee(
+            baseSelection: const {'1'},
+            dragStart: Offset.zero,
+            appendMode: false,
+            cachedItemRects: const {
+              '1': Rect.fromLTWH(0, 0, 100, 100),
+              '2': Rect.fromLTWH(110, 0, 100, 100),
+              '3': Rect.fromLTWH(220, 0, 100, 100),
+            },
+          );
+      expect(
+        container.read(directorySelectionViewModelProvider),
+        isA<DirectorySelectionActive>(),
+      );
+
+      // Remove a directory while selection/marquee state is active, then run
+      // the deferred prune frame. _pruneDirectoryItemKeys runs inside the
+      // grid build, so pruning the selection view model synchronously would
+      // throw (provider mutated during build); the post-frame deferral must
+      // keep this quiet.
+      await container
+          .read(directoryViewModelProvider.notifier)
+          .removeDirectory('3');
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(tester.takeException(), isNull);
+      // The tile is gone and selection mode survives for the remaining ids.
+      expect(find.byType(DirectoryGridItem), findsNWidgets(2));
+      expect(find.text('1 selected'), findsOneWidget);
+      // Marquee geometry pruned to the surviving tiles (same post-frame
+      // callback also drops the stale item key and resets the geometry key).
+      final selectionState = container.read(
+        directorySelectionViewModelProvider,
+      );
+      expect(selectionState, isA<DirectorySelectionActive>());
+      final rects =
+          (selectionState as DirectorySelectionActive).cachedItemRects;
+      expect(rects.keys.toSet(), {'1', '2'});
+
+      // Grid stays interactive after the prune.
+      container
+          .read(directoryViewModelProvider.notifier)
+          .toggleDirectorySelection('2');
+      await tester.pump();
+      expect(find.text('2 selected'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'help buttons in both toolbars open the overlay and refocus the grid on close',
+    (tester) async {
+      // The screen's own focus node. The autofocused Focus ancestors of the
+      // grid include the Navigator's own autofocus scope, so candidate
+      // filtering is ambiguous; instead capture the primary focus once (the
+      // grid uniquely holds it before the dialog opens) and reuse it.
+      FocusNode? capturedGridNode;
+      FocusNode gridFocusNode() {
+        if (capturedGridNode != null) return capturedGridNode!;
+        final primary = FocusManager.instance.primaryFocus;
+        expect(
+          primary,
+          isNotNull,
+          reason: 'grid holds primary focus at capture',
+        );
+        capturedGridNode = primary!;
+        return capturedGridNode!;
+      }
+
+      Future<void> openAndCloseHelp() async {
+        final helpFinder = find.widgetWithIcon(IconButton, Icons.help_outline);
+        expect(helpFinder, findsOneWidget);
+        // Keyboard-open: focus sits on the help button before activation, so
+        // automatic dialog focus-restore would return to the button, not the
+        // grid. The keyboard-opened path must fail if routed around
+        // _showShortcutHelp (which explicitly refocuses the grid node on
+        // close); a tap-opened path cannot fail because focus never leaves
+        // the grid. Do NOT revert this to tester.tap without keeping the
+        // focus-on-button precondition.
+        Focus.of(
+          tester.element(
+            find.descendant(of: helpFinder, matching: find.byType(Icon)),
+          ),
+        ).requestFocus();
+        await tester.pump();
+        expect(
+          Focus.of(
+            tester.element(
+              find.descendant(of: helpFinder, matching: find.byType(Icon)),
+            ),
+          ).hasFocus,
+          isTrue,
+          reason: 'help button holds focus before keyboard activation',
+        );
+        expect(gridFocusNode().hasPrimaryFocus, isFalse);
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.text('Keyboard shortcuts'), findsOneWidget);
+        // The dialog's autofocus steals the grid focus while open.
+        expect(gridFocusNode().hasFocus, isFalse);
+        await tester.tap(
+          find.descendant(
+            of: find.byType(Dialog),
+            matching: find.widgetWithIcon(IconButton, Icons.close),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(find.text('Keyboard shortcuts'), findsNothing);
+        // _showShortcutHelp refocuses the grid node on close. Assert primary
+        // (not subtree) focus: without the explicit refocus, primary returns
+        // to the help button inside the grid subtree, so hasFocus stays true
+        // and cannot discriminate.
+        expect(gridFocusNode().hasPrimaryFocus, isTrue);
+        expect(tester.takeException(), isNull);
+      }
+
+      final directoryRepository = _ScreenDirectoryRepository([
+        _directory('1', 'Directory 1', '/dir1'),
+        _directory('2', 'Directory 2', '/dir2'),
+      ]);
+      final container = await _pumpDirectoryGridScreen(
+        tester,
+        directoryRepository: directoryRepository,
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.byType(GridView), findsOneWidget);
+
+      // Grid starts focused via autofocus.
+      expect(gridFocusNode().hasFocus, isTrue);
+
+      // Normal toolbar help button routes through _showShortcutHelp.
+      await openAndCloseHelp();
+
+      // Selection toolbar help button shares the same helper.
+      container
+          .read(directoryViewModelProvider.notifier)
+          .toggleDirectorySelection('1');
+      await tester.pump();
+      expect(find.text('1 selected'), findsOneWidget);
+      await openAndCloseHelp();
+    },
+  );
 }

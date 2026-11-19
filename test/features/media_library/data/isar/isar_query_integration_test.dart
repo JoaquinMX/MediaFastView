@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ffi';
 import 'dart:io';
 
@@ -940,7 +941,305 @@ void main() {
       },
       skip: nativeSkip,
     );
+
+    test(
+      'native bulk resolve keeps order, visibility and scoped tags',
+      () async {
+        final database = await openDatabase();
+        final isar = database.instance;
+        await isar.writeTxn(() async {
+          await isar.collection<DirectoryCollection>().putAll(
+            <DirectoryCollection>[
+              DirectoryModel(
+                id: 'dir-n',
+                path: '/lib/n',
+                name: 'Native',
+                profileIds: const <String>[_profile],
+                lastModified: DateTime.utc(2024, 1, 1),
+              ).toCollection(),
+              DirectoryModel(
+                id: 'dir-foreign',
+                path: '/lib/foreign',
+                name: 'Foreign',
+                profileIds: const <String>[_otherProfile],
+                lastModified: DateTime.utc(2024, 1, 1),
+              ).toCollection(),
+            ],
+          );
+          await isar.collection<TagCollection>().putAll(<TagCollection>[
+            TagModel(
+              id: 't1',
+              profileId: _profile,
+              name: 't1',
+              color: 0xFF000000,
+              createdAt: DateTime.utc(2024, 1, 1),
+            ).toCollection(),
+            TagModel(
+              id: 'fx',
+              profileId: _otherProfile,
+              name: 'fx',
+              color: 0xFF000000,
+              createdAt: DateTime.utc(2024, 1, 1),
+            ).toCollection(),
+          ]);
+          MediaModel row(String id, String dir, String path, List<String> tags) {
+            return MediaModel(
+              id: id,
+              path: path,
+              name: '$id.jpg',
+              type: MediaType.image,
+              size: 10,
+              lastModified: DateTime.utc(2024, 1, 1),
+              tagIds: tags,
+              directoryId: dir,
+            );
+          }
+
+          var signedId = 'signed-native-0';
+          for (var index = 0; index < 10000; index += 1) {
+            final candidate = 'signed-native-$index';
+            if (mediaCollectionIdFromMediaId(candidate) < 0) {
+              signedId = candidate;
+              break;
+            }
+          }
+          expect(mediaCollectionIdFromMediaId(signedId), lessThan(0));
+          await isar.collection<MediaCollection>().putAll(<MediaCollection>[
+            row('n-a', 'dir-n', '/lib/n/n-a', const <String>['t1', 'fx'])
+                .toCollection(),
+            row('n-b', 'dir-n', '/lib/n/n-b', const <String>[]).toCollection(),
+            row(signedId, 'dir-n', '/lib/n/$signedId', const <String>['t1'])
+                .toCollection(),
+            row(
+              'n-stray',
+              'dir-n',
+              '/elsewhere/n-stray',
+              const <String>[],
+            ).toCollection(),
+            row(
+              'n-foreign',
+              'dir-foreign',
+              '/lib/foreign/n-foreign',
+              const <String>[],
+            ).toCollection(),
+          ]);
+        });
+        final dataSource = IsarMediaDataSource(database, profileId: _profile);
+
+        // Exact first-occurrence order through the native bulk path, with
+        // missing, duplicate, stray-path and foreign-profile rows skipped.
+        final resolved = await dataSource.resolveMediaByIds(<String>[
+          'n-b',
+          'missing',
+          'n-a',
+          'n-b',
+          'n-stray',
+          'n-foreign',
+        ]);
+        expect(
+          <String>[for (final model in resolved) model.id],
+          <String>['n-b', 'n-a'],
+        );
+        // Foreign tag hidden on the scoped read ...
+        expect(resolved[1].tagIds, <String>['t1']);
+        // ... while the stored row keeps it (real prod path, not a mock).
+        final stored = await isar
+            .collection<MediaCollection>()
+            .get(mediaCollectionIdFromMediaId('n-a'));
+        expect(stored!.tagIds, containsAll(<String>['t1', 'fx']));
+
+        // Signed primary keys resolve through the same bulk path: the seeded
+        // signed row lives under the profile root, so it stays visible.
+        var signedTarget = 'signed-native-0';
+        for (var index = 0; index < 10000; index += 1) {
+          final candidate = 'signed-native-$index';
+          if (mediaCollectionIdFromMediaId(candidate) < 0) {
+            signedTarget = candidate;
+            break;
+          }
+        }
+        expect(mediaCollectionIdFromMediaId(signedTarget), lessThan(0));
+        final signedResolved = await dataSource.resolveMediaByIds(
+          <String>[signedTarget],
+        );
+        expect(
+          <String>[for (final model in signedResolved) model.id],
+          <String>[signedTarget],
+        );
+
+        expect(
+          () => dataSource.resolveMediaByIds(
+            List<String>.generate(
+              PagedMediaRepository.maxResolvedIds + 1,
+              (index) => 'n-$index',
+            ),
+          ),
+          throwsArgumentError,
+        );
+        unawaited(database.close());
+      },
+      skip: nativeSkip,
+    );
+
+    test('native remove uses deletion counts without probes', () async {
+      final seeded = await seedNative();
+      final database = seeded.database;
+      final dataSource = seeded.dataSource;
+      final before = dataSource.generation;
+
+      await dataSource.removeMediaByIds(const <String>['absent-1']);
+      expect(dataSource.generation, before);
+      expect(await dataSource.getMediaById('n-apple'), isNotNull);
+
+      await dataSource.removeMediaByIds(
+        const <String>['n-apple', 'absent-2', 'n-apple'],
+      );
+      expect(dataSource.generation, greaterThan(before));
+      expect(await dataSource.getMediaById('n-apple'), isNull);
+      expect(await dataSource.getMediaById('n-banana'), isNotNull);
+      unawaited(database.close());
+    }, skip: nativeSkip);
+
+    test('native migrate drains legacy bucket in bounded batches', () async {
+      final database = await openDatabase();
+      final isar = database.instance;
+      const int legacyCount = 600;
+      // Unrelated signed-key rows interleaved by id order: they must survive
+      // with their directory and tags intact.
+      final unrelatedIds = <String>[];
+      for (var index = 0; index < 10000 && unrelatedIds.length < 12; index++) {
+        final candidate = 'unrelated-$index';
+        if (mediaCollectionIdFromMediaId(candidate) < 0) {
+          unrelatedIds.add(candidate);
+        }
+      }
+      expect(unrelatedIds, hasLength(12));
+      await isar.writeTxn(() async {
+        await isar.collection<DirectoryCollection>().putAll(
+          <DirectoryCollection>[
+            DirectoryModel(
+              id: 'dir-legacy',
+              path: '/lib/legacy',
+              name: 'Legacy',
+              profileIds: const <String>[_profile],
+              lastModified: DateTime.utc(2024, 1, 1),
+            ).toCollection(),
+            DirectoryModel(
+              id: 'dir-stable',
+              path: '/lib/stable',
+              name: 'Stable',
+              profileIds: const <String>[_profile],
+              lastModified: DateTime.utc(2024, 1, 1),
+            ).toCollection(),
+            DirectoryModel(
+              id: 'dir-other',
+              path: '/lib/other',
+              name: 'Other',
+              profileIds: const <String>[_profile],
+              lastModified: DateTime.utc(2024, 1, 1),
+            ).toCollection(),
+          ],
+        );
+        await isar.collection<TagCollection>().put(
+          TagModel(
+            id: 't-keep',
+            profileId: _profile,
+            name: 't-keep',
+            color: 0xFF000000,
+            createdAt: DateTime.utc(2024, 1, 1),
+          ).toCollection(),
+        );
+        await isar.collection<MediaCollection>().putAll(<MediaCollection>[
+          for (var index = 0; index < legacyCount; index += 1)
+            MediaModel(
+              id: 'legacy-$index',
+              path: '/lib/legacy/legacy-$index',
+              name: 'legacy-$index.jpg',
+              type: MediaType.image,
+              size: index,
+              lastModified: DateTime.utc(2024, 1, 1),
+              tagIds: const <String>[],
+              directoryId: 'dir-legacy',
+            ).toCollection(),
+          for (final id in unrelatedIds)
+            MediaModel(
+              id: id,
+              path: '/lib/other/$id',
+              name: '$id.jpg',
+              type: MediaType.image,
+              size: 7,
+              lastModified: DateTime.utc(2024, 1, 1),
+              tagIds: const <String>['t-keep'],
+              directoryId: 'dir-other',
+            ).toCollection(),
+        ]);
+      });
+
+      final counting = _CountingIsarMediaStore(database);
+      final dataSource = IsarMediaDataSource(
+        database,
+        profileId: _profile,
+        mediaStoreBuilder: (_) => counting,
+      );
+      await dataSource.migrateDirectoryId('dir-legacy', 'dir-stable');
+
+      // Every target moved ...
+      expect(await counting.getByDirectoryId('dir-legacy'), isEmpty);
+      expect(await counting.countByDirectoryId('dir-stable'), legacyCount);
+      final moved = await counting.getByMediaId('legacy-0');
+      expect(moved!.directoryId, 'dir-stable');
+      final movedLast = await counting.getByMediaId(
+        'legacy-${legacyCount - 1}',
+      );
+      expect(movedLast!.directoryId, 'dir-stable');
+      // ... unrelated signed rows and their tags survived verbatim.
+      for (final id in unrelatedIds) {
+        final row = await counting.getByMediaId(id);
+        expect(row, isNotNull);
+        expect(row!.directoryId, 'dir-other');
+        expect(row.tagIds, <String>['t-keep']);
+      }
+      // Each native migration batch drained at most 256 rows.
+      expect(counting.fetchLimits, isNotEmpty);
+      expect(counting.fetchLimits.every((limit) => limit <= 256), isTrue);
+      expect(counting.putAllSizes, isNotEmpty);
+      expect(counting.putAllSizes.every((size) => size <= 256), isTrue);
+      expect(counting.putCount, 0);
+      unawaited(database.close());
+    }, skip: nativeSkip);
   });
+}
+
+/// Counting native store: still `is IsarMediaCollectionStore`, so the data
+/// source takes the native bulk path against real Isar while the test
+/// observes every migration batch size.
+class _CountingIsarMediaStore extends IsarMediaCollectionStore {
+  _CountingIsarMediaStore(super.database);
+
+  final List<int> fetchLimits = <int>[];
+  final List<int> putAllSizes = <int>[];
+  int putCount = 0;
+
+  @override
+  Future<List<MediaCollection>> fetchFirstByDirectoryId(
+    String directoryId, {
+    required int limit,
+  }) {
+    fetchLimits.add(limit);
+    return super.fetchFirstByDirectoryId(directoryId, limit: limit);
+  }
+
+  @override
+  Future<void> putAll(List<MediaCollection> media) {
+    putAllSizes.add(media.length);
+    return super.putAll(media);
+  }
+
+  @override
+  Future<void> put(MediaCollection media) {
+    putCount += 1;
+    return super.put(media);
+  }
 }
 
 /// Locates a native Isar core library: the Flutter ephemeral symlink first

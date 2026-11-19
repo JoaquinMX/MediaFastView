@@ -1,3 +1,7 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -5,12 +9,15 @@ import 'package:media_fast_view/features/media_library/domain/entities/directory
 import 'package:media_fast_view/features/media_library/domain/entities/media_entity.dart';
 import 'package:media_fast_view/features/media_library/domain/repositories/directory_cover_repository.dart';
 import 'package:media_fast_view/features/media_library/presentation/models/directory_preview.dart';
+import 'package:media_fast_view/features/media_library/presentation/providers/directory_cover_controller.dart';
 import 'package:media_fast_view/features/media_library/presentation/providers/directory_preview_providers.dart';
 import 'package:media_fast_view/features/media_library/presentation/widgets/directory_thumbnail.dart';
 import 'package:media_fast_view/features/thumbnails/presentation/file_thumbnail.dart';
 import 'package:media_fast_view/features/thumbnails/presentation/media_thumbnail.dart';
 import 'package:media_fast_view/features/thumbnails/presentation/thumbnail_providers.dart';
+import 'package:media_fast_view/shared/providers/active_profile_provider.dart';
 import 'package:media_fast_view/shared/providers/repository_providers.dart';
+import 'package:media_fast_view/shared/providers/settings_providers.dart';
 import 'package:visibility_detector/visibility_detector.dart';
 
 class _RecordingCoverRepository implements DirectoryCoverRepository {
@@ -53,6 +60,54 @@ class _RecordingCoverRepository implements DirectoryCoverRepository {
   Future<void> saveCover(DirectoryCoverEntity cover) async {
     this.cover = cover;
   }
+}
+
+/// Cover repository whose save blocks on a gate so the controller's loading
+/// transition can be held pending while rebuild behavior is asserted.
+class _BlockingCoverRepository implements DirectoryCoverRepository {
+  _BlockingCoverRepository(this.saveGate);
+
+  final Completer<void> saveGate;
+  DirectoryCoverEntity? cover;
+  int saveCalls = 0;
+
+  @override
+  Future<void> saveCover(DirectoryCoverEntity cover) async {
+    saveCalls++;
+    await saveGate.future;
+    this.cover = cover;
+  }
+
+  @override
+  Future<void> removeCover(String directoryPath) async {
+    cover = null;
+  }
+
+  @override
+  Future<void> clearCovers() async {
+    cover = null;
+  }
+
+  @override
+  Future<DirectoryCoverEntity?> getCover(String directoryPath) async => cover;
+
+  @override
+  Future<void> rebaseDirectoryTree({
+    required String oldRootPath,
+    required String newRootPath,
+  }) async {}
+
+  @override
+  Future<void> reconcileMediaMove({
+    required String oldPath,
+    required String newPath,
+  }) async {}
+
+  @override
+  Future<void> removeCoverForSource(String sourcePath) async {}
+
+  @override
+  Future<void> removeCoversUnder(String directoryPath) async {}
 }
 
 DirectoryImagePreview _image(int index) {
@@ -463,4 +518,193 @@ void main() {
       expect(bottomRight.top, closeTo(bottomLeft.top, 0.1));
     });
   });
+
+  testWidgets(
+    'cover loading does not rebuild catalog while completion renders via invalidation',
+    (tester) async {
+      final directory = (await tester.runAsync(
+        () => Directory.systemTemp.createTemp('dir-thumb-pending-'),
+      ))!;
+      addTearDown(() async {
+        await tester.runAsync(() => directory.delete(recursive: true));
+      });
+      const pngBase64 =
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+      final pngBytes = base64Decode(pngBase64);
+      await tester.runAsync(() async {
+        await File('${directory.path}/a.png').writeAsBytes(pngBytes);
+        await File('${directory.path}/b.png').writeAsBytes(pngBytes);
+      });
+
+      final saveGate = Completer<void>();
+      final repository = _BlockingCoverRepository(saveGate);
+      final container = ProviderContainer(
+        overrides: <Override>[
+          activeProfileIdProvider.overrideWith(
+            () => ActiveProfileIdNotifier('test-profile'),
+          ),
+          thumbnailDiskCacheEnabledProvider.overrideWithValue(false),
+          thumbnailLibraryDirectoriesProvider.overrideWith(
+            (ref) async => const [],
+          ),
+          directoryCoverRepositoryProvider.overrideWithValue(repository),
+        ],
+      );
+      addTearDown(container.dispose);
+      final queryPath = directory.path;
+
+      Widget buildSubject() => UncontrolledProviderScope(
+        container: container,
+        child: MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 120,
+              height: 80,
+              child: DirectoryThumbnail(
+                directoryPath: queryPath,
+                placeholderBuilder: (_) => const ColoredBox(
+                  key: Key('directory-preview-loading'),
+                  color: Colors.grey,
+                ),
+                emptyBuilder: (_) => const ColoredBox(
+                  key: Key('directory-preview-empty'),
+                  color: Colors.blue,
+                ),
+                errorBuilder: (_) => const ColoredBox(
+                  key: Key('directory-preview-error'),
+                  color: Colors.red,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      // Real filesystem scan for the initial automatic catalog: the widget
+      // must be pumped inside runAsync so real directory IO completes in
+      // real time, then pumped to flush the resolved catalog.
+      await tester.runAsync(() async {
+        await tester.pumpWidget(buildSubject());
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+      });
+      for (var i = 0; i < 30; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+        final settled = container.read(
+          directoryPreviewCatalogProvider(
+            DirectoryPreviewCatalogQuery(directoryPath: queryPath),
+          ),
+        );
+        if (settled is AsyncData<DirectoryPreviewCatalog>) break;
+      }
+
+      // Automatic collage at rest: no custom cover yet.
+      expect(find.byKey(DirectoryPreviewCollage.collageKey), findsOneWidget);
+      expect(find.byType(FileThumbnail), findsWidgets);
+      expect(find.byType(MediaThumbnail), findsNothing);
+      final carouselBefore = tester.widget(
+        find.byKey(DirectoryPreviewCarousel.carouselKey),
+      );
+      final carouselElementBefore = tester.element(
+        find.byKey(DirectoryPreviewCarousel.carouselKey),
+      );
+      final collageBefore = tester.widget(
+        find.byKey(DirectoryPreviewCollage.collageKey),
+      );
+      final controllerBefore = container.read(
+        directoryCoverControllerProvider(queryPath).notifier,
+      );
+
+      // Hold a real cover mutation pending: the controller is loading while
+      // the catalog still resolves the old automatic previews.
+      final coverMedia = MediaEntity(
+        id: 'cover-a',
+        path: '${directory.path}/a.png',
+        name: 'a.png',
+        type: MediaType.image,
+        size: pngBytes.length,
+        lastModified: DateTime(2025),
+        tagIds: const <String>[],
+        directoryId: 'folder',
+      );
+      // Initiate the mutation inside runAsync so every follow-up (save,
+      // invalidation, rescan) stays in the real zone where directory IO
+      // completes; fake-async pumps only flush the settled states.
+      late final Future<void> pending;
+      await tester.runAsync(() async {
+        pending = container
+            .read(directoryCoverControllerProvider(queryPath).notifier)
+            .setCover(coverMedia);
+      });
+      await tester.pump();
+      expect(
+        container.read(directoryCoverControllerProvider(queryPath)),
+        isA<AsyncLoading>(),
+      );
+
+      // Loading-state transition must not rebuild the thumbnail catalog or
+      // carousel: same carousel/collage widgets and elements, same automatic
+      // previews, no custom-cover widget.
+      expect(find.byKey(DirectoryPreviewCollage.collageKey), findsOneWidget);
+      expect(find.byType(FileThumbnail), findsWidgets);
+      expect(find.byType(MediaThumbnail), findsNothing);
+      expect(
+        identical(
+          carouselBefore,
+          tester.widget(find.byKey(DirectoryPreviewCarousel.carouselKey)),
+        ),
+        isTrue,
+      );
+      expect(
+        identical(
+          carouselElementBefore,
+          tester.element(find.byKey(DirectoryPreviewCarousel.carouselKey)),
+        ),
+        isTrue,
+      );
+      expect(
+        identical(
+          collageBefore,
+          tester.widget(find.byKey(DirectoryPreviewCollage.collageKey)),
+        ),
+        isTrue,
+      );
+      expect(repository.saveCalls, 1);
+
+      // Completion renders the changed cover via invalidation, and the
+      // controller lifetime is retained through completion. The rescan's
+      // real IO must also settle inside runAsync before fake-async pumps.
+      await tester.runAsync(() async {
+        saveGate.complete();
+        await pending;
+        await container.read(
+          directoryPreviewCatalogProvider(
+            DirectoryPreviewCatalogQuery(directoryPath: queryPath),
+          ).future,
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+      });
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(
+        container.read(directoryCoverControllerProvider(queryPath)),
+        isA<AsyncData>(),
+      );
+      expect(find.byType(MediaThumbnail), findsOneWidget);
+      expect(
+        identical(
+          controllerBefore,
+          container.read(directoryCoverControllerProvider(queryPath).notifier),
+        ),
+        isTrue,
+      );
+      // Let the catalog keep-alive dispose timer fire so no fake-async timer
+      // is pending at teardown: unmount first, then settle past its delay.
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpWidget(Container());
+      await tester.pump(const Duration(seconds: 1));
+      expect(tester.takeException(), isNull);
+    },
+  );
 }

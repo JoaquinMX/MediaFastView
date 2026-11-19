@@ -1,9 +1,16 @@
 import 'dart:async';
+import 'dart:ffi';
+import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:isar/isar.dart';
+import 'package:media_fast_view/core/services/isar_database.dart';
 import 'package:media_fast_view/core/utils/batch_update_result.dart';
+import 'package:media_fast_view/features/media_library/data/isar/directory_collection.dart';
 import 'package:media_fast_view/features/media_library/data/isar/isar_media_data_source.dart';
+import 'package:media_fast_view/features/media_library/data/isar/media_collection.dart';
+import 'package:media_fast_view/features/media_library/data/models/directory_model.dart';
 import 'package:media_fast_view/features/media_library/data/models/media_model.dart';
 import 'package:media_fast_view/features/media_library/domain/entities/directory_media_counts.dart';
 import 'package:media_fast_view/features/favorites/domain/entities/favorite_entity.dart';
@@ -16,6 +23,8 @@ import 'package:media_fast_view/features/media_library/domain/entities/media_que
 import 'package:media_fast_view/features/media_library/domain/repositories/paged_media_repository.dart';
 import 'package:media_fast_view/features/media_library/domain/use_cases/get_media_use_case.dart';
 import 'package:media_fast_view/features/media_library/domain/use_cases/update_directory_access_use_case.dart';
+import 'package:media_fast_view/features/tagging/data/isar/tag_collection.dart';
+import 'package:media_fast_view/features/media_library/data/models/tag_model.dart';
 import 'package:media_fast_view/features/tagging/domain/use_cases/assign_tag_use_case.dart';
 import 'package:media_fast_view/features/media_library/presentation/view_models/media_grid_view_model.dart';
 import 'package:media_fast_view/shared/providers/media_mutation_bus.dart';
@@ -25,6 +34,8 @@ import 'package:media_fast_view/shared/utils/directory_id_utils.dart';
 import 'package:mockito/annotations.dart';
 import 'package:mockito/mockito.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+import '../../../../helpers/in_memory_isar_stores.dart';
 
 import 'media_view_model_test.mocks.dart';
 
@@ -641,6 +652,172 @@ Future<void> _pollUntil(bool Function() done, {String? reason}) async {
     isTrue,
     reason: reason ?? 'timed out waiting for the expected state',
   );
+}
+
+/// Explicit split for provider vs VM-direct count traffic (no StackTrace).
+abstract class _ProviderCountsHook {
+  Future<Map<String, DirectoryMediaCounts>> getDirectoryMediaCountsForProvider();
+}
+
+/// P3 instrumented paged repository: counts directory-count aggregations
+/// (the VM's eager work) and per-page fetches with real counts.
+class P3CountingRepository extends PagedInMemoryMediaRepository
+    implements _ProviderCountsHook {
+  P3CountingRepository(super.media);
+
+  /// VM-direct aggregations (via [_refreshDirectoryMediaCounts]).
+  int directCountsCalls = 0;
+
+  /// Provider-owned evaluations (via [directoryMediaCountsProvider],
+  /// including invalidation ribbons). Tracked separately so the work-
+  /// avoidance assertion (no VM-direct work without tagged sorts) is not
+  /// conflated with badge-provider traffic. Incremented only through the
+  /// explicit provider override in [p3container], never via StackTrace
+  /// sniffing.
+  int providerCountsCalls = 0;
+  final Map<int, int> pageCallsByIndex = <int, int>{};
+
+  Map<String, DirectoryMediaCounts> _computeCounts() {
+    final counts = <String, DirectoryMediaCounts>{};
+    for (final m in _media) {
+      final prev = counts[m.directoryId] ?? const DirectoryMediaCounts();
+      counts[m.directoryId] = DirectoryMediaCounts(
+        totalMediaCount: prev.totalMediaCount + 1,
+        taggedMediaCount:
+            prev.taggedMediaCount + (m.tagIds.isNotEmpty ? 1 : 0),
+      );
+    }
+    return counts;
+  }
+
+  @override
+  Future<Map<String, DirectoryMediaCounts>> getDirectoryMediaCounts() async {
+    directCountsCalls++;
+    return _computeCounts();
+  }
+
+  @override
+  Future<Map<String, DirectoryMediaCounts>>
+  getDirectoryMediaCountsForProvider() async {
+    providerCountsCalls++;
+    return _computeCounts();
+  }
+
+  @override
+  Future<MediaPage> queryMediaPage(MediaQuery query) async {
+    pageCallsByIndex[query.pageIndex] =
+        (pageCallsByIndex[query.pageIndex] ?? 0) + 1;
+    return super.queryMediaPage(query);
+  }
+}
+
+/// Adds an artificial delay to every page fetch so concurrent ensurePage
+/// calls overlap in flight (coalescing test).
+class P3DelayRepository extends PagedInMemoryMediaRepository
+    implements _ProviderCountsHook {
+  P3DelayRepository(super.media, {this.pageDelay = Duration.zero});
+
+  Duration pageDelay;
+  int directCountsCalls = 0;
+  int providerCountsCalls = 0;
+  final Map<int, int> pageCallsByIndex = <int, int>{};
+
+  Map<String, DirectoryMediaCounts> _computeCounts() {
+    final counts = <String, DirectoryMediaCounts>{};
+    for (final m in _media) {
+      final prev = counts[m.directoryId] ?? const DirectoryMediaCounts();
+      counts[m.directoryId] = DirectoryMediaCounts(
+        totalMediaCount: prev.totalMediaCount + 1,
+        taggedMediaCount:
+            prev.taggedMediaCount + (m.tagIds.isNotEmpty ? 1 : 0),
+      );
+    }
+    return counts;
+  }
+
+  @override
+  Future<Map<String, DirectoryMediaCounts>> getDirectoryMediaCounts() async {
+    directCountsCalls++;
+    return _computeCounts();
+  }
+
+  @override
+  Future<Map<String, DirectoryMediaCounts>>
+  getDirectoryMediaCountsForProvider() async {
+    providerCountsCalls++;
+    return _computeCounts();
+  }
+
+  @override
+  Future<MediaPage> queryMediaPage(MediaQuery query) async {
+    pageCallsByIndex[query.pageIndex] =
+        (pageCallsByIndex[query.pageIndex] ?? 0) + 1;
+    if (pageDelay != Duration.zero) {
+      await Future<void>.delayed(pageDelay);
+    }
+    return super.queryMediaPage(query);
+  }
+}
+
+/// Gates one page index once with a completer the test controls.
+class P3GatePageRepository extends P3CountingRepository {
+  P3GatePageRepository(super.media);
+
+  int? gatedPage;
+  Completer<MediaPage>? gate;
+  MediaQuery? gatedQuery;
+
+  @override
+  Future<MediaPage> queryMediaPage(MediaQuery query) async {
+    if (gatedPage != null && query.pageIndex == gatedPage && gate == null) {
+      gate = Completer<MediaPage>();
+      gatedQuery = query;
+      // Count the parked call once.
+      pageCallsByIndex[query.pageIndex] =
+          (pageCallsByIndex[query.pageIndex] ?? 0) + 1;
+      return gate!.future;
+    }
+    return super.queryMediaPage(query);
+  }
+}
+
+/// Gates the next directory refresh once so a paged-to-tagged reload can be
+/// superseded mid-flight.
+class P3RefreshGateRepository extends P3CountingRepository {
+  P3RefreshGateRepository(super.media);
+
+  bool gateNextRefresh = false;
+  Completer<List<MediaEntity>>? refreshGate;
+
+  @override
+  Future<List<MediaEntity>> getMediaForDirectoryPath(
+    String directoryPath, {
+    String? bookmarkData,
+  }) async {
+    if (gateNextRefresh) {
+      gateNextRefresh = false;
+      refreshGate = Completer<List<MediaEntity>>();
+      return refreshGate!.future;
+    }
+    return super.getMediaForDirectoryPath(directoryPath);
+  }
+}
+
+/// Throws [UnsupportedError] synchronously once armed, proving that
+/// [MediaViewModel.ensurePage] maps even a synchronous fetch-creation throw
+/// to a silent return (like the async error) instead of failing the future.
+class _SyncThrowPageRepository extends PagedInMemoryMediaRepository {
+  _SyncThrowPageRepository(super.media);
+
+  bool syncThrow = false;
+
+  @override
+  Future<MediaPage> queryMediaPage(MediaQuery query) {
+    if (syncThrow) {
+      throw UnsupportedError('injected synchronous paged failure');
+    }
+    return super.queryMediaPage(query);
+  }
 }
 
 ProviderContainer _createMediaTestContainer({
@@ -2408,4 +2585,1650 @@ void main() {
       );
     });
   });
+
+  group('p3 work avoidance', () {
+    ProviderContainer p3container(
+      PagedInMemoryMediaRepository repo, {
+      AssignTagUseCase? assignTagUseCase,
+    }) {
+      final useCase = GetMediaUseCase(repo);
+      return ProviderContainer(
+        overrides: [
+          favoritesRepositoryProvider.overrideWith((ref) {
+            return FavoritesRepositoryNotifier(favoritesRepository);
+          }),
+          mediaRepositoryProvider.overrideWith((ref) {
+            return MediaRepositoryNotifier(repo);
+          }),
+          // Explicit provider-count hook: the badge provider counts through
+          // getDirectoryMediaCountsForProvider, the VM counts through
+          // getDirectoryMediaCounts. No StackTrace sniffing.
+          directoryMediaCountsProvider.overrideWith((ref) async {
+            final current = ref.watch(mediaRepositoryProvider);
+            if (current is _ProviderCountsHook) {
+              return (current as _ProviderCountsHook)
+                  .getDirectoryMediaCountsForProvider();
+            }
+            return current.getDirectoryMediaCounts();
+          }),
+          if (assignTagUseCase != null)
+            assignTagUseCaseProvider.overrideWith((ref) => assignTagUseCase),
+          mediaViewModelProvider.overrideWithProvider((params) {
+            return StateNotifierProvider.autoDispose<MediaViewModel, MediaState>(
+              (ref) => MediaViewModel(
+                ref,
+                params,
+                getMediaUseCase: useCase,
+                mediaDataSource: mediaCache,
+                updateDirectoryAccessUseCase: updateDirectoryAccessUseCase,
+              ),
+            );
+          }),
+        ],
+      );
+    }
+
+    MediaEntity p3entity(String id, String dir, {List<String> tags = const []}) {
+      return MediaEntity(
+        id: id,
+        path: '$dir/$id.jpg',
+        name: '$id.jpg',
+        type: MediaType.image,
+        size: 100,
+        lastModified: DateTime(2024, 1, 1),
+        tagIds: tags,
+        directoryId: generateDirectoryId(dir),
+      );
+    }
+
+    test('paged loads and tag writes avoid VM count aggregation', () async {
+      final repo = P3CountingRepository(<MediaEntity>[
+        p3entity('a-001', '/dir1', tags: const ['kept']),
+        p3entity('a-002', '/dir1'),
+        p3entity('a-003', '/dir1'),
+      ]);
+      final container = p3container(
+        repo,
+        assignTagUseCase: AssignTagUseCase(
+          directoryRepository: directoryRepository,
+          mediaRepository: repo,
+        ),
+      );
+      addTearDown(container.dispose);
+      final keepAlive = container.listen(
+        mediaViewModelProvider(params),
+        (_, __) {},
+      );
+      addTearDown(keepAlive.close);
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+      await vm.loadMedia();
+
+      // No badge listener: the VM must not aggregate counts directly, while
+      // the entities and generation are still correct.
+      expect(repo.directCountsCalls, 0);
+      var state = container.read(mediaViewModelProvider(params)) as MediaLoaded;
+      expect(state.media.map((m) => m.id).toList(), <String>[
+        'a-001',
+        'a-002',
+        'a-003',
+      ]);
+      expect(vm.currentGeneration, 0);
+      expect(vm.totalCount, 3);
+
+      // Tag write on a non-tagged sort: badge provider is invalidated for the
+      // tiles, but the VM still avoids its own eager aggregation.
+      vm.selectMediaRange(const ['a-002']);
+      await vm.applyTagsToSelection(const ['fresh']);
+      expect(repo.directCountsCalls, 0);
+      state = container.read(mediaViewModelProvider(params)) as MediaLoaded;
+      final byId = {for (final m in state.media) m.id: m};
+      expect(byId['a-002']!.tagIds, contains('fresh'));
+      // Generation sync still happens through the page probe, not counts.
+      expect(vm.currentGeneration, greaterThan(0));
+
+      // With a badge listener, the provider still refreshes through
+      // invalidation (one provider-owned pass per event, not VM + provider).
+      final countsSub = container.listen(directoryMediaCountsProvider, (_, __) {});
+      addTearDown(countsSub.close);
+      await container.read(directoryMediaCountsProvider.future);
+      final afterListenDirect = repo.directCountsCalls;
+      final afterListenProvider = repo.providerCountsCalls;
+      expect(afterListenProvider, greaterThan(0));
+      vm.selectMediaRange(const ['a-003']);
+      await vm.applyTagsToSelection(const ['fresh2']);
+      await _pollUntil(
+        () => repo.providerCountsCalls > afterListenProvider,
+        reason: 'badge provider never refreshed after tag write invalidation',
+      );
+      // No VM-direct aggregation on the non-tagged sort: exactly one
+      // provider-owned refresh, not VM-eager plus provider.
+      expect(repo.directCountsCalls, afterListenDirect);
+      expect(repo.providerCountsCalls, afterListenProvider + 1);
+    });
+
+    test('paged-to-tagged transition keeps full order with fresh counts',
+        () async {
+      const childAlphaPath = '/dir1/alpha';
+      const childBetaPath = '/dir1/beta';
+      const childEmptyPath = '/dir1/empty';
+      MediaEntity dirTile(String id, String path, String name) => MediaEntity(
+        id: id,
+        path: path,
+        name: name,
+        type: MediaType.directory,
+        size: 0,
+        lastModified: DateTime(2024, 1, 1),
+        tagIds: const [],
+        directoryId: '/dir1',
+      );
+      MediaEntity child(
+        String id,
+        String dir,
+        String name,
+        List<String> tags,
+      ) =>
+          MediaEntity(
+            id: id,
+            path: '$dir/$name',
+            name: name,
+            type: MediaType.image,
+            size: 100,
+            lastModified: DateTime(2024, 1, 5),
+            tagIds: tags,
+            directoryId: generateDirectoryId(dir),
+          );
+      final repo = P3CountingRepository(<MediaEntity>[
+        dirTile('dir-alpha', childAlphaPath, 'Alpha'),
+        dirTile('dir-beta', childBetaPath, 'Beta'),
+        dirTile('dir-empty', childEmptyPath, 'Empty'),
+        MediaEntity(
+          id: 'file-1',
+          path: '/dir1/file-1.jpg',
+          name: 'file-1.jpg',
+          type: MediaType.image,
+          size: 100,
+          lastModified: DateTime(2024, 1, 4),
+          tagIds: const ['local'],
+          directoryId: '/dir1',
+        ),
+        child('alpha-1', childAlphaPath, '1.jpg', const ['tag-a']),
+        child('alpha-2', childAlphaPath, '2.jpg', const <String>[]),
+        child('beta-1', childBetaPath, '1.jpg', const ['tag-b']),
+      ]);
+      final container = p3container(
+        repo,
+        assignTagUseCase: AssignTagUseCase(
+          directoryRepository: directoryRepository,
+          mediaRepository: repo,
+        ),
+      );
+      addTearDown(container.dispose);
+      final keepAlive = container.listen(
+        mediaViewModelProvider(params),
+        (_, __) {},
+      );
+      addTearDown(keepAlive.close);
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+      await vm.loadMedia();
+      expect(repo.directCountsCalls, 0);
+      expect(vm.residentCount, 4);
+      expect(vm.totalCount, 4);
+
+      vm.changeSortOption(MediaSortOption.taggedPercentageDescending);
+      await _pollUntil(
+        () =>
+            container.read(mediaViewModelProvider(params)) is MediaLoaded &&
+            (container.read(mediaViewModelProvider(params)) as MediaLoaded)
+                    .sortOption ==
+                MediaSortOption.taggedPercentageDescending &&
+            (container.read(mediaViewModelProvider(params)) as MediaLoaded)
+                .media
+                .isNotEmpty,
+        reason: 'paged-to-tagged reload never committed',
+      );
+      // Fresh counts were fetched during the async reload.
+      expect(repo.directCountsCalls, greaterThan(0));
+      var loaded =
+          container.read(mediaViewModelProvider(params)) as MediaLoaded;
+      expect(
+        loaded.media.map((m) => m.name).toList(),
+        <String>['Beta', 'Alpha', 'Empty', 'file-1.jpg'],
+      );
+      // Full retention: the whole result is resident in tagged mode.
+      expect(loaded.totalCount, 4);
+      expect(vm.residentCount, 4);
+
+      // Tagging the untagged alpha child makes Alpha 2/2 (100%, count 2),
+      // which outranks Beta 1/1 (100%, count 1) on the descending tie-break.
+      // Resolve the child id through the repository (not resident).
+      final alphaUntagged = (await repo.resolveMediaByIds(const ['alpha-2']))
+          .single;
+      expect(alphaUntagged.tagIds, isEmpty);
+      vm.selectMediaRange(const ['alpha-2']);
+      final countsBefore = repo.directCountsCalls;
+      await vm.applyTagsToSelection(const ['tag-a']);
+      // Tag write on a tagged sort refreshes counts directly.
+      expect(repo.directCountsCalls, greaterThan(countsBefore));
+      loaded = container.read(mediaViewModelProvider(params)) as MediaLoaded;
+      // Selection survives the tagged write; viewer sees the same order.
+      expect(loaded.selectedMediaIds, contains('alpha-2'));
+      final viewer = await vm.wholeResultForViewerResult(maxItems: 5000);
+      expect(viewer.truncated, isFalse);
+      expect(
+        viewer.items.map((m) => m.name).toList(),
+        loaded.media.map((m) => m.name).toList(),
+      );
+    });
+
+    test('paged-to-tagged stale reload is rejected', () async {
+      MediaEntity tile(String id, String name) => MediaEntity(
+        id: id,
+        path: '/dir1/$name',
+        name: name,
+        type: MediaType.image,
+        size: 100,
+        lastModified: DateTime(2024, 1, 1),
+        tagIds: const [],
+        directoryId: '/dir1',
+      );
+      final repo = P3RefreshGateRepository(<MediaEntity>[
+        tile('s-001', 's-001.jpg'),
+        tile('s-002', 's-002.jpg'),
+      ]);
+      final container = p3container(repo);
+      addTearDown(container.dispose);
+      final keepAlive = container.listen(
+        mediaViewModelProvider(params),
+        (_, __) {},
+      );
+      addTearDown(keepAlive.close);
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+      await vm.loadMedia();
+      expect(vm.totalCount, 2);
+
+      // Park the first paged-to-tagged reload inside its refresh.
+      repo.gateNextRefresh = true;
+      vm.changeSortOption(MediaSortOption.taggedPercentageDescending);
+      await _pollUntil(
+        () => repo.refreshGate != null,
+        reason: 'tagged reload never reached the gated refresh',
+      );
+      // Supersede it with a second tagged reload on a newer epoch.
+      vm.changeSortOption(MediaSortOption.taggedPercentageAscending);
+      // Complete the stale refresh late: it must be dropped.
+      final shadow = PagedInMemoryMediaRepository(List<MediaEntity>.from(repo._media));
+      repo.refreshGate!.complete(
+        await shadow.getMediaForDirectoryPath('/dir1'),
+      );
+      await _pollUntil(
+        () =>
+            container.read(mediaViewModelProvider(params)) is MediaLoaded &&
+            (container.read(mediaViewModelProvider(params)) as MediaLoaded)
+                .sortOption ==
+            MediaSortOption.taggedPercentageAscending,
+        reason: 'live tagged reload never committed after stale completion',
+      );
+      final loaded =
+          container.read(mediaViewModelProvider(params)) as MediaLoaded;
+      expect(loaded.sortOption, MediaSortOption.taggedPercentageAscending);
+      expect(loaded.totalCount, 2);
+    });
+
+    test('identical ensurePage calls share one fetch', () async {
+      final repo = P3DelayRepository(
+        <MediaEntity>[
+          for (var i = 0; i < 350; i++) p3entity('c-$i', '/dir1'),
+        ],
+        pageDelay: const Duration(milliseconds: 50),
+      );
+      final container = p3container(repo);
+      addTearDown(container.dispose);
+      final keepAlive = container.listen(
+        mediaViewModelProvider(params),
+        (_, __) {},
+      );
+      addTearDown(keepAlive.close);
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+      await vm.loadMedia();
+      repo.pageCallsByIndex.clear();
+
+      await Future.wait([vm.ensurePage(1), vm.ensurePage(1)]);
+      expect(repo.pageCallsByIndex[1], 1);
+      final state = container.read(mediaViewModelProvider(params)) as MediaLoaded;
+      expect(state.media.length, 2 * MediaViewModel.gridPageSize);
+    });
+
+    test('overlapping range calls share pages', () async {
+      final repo = P3DelayRepository(
+        <MediaEntity>[
+          for (var i = 0; i < 500; i++) p3entity('r-$i', '/dir1'),
+        ],
+        pageDelay: const Duration(milliseconds: 30),
+      );
+      final container = p3container(repo);
+      addTearDown(container.dispose);
+      final keepAlive = container.listen(
+        mediaViewModelProvider(params),
+        (_, __) {},
+      );
+      addTearDown(keepAlive.close);
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+      await vm.loadMedia();
+      repo.pageCallsByIndex.clear();
+
+      await Future.wait([
+        vm.ensureVisibleRange(0, 199),
+        vm.ensureVisibleRange(100, 299),
+      ]);
+      // Pages 0..2 covered by both ranges; page 0 was already resident, so
+      // pages 1 and 2 were each fetched once despite the overlap.
+      expect(repo.pageCallsByIndex[1], 1);
+      expect(repo.pageCallsByIndex[2], 1);
+    });
+
+    test('ensurePage failures permit retries', () async {
+      // Failures are injected at the PagedInMemory layer, which the delay
+      // repo does not model; emulate with a dedicated failing repo instead.
+      final failing = FailingPagedRepository(
+        <MediaEntity>[
+          for (var i = 0; i < 350; i++)
+            p3entity('f-${i.toString().padLeft(3, '0')}', '/dir1'),
+        ],
+      );
+      final failContainer = p3container(failing);
+      addTearDown(failContainer.dispose);
+      final keepAlive = failContainer.listen(
+        mediaViewModelProvider(params),
+        (_, __) {},
+      );
+      addTearDown(keepAlive.close);
+      final failVm =
+          failContainer.read(mediaViewModelProvider(params).notifier);
+      await failVm.loadMedia();
+      final before =
+          (failContainer.read(mediaViewModelProvider(params)) as MediaLoaded)
+              .media
+              .map((m) => m.id)
+              .toList();
+      failing.armed = true;
+      await failVm.ensurePage(2);
+      var state =
+          failContainer.read(mediaViewModelProvider(params)) as MediaLoaded;
+      expect(state.media.map((m) => m.id).toList(), before);
+      failing.armed = false;
+      await failVm.ensurePage(2);
+      state = failContainer.read(mediaViewModelProvider(params)) as MediaLoaded;
+      expect(state.media.length, greaterThan(before.length));
+      expect(state.media.map((m) => m.id), contains('f-200'));
+    });
+
+    test('different epochs do not share stale work', () async {
+      final repo = P3GatePageRepository(
+        <MediaEntity>[
+          for (var i = 0; i < 350; i++) p3entity('e-$i', '/dir1'),
+        ],
+      );
+      final container = p3container(repo);
+      addTearDown(container.dispose);
+      final keepAlive = container.listen(
+        mediaViewModelProvider(params),
+        (_, __) {},
+      );
+      addTearDown(keepAlive.close);
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+      await vm.loadMedia();
+
+      repo.gatedPage = 1;
+      final parked = vm.ensurePage(1);
+      await _pollUntil(
+        () => repo.gate != null,
+        reason: 'ensurePage never parked in the gated fetch',
+      );
+      // A filter change bumps the epoch: the second request must not share
+      // the parked stale fetch, so it fetches on its own epoch.
+      vm.searchMedia('e-1');
+      await _pollUntil(
+        () {
+          final s = container.read(mediaViewModelProvider(params));
+          return s is MediaLoaded && s.searchQuery == 'e-1';
+        },
+        reason: 'filter-change reload never committed',
+      );
+      expect(repo.pageCallsByIndex[1], 1);
+      final second = vm.ensurePage(1);
+      await second;
+      // The new-epoch request fetched on its own: two repo calls for page 1.
+      expect(repo.pageCallsByIndex[1], 2);
+      final shadow = PagedInMemoryMediaRepository(List<MediaEntity>.from(repo._media));
+      repo.gate!.complete(
+        await shadow.queryMediaPage(repo.gatedQuery!),
+      );
+      await parked;
+      // The stale completion publishes nothing on the new epoch.
+      final after =
+          container.read(mediaViewModelProvider(params)) as MediaLoaded;
+      expect(after.searchQuery, 'e-1');
+      expect(after.media, isNotEmpty);
+      for (final m in after.media) {
+        expect(
+          m.name.toLowerCase().contains('e-1') ||
+              m.path.toLowerCase().contains('e-1'),
+          isTrue,
+          reason: 'stale unfiltered row ${m.id} leaked into the new epoch',
+        );
+      }
+    });
+
+    test('disposal during ensurePage publishes nothing', () async {
+      final repo = P3GatePageRepository(
+        <MediaEntity>[
+          p3entity('d-1', '/dir1'),
+          p3entity('d-2', '/dir1'),
+          for (var i = 0; i < 150; i++) p3entity('d-x-$i', '/dir1'),
+        ],
+      );
+      final container = p3container(repo);
+      addTearDown(container.dispose);
+      final keepAlive = container.listen(
+        mediaViewModelProvider(params),
+        (_, __) {},
+      );
+      addTearDown(keepAlive.close);
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+      await vm.loadMedia();
+      final before =
+          (container.read(mediaViewModelProvider(params)) as MediaLoaded)
+              .media
+              .map((m) => m.id)
+              .toList();
+      final beforeResident = vm.residentCount;
+      final beforeTotal = vm.totalCount;
+      // Direct notifier listener stays attached across the container disposal
+      // below (container listens drive auto-dispose; a notifier addListener
+      // does not). It only covers the pre-dispose window: StateNotifier
+      // clears listeners at dispose, so a post-dispose emission cannot land
+      // here — it surfaces as a thrown StateError on `await parked` or as
+      // a resident/total advance below. The post-dispose discriminator is
+      // therefore the thrown error plus the resident/total equality, not
+      // this list. Removing the post-fetch mounted/epoch/generation guard
+      // must make this test fail (via the error path or a resident/total
+      // advance below).
+      final directEmits = <MediaState>[];
+      final removeDirect = vm.addListener(
+        directEmits.add,
+        fireImmediately: false,
+      );
+      addTearDown(removeDirect);
+      repo.gatedPage = 1;
+      final parked = vm.ensurePage(1);
+      await _pollUntil(
+        () => repo.gate != null,
+        reason: 'ensurePage never parked before dispose',
+      );
+      // Disposing drops the container subscriptions; the parked fetch must
+      // complete silently against a dead view model. Capture the pre-dispose
+      // window first: reading vm.state after dispose throws (debug guard).
+      final preDisposeState = vm.state;
+      keepAlive.close();
+      await container.pump();
+      final shadow = PagedInMemoryMediaRepository(List<MediaEntity>.from(repo._media));
+      repo.gate!.complete(await shadow.queryMediaPage(repo.gatedQuery!));
+      await parked;
+      await container.pump();
+      // Nothing was emitted on the dead instance after disposal started ...
+      expect(directEmits, isEmpty);
+      // ... and the dead instance did not advance its resident window or
+      // total across the parked completion (a removed guard would store page
+      // 1 and grow residence before emitting).
+      expect(vm.residentCount, beforeResident);
+      expect(vm.totalCount, beforeTotal);
+      // ... the view model held its pre-dispose window at disposal time ...
+      expect(preDisposeState, isA<MediaLoaded>());
+      expect(
+        (preDisposeState as MediaLoaded).media.map((m) => m.id).toList(),
+        before,
+      );
+      // ... and the provider now serves a fresh instance.
+      final fresh = container.read(mediaViewModelProvider(params).notifier);
+      expect(identical(fresh, vm), isFalse);
+    });
+
+    test('registry-capacity overflow still completes', () async {
+      final repo = P3DelayRepository(
+        <MediaEntity>[
+          for (var i = 0; i < 1000; i++) p3entity('o-$i', '/dir1'),
+        ],
+        pageDelay: const Duration(milliseconds: 20),
+      );
+      final container = p3container(repo);
+      addTearDown(container.dispose);
+      final keepAlive = container.listen(
+        mediaViewModelProvider(params),
+        (_, __) {},
+      );
+      addTearDown(keepAlive.close);
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+      await vm.loadMedia();
+      repo.pageCallsByIndex.clear();
+      // More distinct pages than the bounded registry holds, all at once:
+      // every request still completes (bypassed ones fetch directly).
+      await Future.wait(<Future<void>>[
+        for (var p = 1; p <= 9; p++) vm.ensurePage(p),
+      ]);
+      for (var p = 1; p <= 9; p++) {
+        expect(repo.pageCallsByIndex[p], 1, reason: 'page $p fetched once');
+      }
+      final state = container.read(mediaViewModelProvider(params)) as MediaLoaded;
+      expect(state, isA<MediaLoaded>());
+      expect(vm.residentCount, lessThanOrEqualTo(
+        MediaViewModel.gridPageSize * MediaViewModel.maxResidentPages,
+      ));
+    });
+
+    test('selectAll across pages keeps resident window identical', () async {
+      final repo = P3CountingRepository(<MediaEntity>[
+        for (var i = 0; i < 350; i++)
+          p3entity('g-${i.toString().padLeft(3, '0')}', '/dir1'),
+      ]);
+      final container = p3container(repo);
+      addTearDown(container.dispose);
+      final keepAlive = container.listen(
+        mediaViewModelProvider(params),
+        (_, __) {},
+      );
+      addTearDown(keepAlive.close);
+      final vm = container.read(mediaViewModelProvider(params).notifier);
+      await vm.loadMedia();
+      final beforeState =
+          container.read(mediaViewModelProvider(params)) as MediaLoaded;
+      final beforeIds = beforeState.media.map((m) => m.id).toList();
+      final beforeList = beforeState.media;
+      // Only page 0 is resident after the load.
+      expect(beforeIds, hasLength(MediaViewModel.gridPageSize));
+      repo.pageCallsByIndex.clear();
+      final seenLists = <List<MediaEntity>>[];
+      final probeSub = container.listen<MediaState>(
+        mediaViewModelProvider(params),
+        (_, next) {
+          if (next is MediaLoaded) {
+            seenLists.add(next.media);
+          }
+        },
+      );
+      addTearDown(probeSub.close);
+
+      await vm.selectAll();
+
+      expect(vm.selectedMediaCount, 350);
+      expect(vm.lastSelectAllTruncated, isFalse);
+      expect(
+        vm.selectedMediaIds,
+        <String>{
+          for (var i = 0; i < 350; i++)
+            'g-${i.toString().padLeft(3, '0')}',
+        },
+      );
+      final afterState =
+          container.read(mediaViewModelProvider(params)) as MediaLoaded;
+      // Resident window untouched: same ids, same list identity throughout.
+      // The walk fetched each page once to collect ids but stored none.
+      expect(afterState.media.map((m) => m.id).toList(), beforeIds);
+      expect(identical(afterState.media, beforeList), isTrue);
+      for (final list in seenLists) {
+        expect(identical(list, beforeList), isTrue);
+      }
+      expect(repo.pageCallsByIndex[0], 1);
+      expect(repo.pageCallsByIndex[1], 1);
+      expect(repo.pageCallsByIndex[2], 1);
+      expect(repo.pageCallsByIndex[3], 1);
+
+      // Subsequent LRU eviction still works after the walk.
+      await vm.ensurePage(1);
+      await vm.ensurePage(2);
+      await vm.ensurePage(3);
+      // Pages 1,2 hold 100 each; page 3 holds the 50-item tail of 350.
+      expect(vm.residentCount, 2 * MediaViewModel.gridPageSize + 50);
+      final ids =
+          (container.read(mediaViewModelProvider(params)) as MediaLoaded)
+              .media
+              .map((m) => m.id)
+              .toSet();
+      expect(ids.contains('g-000'), isFalse);
+      expect(vm.selectedMediaCount, 350);
+    });
+
+    test('selectAll truncation, limits, failures and mid-walk changes', () async {
+      // Truncated evaluation window reports partial selection.
+      final truncRepo = TruncatingPagedRepository(<MediaEntity>[
+        for (var i = 0; i < 250; i++) p3entity('t-$i', '/dir1'),
+      ]);
+      final truncContainer = p3container(truncRepo);
+      addTearDown(truncContainer.dispose);
+      final truncKeepAlive = truncContainer.listen(
+        mediaViewModelProvider(params),
+        (_, __) {},
+      );
+      addTearDown(truncKeepAlive.close);
+      final truncVm =
+          truncContainer.read(mediaViewModelProvider(params).notifier);
+      await truncVm.loadMedia();
+      await truncVm.selectAll();
+      expect(truncVm.lastSelectAllTruncated, isTrue);
+
+      // Work bound at production geometry.
+      final bigRepo = ArithmeticPagedRepository(50000);
+      final bigContainer = p3container(bigRepo);
+      addTearDown(bigContainer.dispose);
+      final bigKeepAlive = bigContainer.listen(
+        mediaViewModelProvider(params),
+        (_, __) {},
+      );
+      addTearDown(bigKeepAlive.close);
+      final bigVm = bigContainer.read(mediaViewModelProvider(params).notifier);
+      await bigVm.loadMedia();
+      await bigVm.selectAll();
+      expect(bigVm.lastSelectAllTruncated, isTrue);
+      expect(
+        bigVm.selectedMediaCount,
+        (MediaViewModel.viewerWorkPageCap + 1) *
+            MediaViewModel.gridPageSize,
+      );
+
+      // Failures keep the window and select nothing.
+      final failRepo = FailingPagedRepository(<MediaEntity>[
+        for (var i = 0; i < 350; i++) p3entity('x-$i', '/dir1'),
+      ]);
+      final failContainer = p3container(failRepo);
+      addTearDown(failContainer.dispose);
+      final failKeepAlive = failContainer.listen(
+        mediaViewModelProvider(params),
+        (_, __) {},
+      );
+      addTearDown(failKeepAlive.close);
+      final failVm =
+          failContainer.read(mediaViewModelProvider(params).notifier);
+      await failVm.loadMedia();
+      final failBefore =
+          (failContainer.read(mediaViewModelProvider(params)) as MediaLoaded)
+              .media
+              .map((m) => m.id)
+              .toList();
+      failRepo.armed = true;
+      await failVm.selectAll();
+      expect(failVm.selectedMediaCount, 0);
+      expect(
+        (failContainer.read(mediaViewModelProvider(params)) as MediaLoaded)
+            .media
+            .map((m) => m.id)
+            .toList(),
+        failBefore,
+      );
+
+      // Mid-walk query change aborts instead of mixing queries.
+      final gateRepo = GateOncePagedRepository(<MediaEntity>[
+        for (var i = 0; i < 250; i++) p3entity('q-$i', '/dir1'),
+      ]);
+      final gateContainer = p3container(gateRepo);
+      addTearDown(gateContainer.dispose);
+      final gateKeepAlive = gateContainer.listen(
+        mediaViewModelProvider(params),
+        (_, __) {},
+      );
+      addTearDown(gateKeepAlive.close);
+      final gateVm =
+          gateContainer.read(mediaViewModelProvider(params).notifier);
+      await gateVm.loadMedia();
+      gateRepo.gateNextPageZero = true;
+      final walk = gateVm.selectAll();
+      // Park inside the walk's page-0 fetch, then change the filter.
+      await _pollUntil(
+        () => gateRepo.gate != null,
+        reason: 'selectAll never parked in its page-0 fetch',
+      );
+      gateVm.searchMedia('zzz-no-such-media');
+      final gatedQuery = gateRepo.gatedQuery!;
+      final shadowQ = PagedInMemoryMediaRepository(List<MediaEntity>.from(gateRepo._media));
+      gateRepo.gate!.complete(await shadowQ.queryMediaPage(gatedQuery));
+      await walk;
+      // Aborted walks leave no selection (epoch moved before any commit).
+      expect(gateVm.selectedMediaCount, 0);
+      await _pollUntil(
+        () =>
+            gateContainer.read(mediaViewModelProvider(params)) is MediaEmpty,
+        reason: 'filter-change reload never committed after aborted selectAll',
+      );
+
+      // Mid-walk generation change aborts as truncated with first-page ids.
+      final genRepo = PerPageGenerationRepository(
+        <MediaEntity>[
+          for (var i = 0; i < 250; i++)
+            p3entity('v-${i.toString().padLeft(3, '0')}', '/dir1'),
+        ],
+        const <int, int>{1: 9, 2: 9},
+      );
+      final genContainer = p3container(genRepo);
+      addTearDown(genContainer.dispose);
+      final genKeepAlive = genContainer.listen(
+        mediaViewModelProvider(params),
+        (_, __) {},
+      );
+      addTearDown(genKeepAlive.close);
+      final genVm = genContainer.read(mediaViewModelProvider(params).notifier);
+      await genVm.loadMedia();
+      await genVm.selectAll();
+      expect(genVm.lastSelectAllTruncated, isTrue);
+      expect(genVm.selectedMediaCount, MediaViewModel.gridPageSize);
+    });
+  });
+
+  group('round-2 fix-1 regressions', () {
+    ProviderContainer legacyContainer(
+      InMemoryMediaRepository repo, {
+      AssignTagUseCase? assignTagUseCase,
+    }) {
+      final useCase = GetMediaUseCase(repo);
+      return ProviderContainer(
+        overrides: [
+          favoritesRepositoryProvider.overrideWith((ref) {
+            return FavoritesRepositoryNotifier(favoritesRepository);
+          }),
+          mediaRepositoryProvider.overrideWith((ref) {
+            return MediaRepositoryNotifier(repo);
+          }),
+          if (assignTagUseCase != null)
+            assignTagUseCaseProvider.overrideWith((ref) => assignTagUseCase),
+          mediaViewModelProvider.overrideWithProvider((params) {
+            return StateNotifierProvider.autoDispose<MediaViewModel, MediaState>(
+              (ref) => MediaViewModel(
+                ref,
+                params,
+                getMediaUseCase: useCase,
+                mediaDataSource: mediaCache,
+                updateDirectoryAccessUseCase: updateDirectoryAccessUseCase,
+              ),
+            );
+          }),
+        ],
+      );
+    }
+
+    InMemoryMediaRepository taggedSubdirRepo() {
+      const childAlphaPath = '/dir1/alpha';
+      const childBetaPath = '/dir1/beta';
+      const childEmptyPath = '/dir1/empty';
+      MediaEntity dirTile(String id, String path, String name) => MediaEntity(
+        id: id,
+        path: path,
+        name: name,
+        type: MediaType.directory,
+        size: 0,
+        lastModified: DateTime(2024, 1, 1),
+        tagIds: const [],
+        directoryId: '/dir1',
+      );
+      MediaEntity child(
+        String id,
+        String dir,
+        String name,
+        List<String> tags,
+      ) =>
+          MediaEntity(
+            id: id,
+            path: '$dir/$name',
+            name: name,
+            type: MediaType.image,
+            size: 100,
+            lastModified: DateTime(2024, 1, 5),
+            tagIds: tags,
+            directoryId: generateDirectoryId(dir),
+          );
+      return InMemoryMediaRepository(<MediaEntity>[
+        dirTile('dir-alpha', childAlphaPath, 'Alpha'),
+        dirTile('dir-beta', childBetaPath, 'Beta'),
+        dirTile('dir-empty', childEmptyPath, 'Empty'),
+        MediaEntity(
+          id: 'file-1',
+          path: '/dir1/file-1.jpg',
+          name: 'file-1.jpg',
+          type: MediaType.image,
+          size: 100,
+          lastModified: DateTime(2024, 1, 4),
+          tagIds: const ['local'],
+          directoryId: '/dir1',
+        ),
+        child('alpha-1', childAlphaPath, '1.jpg', const ['tag-a']),
+        child('alpha-2', childAlphaPath, '2.jpg', const <String>[]),
+        child('beta-1', childBetaPath, '1.jpg', const ['tag-b']),
+      ]);
+    }
+
+    test(
+      'changeSortOption to a counts sort refreshes stale counts first',
+      () async {
+        // Legacy (non-paged) repository: full retention, so the counts map
+        // is the only thing the tagged sorts read.
+        final repo = taggedSubdirRepo();
+        final container = legacyContainer(
+          repo,
+          assignTagUseCase: AssignTagUseCase(
+            directoryRepository: directoryRepository,
+            mediaRepository: repo,
+          ),
+        );
+        addTearDown(container.dispose);
+        addTearDown(
+          container.listen(mediaViewModelProvider(params), (_, __) {}).close,
+        );
+
+        final viewModel = container.read(
+          mediaViewModelProvider(params).notifier,
+        );
+        await viewModel.loadMedia();
+        var loaded =
+            container.read(mediaViewModelProvider(params)) as MediaLoaded;
+        expect(
+          loaded.media.map((media) => media.name).toList(),
+          <String>['Alpha', 'Beta', 'Empty', 'file-1.jpg'],
+        );
+
+        // Tag the untagged Alpha child under the non-counts sort: the VM
+        // skips its eager aggregation, so the counts map is now stale
+        // (Alpha 1/2 instead of 2/2).
+        viewModel.selectMediaRange(const ['alpha-2']);
+        await viewModel.applyTagsToSelection(const ['tag-a']);
+        final tagged = (await repo.getAllMedia())
+            .firstWhere((media) => media.id == 'alpha-2');
+        expect(tagged.tagIds, <String>['tag-a']);
+
+        // Switching to the counts-dependent sort must observe the fresh
+        // counts (Alpha 2/2 outranks Beta 1/1 on the descending tie-break),
+        // never the stale order with Beta first.
+        viewModel.changeSortOption(
+          MediaSortOption.taggedPercentageDescending,
+        );
+        await _pollUntil(
+          () {
+            final state = container.read(mediaViewModelProvider(params));
+            return state is MediaLoaded &&
+                state.sortOption ==
+                    MediaSortOption.taggedPercentageDescending &&
+                state.media.isNotEmpty &&
+                state.media.first.name == 'Alpha';
+          },
+          reason: 'tagged sort never committed with fresh counts',
+        );
+        loaded = container.read(mediaViewModelProvider(params)) as MediaLoaded;
+        expect(
+          loaded.media.map((media) => media.name).toList(),
+          <String>['Alpha', 'Beta', 'Empty', 'file-1.jpg'],
+        );
+      },
+    );
+
+    test(
+      'changeSortOption with fresh counts still sorts synchronously',
+      () async {
+        // Guards the F1 dirty-flag path: when nothing dirtied the counts,
+        // the legacy switch stays immediate (no async gap).
+        final repo = taggedSubdirRepo();
+        final container = legacyContainer(repo);
+        addTearDown(container.dispose);
+        addTearDown(
+          container.listen(mediaViewModelProvider(params), (_, __) {}).close,
+        );
+
+        final viewModel = container.read(
+          mediaViewModelProvider(params).notifier,
+        );
+        await viewModel.loadMedia();
+
+        viewModel.changeSortOption(
+          MediaSortOption.taggedPercentageDescending,
+        );
+        final loaded =
+            container.read(mediaViewModelProvider(params)) as MediaLoaded;
+        expect(
+          loaded.sortOption,
+          MediaSortOption.taggedPercentageDescending,
+        );
+        expect(
+          loaded.media.map((media) => media.name).toList(),
+          <String>['Beta', 'Alpha', 'Empty', 'file-1.jpg'],
+        );
+      },
+    );
+
+    test('ensurePage maps a synchronous UnsupportedError to a silent return',
+        () async {
+      final repo = _SyncThrowPageRepository(<MediaEntity>[
+        for (var i = 0; i < 250; i++)
+          MediaEntity(
+            id: 's-${i.toString().padLeft(3, '0')}',
+            path: '/dir1/s-${i.toString().padLeft(3, '0')}.jpg',
+            name: 's-${i.toString().padLeft(3, '0')}.jpg',
+            type: MediaType.image,
+            size: 100,
+            lastModified: DateTime(2024, 1, 1),
+            tagIds: const [],
+            directoryId: generateDirectoryId('/dir1'),
+          ),
+      ]);
+      final useCase = GetMediaUseCase(repo);
+      final container = ProviderContainer(
+        overrides: [
+          favoritesRepositoryProvider.overrideWith((ref) {
+            return FavoritesRepositoryNotifier(favoritesRepository);
+          }),
+          mediaRepositoryProvider.overrideWith((ref) {
+            return MediaRepositoryNotifier(repo);
+          }),
+          mediaViewModelProvider.overrideWithProvider((params) {
+            return StateNotifierProvider.autoDispose<MediaViewModel, MediaState>(
+              (ref) => MediaViewModel(
+                ref,
+                params,
+                getMediaUseCase: useCase,
+                mediaDataSource: mediaCache,
+                updateDirectoryAccessUseCase: updateDirectoryAccessUseCase,
+              ),
+            );
+          }),
+        ],
+      );
+      addTearDown(container.dispose);
+      addTearDown(
+        container.listen(mediaViewModelProvider(params), (_, __) {}).close,
+      );
+      final viewModel = container.read(
+        mediaViewModelProvider(params).notifier,
+      );
+      await viewModel.loadMedia();
+      expect(viewModel.totalCount, 250);
+
+      // The repository turns non-paged mid-session while the VM still pages:
+      // the synchronous throw must return silently, not fail the future.
+      repo.syncThrow = true;
+      await viewModel.ensurePage(1);
+      final state = container.read(mediaViewModelProvider(params));
+      expect(state, isA<MediaLoaded>());
+      expect(
+        (state as MediaLoaded).media,
+        hasLength(MediaViewModel.gridPageSize),
+      );
+    });
+
+    group('isar bounded bulk writes', () {
+      // Bounded-query counts below run against in-memory doubles plus a
+      // native-path fake ([_NativeQueryCounter] is an
+      // [IsarMediaCollectionStore], so the data source takes the native bulk
+      // path). The native-gated test at the end of this group re-proves the
+      // path-union bound on a real core (explicit skip when the dylib is
+      // absent); the wider real-Isar round-trips live in
+      // `isar_query_integration_test.dart` (skipped with
+      // `native Isar core unavailable ...` when the dylib is absent). The
+      // fake proves the chunking contract (every union/tag batch carries at
+      // most [IsarMediaDataSource.tagResolveBatchSize] conditions) while the
+      // integration suite proves the same queries execute on a real core.
+      const profile = 'fix1-profile';
+
+      // Native core probe for the gated bound below (same layout every
+      // native test in this repo probes): the Flutter ephemeral symlink
+      // first, then the pub-cache dylib.
+      final String? nativeCorePath = _nativeIsarCorePath();
+      final bool nativeAvailable =
+          Platform.isMacOS && nativeCorePath != null;
+      final Object? nativeSkip = nativeAvailable
+          ? null
+          : 'native Isar core unavailable (probed Flutter ephemeral '
+                'symlink and pub-cache isar_flutter_libs-*/macos/libisar.dylib)';
+
+      setUpAll(() async {
+        final coreLibrary = nativeCorePath;
+        if (!nativeAvailable || coreLibrary == null) {
+          return;
+        }
+        await Isar.initializeIsarCore(
+          libraries: <Abi, String>{
+            Abi.macosArm64: coreLibrary,
+            Abi.macosX64: coreLibrary,
+          },
+        );
+      });
+
+      MediaModel isarRow(
+        String id,
+        String dirId, {
+        List<String> tags = const <String>[],
+        String? path,
+      }) {
+        return MediaModel(
+          id: id,
+          path: path ?? '/root/$dirId/$id',
+          name: 'Media $id',
+          type: MediaType.image,
+          size: 1024,
+          lastModified: DateTime.utc(2024, 2, 1),
+          tagIds: tags,
+          directoryId: dirId,
+        );
+      }
+
+      Future<void> seedIsarDir(
+        InMemoryDirectoryCollectionStore store,
+        String id,
+      ) async {
+        await store.put(
+          DirectoryModel(
+            id: id,
+            path: '/root/$id',
+            name: 'Directory $id',
+            profileIds: const <String>[profile],
+            lastModified: DateTime.utc(2024, 1, 1),
+          ).toCollection(),
+        );
+      }
+
+      IsarMediaDataSource isarDataSource({
+        required InMemoryMediaCollectionStore mediaStore,
+        required InMemoryDirectoryCollectionStore directoryStore,
+        required InMemoryTagCollectionStore tagStore,
+      }) {
+        return IsarMediaDataSource(
+          FakeIsarDatabase(),
+          profileId: profile,
+          mediaStoreBuilder: (_) => mediaStore,
+          directoryStoreBuilder: (_) => directoryStore,
+          tagStoreBuilder: (_) => tagStore,
+        );
+      }
+
+      test('upsertMedia writes in bounded batches', () async {
+        final media = _PutSizeCounter();
+        final directories = InMemoryDirectoryCollectionStore();
+        final tags = InMemoryTagCollectionStore();
+        await seedIsarDir(directories, 'dir-1');
+        final dataSource = isarDataSource(
+          mediaStore: media,
+          directoryStore: directories,
+          tagStore: tags,
+        );
+
+        final rows = <MediaModel>[
+          for (var i = 0; i < 600; i++) isarRow('u-$i', 'dir-1'),
+        ];
+        await dataSource.upsertMedia(rows);
+
+        // Two bounded writes, not one 600-row putAll.
+        expect(media.putAllSizes, <int>[500, 100]);
+        expect(await dataSource.getMedia(), hasLength(600));
+      });
+
+      test('updateMediaTagsBatch writes in bounded batches', () async {
+        final media = _PutSizeCounter();
+        final directories = InMemoryDirectoryCollectionStore();
+        final tags = InMemoryTagCollectionStore();
+        await seedIsarDir(directories, 'dir-1');
+        final dataSource = isarDataSource(
+          mediaStore: media,
+          directoryStore: directories,
+          tagStore: tags,
+        );
+        await dataSource.saveMedia(<MediaModel>[
+          for (var i = 0; i < 600; i++) isarRow('b-$i', 'dir-1'),
+        ]);
+        media.putAllSizes.clear();
+
+        final result = await dataSource.updateMediaTagsBatch(<String, List<String>>{
+          for (var i = 0; i < 600; i++) 'b-$i': const <String>['t-new'],
+        });
+
+        expect(result.successfulIds, hasLength(600));
+        expect(result.failureReasons, isEmpty);
+        expect(media.putAllSizes.every((size) => size <= 500), isTrue);
+        expect(
+          media.putAllSizes.fold(0, (sum, size) => sum + size),
+          600,
+        );
+        final reread = await media.getByMediaId('b-0');
+        expect(reread!.tagIds, <String>['t-new']);
+      });
+
+      test('replaceMediaBatch writes in bounded batches', () async {
+        final media = _PutSizeCounter();
+        final directories = InMemoryDirectoryCollectionStore();
+        final tags = InMemoryTagCollectionStore();
+        await seedIsarDir(directories, 'dir-1');
+        final dataSource = isarDataSource(
+          mediaStore: media,
+          directoryStore: directories,
+          tagStore: tags,
+        );
+
+        await dataSource.replaceMediaBatch(<({String oldMediaId, MediaModel newMedia})>[
+          for (var i = 0; i < 600; i++)
+            (
+              oldMediaId: 'old-$i',
+              newMedia: isarRow('new-$i', 'dir-1'),
+            ),
+        ]);
+
+        expect(media.putAllSizes.every((size) => size <= 500), isTrue);
+        expect(
+          media.putAllSizes.fold(0, (sum, size) => sum + size),
+          600,
+        );
+        expect(await dataSource.getMedia(), hasLength(600));
+        expect(await media.getByMediaId('new-0'), isNotNull);
+      });
+
+      test(
+        'replaceMediaBatch to unoccupied destinations issues bounded occupancy queries',
+        () async {
+          final native = _NativeQueryCounter();
+          final directories = InMemoryDirectoryCollectionStore();
+          final tags = InMemoryTagCollectionStore();
+          await seedIsarDir(directories, 'dir-1');
+          final dataSource = IsarMediaDataSource(
+            FakeIsarDatabase(),
+            profileId: profile,
+            mediaStoreBuilder: (_) => native,
+            directoryStoreBuilder: (_) => directories,
+            tagStoreBuilder: (_) => tags,
+          );
+          // One occupied destination exercises the hit path through the
+          // same bulk union.
+          await native.put(isarRow('occupant', 'dir-1').copyWith(
+            path: '/root/dir-1/n-0.jpg',
+          ).toCollection());
+
+          await dataSource.replaceMediaBatch(<({String oldMediaId, MediaModel newMedia})>[
+            for (var i = 0; i < 10; i++)
+              (
+                oldMediaId: 'm-$i',
+                newMedia: isarRow('n-$i', 'dir-1',
+                    path: '/root/dir-1/n-$i.jpg'),
+              ),
+          ]);
+
+          // One indexed union plus at most one batched filter fallback —
+          // never one full-scan probe per unoccupied destination.
+          expect(native.getByPathsCalls, 1);
+          expect(native.getByPathsFilterCalls, lessThanOrEqualTo(1));
+          expect(native.getByPathCalls, 0);
+          expect(native.putAllSizes.fold(0, (sum, size) => sum + size), 10);
+          expect(await native.getByMediaId('n-9'), isNotNull);
+        },
+      );
+
+      test(
+        'path unions resolve in bounded chunks at the tag bound',
+        () async {
+          final native = _NativeQueryCounter();
+          final directories = InMemoryDirectoryCollectionStore();
+          final tags = InMemoryTagCollectionStore();
+          await seedIsarDir(directories, 'dir-1');
+          final dataSource = IsarMediaDataSource(
+            FakeIsarDatabase(),
+            profileId: profile,
+            mediaStoreBuilder: (_) => native,
+            directoryStoreBuilder: (_) => directories,
+            tagStoreBuilder: (_) => tags,
+          );
+
+          await dataSource.replaceMediaBatch(<({String oldMediaId, MediaModel newMedia})>[
+            for (var i = 0; i < 600; i++)
+              (
+                oldMediaId: 'p-$i',
+                newMedia: isarRow('q-$i', 'dir-1',
+                    path: '/root/dir-1/q-$i.jpg'),
+              ),
+          ]);
+
+          // 600 unique paths at 256 per union: three indexed unions plus at
+          // most three batched filter fallbacks, never one 600-condition
+          // anyOf and never one probe per destination.
+          expect(native.getByPathsCalls, 3);
+          expect(
+            native.getByPathsCallSizes.every(
+              (size) => size <= IsarMediaDataSource.tagResolveBatchSize,
+            ),
+            isTrue,
+          );
+          expect(
+            native.getByPathsCallSizes.fold(0, (sum, size) => sum + size),
+            600,
+          );
+          expect(native.getByPathsFilterCalls, 3);
+          expect(
+            native.getByPathsFilterCallSizes.every(
+              (size) => size <= IsarMediaDataSource.tagResolveBatchSize,
+            ),
+            isTrue,
+          );
+          expect(native.getByPathCalls, 0);
+          expect(native.putAllSizes.fold(0, (sum, size) => sum + size), 600);
+          expect(native.rows, hasLength(600));
+          expect(await native.getByMediaId('q-599'), isNotNull);
+        },
+      );
+
+      test(
+        'native path unions stay bounded at the tag bound (real Isar)',
+        () async {
+          // Same chunking contract as the fake above, now executed on a
+          // real core: the counting store is an [IsarMediaCollectionStore],
+          // so the data source takes the native bulk path and every query
+          // below really runs against Isar.
+          final tempDir = await Directory.systemTemp.createTemp(
+            'media-native-paths-',
+          );
+          addTearDown(() async {
+            if (await tempDir.exists()) {
+              await tempDir.delete(recursive: true);
+            }
+          });
+          final database = IsarDatabase(
+            schemas: const <CollectionSchema<dynamic>>[
+              DirectoryCollectionSchema,
+              MediaCollectionSchema,
+              TagCollectionSchema,
+            ],
+            name: 'native_paths_${DateTime.now().microsecondsSinceEpoch}',
+            directoryResolver: () async => tempDir,
+          );
+          await database.open();
+          addTearDown(() async {
+            await database.close();
+          });
+          await database.instance.writeTxn(() async {
+            await database.instance.collection<DirectoryCollection>().put(
+              DirectoryModel(
+                id: 'dir-1',
+                path: '/root/dir-1',
+                name: 'Directory dir-1',
+                profileIds: const <String>[profile],
+                lastModified: DateTime.utc(2024, 1, 1),
+              ).toCollection(),
+            );
+          });
+          final counting = _NativeChunkCounter(database);
+          final dataSource = IsarMediaDataSource(
+            database,
+            profileId: profile,
+            mediaStoreBuilder: (_) => counting,
+          );
+
+          await dataSource.replaceMediaBatch(<({String oldMediaId, MediaModel newMedia})>[
+            for (var i = 0; i < 600; i++)
+              (
+                oldMediaId: 'p-$i',
+                newMedia: isarRow('q-$i', 'dir-1',
+                    path: '/root/dir-1/q-$i.jpg'),
+              ),
+          ]);
+
+          // 600 unique paths at 256 per union: three indexed unions through
+          // the real `path` index, never one 600-condition anyOf; the
+          // batched filter fallback stays chunked too, with no
+          // per-destination probes.
+          expect(counting.getByPathsCallSizes, hasLength(3));
+          expect(
+            counting.getByPathsCallSizes.every(
+              (size) => size <= IsarMediaDataSource.tagResolveBatchSize,
+            ),
+            isTrue,
+          );
+          expect(
+            counting.getByPathsCallSizes.fold(0, (sum, size) => sum + size),
+            600,
+          );
+          expect(counting.getByPathsFilterCalls, 3);
+          expect(
+            counting.getByPathsFilterCallSizes.every(
+              (size) => size <= IsarMediaDataSource.tagResolveBatchSize,
+            ),
+            isTrue,
+          );
+          expect(
+            counting.getByPathsFilterCallSizes.fold(
+              0,
+              (sum, size) => sum + size,
+            ),
+            600,
+          );
+          expect(counting.getByPathCalls, 0);
+          // The chunked merge is complete on the real core: every row
+          // persisted and readable through the real prod path.
+          expect(await dataSource.getMedia(), hasLength(600));
+          expect(await counting.getByMediaId('q-599'), isNotNull);
+        },
+        skip: nativeSkip,
+      );
+
+      test('tag ownership union resolves in bounded chunks', () async {
+        final tags = _TagCallCounter();
+        final directories = InMemoryDirectoryCollectionStore();
+        await seedIsarDir(directories, 'dir-1');
+        for (var i = 0; i < 600; i++) {
+          await tags.put(
+            TagModel(
+              id: 'pt-$i',
+              profileId: 'other-profile',
+              name: 'pt-$i',
+              color: 0xFF000000,
+              createdAt: DateTime.utc(2024, 1, 1),
+            ).toCollection(),
+          );
+        }
+        final dataSource = isarDataSource(
+          mediaStore: InMemoryMediaCollectionStore(),
+          directoryStore: directories,
+          tagStore: tags,
+        );
+        await dataSource.saveMedia(<MediaModel>[
+          for (var i = 0; i < 600; i++)
+            isarRow('c-$i', 'dir-1', tags: <String>['pt-$i']),
+        ]);
+        tags.callSizes.clear();
+
+        final result = await dataSource.updateMediaTagsBatch(<String, List<String>>{
+          for (var i = 0; i < 600; i++) 'c-$i': const <String>['brand-new'],
+        });
+
+        expect(result.successfulIds, hasLength(600));
+        // 600 ids at 256 per resolve: three bounded lookups, never one
+        // 600-condition anyOf.
+        expect(tags.callSizes.length, 3);
+        expect(
+          tags.callSizes.every(
+            (size) => size <= IsarMediaDataSource.tagResolveBatchSize,
+          ),
+          isTrue,
+        );
+        expect(tags.callSizes.fold(0, (sum, size) => sum + size), 600);
+      });
+
+      test('tag batch preserves foreign-owned ids across chunked resolves',
+          () async {
+        final tags = _TagCallCounter();
+        final media = InMemoryMediaCollectionStore();
+        final directories = InMemoryDirectoryCollectionStore();
+        await seedIsarDir(directories, 'dir-1');
+        await tags.put(
+          TagModel(
+            id: 'foreign-kept',
+            profileId: 'other-profile',
+            name: 'foreign-kept',
+            color: 0xFF000000,
+            createdAt: DateTime.utc(2024, 1, 1),
+          ).toCollection(),
+        );
+        final dataSource = isarDataSource(
+          mediaStore: media,
+          directoryStore: directories,
+          tagStore: tags,
+        );
+        await dataSource.saveMedia(<MediaModel>[
+          isarRow('k-1', 'dir-1', tags: const <String>['foreign-kept']),
+        ]);
+
+        await dataSource.updateMediaTagsBatch(<String, List<String>>{
+          'k-1': const <String>['own-new'],
+        });
+
+        final raw = await media.getByMediaId('k-1');
+        expect(raw!.tagIds, containsAll(<String>['foreign-kept', 'own-new']));
+      });
+
+      test('getByIds aligns nulls and serves the bulk read path', () async {
+        final native = _NativeQueryCounter();
+        final directories = InMemoryDirectoryCollectionStore();
+        final tags = InMemoryTagCollectionStore();
+        await seedIsarDir(directories, 'dir-1');
+        for (final id in <String>['g-0', 'g-1', 'g-2']) {
+          await native.put(isarRow(id, 'dir-1').toCollection());
+        }
+        final dataSource = IsarMediaDataSource(
+          FakeIsarDatabase(),
+          profileId: profile,
+          mediaStoreBuilder: (_) => native,
+          directoryStoreBuilder: (_) => directories,
+          tagStoreBuilder: (_) => tags,
+        );
+
+        // The primitive aligns with its input, nulls for missing keys.
+        final aligned = await native.getByIds(<Id>[
+          for (final id in <String>['g-0', 'missing-x', 'g-2'])
+            mediaCollectionIdFromMediaId(id),
+        ]);
+        expect(aligned, hasLength(3));
+        expect(aligned[0]?.mediaId, 'g-0');
+        expect(aligned[1], isNull);
+        expect(aligned[2]?.mediaId, 'g-2');
+
+        // The data source bulk path (probes/deletes) resolves through it:
+        // unknown ids are skipped, known ids keep request order.
+        final resolved = await dataSource.resolveMediaByIds(
+          <String>['g-0', 'missing-x', 'g-2'],
+        );
+        expect(
+          resolved.map((model) => model.id).toList(),
+          <String>['g-0', 'g-2'],
+        );
+        expect(native.getByIdsCalls, greaterThan(0));
+      });
+    });
+  });
+}
+
+/// Records every [putAll] batch size while delegating to the real in-memory
+/// store, so every asserted row is genuinely persisted.
+class _PutSizeCounter extends InMemoryMediaCollectionStore {
+  final List<int> putAllSizes = <int>[];
+
+  @override
+  Future<void> putAll(List<MediaCollection> media) {
+    putAllSizes.add(media.length);
+    return super.putAll(media);
+  }
+}
+
+/// Records every tag-lookup argument size.
+class _TagCallCounter extends InMemoryTagCollectionStore {
+  final List<int> callSizes = <int>[];
+
+  @override
+  Future<List<TagCollection>> getByTagIds(List<String> tagIds) {
+    callSizes.add(tagIds.length);
+    return super.getByTagIds(tagIds);
+  }
+}
+
+/// Native-path fake: an [IsarMediaCollectionStore] backed by memory so the
+/// indexed bulk paths (not just the compatible fallbacks) run for real,
+/// with counters proving bounded query counts.
+///
+/// Bounded-query counts here run against this native-path fake (which is an
+/// [IsarMediaCollectionStore], so the data source takes the native bulk
+/// path), not against real Isar: real-Isar round-trips live in
+/// `isar_query_integration_test.dart` behind a native-core gate
+/// (`native Isar core unavailable ...` skip). The fake proves the chunking
+/// contract (every union carries at most [IsarMediaDataSource.tagResolveBatchSize]
+/// conditions); the integration suite proves the same queries execute on a
+/// real core.
+class _NativeQueryCounter extends IsarMediaCollectionStore {
+  _NativeQueryCounter() : super(FakeIsarDatabase());
+
+  final Map<String, MediaCollection> rows = <String, MediaCollection>{};
+  int getByPathsCalls = 0;
+  int getByPathsFilterCalls = 0;
+  int getByPathCalls = 0;
+  int getByIdsCalls = 0;
+  final List<int> putAllSizes = <int>[];
+  final List<int> getByPathsCallSizes = <int>[];
+  final List<int> getByPathsFilterCallSizes = <int>[];
+
+  @override
+  Future<List<MediaCollection?>> getByIds(List<Id> ids) async {
+    getByIdsCalls += 1;
+    final byId = <Id, MediaCollection>{
+      for (final row in rows.values)
+        mediaCollectionIdFromMediaId(row.mediaId): row,
+    };
+    return <MediaCollection?>[
+      for (final id in ids) byId[id] == null ? null : _clone(byId[id]!),
+    ];
+  }
+
+  @override
+  Future<List<MediaCollection>> getByPaths(List<String> paths) async {
+    getByPathsCalls += 1;
+    getByPathsCallSizes.add(paths.length);
+    final wanted = <String>{for (final path in paths) path.toLowerCase()};
+    return <MediaCollection>[
+      for (final row in rows.values)
+        if (wanted.contains(row.path.toLowerCase())) _clone(row),
+    ];
+  }
+
+  @override
+  Future<List<MediaCollection>> getByPathsFilter(List<String> paths) async {
+    getByPathsFilterCalls += 1;
+    getByPathsFilterCallSizes.add(paths.length);
+    final wanted = <String>{for (final path in paths) path.toLowerCase()};
+    return <MediaCollection>[
+      for (final row in rows.values)
+        if (wanted.contains(row.path.toLowerCase())) _clone(row),
+    ];
+  }
+
+  @override
+  Future<MediaCollection?> getByPath(String path) async {
+    getByPathCalls += 1;
+    for (final row in rows.values) {
+      if (row.path.toLowerCase() == path.toLowerCase()) {
+        return _clone(row);
+      }
+    }
+    return null;
+  }
+
+  @override
+  Future<MediaCollection?> getByMediaId(String mediaId) async {
+    final row = rows[mediaId];
+    return row == null ? null : _clone(row);
+  }
+
+  @override
+  Future<void> put(MediaCollection media) async {
+    // Mirror the unique-path `replace: true` contract.
+    rows.removeWhere(
+      (mediaId, existing) =>
+          mediaId != media.mediaId &&
+          existing.path.toLowerCase() == media.path.toLowerCase(),
+    );
+    rows[media.mediaId] = _clone(media);
+  }
+
+  @override
+  Future<void> putAll(List<MediaCollection> media) async {
+    putAllSizes.add(media.length);
+    for (final row in media) {
+      await put(row);
+    }
+  }
+
+  @override
+  Future<void> deleteByIds(List<Id> ids) async {
+    rows.removeWhere(
+      (key, _) => ids.contains(mediaCollectionIdFromMediaId(key)),
+    );
+  }
+
+  @override
+  Future<T> writeTxn<T>(Future<T> Function() action) => action();
+
+  MediaCollection _clone(MediaCollection media) {
+    final clone = media.toModel().toCollection();
+    clone.directory.value = media.directory.value;
+    return clone;
+  }
+}
+
+/// Counting native store: an [IsarMediaCollectionStore] subclass, so the
+/// data source takes the native bulk path against real Isar while the test
+/// observes every path-union size.
+class _NativeChunkCounter extends IsarMediaCollectionStore {
+  _NativeChunkCounter(super.database);
+
+  final List<int> getByPathsCallSizes = <int>[];
+  final List<int> getByPathsFilterCallSizes = <int>[];
+  int getByPathsFilterCalls = 0;
+  int getByPathCalls = 0;
+
+  @override
+  Future<List<MediaCollection>> getByPaths(List<String> paths) {
+    getByPathsCallSizes.add(paths.length);
+    return super.getByPaths(paths);
+  }
+
+  @override
+  Future<List<MediaCollection>> getByPathsFilter(List<String> paths) {
+    getByPathsFilterCalls += 1;
+    getByPathsFilterCallSizes.add(paths.length);
+    return super.getByPathsFilter(paths);
+  }
+
+  @override
+  Future<MediaCollection?> getByPath(String path) {
+    getByPathCalls += 1;
+    return super.getByPath(path);
+  }
+}
+
+/// Locates a native Isar core library: the Flutter ephemeral symlink first
+/// (the layout every other native test in this repo probes), then the
+/// pub-cache copy so the gated tests run on checkouts without a macOS
+/// build. Null when neither exists, in which case native-gated tests skip
+/// with the probed locations as evidence. Twin of the probes in
+/// isar_query_integration_test.dart and tagging's real_isar_test_support.dart:
+/// keep all three in sync when layouts change.
+String? _nativeIsarCorePath() {
+  const String symlink =
+      'macos/Flutter/ephemeral/.symlinks/plugins/'
+      'isar_flutter_libs/macos/libisar.dylib';
+  final File linked = File(symlink);
+  if (linked.existsSync()) {
+    return linked.absolute.path;
+  }
+  final String? pubCache = Platform.environment['PUB_CACHE'];
+  final String home = Platform.environment['HOME'] ?? '';
+  final List<String> roots = <String>[
+    if (pubCache != null && pubCache.isNotEmpty) '$pubCache/hosted/pub.dev',
+    if (home.isNotEmpty) '$home/.pub-cache/hosted/pub.dev',
+  ];
+  final List<File> found = <File>[];
+  for (final String root in roots) {
+    final Directory hosted = Directory(root);
+    if (!hosted.existsSync()) {
+      continue;
+    }
+    for (final FileSystemEntity entity in hosted.listSync()) {
+      if (entity is! Directory) {
+        continue;
+      }
+      if (!p.basename(entity.path).startsWith('isar_flutter_libs-')) {
+        continue;
+      }
+      final File candidate = File('${entity.path}/macos/libisar.dylib');
+      if (candidate.existsSync()) {
+        found.add(candidate);
+      }
+    }
+  }
+  if (found.isEmpty) {
+    return null;
+  }
+  found.sort((File a, File b) => a.path.compareTo(b.path));
+  return found.last.path;
 }
