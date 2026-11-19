@@ -1,8 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 
 /// Opens native macOS/iOS pickers for portable sidecar backup files.
 abstract interface class SidecarBackupFileService {
@@ -19,16 +19,29 @@ abstract interface class SidecarBackupFileService {
 
 /// [SidecarBackupFileService] backed by `file_picker`.
 class FilePickerSidecarBackupFileService implements SidecarBackupFileService {
-  const FilePickerSidecarBackupFileService();
+  const FilePickerSidecarBackupFileService() : _encodeUtf8 = null;
+
+  /// Test seam: selects the UTF-8 encoder so tests can count or stub
+  /// encoding and prove deferral-until-selection without timing.
+  /// Production code always uses the default constructor ([utf8.encode]);
+  /// this seam must never be used outside tests.
+  @visibleForTesting
+  FilePickerSidecarBackupFileService.withEncoder(
+    List<int> Function(String contents) encodeUtf8,
+  ) : _encodeUtf8 = encodeUtf8;
+
+  final List<int> Function(String contents)? _encodeUtf8;
+
+  List<int> _encode(String contents) =>
+      (_encodeUtf8 ?? utf8.encode)(contents);
 
   @override
   Future<bool> saveBackup(
     String contents, {
     required String suggestedName,
   }) async {
-    final bytes = Uint8List.fromList(utf8.encode(contents));
-
     if (Platform.isIOS) {
+      final bytes = Uint8List.fromList(_encode(contents));
       final path = await FilePicker.platform.saveFile(
         dialogTitle: 'Save Tags & Favorites Backup',
         fileName: suggestedName,
@@ -49,6 +62,11 @@ class FilePickerSidecarBackupFileService implements SidecarBackupFileService {
       if (path == null) {
         return false;
       }
+      // UTF-8 encoding is deferred until a destination is selected: a
+      // canceled dialog returns above and performs no encoding work at all.
+      // The iOS branch above keeps encoding first because its bytes are
+      // handed to the picker itself.
+      final bytes = Uint8List.fromList(_encode(contents));
       await File(path).writeAsBytes(bytes, flush: true);
       return true;
     }

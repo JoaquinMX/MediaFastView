@@ -11,6 +11,7 @@
 library;
 
 import 'sidecar_file_entry.dart';
+import 'sidecar_json_map.dart';
 
 /// The schema tag written into every manifest, used to reject foreign JSON.
 const String kSidecarManifestSchema = 'media-fast-view/tags';
@@ -82,8 +83,19 @@ class SidecarManifest {
   /// throwing — a manifest hand-edited or written by an older version should
   /// still yield whatever it validly contains.
   ///
+  /// Contract: file-name keys are NOT validated here. Standalone
+  /// manifests stay permissive for both hostile classes: traversal-shaped
+  /// keys ('../x', '/abs', '') and NUL-containing keys. Both are rejected
+  /// at the portable-backup boundary (isSafeFileName /
+  /// isSafeRelativeFolder) and re-validated by the repository before any
+  /// IO. Any other caller that turns keys into filesystem paths must
+  /// re-validate first.
+  ///
   /// Returns `null` when [json] is not a Media Fast View manifest at all (wrong
   /// or absent [schema]), so a stray JSON file in a library folder is ignored.
+  ///
+  /// The decoded maps may be aliased by reference (see [asStringKeyedMap]):
+  /// do not retain or mutate [json]; copy out what is needed.
   static SidecarManifest? fromJson(Map<String, dynamic> json) {
     if (json['schema'] != kSidecarManifestSchema) {
       return null;
@@ -94,7 +106,7 @@ class SidecarManifest {
     if (tagsRaw is Map) {
       tagsRaw.forEach((key, value) {
         if (key is String && value is Map) {
-          tags[key] = SidecarTagDef.fromJson(Map<String, dynamic>.from(value));
+          tags[key] = SidecarTagDef.fromJson(asStringKeyedMap(value));
         }
       });
     }
@@ -105,7 +117,7 @@ class SidecarManifest {
       filesRaw.forEach((key, value) {
         if (key is String && value is Map) {
           files[key] = SidecarFileEntry.fromJson(
-            Map<String, dynamic>.from(value),
+            asStringKeyedMap(value),
           );
         }
       });

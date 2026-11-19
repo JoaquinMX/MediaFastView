@@ -1,5 +1,6 @@
 import 'package:path/path.dart' as p;
 
+import '../../../../core/services/logging_service.dart';
 import '../../../favorites/domain/entities/favorite_entity.dart';
 import '../../../favorites/domain/entities/favorite_item_type.dart';
 import '../../../favorites/domain/repositories/favorites_repository.dart';
@@ -92,20 +93,45 @@ class ExportSidecarsUseCase {
     // set is tracked separately so candidate folders and sorted progress
     // callbacks are unchanged: folders whose manifests end up empty still
     // advance progress.
-    final mediaByFolder = <String, List<MediaEntity>>{};
+    //
+    // Grouping is memoized two ways without changing observable output:
+    // normalized parents are cached by raw dirname (M media sharing folders
+    // normalize once per distinct dirname), and each retained record resolves
+    // its tags and favorite membership once here in a single pass over its
+    // tag ids. The manifest loop below reuses that resolution instead of
+    // scanning tag ids a second time.
+    final folderByRawDirname = <String, String>{};
+    final mediaByFolder = <String, List<_RetainedMedia>>{};
     final allMediaFolders = <String>{};
     for (final media in allMedia) {
       if (media.type == MediaType.directory) {
         continue;
       }
-      final folder = p.normalize(p.dirname(media.path));
+      final rawDirname = p.dirname(media.path);
+      var folder = folderByRawDirname[rawDirname];
+      if (folder == null) {
+        folder = p.normalize(rawDirname);
+        folderByRawDirname[rawDirname] = folder;
+      }
       allMediaFolders.add(folder);
-      final hasResolvableTag = media.tagIds.any(tagsById.containsKey);
+      List<TagEntity>? resolvedTags;
+      for (final tagId in media.tagIds) {
+        final tag = tagsById[tagId];
+        if (tag != null) {
+          (resolvedTags ??= <TagEntity>[]).add(tag);
+        }
+      }
       final isFavorite = favoriteMediaIds.contains(media.id);
-      if (!hasResolvableTag && !isFavorite) {
+      if ((resolvedTags == null || resolvedTags.isEmpty) && !isFavorite) {
         continue;
       }
-      mediaByFolder.putIfAbsent(folder, () => <MediaEntity>[]).add(media);
+      mediaByFolder.putIfAbsent(folder, () => <_RetainedMedia>[]).add(
+        _RetainedMedia(
+          media: media,
+          resolvedTags: resolvedTags ?? const <TagEntity>[],
+          isFavorite: isFavorite,
+        ),
+      );
     }
 
     final rootByFolder = <String, DirectoryEntity>{
@@ -139,34 +165,55 @@ class ExportSidecarsUseCase {
     // so export skips those entries and reports their folder here instead of
     // producing an archive the importer would refuse in full.
     final unsafeNameFolders = <String>{};
+    // Same-folder basename collisions overwritten below: counted so the
+    // loss mirrors import's duplicateMediaIds instead of staying silent.
+    var duplicateBasenames = 0;
 
     for (final folder in sortedCandidateFolders) {
       final vocab = <String, SidecarTagDef>{};
       final files = <String, SidecarFileEntry>{};
+      // Same-folder basename collisions overwritten below; counted per
+      // folder and reported once so pathological duplicates cannot flood
+      // the log with one warning per record.
+      var folderDuplicates = 0;
 
-      for (final media in mediaByFolder[folder] ?? const <MediaEntity>[]) {
+      for (final retained in mediaByFolder[folder] ??
+          const <_RetainedMedia>[]) {
+        final media = retained.media;
         if (!SidecarBackupRoot.isSafeFileName(media.name)) {
           unsafeNameFolders.add(folder);
           continue;
         }
         final tagNames = <String>[];
-        for (final tagId in media.tagIds) {
-          final tag = tagsById[tagId];
-          if (tag == null) {
-            continue;
-          }
+        for (final tag in retained.resolvedTags) {
           tagNames.add(tag.name);
           vocab[tag.name] = SidecarTagDef(color: tag.color);
         }
-        final isFavorite = favoriteMediaIds.contains(media.id);
+        final isFavorite = retained.isFavorite;
         if (tagNames.isEmpty && !isFavorite) {
           continue;
+        }
+        // Later entries overwrite earlier ones sharing a basename; the
+        // final map is authoritative and the summary below aggregates
+        // from it. Same folder + same basename implies the same file, so
+        // last-writer-wins is by design (mirrors import, where same-run
+        // duplicate ids are counted via duplicateMediaIds).
+        if (files.containsKey(media.name)) {
+          duplicateBasenames++;
+          folderDuplicates++;
         }
         files[media.name] = SidecarFileEntry(
           size: media.size,
           mtimeMs: media.lastModified.millisecondsSinceEpoch,
           tags: tagNames,
           favorite: isFavorite,
+        );
+      }
+      if (folderDuplicates > 0) {
+        LoggingService.instance.warning(
+          '[Sidecar] $folderDuplicates duplicate file name(s) in folder '
+          '"${sanitizeForLog(folder)}": later entries overwrote the '
+          'earlier ones.',
         );
       }
 
@@ -208,6 +255,14 @@ class ExportSidecarsUseCase {
     final manifestsByRootId = <String, Map<String, SidecarManifest>>{};
     final rootsById = <String, DirectoryEntity>{};
     final failures = <String>{};
+    // No duplicate-normalized-roots guard is needed here: p.equals and
+    // p.isWithin compare by normalized equality on POSIX, so every root
+    // sharing one normalized identity covers exactly the same folders and
+    // longest-raw-path-first always elects the same winner. Exactly one
+    // root id per normalized path can therefore reach manifestsByRootId,
+    // and the emitted archive always passes the strict decoder's
+    // duplicate-root rejection. (Verified: equals('/lib/','/lib') and
+    // isWithin with dot segments are all normalize-equal.)
     for (final entry in manifestsByFolder.entries) {
       final root = _deepestRootCoveringOrdered(entry.key, orderedRoots);
       if (root == null) {
@@ -219,6 +274,13 @@ class ExportSidecarsUseCase {
       final portableRelativeFolder = relativeFolder == '.'
           ? '.'
           : relativeFolder.split(p.separator).join('/');
+      // Defense in depth: p.relative of a covering root is always a safe
+      // relative folder, but a corrupted cached path must never produce
+      // an archive the strict decoder rejects. Refuse loudly instead.
+      if (!SidecarBackupRoot.isSafeRelativeFolder(portableRelativeFolder)) {
+        failures.add(entry.key);
+        continue;
+      }
       manifestsByRootId.putIfAbsent(
         root.id,
         () => <String, SidecarManifest>{},
@@ -227,13 +289,15 @@ class ExportSidecarsUseCase {
 
     // Folders rejected for unsafe file names are reported even when their
     // manifest never reached the root-assignment loop (empty after skips).
-    // failures is a LinkedHashSet, so insertion order (and the resulting
-    // failures list order) matches the previous List-with-contains behavior.
-    for (final folder in sortedCandidateFolders) {
-      if (unsafeNameFolders.contains(folder)) {
-        failures.add(folder);
-      }
-    }
+    // failures is an insertion-ordered set, so insertion order (and the
+    // resulting failures list order) matches the previous behavior:
+    // unowned folders keep their assignment-loop positions first, then the
+    // unsafe folders are appended late with exact deduplication (a folder
+    // that is both keeps its earlier position). The explicit sort pins the
+    // order to sorted-candidate order even though the unsafe set is already
+    // inserted in that order today. This replaces rescanning every
+    // candidate folder with a single pass over only the unsafe set.
+    failures.addAll(unsafeNameFolders.toList()..sort());
 
     final backupRoots = <SidecarBackupRoot>[
       for (final entry in manifestsByRootId.entries)
@@ -244,16 +308,26 @@ class ExportSidecarsUseCase {
         ),
     ];
 
-    // Count only manifests that made it into a saved-root record, accumulating
-    // over accepted output instead of a temporary manifest list.
+    // Aggregate over the final accepted output only: one linear pass over
+    // the shipped maps counts manifests, files (O(1) length each), and
+    // favorites. Totals derive from the same maps that are serialized, so
+    // the summary cannot drift — and no parallel side table exists that
+    // could desynchronise.
     var manifestsSaved = 0;
     var filesCovered = 0;
     var favoritesCovered = 0;
-    for (final root in backupRoots) {
-      for (final manifest in root.manifestsByRelativeFolder.values) {
+    for (final rootManifests in manifestsByRootId.values) {
+      for (final manifest in rootManifests.values) {
         manifestsSaved++;
         filesCovered += manifest.files.length;
-        favoritesCovered += _favoritesIn(manifest);
+        if (manifest.folderFavorite) {
+          favoritesCovered++;
+        }
+        for (final file in manifest.files.values) {
+          if (file.favorite) {
+            favoritesCovered++;
+          }
+        }
       }
     }
 
@@ -264,18 +338,10 @@ class ExportSidecarsUseCase {
         manifestsSaved: manifestsSaved,
         filesCovered: filesCovered,
         favoritesCovered: favoritesCovered,
+        duplicateBasenames: duplicateBasenames,
         failures: failures.toList(),
       ),
     );
-  }
-
-  /// Number of favorite entries a manifest records: favorited files plus the
-  /// folder itself when favorited.
-  int _favoritesIn(SidecarManifest manifest) {
-    final favoriteFiles = manifest.files.values
-        .where((entry) => entry.favorite)
-        .length;
-    return favoriteFiles + (manifest.folderFavorite ? 1 : 0);
   }
 
   /// Roots ordered by descending raw path length, preserving original order
@@ -312,4 +378,23 @@ class ExportSidecarsUseCase {
     }
     return null;
   }
+}
+
+/// A media record retained for manifest building with its tag and favorite
+/// resolution computed once during grouping, so later stages never rescan
+/// its tag ids.
+class _RetainedMedia {
+  const _RetainedMedia({
+    required this.media,
+    required this.resolvedTags,
+    required this.isFavorite,
+  });
+
+  final MediaEntity media;
+
+  /// Tags from [MediaEntity.tagIds] that resolved against the tag snapshot,
+  /// in original tag-id order.
+  final List<TagEntity> resolvedTags;
+
+  final bool isFavorite;
 }

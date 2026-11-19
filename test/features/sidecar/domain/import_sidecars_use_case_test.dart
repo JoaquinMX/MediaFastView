@@ -15,6 +15,8 @@ import 'package:media_fast_view/features/sidecar/domain/entities/sidecar_file_en
 import 'package:media_fast_view/features/sidecar/domain/entities/sidecar_file_stat.dart';
 import 'package:media_fast_view/features/sidecar/domain/entities/sidecar_folder_data.dart';
 import 'package:media_fast_view/features/sidecar/domain/entities/sidecar_manifest.dart';
+import 'package:media_fast_view/features/sidecar/domain/entities/sidecar_read_report.dart';
+import 'package:media_fast_view/features/sidecar/domain/repositories/sidecar_repository.dart';
 import 'package:media_fast_view/features/sidecar/domain/use_cases/import_sidecars_use_case.dart';
 import 'package:media_fast_view/features/tagging/domain/use_cases/assign_tag_use_case.dart';
 import 'package:media_fast_view/features/tagging/domain/use_cases/create_tag_use_case.dart';
@@ -1353,6 +1355,942 @@ void main() {
       expect(result.successfulIds, isEmpty);
     },
   );
+
+  test(
+    'case/whitespace aliases across files and folder tags share one creation',
+    () async {
+      const rootPath = '/lib';
+      final rootId = generateDirectoryId(rootPath);
+      final root = DirectoryEntity(
+        id: rootId,
+        path: rootPath,
+        name: 'lib',
+        thumbnailPath: null,
+        tagIds: const <String>[],
+        lastModified: DateTime(2020),
+      );
+      final folderA = SidecarFolderData(
+        folderPath: '/lib/a',
+        manifest: SidecarManifest(
+          generatedAt: DateTime(2026),
+          tags: const <String, SidecarTagDef>{
+            'Sunset': SidecarTagDef(color: 0xFFFF0000),
+          },
+          files: const <String, SidecarFileEntry>{
+            'IMG1.jpg': SidecarFileEntry(
+              size: 10,
+              mtimeMs: 1000,
+              tags: <String>['Sunset', ' sunset', '   '],
+              favorite: true,
+            ),
+            'IMG2.jpg': SidecarFileEntry(
+              size: 20,
+              mtimeMs: 2000,
+              tags: <String>['SUNSET '],
+            ),
+          },
+        ),
+        liveStats: const <String, SidecarFileStat>{
+          'IMG1.jpg': SidecarFileStat(size: 10, mtimeMs: 1000),
+          'IMG2.jpg': SidecarFileStat(size: 20, mtimeMs: 2000),
+        },
+        missingFileNames: const <String>{},
+      );
+      final rootFolder = SidecarFolderData(
+        folderPath: rootPath,
+        manifest: SidecarManifest(
+          generatedAt: DateTime(2026),
+          folderTags: <String>['  SUNSET  '],
+          folderFavorite: true,
+          tags: <String, SidecarTagDef>{},
+        ),
+        liveStats: const <String, SidecarFileStat>{},
+        missingFileNames: const <String>{},
+      );
+      final backup = SidecarBackup(
+        generatedAt: DateTime(2026),
+        roots: <SidecarBackupRoot>[
+          SidecarBackupRoot(
+            originalPath: '/old/library',
+            name: 'library',
+            manifestsByRelativeFolder: <String, SidecarManifest>{
+              'a': folderA.manifest,
+              '.': rootFolder.manifest,
+            },
+          ),
+        ],
+      );
+
+      final tagRepository = FakeTagRepository();
+      final directoryRepository = FakeDirectoryRepository(<DirectoryEntity>[
+        root,
+      ]);
+      final mediaRepository = FakeMediaRepository();
+      final favoritesRepository = FakeFavoritesRepository();
+      final useCase = ImportSidecarsUseCase(
+        directoryRepository: directoryRepository,
+        mediaRepository: mediaRepository,
+        favoritesRepository: favoritesRepository,
+        tagRepository: tagRepository,
+        createTagUseCase: CreateTagUseCase(
+          tagRepository,
+          generateId: () => 't-sunset',
+        ),
+        assignTagUseCase: AssignTagUseCase(
+          directoryRepository: directoryRepository,
+          mediaRepository: mediaRepository,
+        ),
+        sidecarRepository: FakeSidecarRepository(
+          readData: <String, List<SidecarFolderData>>{
+            rootId: <SidecarFolderData>[folderA, rootFolder],
+          },
+        ),
+        mediaTypeResolver: (_) => MediaType.image,
+      );
+
+      final result = await useCase(
+        backup: backup,
+        rootMappings: <String, String?>{'/old/library': rootId},
+      );
+
+      // One creation for every case/whitespace spelling, blank skipped.
+      expect(result.tagsCreated, 1);
+      expect(tagRepository.tags, hasLength(1));
+      final sunsetId = tagRepository.tags.single.id;
+      expect(tagRepository.tags.single.name, 'Sunset');
+      // Exact-name vocabulary wins for the first encounter.
+      expect(tagRepository.tags.single.color, 0xFFFF0000);
+      // Both files union the same id; the blank reference adds nothing.
+      expect(mediaRepository.upserted, hasLength(2));
+      for (final media in mediaRepository.upserted) {
+        expect(media.tagIds, <String>[sunsetId]);
+      }
+      // The folder-tag alias reuses the same id with no second creation.
+      expect(directoryRepository.batchPayloads, hasLength(1));
+      expect(
+        directoryRepository.batchPayloads.single[rootId],
+        <String>[sunsetId],
+      );
+      expect(directoryRepository.updatedTags[rootId], <String>[sunsetId]);
+      expect(result.filesLinked, 2);
+      expect(result.manifestsRead, 2);
+      expect(result.filesNotFound, 0);
+      // IMG1 (media) plus the root itself (directory).
+      expect(result.favoritesApplied, 2);
+      expect(favoritesRepository.added, hasLength(2));
+    },
+  );
+
+  test(
+    'transient creation failure retries with first successful color winning',
+    () async {
+      const rootPath = '/lib';
+      final rootId = generateDirectoryId(rootPath);
+      final root = DirectoryEntity(
+        id: rootId,
+        path: rootPath,
+        name: 'lib',
+        thumbnailPath: null,
+        tagIds: const <String>[],
+        lastModified: DateTime(2020),
+      );
+      final folderA = SidecarFolderData(
+        folderPath: '/lib/a',
+        manifest: SidecarManifest(
+          generatedAt: DateTime(2026),
+          tags: <String, SidecarTagDef>{
+            'Retry': SidecarTagDef(color: 0xFFFF0000),
+          },
+          files: <String, SidecarFileEntry>{
+            'F1.jpg': SidecarFileEntry(
+              size: 10,
+              mtimeMs: 1000,
+              tags: <String>['Retry'],
+            ),
+          },
+        ),
+        liveStats: const <String, SidecarFileStat>{
+          'F1.jpg': SidecarFileStat(size: 10, mtimeMs: 1000),
+        },
+        missingFileNames: const <String>{},
+      );
+      final folderB = SidecarFolderData(
+        folderPath: '/lib/b',
+        manifest: SidecarManifest(
+          generatedAt: DateTime(2026),
+          tags: <String, SidecarTagDef>{
+            'Retry': SidecarTagDef(color: 0xFF0000FF),
+          },
+          files: <String, SidecarFileEntry>{
+            'F2.jpg': SidecarFileEntry(
+              size: 20,
+              mtimeMs: 2000,
+              tags: <String>['Retry'],
+            ),
+            'F3.jpg': SidecarFileEntry(
+              size: 30,
+              mtimeMs: 3000,
+              tags: <String>[' retry '],
+            ),
+          },
+        ),
+        liveStats: const <String, SidecarFileStat>{
+          'F2.jpg': SidecarFileStat(size: 20, mtimeMs: 2000),
+          'F3.jpg': SidecarFileStat(size: 30, mtimeMs: 3000),
+        },
+        missingFileNames: const <String>{},
+      );
+      final backup = SidecarBackup(
+        generatedAt: DateTime(2026),
+        roots: <SidecarBackupRoot>[
+          SidecarBackupRoot(
+            originalPath: '/old/library',
+            name: 'library',
+            manifestsByRelativeFolder: <String, SidecarManifest>{
+              'a': folderA.manifest,
+              'b': folderB.manifest,
+            },
+          ),
+        ],
+      );
+
+      final innerTags = FakeTagRepository();
+      final flakyTags = _FlakyTagRepository(innerTags, failFirstCreate: true);
+      final directoryRepository = FakeDirectoryRepository(<DirectoryEntity>[
+        root,
+      ]);
+      final mediaRepository = FakeMediaRepository();
+      final useCase = ImportSidecarsUseCase(
+        directoryRepository: directoryRepository,
+        mediaRepository: mediaRepository,
+        favoritesRepository: FakeFavoritesRepository(),
+        tagRepository: flakyTags,
+        createTagUseCase: CreateTagUseCase(
+          flakyTags,
+          generateId: () => 't-retry',
+        ),
+        assignTagUseCase: AssignTagUseCase(
+          directoryRepository: directoryRepository,
+          mediaRepository: mediaRepository,
+        ),
+        sidecarRepository: FakeSidecarRepository(
+          readData: <String, List<SidecarFolderData>>{
+            rootId: <SidecarFolderData>[folderA, folderB],
+          },
+        ),
+        mediaTypeResolver: (_) => MediaType.image,
+      );
+
+      final result = await useCase(
+        backup: backup,
+        rootMappings: <String, String?>{'/old/library': rootId},
+      );
+
+      // One failed attempt plus one success; the cached hit adds no call.
+      expect(flakyTags.createCalls, 2);
+      expect(result.tagsCreated, 1);
+      expect(innerTags.tags, hasLength(1));
+      // The failed red attempt leaves no trace; the successful blue wins.
+      expect(innerTags.tags.single.color, 0xFF0000FF);
+      expect(innerTags.tags.single.id, 't-retry');
+      expect(mediaRepository.upserted, hasLength(3));
+      // F1 was processed while creation still failed, so it stays untagged;
+      // the retry and the later alias both resolve to the same id.
+      expect(mediaRepository.upserted[0].tagIds, isEmpty);
+      expect(mediaRepository.upserted[1].tagIds, <String>['t-retry']);
+      expect(mediaRepository.upserted[2].tagIds, <String>['t-retry']);
+      expect(result.filesLinked, 3);
+      expect(result.failures, isEmpty);
+      // F1's reference failed before the retry succeeded and F1 was never
+      // revisited, so one assignment stays lost even though the tag now
+      // exists: the counter is monotonic per reference, not per tag name.
+      expect(result.tagsSkipped, 1);
+      expect(
+        result.describe(),
+        contains('1 tag assignment could not be restored.'),
+      );
+    },
+  );
+
+  test(
+    'permanent creation failure surfaces tagsSkipped instead of silent success',
+    () async {
+      const rootPath = '/lib';
+      final rootId = generateDirectoryId(rootPath);
+      final root = DirectoryEntity(
+        id: rootId,
+        path: rootPath,
+        name: 'lib',
+        thumbnailPath: null,
+        tagIds: const <String>[],
+        lastModified: DateTime(2020),
+      );
+      final manifest = SidecarManifest(
+        generatedAt: DateTime(2026),
+        tags: <String, SidecarTagDef>{
+          'Doomed': SidecarTagDef(color: 0xFF111111),
+        },
+        files: <String, SidecarFileEntry>{
+          'F1.jpg': SidecarFileEntry(
+            size: 10,
+            mtimeMs: 1000,
+            tags: <String>['Doomed'],
+          ),
+        },
+      );
+      final folder = SidecarFolderData(
+        folderPath: '/lib/a',
+        manifest: manifest,
+        liveStats: const <String, SidecarFileStat>{
+          'F1.jpg': SidecarFileStat(size: 10, mtimeMs: 1000),
+        },
+        missingFileNames: const <String>{},
+      );
+      final backup = SidecarBackup(
+        generatedAt: DateTime(2026),
+        roots: <SidecarBackupRoot>[
+          SidecarBackupRoot(
+            originalPath: '/old/library',
+            name: 'library',
+            manifestsByRelativeFolder: <String, SidecarManifest>{
+              'a': manifest,
+            },
+          ),
+        ],
+      );
+      final tagRepository = FakeTagRepository();
+      final failingTags = _AlwaysFailingTagRepository(tagRepository);
+      final directoryRepository = FakeDirectoryRepository(<DirectoryEntity>[
+        root,
+      ]);
+      final mediaRepository = FakeMediaRepository();
+      final useCase = ImportSidecarsUseCase(
+        directoryRepository: directoryRepository,
+        mediaRepository: mediaRepository,
+        favoritesRepository: FakeFavoritesRepository(),
+        tagRepository: failingTags,
+        createTagUseCase: CreateTagUseCase(failingTags),
+        assignTagUseCase: AssignTagUseCase(
+          directoryRepository: directoryRepository,
+          mediaRepository: mediaRepository,
+        ),
+        sidecarRepository: FakeSidecarRepository(
+          readData: <String, List<SidecarFolderData>>{
+            rootId: <SidecarFolderData>[folder],
+          },
+        ),
+        mediaTypeResolver: (_) => MediaType.image,
+      );
+
+      final result = await useCase(
+        backup: backup,
+        rootMappings: <String, String?>{'/old/library': rootId},
+      );
+
+      // The file still links (untagged) and the folder reads fine, but the
+      // loss is counted and described instead of reading as success.
+      expect(result.filesLinked, 1);
+      expect(result.tagsCreated, 0);
+      expect(result.failures, isEmpty);
+      expect(result.tagsSkipped, 1);
+      expect(
+        result.describe(),
+        contains('1 tag assignment could not be restored.'),
+      );
+    },
+  );
+
+  test(
+    'missing, unsupported, and unused vocabulary create no tags',
+    () async {
+      final root = DirectoryEntity(
+        id: generateDirectoryId('/lib'),
+        path: '/lib',
+        name: 'lib',
+        thumbnailPath: null,
+        tagIds: const <String>[],
+        lastModified: DateTime(2020),
+      );
+      final manifest = SidecarManifest(
+        generatedAt: DateTime(2026),
+        tags: <String, SidecarTagDef>{
+          'Ghost': SidecarTagDef(color: 0xFF111111),
+          'Odd': SidecarTagDef(color: 0xFF222222),
+          'Unused': SidecarTagDef(color: 0xFF333333),
+        },
+        files: <String, SidecarFileEntry>{
+          'ok.jpg': SidecarFileEntry(size: 10, mtimeMs: 1000),
+          'gone.jpg': SidecarFileEntry(
+            size: 40,
+            mtimeMs: 4000,
+            tags: <String>['Ghost'],
+          ),
+          'skip.xyz': SidecarFileEntry(
+            size: 30,
+            mtimeMs: 3000,
+            tags: <String>['Odd'],
+          ),
+        },
+      );
+      final folder = SidecarFolderData(
+        folderPath: '/lib',
+        manifest: manifest,
+        liveStats: const <String, SidecarFileStat>{
+          'ok.jpg': SidecarFileStat(size: 10, mtimeMs: 1000),
+          'skip.xyz': SidecarFileStat(size: 30, mtimeMs: 3000),
+        },
+        missingFileNames: const <String>{'gone.jpg'},
+      );
+      final backup = SidecarBackup(
+        generatedAt: DateTime(2026),
+        roots: <SidecarBackupRoot>[
+          SidecarBackupRoot(
+            originalPath: '/lib',
+            name: 'lib',
+            manifestsByRelativeFolder: <String, SidecarManifest>{'.': manifest},
+          ),
+        ],
+      );
+
+      final tagRepository = FakeTagRepository();
+      final directoryRepository = FakeDirectoryRepository(<DirectoryEntity>[
+        root,
+      ]);
+      final mediaRepository = FakeMediaRepository();
+      final useCase = ImportSidecarsUseCase(
+        directoryRepository: directoryRepository,
+        mediaRepository: mediaRepository,
+        favoritesRepository: FakeFavoritesRepository(),
+        tagRepository: tagRepository,
+        createTagUseCase: CreateTagUseCase(tagRepository),
+        assignTagUseCase: AssignTagUseCase(
+          directoryRepository: directoryRepository,
+          mediaRepository: mediaRepository,
+        ),
+        sidecarRepository: FakeSidecarRepository(
+          readData: <String, List<SidecarFolderData>>{
+            root.id: <SidecarFolderData>[folder],
+          },
+        ),
+        mediaTypeResolver: (String path) =>
+            path.endsWith('.xyz') ? null : MediaType.image,
+      );
+
+      final result = await useCase(
+        backup: backup,
+        rootMappings: <String, String?>{'/lib': root.id},
+      );
+
+      expect(result.filesLinked, 1);
+      expect(result.filesNotFound, 1);
+      expect(result.manifestsRead, 1);
+      expect(result.tagsCreated, 0);
+      expect(tagRepository.tags, isEmpty);
+      expect(mediaRepository.upserted, hasLength(1));
+      expect(mediaRepository.upserted.single.path, '/lib/ok.jpg');
+      expect(mediaRepository.upserted.single.tagIds, isEmpty);
+    },
+  );
+
+  test('non-root folder tags create no tags and write no batches', () async {
+    final root = DirectoryEntity(
+      id: generateDirectoryId('/lib'),
+      path: '/lib',
+      name: 'lib',
+      thumbnailPath: null,
+      tagIds: const <String>[],
+      lastModified: DateTime(2020),
+    );
+    final manifest = SidecarManifest(
+      generatedAt: DateTime(2026),
+      folderTags: <String>['SubTag'],
+      tags: <String, SidecarTagDef>{
+        'SubTag': SidecarTagDef(color: 0xFF123456),
+      },
+      files: <String, SidecarFileEntry>{
+        'a.jpg': SidecarFileEntry(size: 10, mtimeMs: 1000),
+      },
+    );
+    final folder = SidecarFolderData(
+      folderPath: '/lib/sub',
+      manifest: manifest,
+      liveStats: const <String, SidecarFileStat>{
+        'a.jpg': SidecarFileStat(size: 10, mtimeMs: 1000),
+      },
+      missingFileNames: const <String>{},
+    );
+    final backup = SidecarBackup(
+      generatedAt: DateTime(2026),
+      roots: <SidecarBackupRoot>[
+        SidecarBackupRoot(
+          originalPath: '/old/lib',
+          name: 'lib',
+          manifestsByRelativeFolder: <String, SidecarManifest>{
+            'sub': manifest,
+          },
+        ),
+      ],
+    );
+
+    final tagRepository = FakeTagRepository();
+    final directoryRepository = FakeDirectoryRepository(<DirectoryEntity>[
+      root,
+    ]);
+    final mediaRepository = FakeMediaRepository();
+    final useCase = ImportSidecarsUseCase(
+      directoryRepository: directoryRepository,
+      mediaRepository: mediaRepository,
+      favoritesRepository: FakeFavoritesRepository(),
+      tagRepository: tagRepository,
+      createTagUseCase: CreateTagUseCase(tagRepository),
+      assignTagUseCase: AssignTagUseCase(
+        directoryRepository: directoryRepository,
+        mediaRepository: mediaRepository,
+      ),
+      sidecarRepository: FakeSidecarRepository(
+        readData: <String, List<SidecarFolderData>>{
+          root.id: <SidecarFolderData>[folder],
+        },
+      ),
+      mediaTypeResolver: (_) => MediaType.image,
+    );
+
+    final result = await useCase(
+      backup: backup,
+      rootMappings: <String, String?>{'/old/lib': root.id},
+    );
+
+    expect(result.filesLinked, 1);
+    expect(result.manifestsRead, 1);
+    expect(result.tagsCreated, 0);
+    expect(tagRepository.tags, isEmpty);
+    expect(directoryRepository.updateDirectoryTagsBatchCallCount, 0);
+    expect(directoryRepository.updatedTags, isEmpty);
+    expect(mediaRepository.upserted, hasLength(1));
+    expect(mediaRepository.upserted.single.tagIds, isEmpty);
+  });
+
+  test(
+    'duplicate media ids do not accumulate earlier imported assignments',
+    () async {
+      final root = DirectoryEntity(
+        id: generateDirectoryId('/lib'),
+        path: '/lib',
+        name: 'lib',
+        thumbnailPath: null,
+        tagIds: const <String>[],
+        lastModified: DateTime(2020),
+      );
+      final manifestA = SidecarManifest(
+        generatedAt: DateTime(2026),
+        tags: <String, SidecarTagDef>{
+          'TagA': SidecarTagDef(color: 0xFFFF0000),
+        },
+        files: <String, SidecarFileEntry>{
+          'dup.jpg': SidecarFileEntry(
+            size: 10,
+            mtimeMs: 1000,
+            tags: <String>['TagA'],
+          ),
+        },
+      );
+      final manifestB = SidecarManifest(
+        generatedAt: DateTime(2026),
+        tags: <String, SidecarTagDef>{
+          'TagB': SidecarTagDef(color: 0xFF0000FF),
+        },
+        files: <String, SidecarFileEntry>{
+          'dup.jpg': SidecarFileEntry(
+            size: 10,
+            mtimeMs: 1000,
+            tags: <String>['TagB'],
+          ),
+        },
+      );
+      final folderA = SidecarFolderData(
+        folderPath: '/lib/a',
+        manifest: manifestA,
+        liveStats: const <String, SidecarFileStat>{
+          'dup.jpg': SidecarFileStat(size: 10, mtimeMs: 1000),
+        },
+        missingFileNames: const <String>{},
+      );
+      final folderB = SidecarFolderData(
+        folderPath: '/lib/b',
+        manifest: manifestB,
+        liveStats: const <String, SidecarFileStat>{
+          'dup.jpg': SidecarFileStat(size: 10, mtimeMs: 1000),
+        },
+        missingFileNames: const <String>{},
+      );
+      final backup = SidecarBackup(
+        generatedAt: DateTime(2026),
+        roots: <SidecarBackupRoot>[
+          SidecarBackupRoot(
+            originalPath: '/old/lib',
+            name: 'lib',
+            manifestsByRelativeFolder: <String, SidecarManifest>{
+              'a': manifestA,
+              'b': manifestB,
+            },
+          ),
+        ],
+      );
+
+      final tagRepository = FakeTagRepository();
+      final directoryRepository = FakeDirectoryRepository(<DirectoryEntity>[
+        root,
+      ]);
+      final mediaRepository = FakeMediaRepository();
+      var counter = 0;
+      final useCase = ImportSidecarsUseCase(
+        directoryRepository: directoryRepository,
+        mediaRepository: mediaRepository,
+        favoritesRepository: FakeFavoritesRepository(),
+        tagRepository: tagRepository,
+        createTagUseCase: CreateTagUseCase(
+          tagRepository,
+          generateId: () => 't-dup-${counter++}',
+        ),
+        assignTagUseCase: AssignTagUseCase(
+          directoryRepository: directoryRepository,
+          mediaRepository: mediaRepository,
+        ),
+        sidecarRepository: FakeSidecarRepository(
+          readData: <String, List<SidecarFolderData>>{
+            root.id: <SidecarFolderData>[folderA, folderB],
+          },
+        ),
+        mediaTypeResolver: (_) => MediaType.image,
+      );
+
+      final result = await useCase(
+        backup: backup,
+        rootMappings: <String, String?>{'/old/lib': root.id},
+      );
+
+      expect(result.filesLinked, 2);
+      expect(result.tagsCreated, 2);
+      expect(mediaRepository.upserted, hasLength(2));
+      final first = mediaRepository.upserted[0];
+      final second = mediaRepository.upserted[1];
+      // Same metadata recomputes the same media id in both folders.
+      expect(first.id, second.id);
+      final tagAId =
+          tagRepository.tags.singleWhere((t) => t.name == 'TagA').id;
+      final tagBId =
+          tagRepository.tags.singleWhere((t) => t.name == 'TagB').id;
+      // Each occurrence unions only the snapshot plus its own entry's tags.
+      expect(first.tagIds, <String>[tagAId]);
+      expect(second.tagIds, <String>[tagBId]);
+      // Both linked, but the second upsert overwrote the first: counted
+      // and described instead of silent.
+      expect(result.duplicateMediaIds, 1);
+      expect(
+        result.describe(),
+        contains('1 duplicate file overwritten by a later entry.'),
+      );
+    },
+  );
+
+  test(
+    'cross-root report and access failures keep exact progress and order',
+    () async {
+      DirectoryEntity dir(String path) => DirectoryEntity(
+            id: generateDirectoryId(path),
+            path: path,
+            name: path.split('/').last,
+            thumbnailPath: null,
+            tagIds: const <String>[],
+            lastModified: DateTime(2020),
+          );
+      final rootA = dir('/a');
+      final rootB = dir('/b');
+      final manifestA = SidecarManifest(
+        generatedAt: DateTime(2026),
+        files: <String, SidecarFileEntry>{
+          'a.jpg': SidecarFileEntry(size: 10, mtimeMs: 1000),
+        },
+      );
+      final emptyManifest = SidecarManifest(generatedAt: DateTime(2026));
+      final folderA = SidecarFolderData(
+        folderPath: '/a',
+        manifest: manifestA,
+        liveStats: const <String, SidecarFileStat>{
+          'a.jpg': SidecarFileStat(size: 10, mtimeMs: 1000),
+        },
+        missingFileNames: const <String>{},
+      );
+      final backup = SidecarBackup(
+        generatedAt: DateTime(2026),
+        roots: <SidecarBackupRoot>[
+          SidecarBackupRoot(
+            originalPath: '/old/a',
+            name: 'a',
+            manifestsByRelativeFolder: <String, SidecarManifest>{
+              '.': manifestA,
+              'sub': emptyManifest,
+            },
+          ),
+          SidecarBackupRoot(
+            originalPath: '/old/b',
+            name: 'b',
+            manifestsByRelativeFolder: <String, SidecarManifest>{
+              '.': emptyManifest,
+              'sub': emptyManifest,
+            },
+          ),
+        ],
+      );
+
+      final tagRepository = FakeTagRepository();
+      final directoryRepository = FakeDirectoryRepository(<DirectoryEntity>[
+        dir('/a'),
+        dir('/b'),
+      ]);
+      final mediaRepository = FakeMediaRepository();
+      final favoritesRepository = FakeFavoritesRepository();
+      final useCase = ImportSidecarsUseCase(
+        directoryRepository: directoryRepository,
+        mediaRepository: mediaRepository,
+        favoritesRepository: favoritesRepository,
+        tagRepository: tagRepository,
+        createTagUseCase: CreateTagUseCase(tagRepository),
+        assignTagUseCase: AssignTagUseCase(
+          directoryRepository: directoryRepository,
+          mediaRepository: mediaRepository,
+        ),
+        sidecarRepository: _CrossRootSidecarRepository(
+          aId: rootA.id,
+          folderA: folderA,
+          bId: rootB.id,
+        ),
+        mediaTypeResolver: (_) => MediaType.image,
+      );
+
+      final progress = <List<int>>[];
+      final result = await useCase(
+        backup: backup,
+        rootMappings: <String, String?>{
+          '/old/a': rootA.id,
+          '/old/b': rootB.id,
+        },
+        onProgress: (int done, int total) =>
+            progress.add(<int>[done, total]),
+      );
+
+      // Manifest count is the progress total; both roots advance in order.
+      expect(progress, <List<int>>[
+        <int>[1, 4],
+        <int>[2, 4],
+        <int>[3, 4],
+        <int>[4, 4],
+      ]);
+      // Report failures precede the later root's access failure, in order.
+      expect(result.failures, <String>['/a/bad1', '/b']);
+      expect(result.failures.every((f) => f.startsWith('/')), isTrue);
+      expect(result.manifestsRead, 1);
+      expect(result.filesLinked, 1);
+      expect(result.rootsSkipped, 0);
+      expect(result.filesNotFound, 0);
+      expect(result.favoritesApplied, 0);
+      expect(mediaRepository.upserted, hasLength(1));
+      expect(favoritesRepository.added, isEmpty);
+    },
+  );
+
+  test('prepare exposes hasTrackedRoots', () async {
+    final root = DirectoryEntity(
+      id: 'id-only',
+      path: '/photos',
+      name: 'photos',
+      thumbnailPath: null,
+      tagIds: const <String>[],
+      lastModified: DateTime(2020),
+    );
+    ImportSidecarsUseCase buildWith(List<DirectoryEntity> dirs) {
+      final directoryRepository = FakeDirectoryRepository(dirs);
+      final mediaRepository = FakeMediaRepository();
+      final tagRepository = FakeTagRepository();
+      return ImportSidecarsUseCase(
+        directoryRepository: directoryRepository,
+        mediaRepository: mediaRepository,
+        favoritesRepository: FakeFavoritesRepository(),
+        tagRepository: tagRepository,
+        createTagUseCase: CreateTagUseCase(tagRepository),
+        assignTagUseCase: AssignTagUseCase(
+          directoryRepository: directoryRepository,
+          mediaRepository: mediaRepository,
+        ),
+        sidecarRepository: FakeSidecarRepository(),
+      );
+    }
+
+    final backup = SidecarBackup(
+      generatedAt: DateTime(2026),
+      roots: const <SidecarBackupRoot>[
+        SidecarBackupRoot(
+          originalPath: '/photos',
+          name: 'photos',
+          manifestsByRelativeFolder: <String, SidecarManifest>{},
+        ),
+      ],
+    );
+
+    final withRoots = await buildWith(<DirectoryEntity>[root]).prepare(backup);
+    expect(withRoots.hasTrackedRoots, isTrue);
+    expect(withRoots.automaticRootMappings, <String, String>{
+      '/photos': 'id-only',
+    });
+
+    final withoutRoots = await buildWith(const <DirectoryEntity>[]).prepare(
+      backup,
+    );
+    expect(withoutRoots.hasTrackedRoots, isFalse);
+    expect(withoutRoots.unmatchedRoots, hasLength(1));
+  });
+
+  test(
+    'irrelevant-dominated cache imports with exact outcomes',
+    () async {
+      // Workload: 2000 cached media are irrelevant to the one imported file.
+      // Before the change every cached tag set was copied into its own Set;
+      // after, only the eligible file's union allocates. Assertions stay on
+      // exact outcomes (no timing, no reimplementation of the union).
+      const irrelevantCount = 2000;
+      final irrelevant = <MediaEntity>[
+        for (var i = 0; i < irrelevantCount; i++)
+          MediaEntity(
+            id: 'irr-$i',
+            path: '/lib/irr-$i.jpg',
+            name: 'irr-$i.jpg',
+            type: MediaType.image,
+            size: i,
+            lastModified: DateTime.fromMillisecondsSinceEpoch(1000 + i),
+            tagIds: <String>['x-$i-a', 'x-$i-b', 'x-$i-c'],
+            directoryId: generateDirectoryId('/lib'),
+          ),
+      ];
+      final keepTag = TagEntity(
+        id: 't-keep',
+        name: 'Keep',
+        color: 0xFF111111,
+        createdAt: DateTime(2020),
+      );
+      final imgId = generateMediaIdFromMetadata(
+        size: 10,
+        lastModified: DateTime.fromMillisecondsSinceEpoch(1000),
+        fileName: 'IMG1.jpg',
+      );
+      final relevant = MediaEntity(
+        id: imgId,
+        path: '/lib/a/IMG1.jpg',
+        name: 'IMG1.jpg',
+        type: MediaType.image,
+        size: 10,
+        lastModified: DateTime.fromMillisecondsSinceEpoch(1000),
+        tagIds: const <String>['t-keep'],
+        directoryId: generateDirectoryId('/lib/a'),
+      );
+      final beforeFirstTags = List<String>.of(irrelevant.first.tagIds);
+      final root = DirectoryEntity(
+        id: generateDirectoryId('/lib'),
+        path: '/lib',
+        name: 'lib',
+        thumbnailPath: null,
+        tagIds: const <String>[],
+        lastModified: DateTime(2020),
+      );
+      final manifest = SidecarManifest(
+        generatedAt: DateTime(2026),
+        tags: <String, SidecarTagDef>{
+          'Keep': SidecarTagDef(color: 0xFF111111),
+          'Novel': SidecarTagDef(color: 0xFF222222),
+        },
+        files: <String, SidecarFileEntry>{
+          'IMG1.jpg': SidecarFileEntry(
+            size: 10,
+            mtimeMs: 1000,
+            tags: <String>['Keep', 'Novel'],
+            favorite: true,
+          ),
+        },
+      );
+      final folder = SidecarFolderData(
+        folderPath: '/lib/a',
+        manifest: manifest,
+        liveStats: const <String, SidecarFileStat>{
+          'IMG1.jpg': SidecarFileStat(size: 10, mtimeMs: 1000),
+        },
+        missingFileNames: const <String>{},
+      );
+      final backup = SidecarBackup(
+        generatedAt: DateTime(2026),
+        roots: <SidecarBackupRoot>[
+          SidecarBackupRoot(
+            originalPath: '/old/lib',
+            name: 'lib',
+            manifestsByRelativeFolder: <String, SidecarManifest>{
+              'a': manifest,
+            },
+          ),
+        ],
+      );
+
+      final tagRepository = FakeTagRepository(<TagEntity>[keepTag]);
+      final directoryRepository = FakeDirectoryRepository(<DirectoryEntity>[
+        root,
+      ]);
+      final mediaRepository = FakeMediaRepository(
+        <MediaEntity>[...irrelevant, relevant],
+      );
+      final favoritesRepository = FakeFavoritesRepository();
+      var counter = 0;
+      final useCase = ImportSidecarsUseCase(
+        directoryRepository: directoryRepository,
+        mediaRepository: mediaRepository,
+        favoritesRepository: favoritesRepository,
+        tagRepository: tagRepository,
+        createTagUseCase: CreateTagUseCase(
+          tagRepository,
+          generateId: () => 't-novel-${counter++}',
+        ),
+        assignTagUseCase: AssignTagUseCase(
+          directoryRepository: directoryRepository,
+          mediaRepository: mediaRepository,
+        ),
+        sidecarRepository: FakeSidecarRepository(
+          readData: <String, List<SidecarFolderData>>{
+            root.id: <SidecarFolderData>[folder],
+          },
+        ),
+        mediaTypeResolver: (_) => MediaType.image,
+      );
+
+      final result = await useCase(
+        backup: backup,
+        rootMappings: <String, String?>{'/old/lib': root.id},
+      );
+
+      expect(result.filesLinked, 1);
+      expect(result.manifestsRead, 1);
+      expect(result.tagsCreated, 1);
+      expect(result.favoritesApplied, 1);
+      expect(result.filesNotFound, 0);
+      // Only the eligible file is upserted, never the 2000 cached rows.
+      expect(mediaRepository.upserted, hasLength(1));
+      final novelId =
+          tagRepository.tags.singleWhere((t) => t.name == 'Novel').id;
+      expect(mediaRepository.upserted.single.tagIds.toSet(), <String>{
+        't-keep',
+        novelId,
+      });
+      expect(tagRepository.tags, hasLength(2));
+      expect(favoritesRepository.added, hasLength(1));
+      // The irrelevant cache rows are untouched by the import.
+      expect(irrelevant.first.tagIds, beforeFirstTags);
+    },
+  );
 }
 
 /// Capturing [LogOutput] for asserting diagnostic log content.
@@ -1450,6 +2388,91 @@ class _FailingMediaRepository implements MediaRepository {
   @override
   Future<void> upsertMedia(List<MediaEntity> media) async =>
       upserted.addAll(media);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+/// Tag repository that fails the first [createTag] call, then delegates.
+///
+/// Models a transient persistence failure so the import's retry path is
+/// exercised through the real [CreateTagUseCase]: the first reference gets
+/// no id, the retry succeeds, and later aliases hit the cached success.
+class _FlakyTagRepository implements TagRepository {
+  _FlakyTagRepository(this._inner, {this.failFirstCreate = false});
+
+  final FakeTagRepository _inner;
+  final bool failFirstCreate;
+  int createCalls = 0;
+
+  List<TagEntity> get tags => _inner.tags;
+
+  @override
+  Future<List<TagEntity>> getTags() => _inner.getTags();
+
+  @override
+  Future<void> createTag(TagEntity tag) async {
+    createCalls++;
+    if (failFirstCreate && createCalls == 1) {
+      throw StateError('transient creation failure');
+    }
+    return _inner.createTag(tag);
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+/// Tag repository whose creation always fails, so the import's permanent-
+/// failure path is exercised through the real [CreateTagUseCase].
+class _AlwaysFailingTagRepository implements TagRepository {
+  _AlwaysFailingTagRepository(this._inner);
+
+  final FakeTagRepository _inner;
+
+  @override
+  Future<List<TagEntity>> getTags() => _inner.getTags();
+
+  @override
+  Future<void> createTag(TagEntity tag) async {
+    throw StateError('permanent creation failure');
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+/// Sidecar repository returning one folder plus a report failure for [aId]
+/// and throwing after a single progress callback for [bId].
+class _CrossRootSidecarRepository implements SidecarRepository {
+  _CrossRootSidecarRepository({
+    required this.aId,
+    required this.folderA,
+    required this.bId,
+  });
+
+  final String aId;
+  final SidecarFolderData folderA;
+  final String bId;
+
+  @override
+  Future<SidecarReadReport> resolveBackupRoot(
+    SidecarBackupRoot backupRoot,
+    DirectoryEntity currentRoot, {
+    void Function()? onFolderProcessed,
+  }) async {
+    if (currentRoot.id == bId) {
+      onFolderProcessed?.call();
+      throw StateError('disk gone');
+    }
+    for (final _ in backupRoot.manifestsByRelativeFolder.values) {
+      onFolderProcessed?.call();
+    }
+    return SidecarReadReport(
+      folders: <SidecarFolderData>[folderA],
+      failures: const <String>['/a/bad1'],
+    );
+  }
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);

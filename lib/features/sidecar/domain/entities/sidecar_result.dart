@@ -7,6 +7,7 @@ class SidecarExportResult {
     this.manifestsSaved = 0,
     this.filesCovered = 0,
     this.favoritesCovered = 0,
+    this.duplicateBasenames = 0,
     this.failures = const <String>[],
   });
 
@@ -21,7 +22,15 @@ class SidecarExportResult {
   /// Number of favorite entries written (media + folder).
   final int favoritesCovered;
 
-  /// Cached folders that could not be assigned to a tracked library root.
+  /// Number of same-folder basename collisions overwritten by a later
+  /// record (last-writer-wins by design; counted like import's
+  /// duplicateMediaIds so the loss is visible, not silent).
+  final int duplicateBasenames;
+
+  /// Folders that could not be exported: either no tracked library root
+  /// covers them, or their manifest lost entries to unsafe file names.
+  /// Reason-agnostic by design: one path list and one summary sentence
+  /// cover both loss modes (both stay loud via this list + describe()).
   final List<String> failures;
 
   bool get hasFailures => failures.isNotEmpty;
@@ -33,8 +42,9 @@ class SidecarExportResult {
     }
     if (manifestsSaved == 0) {
       return 'No backup was saved. ${failures.length} '
-          'folder${failures.length == 1 ? '' : 's'} could not be assigned to '
-          'a tracked library root.';
+          'folder${failures.length == 1 ? ' was' : 's were'} partially '
+          'or fully skipped (no covering library root, or unsafe '
+          'file names).';
     }
     final buffer = StringBuffer(
       'Saved one backup with $manifestsSaved '
@@ -48,11 +58,18 @@ class SidecarExportResult {
       );
     }
     buffer.write('.');
+    if (duplicateBasenames > 0) {
+      buffer.write(
+        ' $duplicateBasenames duplicate file name${duplicateBasenames == 1 ? '' : 's'} '
+        'overwritten by a later entry.',
+      );
+    }
     if (hasFailures) {
       buffer.write(
         ' ${failures.length} '
-        'folder${failures.length == 1 ? '' : 's'} could not be assigned to '
-        'a tracked library root.',
+        'folder${failures.length == 1 ? ' was' : 's were'} partially '
+        'or fully skipped (no covering library root, or unsafe '
+        'file names).',
       );
     }
     return buffer.toString();
@@ -74,6 +91,8 @@ class SidecarImportResult {
     this.filesLinked = 0,
     this.tagsCreated = 0,
     this.favoritesApplied = 0,
+    this.tagsSkipped = 0,
+    this.duplicateMediaIds = 0,
     this.filesNotFound = 0,
     this.rootsSkipped = 0,
     this.failures = const <String>[],
@@ -91,6 +110,17 @@ class SidecarImportResult {
 
   /// Number of favorite entries applied (media + folder).
   final int favoritesApplied;
+
+  /// Number of (file/folder, tag) references that failed to resolve because
+  /// tag creation failed. Monotonic within a run: a later retry that
+  /// succeeds does not erase the earlier loss (the earlier upsert already
+  /// went out untagged), so partial imports never read as fully successful.
+  final int tagsSkipped;
+
+  /// Number of same-run files sharing metadata-derived ids with an earlier
+  /// entry: every occurrence links, but only the last entry's tags survive
+  /// the upsert, so the overwrite is counted instead of silent.
+  final int duplicateMediaIds;
 
   /// Number of file entries whose file was not found on disk (renamed, moved
   /// away, or its metadata changed) and were skipped.
@@ -129,6 +159,18 @@ class SidecarImportResult {
       );
     }
     buffer.write('.');
+    if (tagsSkipped > 0) {
+      buffer.write(
+        ' $tagsSkipped tag assignment${tagsSkipped == 1 ? '' : 's'} '
+        'could not be restored.',
+      );
+    }
+    if (duplicateMediaIds > 0) {
+      buffer.write(
+        ' $duplicateMediaIds duplicate file${duplicateMediaIds == 1 ? '' : 's'} '
+        'overwritten by a later entry.',
+      );
+    }
     if (filesNotFound > 0) {
       buffer.write(
         ' $filesNotFound '
