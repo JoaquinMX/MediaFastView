@@ -67,12 +67,12 @@ class ThumbnailDiskCache {
   // Async (not expression) delegation: a synchronous throw from keyFor
   // surfaces as a failed future, exactly like the pre-refactor body.
   Future<File?> read(ThumbnailRequest request) async =>
-      readForKey(request, keyFor(request));
+      readForKey(keyFor(request));
 
-  /// Reads the entry for a precomputed [keyFor] result. Lets hot paths hash
-  /// the request once and reuse the key for lookup bookkeeping and the read
-  /// itself instead of hashing twice per load.
-  Future<File?> readForKey(ThumbnailRequest request, String key) async {
+  /// Reads the entry for a precomputed [keyFor] result. Takes the key
+  /// alone (no request) so a caller cannot pass a key that belongs to a
+  /// different request; [read] remains the request-based entry point.
+  Future<File?> readForKey(String key) async {
     final file = await _fileForKey(key);
     try {
       final stat = await file.stat();
@@ -93,19 +93,22 @@ class ThumbnailDiskCache {
     }
   }
 
-  // Async (not expression) delegation: preserves the failed-future
-  // contract for a synchronous keyFor throw, as with [read].
-  Future<File> write(ThumbnailRequest request, List<int> bytes) async =>
-      writeForKey(request, keyFor(request), bytes);
+  // Empty payloads are rejected before hashing, preserving the base
+  // precedence (empty check first, key second). Async delegation keeps the
+  // failed-future contract for a synchronous keyFor throw, as with [read].
+  Future<File> write(ThumbnailRequest request, List<int> bytes) async {
+    if (bytes.isEmpty) {
+      throw const FileSystemException('Cannot cache an empty thumbnail');
+    }
+    return writeForKey(keyFor(request), bytes);
+  }
 
-  /// Persists [bytes] under a precomputed [keyFor] result. Lets the
-  /// coordinator hash once per load and reuse the key from lookup through
-  /// persistence instead of hashing again on write.
-  Future<File> writeForKey(
-    ThumbnailRequest request,
-    String key,
-    List<int> bytes,
-  ) async {
+  /// Persists [bytes] under a precomputed [keyFor] result. Takes the key
+  /// alone (no request) so a caller cannot persist under a mismatched key;
+  /// [write] remains the request-based entry point. Lets the coordinator
+  /// hash once per load and reuse the key from lookup through persistence
+  /// instead of hashing again on write.
+  Future<File> writeForKey(String key, List<int> bytes) async {
     if (bytes.isEmpty) {
       throw const FileSystemException('Cannot cache an empty thumbnail');
     }
@@ -348,10 +351,35 @@ class ThumbnailDiskCache {
       return;
     }
 
-    // Collect candidates in the streaming listing, then stat them with the
-    // same bounded-concurrency fan-out as sizeInBytes instead of paying one
-    // serial stat round trip per file on every scan.
-    final candidates = <File>[];
+    // Stat with the same bounded-concurrency fan-out as sizeInBytes instead
+    // of paying one serial stat per file on every scan. A rolling buffer
+    // feeds each chunk straight into the entry list, so no second full-size
+    // list exists beside it; abandoned temporaries are still reaped inline
+    // during the streaming listing.
+    final entries = <({File file, int size, DateTime modified})>[];
+    var total = 0;
+    var buffer = <File>[];
+    Future<void> flush() async {
+      if (buffer.isEmpty) {
+        return;
+      }
+      final stats = await _statInChunks(buffer);
+      buffer = <File>[];
+      for (final candidate in stats) {
+        final stat = candidate.stat;
+        if (stat == null) {
+          // Ignore entries that disappear during the scan.
+          continue;
+        }
+        entries.add((
+          file: candidate.file,
+          size: stat.size,
+          modified: stat.modified,
+        ));
+        total += stat.size;
+      }
+    }
+
     await for (final entity in directory.list(recursive: true)) {
       if (entity is! File) {
         continue;
@@ -368,23 +396,12 @@ class ThumbnailDiskCache {
         }
         continue;
       }
-      candidates.add(entity);
-    }
-    final entries = <({File file, int size, DateTime modified})>[];
-    var total = 0;
-    for (final candidate in await _statInChunks(candidates)) {
-      final stat = candidate.stat;
-      if (stat == null) {
-        // Ignore entries that disappear during the scan.
-        continue;
+      buffer.add(entity);
+      if (buffer.length >= _sizeStatConcurrency) {
+        await flush();
       }
-      entries.add((
-        file: candidate.file,
-        size: stat.size,
-        modified: stat.modified,
-      ));
-      total += stat.size;
     }
+    await flush();
 
     if (total <= maximumBytes) {
       return;

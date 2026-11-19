@@ -170,7 +170,7 @@ class ThumbnailCoordinator {
     if (ongoing != null) {
       return ongoing;
     }
-    final Future<File?> read = _cache.readForKey(request, cacheKey);
+    final Future<File?> read = _cache.readForKey(cacheKey);
     final Duration? bound = diskLookupTimeout;
     late final Future<File?> lookup;
     if (bound == null) {
@@ -279,8 +279,15 @@ class ThumbnailCoordinator {
       return;
     }
 
-    _visibleQueue.remove(job);
-    _backgroundQueue.remove(job);
+    // A queued job always sits in the queue matching its priority:
+    // promotion moves it between queues and updates the field together.
+    // Removing from that queue alone avoids a second O(n) scan per cancel.
+    switch (job.priority) {
+      case ThumbnailPriority.visible:
+        _visibleQueue.remove(job);
+      case ThumbnailPriority.background:
+        _backgroundQueue.remove(job);
+    }
     _jobs.remove(job.key);
     _drain();
   }
@@ -338,11 +345,7 @@ class ThumbnailCoordinator {
       late final ThumbnailPayload payload;
       if (job.request.diskCacheEnabled) {
         try {
-          final file = await _cache.writeForKey(
-            job.request,
-            job.cacheKey,
-            native.bytes,
-          );
+          final file = await _cache.writeForKey(job.cacheKey, native.bytes);
           payload = FileThumbnailPayload(file.path);
         } catch (_) {
           payload = MemoryThumbnailPayload(native.bytes);

@@ -55,7 +55,7 @@ class _FailingWriteCache extends ThumbnailDiskCache {
   _FailingWriteCache({required super.directoryResolver});
 
   @override
-  Future<File> writeForKey(ThumbnailRequest request, String key, List<int> bytes) {
+  Future<File> writeForKey(String key, List<int> bytes) {
     throw const FileSystemException('Disk unavailable');
   }
 }
@@ -614,6 +614,9 @@ void main() {
         _media('/Photos/2024/nested.jpg', MediaType.image),
         _media('/Photos/top.jpg', MediaType.image),
         _media('/Unrelated/outside.jpg', MediaType.image),
+        // Shares a string prefix with /Photos but is not inside it:
+        // containment is p.isWithin, never startsWith.
+        _media('/Photos-archive/stray.jpg', MediaType.image),
       ]),
       directoryRepository: _DirectoryRepositoryFake(<DirectoryEntity>[
         directory('root', '/Photos', bookmark: 'root-bookmark'),
@@ -630,8 +633,8 @@ void main() {
     );
 
     expect(result.status, ThumbnailBatchStatus.completed);
-    expect(result.total, 3);
-    expect(generator.requests, hasLength(3));
+    expect(result.total, 4);
+    expect(generator.requests, hasLength(4));
     final bookmarksByPath = <String, String?>{
       for (final request in generator.requests)
         request.path: request.bookmarkData,
@@ -640,6 +643,7 @@ void main() {
     expect(bookmarksByPath['/Photos/2024/nested.jpg'], 'nested-bookmark');
     expect(bookmarksByPath['/Photos/top.jpg'], 'root-bookmark');
     expect(bookmarksByPath['/Unrelated/outside.jpg'], isNull);
+    expect(bookmarksByPath['/Photos-archive/stray.jpg'], isNull);
   });
 
   test('equal-length roots keep directory order; empty bookmark is kept',

@@ -44,20 +44,22 @@ class GenerateThumbnailsUseCase {
       return _finishCancelled(total: 0, onProgress: onProgress);
     }
 
-    // Single pass: filtering builds the work list and its size together
-    // (previously one cheap field-comparison pass to count the cancelled
-    // total, another to list). No awaits land inside, so the cancellation
-    // check below observes the same state as before.
+    // The cancelled total is counted lazily without materializing the work
+    // list, exactly as before: no double pass existed on the hot path, so
+    // there is no filter saving to claim here — just the collection step.
+    if (cancellationToken.isCancelled) {
+      return _finishCancelled(
+        total: allMedia.where(_supportsThumbnails).length,
+        onProgress: onProgress,
+      );
+    }
+
     final media = <MediaEntity>[];
     for (final item in allMedia) {
       if (_supportsThumbnails(item)) {
         media.add(item);
       }
     }
-    if (cancellationToken.isCancelled) {
-      return _finishCancelled(total: media.length, onProgress: onProgress);
-    }
-
     if (media.isEmpty) {
       return _finishEmpty(
         cancellationToken: cancellationToken,
