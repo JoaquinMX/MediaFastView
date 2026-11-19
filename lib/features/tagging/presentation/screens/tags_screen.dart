@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -127,7 +128,7 @@ _TagsFilterDeps _tagsFilterDeps(TagsState state) {
   }
   return (
     sections: state.sections,
-    sectionsMeta: _sectionsDisplayFingerprint(state.sections),
+    sectionsMeta: _sectionsDisplayFingerprintCached(state.sections),
     selectedTagIds: state.selectedTagIds,
     optionalTagIds: state.optionalTagIds,
     excludedTagIds: state.excludedTagIds,
@@ -138,6 +139,24 @@ _TagsFilterDeps _tagsFilterDeps(TagsState state) {
     selectedDirectoryPaths: state.selectedDirectoryPaths,
     mediaById: state.mediaById,
   );
+}
+
+/// Last sections list the display fingerprint was built for, and its result.
+///
+/// [_tagsFilterDeps] runs on every state emission — including selection-only
+/// ones that keep the same sections list — so rebuilding the fingerprint
+/// (O(sections * directories)) each time would tax every marquee tick. Keyed
+/// on list identity: a new generation recomputes once, selection edits hit.
+/// A pure-function cache, so sharing it across tests is contamination-free.
+List<TagSection>? _lastMetaSections;
+String? _lastMetaString;
+
+String _sectionsDisplayFingerprintCached(List<TagSection> sections) {
+  if (!identical(sections, _lastMetaSections)) {
+    _lastMetaSections = sections;
+    _lastMetaString = _sectionsDisplayFingerprint(sections);
+  }
+  return _lastMetaString!;
 }
 
 /// Displayed tag metadata, not just ids (see [_TagsFilterDeps]).
@@ -280,6 +299,11 @@ List<MediaEntity> _filterMediaByType(
   List<MediaEntity> media,
   TagMediaTypeFilter filter,
 ) {
+  // The unfiltered view is by far the common case; pass the list through
+  // instead of paying an O(media) where+copy per filter-view build.
+  if (filter == TagMediaTypeFilter.all) {
+    return media;
+  }
   return media.where((item) {
     switch (filter) {
       case TagMediaTypeFilter.images:
@@ -400,47 +424,54 @@ List<TagDirectoryContent> _collectDirectoriesFromSections(
   }
 
   final excludedSet = excludedTagIds;
-  final map = <String, TagDirectoryContent>{};
+  // Growable per-directory buckets, merged once at the end. The previous shape
+  // re-copied the accumulated set on every section sharing a directory —
+  // O(sections^2 * media) for a directory every tag section names — while this
+  // concatenates (amortized O(1) per id) and dedupes once per directory.
+  // First-occurrence order is preserved, matching the old spread-merge order.
+  final mediaIdsByDirectory = <String, List<String>>{};
+  final directoryById = <String, DirectoryEntity>{};
   for (final section in sections) {
     for (final directoryContent in section.directories) {
       if (excludedSet.isNotEmpty &&
           directoryContent.directory.tagIds.any(excludedSet.contains)) {
         continue;
       }
-      final filteredMediaIds = directoryContent.mediaIds
-          .where((mediaId) {
-            final media = mediaById[mediaId];
-            if (media == null) {
-              return false;
-            }
-            if (excludedSet.isEmpty) {
-              return true;
-            }
-            return !media.tagIds.any(excludedSet.contains);
-          })
-          .toList(growable: false);
-      if (filteredMediaIds.isEmpty) {
-        continue;
-      }
-      map.update(
+      final bucket = mediaIdsByDirectory.putIfAbsent(
         directoryContent.directory.id,
-        (existing) {
-          final merged = <String>{...existing.mediaIds, ...filteredMediaIds};
-          return TagDirectoryContent(
-            directory: directoryContent.directory,
-            mediaIds: merged.toList(growable: false),
-          );
+        () {
+          directoryById[directoryContent.directory.id] =
+              directoryContent.directory;
+          return <String>[];
         },
-        ifAbsent: () => TagDirectoryContent(
-          directory: directoryContent.directory,
-          mediaIds: filteredMediaIds,
-        ),
       );
+      for (final mediaId in directoryContent.mediaIds) {
+        final media = mediaById[mediaId];
+        if (media == null) {
+          continue;
+        }
+        if (excludedSet.isNotEmpty &&
+            media.tagIds.any(excludedSet.contains)) {
+          continue;
+        }
+        bucket.add(mediaId);
+      }
     }
   }
 
-  final directories = map.values.toList()
-    ..sort((a, b) => a.directory.name.compareTo(b.directory.name));
+  final directories = <TagDirectoryContent>[];
+  mediaIdsByDirectory.forEach((id, ids) {
+    if (ids.isEmpty) {
+      return;
+    }
+    directories.add(
+      TagDirectoryContent(
+        directory: directoryById[id]!,
+        mediaIds: LinkedHashSet<String>.of(ids).toList(growable: false),
+      ),
+    );
+  });
+  directories.sort((a, b) => a.directory.name.compareTo(b.directory.name));
   return directories;
 }
 
