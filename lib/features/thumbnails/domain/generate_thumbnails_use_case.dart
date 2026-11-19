@@ -45,9 +45,9 @@ class GenerateThumbnailsUseCase {
     }
 
     // Single pass: filtering builds the work list and its size together
-    // (previously one pass to count the cancelled total, another to list).
-    // No awaits land inside, so the cancellation check below observes the
-    // same state as before.
+    // (previously one cheap field-comparison pass to count the cancelled
+    // total, another to list). No awaits land inside, so the cancellation
+    // check below observes the same state as before.
     final media = <MediaEntity>[];
     for (final item in allMedia) {
       if (_supportsThumbnails(item)) {

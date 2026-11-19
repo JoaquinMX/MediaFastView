@@ -586,6 +586,9 @@ void main() {
     final diskFuture = countingCoordinator.load(
       _diskRequest('/library/key-once.jpg'),
     );
+    // Absorb unhandled errors if an intermediate expect fails below:
+    // the pending load still settles, but must not fault the next test.
+    unawaited(diskFuture.then((_) {}, onError: (_) {}));
     for (
       var i = 0;
       i < 100 && generator.generations.isEmpty;
@@ -603,6 +606,7 @@ void main() {
     final memoryFuture = countingCoordinator.load(
       _request('/library/key-once-memory.jpg'),
     );
+    unawaited(memoryFuture.then((_) {}, onError: (_) {}));
     for (
       var i = 0;
       i < 100 && generator.generations.length < 2;
@@ -614,6 +618,17 @@ void main() {
     generator.complete(1);
     await memoryFuture;
     expect(countingCache.keyCalls, 2);
+
+    // Disk-hit path: reloading the same disk-enabled request re-hashes
+    // exactly once and resolves from the cache with no new generation.
+    final hitFuture = countingCoordinator.load(
+      _diskRequest('/library/key-once.jpg'),
+    );
+    unawaited(hitFuture.then((_) {}, onError: (_) {}));
+    final hit = await hitFuture;
+    expect(hit.isCacheHit, isTrue);
+    expect(countingCache.keyCalls, 3);
+    expect(generator.generations, hasLength(2));
   });
 
   test('dispatches queued visible jobs in FIFO order', () async {

@@ -641,4 +641,49 @@ void main() {
     expect(bookmarksByPath['/Photos/top.jpg'], 'root-bookmark');
     expect(bookmarksByPath['/Unrelated/outside.jpg'], isNull);
   });
+
+  test('equal-length roots keep directory order; empty bookmark is kept',
+      () async {
+    DirectoryEntity directory(String id, String path, {String? bookmark}) {
+      return DirectoryEntity(
+        id: id,
+        path: path,
+        name: id,
+        thumbnailPath: null,
+        tagIds: const <String>[],
+        lastModified: DateTime.utc(2025),
+        bookmarkData: bookmark,
+      );
+    }
+
+    final useCase = GenerateThumbnailsUseCase(
+      mediaRepository: _MediaRepositoryFake(<MediaEntity>[
+        _media('/Photos/dup.jpg', MediaType.image),
+        _media('/Empty/e.jpg', MediaType.image),
+      ]),
+      directoryRepository: _DirectoryRepositoryFake(<DirectoryEntity>[
+        // Same path twice: the tie-break keeps the first directory.
+        directory('first', '/Photos', bookmark: 'first-bookmark'),
+        directory('second', '/Photos', bookmark: 'second-bookmark'),
+        // Empty string is a bookmark, not a missing one — same as the
+        // retired resolveBookmarkForPath helper, which only skipped null.
+        directory('empty', '/Empty', bookmark: ''),
+      ]),
+      coordinator: coordinator,
+      cache: cache,
+    );
+
+    final result = await useCase(
+      cancellationToken: ThumbnailCancellationToken(),
+    );
+
+    expect(result.status, ThumbnailBatchStatus.completed);
+    expect(generator.requests, hasLength(2));
+    final bookmarksByPath = <String, String?>{
+      for (final request in generator.requests)
+        request.path: request.bookmarkData,
+    };
+    expect(bookmarksByPath['/Photos/dup.jpg'], 'first-bookmark');
+    expect(bookmarksByPath['/Empty/e.jpg'], '');
+  });
 }

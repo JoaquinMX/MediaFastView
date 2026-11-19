@@ -75,8 +75,10 @@ class ThumbnailCoordinator {
 
   // FIFO scheduling queues. ListQueue gives O(1) head dequeue while
   // draining; a grid that queues hundreds of tiles used to pay an O(n)
-  // memmove per dispatch with List.removeAt(0). Promotion/cancellation
-  // removals stay O(n) but are rare single-shot operations.
+  // memmove per dispatch with List.removeAt(0). Only dequeue, the hot
+  // path, became O(1): promotion and cancellation removals stay O(n) per
+  // job, so a scroll burst cancelling n queued tiles still costs O(n^2)
+  // in the worst case.
   final ListQueue<_ThumbnailJob> _visibleQueue = ListQueue<_ThumbnailJob>();
   final ListQueue<_ThumbnailJob> _backgroundQueue =
       ListQueue<_ThumbnailJob>();
@@ -452,7 +454,10 @@ class _ThumbnailJob {
   final String requestId;
   ThumbnailRequest request;
   /// Content hash computed once at load time; reused by the disk read
-  /// and the write so neither re-hashes the request.
+  /// and the write so neither re-hashes the request. Only valid because
+  /// bookmarkData (the one field _enqueue may swap post-hoc) is not part
+  /// of the keyFor fingerprint; adding any swapped field to the
+  /// fingerprint must recompute this key.
   final String cacheKey;
   ThumbnailPriority priority;
   bool isRunning = false;
