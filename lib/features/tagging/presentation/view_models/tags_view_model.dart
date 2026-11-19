@@ -502,7 +502,7 @@ class TagsViewModel extends StateNotifier<TagsState> {
       _selectedDirectoryPaths = _selectedDirectoryPaths.intersection(
         _knownDirectoryPaths,
       );
-      _pruneMediaSelection(cachedMediaById.keys.toSet());
+      _pruneMediaSelection(cachedMediaById);
 
       if (sections.isEmpty) {
         _selectedTagIds = <String>{};
@@ -625,12 +625,12 @@ class TagsViewModel extends StateNotifier<TagsState> {
     _publishTagBuckets();
   }
 
+  /// Intersects the required bucket with the sections on screen.
   Set<String> _syncSelectionWithSections(
     List<TagSection> sections, [
     Set<String>? previousPublished,
   ]) {
-    final availableIds = sections.map((section) => section.id).toSet();
-    _selectedTagIds = _selectedTagIds.intersection(availableIds);
+    _selectedTagIds = _selectedTagIds.intersection(_sectionIdsOf(sections));
     return _freezeUnchanged(_selectedTagIds, previousPublished);
   }
 
@@ -638,9 +638,8 @@ class TagsViewModel extends StateNotifier<TagsState> {
     List<TagSection> sections, [
     Set<String>? previousPublished,
   ]) {
-    final availableIds = sections.map((section) => section.id).toSet();
     _optionalTagIds = _optionalTagIds
-        .intersection(availableIds)
+        .intersection(_sectionIdsOf(sections))
         .difference(_selectedTagIds);
     return _freezeUnchanged(_optionalTagIds, previousPublished);
   }
@@ -649,12 +648,29 @@ class TagsViewModel extends StateNotifier<TagsState> {
     List<TagSection> sections, [
     Set<String>? previousPublished,
   ]) {
-    final availableIds = sections.map((section) => section.id).toSet();
     _excludedTagIds = _excludedTagIds
-        .intersection(availableIds)
+        .intersection(_sectionIdsOf(sections))
         .difference(_selectedTagIds)
         .difference(_optionalTagIds);
     return _freezeUnchanged(_excludedTagIds, previousPublished);
+  }
+
+  /// The ids of [sections], memoized by list identity.
+  ///
+  /// Every reload syncs three buckets against the same sections list, so the
+  /// first sync builds the set and the other two reuse it instead of each
+  /// scanning the sections again.
+  List<TagSection>? _lastSyncedSections;
+  Set<String>? _lastSyncedIds;
+
+  Set<String> _sectionIdsOf(List<TagSection> sections) {
+    if (!identical(sections, _lastSyncedSections)) {
+      _lastSyncedSections = sections;
+      _lastSyncedIds = <String>{
+        for (final section in sections) section.id,
+      };
+    }
+    return _lastSyncedIds!;
   }
 
   /// Returns the previously published snapshot when it already equals
@@ -1054,12 +1070,15 @@ class TagsViewModel extends StateNotifier<TagsState> {
   ///
   /// Called after a reload: a bulk delete, or a tag change that narrows the
   /// result set, would otherwise leave the selection pointing at media the grid
-  /// is no longer displaying.
-  void _pruneMediaSelection(Set<String> visibleMediaIds) {
+  /// is no longer displaying. Takes the id map itself rather than a materialized
+  /// key set, so pruning costs O(selected) lookups instead of an O(media) copy.
+  void _pruneMediaSelection(Map<String, MediaEntity> visibleMediaById) {
     if (_selectedMediaIds.isEmpty) {
       return;
     }
-    _selectedMediaIds = _selectedMediaIds.intersection(visibleMediaIds);
+    _selectedMediaIds = _selectedMediaIds
+        .where(visibleMediaById.containsKey)
+        .toSet();
     if (_selectedMediaIds.isEmpty) {
       _isMediaSelectionMode = false;
     }
