@@ -10,21 +10,22 @@ class MediaAnalysisDescription {
     List<Map<String, double>>? frameSubjects,
     this.durationMs,
     this.timestampMs,
-  }) : visualDescriptors = List<Uint8List>.unmodifiable(
-         visualDescriptors.map(Uint8List.fromList),
-       ),
-       subjects = Map<String, double>.unmodifiable(subjects),
-       frameTimestampsMs = List<int?>.unmodifiable(
-         frameTimestampsMs ?? List<int?>.filled(visualDescriptors.length, null),
-       ),
-       frameSubjects = List<Map<String, double>>.unmodifiable(
-         (frameSubjects ??
-                 List<Map<String, double>>.filled(
-                   visualDescriptors.length,
-                   const <String, double>{},
-                 ))
-             .map((entry) => Map<String, double>.unmodifiable(entry)),
-       );
+  }) : visualDescriptors = visualDescriptors.isEmpty
+            ? const <Uint8List>[]
+            : List<Uint8List>.unmodifiable(
+                visualDescriptors.map(Uint8List.fromList),
+              ),
+        subjects = subjects.isEmpty
+            ? const <String, double>{}
+            : Map<String, double>.unmodifiable(subjects),
+        frameTimestampsMs = _copyFrameTimestamps(
+          frameTimestampsMs,
+          visualDescriptors.length,
+        ),
+        frameSubjects = _copyFrameSubjects(
+          frameSubjects,
+          visualDescriptors.length,
+        );
 
   final String recipe;
   final List<Uint8List> visualDescriptors;
@@ -35,4 +36,50 @@ class MediaAnalysisDescription {
   final int? timestampMs;
 
   bool get isComplete => visualDescriptors.isNotEmpty || subjects.isNotEmpty;
+
+  /// Snapshots caller-owned timestamps; omitted input defaults to one null
+  /// per descriptor without staging an intermediate filled list.
+  static List<int?> _copyFrameTimestamps(List<int?>? value, int count) {
+    if (value == null) {
+      if (count == 0) {
+        return const <int?>[];
+      }
+      return List<int?>.unmodifiable(
+        Iterable<int?>.generate(count, (_) => null),
+      );
+    }
+    if (value.isEmpty) {
+      return const <int?>[];
+    }
+    return List<int?>.unmodifiable(value);
+  }
+
+  /// Snapshots caller-owned per-frame subject maps; omitted input reuses one
+  /// shared immutable empty entry per frame instead of copying N empties.
+  static List<Map<String, double>> _copyFrameSubjects(
+    List<Map<String, double>>? value,
+    int count,
+  ) {
+    if (value == null) {
+      if (count == 0) {
+        return const <Map<String, double>>[];
+      }
+      return List<Map<String, double>>.unmodifiable(
+        Iterable<Map<String, double>>.generate(
+          count,
+          (_) => const <String, double>{},
+        ),
+      );
+    }
+    if (value.isEmpty) {
+      return const <Map<String, double>>[];
+    }
+    return List<Map<String, double>>.unmodifiable(
+      value.map(
+        (entry) => entry.isEmpty
+            ? const <String, double>{}
+            : Map<String, double>.unmodifiable(entry),
+      ),
+    );
+  }
 }

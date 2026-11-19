@@ -153,16 +153,62 @@ class MediaAnalysisRepositoryImpl implements MediaAnalysisRepository {
           !_isCurrent(request.isStillCurrent)) {
         throw const MediaAnalysisCancelledException();
       }
-      final preparation = MediaAnalysisPreparation(
-        request: request,
-        description: result.description,
-        metadata: result.metadata,
-        fingerprint: result.fingerprint,
-        wasCached: result.wasCached,
-      );
+      // Reuse the shared preparation when this subscriber passed the exact
+      // request instance that produced it; otherwise re-key the result to
+      // this subscriber's request without copying description/metadata.
+      final MediaAnalysisPreparation preparation;
+      if (identical(result.request, request)) {
+        preparation = result;
+      } else {
+        preparation = MediaAnalysisPreparation(
+          request: request,
+          description: result.description,
+          metadata: result.metadata,
+          fingerprint: result.fingerprint,
+          wasCached: result.wasCached,
+        );
+      }
       bool isSubscriberCurrent() =>
           !(cancellation?.isCancelled ?? false) &&
           _isCurrent(request.isStillCurrent);
+      // Frame queries never persist projections: skip projection-only
+      // wrappers entirely.
+      if (request.timestampMs != null) {
+        if (!isSubscriberCurrent()) {
+          throw const MediaAnalysisCancelledException();
+        }
+        return preparation;
+      }
+      final sink = _projectionSink;
+      if (sink == null) {
+        // Matches _deliverProjection's absent-sink behavior without building
+        // guarded resolver views or touching the source again.
+        if (request.requireProjectionPersistence &&
+            _hasStableProjectionIdentity(request)) {
+          throw const MediaAnalysisProjectionPersistenceException(
+            'No subject projection store is available.',
+          );
+        }
+        if (!isSubscriberCurrent()) {
+          throw const MediaAnalysisCancelledException();
+        }
+        return preparation;
+      }
+      final resolver = _projectionIdentityResolver;
+      if (resolver == null) {
+        // Request-derived identity path: no guarded request/preparation
+        // copies needed; the shared normalized path already covers the
+        // identity path check inside the helper.
+        await _deliverRequestDerivedProjection(
+          preparation,
+          normalizedPath,
+          isSubscriberCurrent,
+        );
+        if (!isSubscriberCurrent()) {
+          throw const MediaAnalysisCancelledException();
+        }
+        return preparation;
+      }
       final projectionRequest = request.copyWith(
         isStillCurrent: isSubscriberCurrent,
       );
@@ -525,8 +571,9 @@ class MediaAnalysisRepositoryImpl implements MediaAnalysisRepository {
         identity.assetId.isEmpty ||
         identity.mediaId.isEmpty ||
         identity.revision.isEmpty ||
-        p.normalize(p.absolute(identity.path)) != normalizedRequestPath ||
-        (request.revision != null && request.revision != identity.revision)) {
+        (request.revision != null && request.revision != identity.revision) ||
+        (identity.path != request.path &&
+            p.normalize(p.absolute(identity.path)) != normalizedRequestPath)) {
       return;
     }
     bool isStillCurrent() =>
@@ -545,6 +592,104 @@ class MediaAnalysisRepositoryImpl implements MediaAnalysisRepository {
       recipe: request.recipe,
       description: preparation.description,
     );
+    await _persistProjection(
+      projection: projection,
+      requiresPersistence: requiresPersistence,
+      preparation: preparation,
+      normalizedRequestPath: normalizedRequestPath,
+      isStillCurrent: isStillCurrent,
+    );
+  }
+
+  /// Request-derived projection path for the common no-resolver case.
+  ///
+  /// Mirrors [_deliverProjection]'s resolver-null behavior without guarded
+  /// request/preparation copies and without re-normalizing the identity
+  /// path: [_identityFromRequest] reuses `request.path` by construction, so
+  /// the shared [normalizedRequestPath] already covers the path check.
+  /// The subscriber [isStillCurrent] guard already implies the
+  /// request-derived identity guard (same callback plus cancellation).
+  Future<void> _deliverRequestDerivedProjection(
+    MediaAnalysisPreparation preparation,
+    String normalizedRequestPath,
+    bool Function() isStillCurrent,
+  ) async {
+    final request = preparation.request;
+    // Parity with [_deliverProjection]: frame queries never persist
+    // projections. Unreachable today (prepare returns before dispatching
+    // timestamped requests), but kept so the two entry guards cannot drift.
+    if (request.timestampMs != null) {
+      return;
+    }
+    final requiresPersistence =
+        request.requireProjectionPersistence &&
+        _hasStableProjectionIdentity(request);
+    final sink = _projectionSink;
+    if (sink == null) {
+      if (requiresPersistence) {
+        throw const MediaAnalysisProjectionPersistenceException(
+          'No subject projection store is available.',
+        );
+      }
+      return;
+    }
+    if (!isStillCurrent()) {
+      return;
+    }
+    final identity = _identityFromRequest(request);
+    if (identity == null ||
+        identity.assetId.isEmpty ||
+        identity.mediaId.isEmpty ||
+        identity.revision.isEmpty ||
+        (request.revision != null && request.revision != identity.revision)) {
+      return;
+    }
+    if (!isStillCurrent()) {
+      return;
+    }
+    final projection = MediaAnalysisProjection(
+      profileId: request.profileId,
+      assetId: identity.assetId,
+      mediaId: identity.mediaId,
+      revision: identity.revision,
+      path: request.path,
+      fingerprint: preparation.fingerprint,
+      recipe: request.recipe,
+      description: preparation.description,
+    );
+    await _persistProjection(
+      projection: projection,
+      requiresPersistence: requiresPersistence,
+      preparation: preparation,
+      normalizedRequestPath: normalizedRequestPath,
+      isStillCurrent: isStillCurrent,
+    );
+  }
+
+  /// Shared persistence section for both projection delivery paths.
+  ///
+  /// [_deliverProjection] (resolver path) and
+  /// [_deliverRequestDerivedProjection] (request-derived path) share this one
+  /// helper so the 3-attempt budget, previous/stale supersede-removal,
+  /// pending-map fallback, and throw-before-stale ordering cannot drift
+  /// apart. Callers perform their own sink-null and identity checks first;
+  /// the sink re-read below is only defensive.
+  Future<void> _persistProjection({
+    required MediaAnalysisProjection projection,
+    required bool requiresPersistence,
+    required MediaAnalysisPreparation preparation,
+    required String normalizedRequestPath,
+    required bool Function() isStillCurrent,
+  }) async {
+    final sink = _projectionSink;
+    if (sink == null) {
+      if (requiresPersistence) {
+        throw const MediaAnalysisProjectionPersistenceException(
+          'No subject projection store is available.',
+        );
+      }
+      return;
+    }
     final key = projection.idempotencyKey;
     final previous = _pendingProjections[key];
     Object? persistenceError;
@@ -641,6 +786,16 @@ class MediaAnalysisRepositoryImpl implements MediaAnalysisRepository {
     }
   }
 
+  /// Revalidates the source file before a projection upsert.
+  ///
+  /// Derivation invariant: [mediaAnalysisFingerprint] is fully determined by
+  /// `(size, lastModified, timestampMs)`. `timestampMs` is request-constant
+  /// (it participates in the in-flight key, so it cannot change under a
+  /// shared preparation), which leaves `size` and `lastModified` as the only
+  /// file-varying inputs. Comparing just those two against
+  /// [preparation.metadata] is therefore equivalent to re-deriving and
+  /// comparing the fingerprint string, without rebuilding it on every
+  /// persistence attempt.
   Future<bool> _sourceStillMatches(
     MediaAnalysisPreparation preparation,
     bool Function() isStillCurrent,
@@ -658,12 +813,6 @@ class MediaAnalysisRepositoryImpl implements MediaAnalysisRepository {
       return current != null &&
           current.size == preparation.metadata.size &&
           current.lastModified == preparation.metadata.lastModified &&
-          mediaAnalysisFingerprint(
-                size: current.size,
-                lastModified: current.lastModified,
-                timestampMs: request.timestampMs,
-              ) ==
-              preparation.fingerprint &&
           isStillCurrent();
     } catch (_) {
       return false;

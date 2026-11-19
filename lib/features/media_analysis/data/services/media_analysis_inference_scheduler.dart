@@ -52,10 +52,12 @@ class MediaAnalysisInferenceScheduler {
       return;
     }
     while (_queue.isNotEmpty) {
-      // Single linear pass: each live task's priority callback is evaluated
-      // at most once per dispatch, so a subscriber that attaches foreground
-      // priority to shared work promotes queued work dynamically. Foreground
-      // (index 0) beats background (index 1); ties keep insertion order.
+      // Scan in insertion order and stop at the first foreground task: no
+      // later task can outrank it (foreground index 0 is minimal) or win
+      // its FIFO tie (later insertion order loses). Each visited callback
+      // is reevaluated on every dispatch so queued work promotes
+      // dynamically. Foreground (index 0) beats background (index 1); ties
+      // keep insertion order.
       _ScheduledInference<Object?>? best;
       int bestPriorityIndex = MediaAnalysisPriority.values.length;
       for (final task in _queue.values) {
@@ -65,6 +67,9 @@ class MediaAnalysisInferenceScheduler {
             (priorityIndex == bestPriorityIndex && task.order < best.order)) {
           best = task;
           bestPriorityIndex = priorityIndex;
+          if (bestPriorityIndex == MediaAnalysisPriority.foreground.index) {
+            break;
+          }
         }
       }
       // Expected-O(1) winner removal via key handle.
