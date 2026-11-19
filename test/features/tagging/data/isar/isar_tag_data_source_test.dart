@@ -38,7 +38,7 @@ void main() {
       );
     });
 
-    TagModel _buildTag(String id) {
+    TagModel buildTag(String id) {
       return TagModel(
         id: id,
         profileId: 'profile-1',
@@ -48,7 +48,7 @@ void main() {
       );
     }
 
-    DirectoryModel _buildDirectory(String id, {List<String>? tagIds}) {
+    DirectoryModel buildDirectory(String id, {List<String>? tagIds}) {
       return DirectoryModel(
         id: id,
         path: '/path/$id',
@@ -58,7 +58,7 @@ void main() {
       );
     }
 
-    MediaModel _buildMedia(String id, String directoryId,
+    MediaModel buildMedia(String id, String directoryId,
         {List<String>? tagIds}) {
       return MediaModel(
         id: id,
@@ -72,7 +72,7 @@ void main() {
       );
     }
 
-    Future<void> _seedTags(List<TagModel> tags) async {
+    Future<void> seedTags(List<TagModel> tags) async {
       await tagStore.putAll(tags.map((tag) => tag.toCollection()).toList());
     }
 
@@ -83,7 +83,7 @@ void main() {
     });
 
     test('addTag stores tag data', () async {
-      final model = _buildTag('tag-1');
+      final model = buildTag('tag-1');
 
       await dataSource.addTag(model);
 
@@ -92,9 +92,9 @@ void main() {
     });
 
     test('saveTags replaces existing entries', () async {
-      await dataSource.saveTags(<TagModel>[_buildTag('tag-1')]);
+      await dataSource.saveTags(<TagModel>[buildTag('tag-1')]);
 
-      final replacement = _buildTag('tag-2');
+      final replacement = buildTag('tag-2');
       await dataSource.saveTags(<TagModel>[replacement]);
 
       final tags = await dataSource.getTags();
@@ -102,7 +102,7 @@ void main() {
     });
 
     test('updateTag overwrites persisted values', () async {
-      final original = _buildTag('tag-1');
+      final original = buildTag('tag-1');
       await dataSource.addTag(original);
 
       final updated = original.copyWith(name: 'Updated');
@@ -113,8 +113,8 @@ void main() {
     });
 
     test('removeTag deletes the specified tag', () async {
-      final tagA = _buildTag('tag-1');
-      final tagB = _buildTag('tag-2');
+      final tagA = buildTag('tag-1');
+      final tagB = buildTag('tag-2');
       await dataSource.saveTags(<TagModel>[tagA, tagB]);
 
       await dataSource.removeTag(tagA.id);
@@ -126,7 +126,7 @@ void main() {
     test('removeTag refuses a row whose tagId differs from the derived key',
         () async {
       final key = tagCollectionIdFromTagId('tag-1');
-      tagStore.seedAt(key, _buildTag('other-tag').toCollection());
+      tagStore.seedAt(key, buildTag('other-tag').toCollection());
       expect((await tagStore.getById(key))?.tagId, 'other-tag');
 
       await dataSource.removeTag('tag-1');
@@ -141,12 +141,12 @@ void main() {
     });
 
     test('getTagsForMedia resolves tag models in stored order', () async {
-      final tagA = _buildTag('tag-a');
-      final tagB = _buildTag('tag-b');
-      final tagC = _buildTag('tag-c');
-      await _seedTags(<TagModel>[tagA, tagB, tagC]);
+      final tagA = buildTag('tag-a');
+      final tagB = buildTag('tag-b');
+      final tagC = buildTag('tag-c');
+      await seedTags(<TagModel>[tagA, tagB, tagC]);
 
-      final media = _buildMedia(
+      final media = buildMedia(
         'media-1',
         'dir-1',
         tagIds: <String>[tagC.id, tagA.id],
@@ -159,11 +159,11 @@ void main() {
     });
 
     test('getTagsForDirectory resolves tag models in stored order', () async {
-      final tagA = _buildTag('tag-a');
-      final tagB = _buildTag('tag-b');
-      await _seedTags(<TagModel>[tagA, tagB]);
+      final tagA = buildTag('tag-a');
+      final tagB = buildTag('tag-b');
+      await seedTags(<TagModel>[tagA, tagB]);
 
-      final directory = _buildDirectory(
+      final directory = buildDirectory(
         'dir-1',
         tagIds: <String>[tagB.id, 'missing', tagA.id],
       );
@@ -175,7 +175,7 @@ void main() {
     });
 
     test('returns empty list when media has no tags', () async {
-      final media = _buildMedia('media-1', 'dir-1');
+      final media = buildMedia('media-1', 'dir-1');
       await mediaStore.put(media.toCollection());
 
       final tags = await dataSource.getTagsForMedia(media.id);
@@ -190,10 +190,10 @@ void main() {
     });
 
     test('getTags orders names with case-sensitive Dart comparison', () async {
-      await _seedTags(<TagModel>[
-        _buildTag('tag-cherry').copyWith(name: 'cherry'),
-        _buildTag('tag-banana').copyWith(name: 'banana'),
-        _buildTag('tag-apple').copyWith(name: 'Apple'),
+      await seedTags(<TagModel>[
+        buildTag('tag-cherry').copyWith(name: 'cherry'),
+        buildTag('tag-banana').copyWith(name: 'banana'),
+        buildTag('tag-apple').copyWith(name: 'Apple'),
       ]);
 
       final tags = await dataSource.getTags();
@@ -207,9 +207,9 @@ void main() {
     });
 
     test('getTags returns only this profile tags', () async {
-      await _seedTags(<TagModel>[_buildTag('tag-1')]);
+      await seedTags(<TagModel>[buildTag('tag-1')]);
       await tagStore.put(
-        _buildTag('tag-foreign').copyWith(profileId: 'profile-2').toCollection(),
+        buildTag('tag-foreign').copyWith(profileId: 'profile-2').toCollection(),
       );
 
       final tags = await dataSource.getTags();
@@ -218,14 +218,14 @@ void main() {
     });
 
     test('getTagsForMedia drops tags owned by another profile', () async {
-      final own = _buildTag('tag-own');
-      final foreign = _buildTag('tag-foreign').copyWith(
+      final own = buildTag('tag-own');
+      final foreign = buildTag('tag-foreign').copyWith(
         profileId: 'profile-2',
       );
-      await _seedTags(<TagModel>[own]);
+      await seedTags(<TagModel>[own]);
       await tagStore.put(foreign.toCollection());
 
-      final media = _buildMedia(
+      final media = buildMedia(
         'media-1',
         'dir-1',
         tagIds: <String>[foreign.id, own.id],
@@ -238,10 +238,10 @@ void main() {
     });
 
     test('getTagsForMedia skips tag ids with no stored row', () async {
-      final own = _buildTag('tag-own');
-      await _seedTags(<TagModel>[own]);
+      final own = buildTag('tag-own');
+      await seedTags(<TagModel>[own]);
 
-      final media = _buildMedia(
+      final media = buildMedia(
         'media-1',
         'dir-1',
         tagIds: <String>['missing', own.id],
@@ -261,9 +261,9 @@ void main() {
 
     test('saveTags with an empty list clears only this profile tags',
         () async {
-      await dataSource.saveTags(<TagModel>[_buildTag('tag-1')]);
+      await dataSource.saveTags(<TagModel>[buildTag('tag-1')]);
       await tagStore.put(
-        _buildTag('tag-foreign').copyWith(profileId: 'profile-2').toCollection(),
+        buildTag('tag-foreign').copyWith(profileId: 'profile-2').toCollection(),
       );
 
       await dataSource.saveTags(const <TagModel>[]);
@@ -278,9 +278,9 @@ void main() {
     });
 
     test('clearTags preserves another profile tags', () async {
-      await dataSource.saveTags(<TagModel>[_buildTag('tag-1')]);
+      await dataSource.saveTags(<TagModel>[buildTag('tag-1')]);
       await tagStore.put(
-        _buildTag('tag-foreign').copyWith(profileId: 'profile-2').toCollection(),
+        buildTag('tag-foreign').copyWith(profileId: 'profile-2').toCollection(),
       );
 
       await dataSource.clearTags();

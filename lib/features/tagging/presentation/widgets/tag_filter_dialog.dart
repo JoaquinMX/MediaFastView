@@ -20,7 +20,6 @@ class TagFilterDialog {
         onSelectionChanged: onSelectionChanged,
         onConfirm: (selection) async {
           onSelectionChanged(selection);
-          return null;
         },
         confirmLabel: 'Apply',
         cancelLabel: 'Cancel',

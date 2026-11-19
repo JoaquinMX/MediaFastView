@@ -7,7 +7,6 @@ import '../../../../shared/widgets/tag_selection_dialog.dart';
 import '../../../media_library/domain/entities/media_entity.dart';
 import '../../domain/entities/tag_entity.dart';
 import '../../domain/entities/tag_usage.dart';
-import '../../domain/use_cases/assign_tag_use_case.dart';
 import '../view_models/tag_management_view_model.dart';
 import '../view_models/tags_view_model.dart';
 import 'tag_creation_dialog.dart';

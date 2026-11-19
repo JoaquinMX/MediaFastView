@@ -1552,11 +1552,11 @@ class _TagsLoadedBodyState extends ConsumerState<_TagsLoadedBody> {
                 selectedColor: isExcluded
                     ? Theme.of(
                         context,
-                      ).colorScheme.errorContainer.withOpacity(0.9)
+                      ).colorScheme.errorContainer.withValues(alpha: 0.9)
                     : isOptional
                     ? Theme.of(
                         context,
-                      ).colorScheme.secondaryContainer.withOpacity(0.9)
+                      ).colorScheme.secondaryContainer.withValues(alpha: 0.9)
                     : null,
                 checkmarkColor: isExcluded
                     ? Theme.of(context).colorScheme.onErrorContainer
