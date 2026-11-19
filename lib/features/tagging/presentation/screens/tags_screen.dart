@@ -429,12 +429,29 @@ List<TagDirectoryContent> _collectDirectoriesFromSections(
   // O(sections^2 * media) for a directory every tag section names — while this
   // concatenates (amortized O(1) per id) and dedupes once per directory.
   // First-occurrence order is preserved, matching the old spread-merge order.
+  // Registration happens on the first kept id, mirroring the old
+  // `map.update(ifAbsent:)` which only keyed directories with surviving media.
   final mediaIdsByDirectory = <String, List<String>>{};
   final directoryById = <String, DirectoryEntity>{};
   for (final section in sections) {
     for (final directoryContent in section.directories) {
       if (excludedSet.isNotEmpty &&
           directoryContent.directory.tagIds.any(excludedSet.contains)) {
+        continue;
+      }
+      List<String>? kept;
+      for (final mediaId in directoryContent.mediaIds) {
+        final media = mediaById[mediaId];
+        if (media == null) {
+          continue;
+        }
+        if (excludedSet.isNotEmpty &&
+            media.tagIds.any(excludedSet.contains)) {
+          continue;
+        }
+        (kept ??= <String>[]).add(mediaId);
+      }
+      if (kept == null) {
         continue;
       }
       final bucket = mediaIdsByDirectory.putIfAbsent(
@@ -445,17 +462,7 @@ List<TagDirectoryContent> _collectDirectoriesFromSections(
           return <String>[];
         },
       );
-      for (final mediaId in directoryContent.mediaIds) {
-        final media = mediaById[mediaId];
-        if (media == null) {
-          continue;
-        }
-        if (excludedSet.isNotEmpty &&
-            media.tagIds.any(excludedSet.contains)) {
-          continue;
-        }
-        bucket.add(mediaId);
-      }
+      bucket.addAll(kept);
     }
   }
 
