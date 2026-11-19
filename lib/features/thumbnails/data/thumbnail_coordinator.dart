@@ -132,11 +132,12 @@ class ThumbnailCoordinator {
     }
 
     // One content hash per load: it feeds both the shared disk lookup and
-    // the job-dedup key below. Computing it twice (sha256 + normalize each
-    // time) was pure duplicate work on every disk-enabled load.
+    // the job-dedup key below. The base computed it up to four times per
+    // disk miss (lookup, read, enqueue, write); one remains, because the
+    // job-dedup key needs it.
     final cacheKey = _cache.keyFor(request);
     if (request.diskCacheEnabled) {
-      final cached = await _sharedDiskLookup(request, cacheKey);
+      final cached = await _sharedDiskLookup(cacheKey);
       if (_isDisposed || cancellationToken?.isCancelled == true) {
         throw const ThumbnailCancelledException();
       }
@@ -160,11 +161,13 @@ class ThumbnailCoordinator {
   /// Shares one disk read between concurrent equivalent loads. Each caller
   /// awaits the same future, so a cache hit resolves for everyone without
   /// creating a generation job (and without consuming a decoder slot), while
-  /// per-subscriber cancellation still applies after the await. When
-  /// [diskLookupTimeout] is non-null the shared lookup is bounded by it: on
-  /// timeout the key is dropped so a wedged read cannot pin the key forever
-  /// and later loads retry. When null (the default) no zone Timer is armed.
-  Future<File?> _sharedDiskLookup(ThumbnailRequest request, String cacheKey) {
+  /// per-subscriber cancellation still applies after the await. Takes the
+  /// key alone so a caller cannot pass a key that belongs to a different
+  /// request. When [diskLookupTimeout] is non-null the shared lookup is
+  /// bounded by it: on timeout the key is dropped so a wedged read cannot
+  /// pin the key forever and later loads retry. When null (the default) no
+  /// zone Timer is armed.
+  Future<File?> _sharedDiskLookup(String cacheKey) {
     final lookupKey = 'disk:$cacheKey';
     final ongoing = _inflightDiskReads[lookupKey];
     if (ongoing != null) {

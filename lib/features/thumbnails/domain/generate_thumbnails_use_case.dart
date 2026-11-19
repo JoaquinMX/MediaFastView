@@ -44,9 +44,6 @@ class GenerateThumbnailsUseCase {
       return _finishCancelled(total: 0, onProgress: onProgress);
     }
 
-    // The cancelled total is counted lazily without materializing the work
-    // list, exactly as before: no double pass existed on the hot path, so
-    // there is no filter saving to claim here — just the collection step.
     if (cancellationToken.isCancelled) {
       return _finishCancelled(
         total: allMedia.where(_supportsThumbnails).length,
@@ -54,12 +51,8 @@ class GenerateThumbnailsUseCase {
       );
     }
 
-    final media = <MediaEntity>[];
-    for (final item in allMedia) {
-      if (_supportsThumbnails(item)) {
-        media.add(item);
-      }
-    }
+    // Unchanged collection step (single lazy pass, fixed-length list).
+    final media = allMedia.where(_supportsThumbnails).toList(growable: false);
     if (media.isEmpty) {
       return _finishEmpty(
         cancellationToken: cancellationToken,
@@ -96,6 +89,9 @@ class GenerateThumbnailsUseCase {
     // of scanning every directory — including bookmark-less ones — per item.
     // Semantics match resolveBookmarkForPath: the longest covering root wins,
     // ties keep directory order, and the first covering root short-circuits.
+    // Residual: per item the scan is still O(k) over bookmarked roots
+    // (O(n·k) per batch) — this prunes bookmark-less dirs and early-exits
+    // on depth order, it is not sub-linear.
     final bookmarkedRoots = <_BookmarkedRoot>[];
     for (var i = 0; i < directories.length; i++) {
       final bookmark = directories[i].bookmarkData;
