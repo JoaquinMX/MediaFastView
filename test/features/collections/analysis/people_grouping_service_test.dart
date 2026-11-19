@@ -2328,6 +2328,1222 @@ void main() {
     );
     expect(review.dismissedBySuggestion, isNotEmpty);
   });
+
+  test('named paging batches catalog resolution and validation work', () async {
+    const photoCount = 20;
+    const perPhoto = 5;
+    const totalRows = photoCount * perPhoto;
+    const personId = 'person-a';
+    final assets = <LibraryCatalogAsset>[];
+    final metadataByPath = <String, MediaAnalysisFileMetadata>{};
+    final anchors = _FakePeopleRepository();
+    final cache = _FakePeopleCache();
+    final analysis = FakeAnalysisRepository();
+    final anchorOrder = <String>[];
+    for (var photo = 0; photo < photoCount; photo++) {
+      final token = 'named-photo-$photo';
+      final metadata = _metadataFor(token);
+      final media = LibraryCatalogAsset(
+        mediaId: 'media-named-$photo',
+        path: '/root-a/named-$photo.jpg',
+        name: 'named-$photo.jpg',
+        revision: _revision(metadata),
+        type: MediaType.image,
+        size: metadata.size,
+        lastModified: metadata.lastModified,
+        directoryId: 'root-a',
+      );
+      assets.add(media);
+      metadataByPath[media.path] = metadata;
+      final faces = <PeopleCachedFace>[];
+      for (var slot = 0; slot < perPhoto; slot++) {
+        final anchorId = 'anchor-named-$photo-$slot';
+        anchorOrder.add(anchorId);
+        final face = _cachedFace(
+          media,
+          anchorId,
+          _basis((photo + slot) % 128),
+          assetId: 'asset-named-$photo',
+        );
+        faces.add(face);
+        anchors.anchors[anchorId] = face.anchor;
+      }
+      cache.seedProjection(
+        PeopleFaceAnalysisProjection(
+          profileId: 'profile-a',
+          assetId: 'asset-named-$photo',
+          mediaId: media.mediaId,
+          path: media.path,
+          directoryId: media.directoryId,
+          revision: media.revision,
+          modelVersion: 'model-1',
+          recipe: 'people-recipe-1',
+          sourceWidth: 1200,
+          sourceHeight: 800,
+          faces: faces,
+          updatedAt: DateTime.utc(2026),
+        ),
+      );
+    }
+    for (var index = 0; index < anchorOrder.length; index++) {
+      final anchorId = anchorOrder[index];
+      final anchor = anchors.anchors[anchorId]!;
+      final id = 'named-${index.toString().padLeft(3, '0')}';
+      analysis.projections[id] = CollectionProjection(
+        id: id,
+        profileId: 'profile-a',
+        kind: CollectionProjectionKind.personSuggestion,
+        key: id,
+        recipe: 'people-recipe-1',
+        collectionId: personId,
+        assetId: anchor.assetId,
+        revision: anchor.revision,
+        payload: jsonEncode(<String, Object?>{
+          'kind': 'namedPersonMatch',
+          'anchorId': anchor.id,
+          'assetId': anchor.assetId,
+          'revision': anchor.revision,
+          'personCollectionId': personId,
+          'similarity': 0.9,
+          'margin': 0.3,
+          'confidence': 'strong',
+        }),
+        updatedAt: DateTime.utc(2026),
+      );
+    }
+    final catalog = _CountingCatalog(assets);
+    final metadataReader = _FakeMetadataReader(metadataByPath);
+    final service = _service(
+      asset: assets.first,
+      bridge: _FakePeopleBridge(),
+      cache: cache,
+      assets: assets,
+      peopleRepository: anchors,
+      collectionsRepository: _PeopleCollectionsRepository(<CollectionEntity>[
+        _person(personId, 'Ada'),
+      ]),
+      analysisRepository: analysis,
+      metadataReader: metadataReader,
+      catalog: catalog,
+    );
+
+    catalog.resolvedMediaIdBatches.clear();
+    metadataReader.readsByPath.clear();
+    cache.getCalls = 0;
+    anchors.anchorReads = 0;
+    anchors.assignmentReads = 0;
+
+    final page = await service.pageNamedPersonSuggestions(
+      profileId: 'profile-a',
+      personCollectionId: personId,
+      rootDirectoryIds: const <String>[],
+      limit: 50,
+    );
+
+    expect(page.items, hasLength(50));
+    expect(page.hasMore, isTrue);
+    expect(page.nextCursor, isNotNull);
+    expect(page.nextCursor, page.items.last.projectionId);
+    expect(page.items.map((item) => item.projectionId).toList(), <String>[
+      for (var index = 0; index < 50; index++)
+        'named-${index.toString().padLeft(3, '0')}',
+    ]);
+    expect(
+      page.items.map((item) => item.face.anchorId).toList(),
+      anchorOrder.take(50).toList(),
+    );
+    expect(
+      page.items.every(
+        (item) =>
+            item.confidence == PeopleNamedSuggestionConfidence.strong &&
+            item.personName == 'Ada' &&
+            item.personCollectionId == personId,
+      ),
+      isTrue,
+    );
+    expect(
+      page.items.every(
+        (item) =>
+            item.face.sourceWidth == 1200 &&
+            item.face.sourceHeight == 800 &&
+            item.similarity == 0.9,
+      ),
+      isTrue,
+    );
+    expect(catalog.resolvedMediaIdBatches, hasLength(1));
+    expect(
+      catalog.resolvedMediaIdBatches.single.length,
+      lessThanOrEqualTo(256),
+    );
+    final metadataReads = metadataReader.readsByPath.values.fold<int>(
+      0,
+      (sum, count) => sum + count,
+    );
+    expect(metadataReads, lessThanOrEqualTo(photoCount));
+    expect(metadataReads, greaterThan(0));
+    expect(cache.getCalls, lessThanOrEqualTo(photoCount));
+    expect(cache.getCalls, greaterThan(0));
+    expect(anchors.anchorReads, lessThanOrEqualTo(totalRows));
+    expect(anchors.anchorReads, greaterThan(0));
+    expect(anchors.assignmentReads, lessThanOrEqualTo(totalRows));
+    expect(anchors.assignmentReads, greaterThan(0));
+
+    final second = await service.pageNamedPersonSuggestions(
+      profileId: 'profile-a',
+      personCollectionId: personId,
+      rootDirectoryIds: const <String>[],
+      afterProjectionId: page.nextCursor,
+      limit: 50,
+    );
+    expect(second.items, hasLength(50));
+    expect(second.hasMore, isFalse);
+    expect(second.nextCursor, isNull);
+    expect(
+      second.items.map((item) => item.face.anchorId).toList(),
+      anchorOrder.skip(50).toList(),
+    );
+  });
+
+  test(
+    'unnamed paging batches catalog resolution and validation work',
+    () async {
+      const photoCount = 20;
+      const groupCount = 51;
+      final assets = <LibraryCatalogAsset>[];
+      final metadataByPath = <String, MediaAnalysisFileMetadata>{};
+      for (var photo = 0; photo < photoCount; photo++) {
+        final token = 'unnamed-photo-$photo';
+        final metadata = _metadataFor(token);
+        final media = LibraryCatalogAsset(
+          mediaId: 'media-unnamed-$photo',
+          path: '/root-a/unnamed-$photo.jpg',
+          name: 'unnamed-$photo.jpg',
+          revision: _revision(metadata),
+          type: MediaType.image,
+          size: metadata.size,
+          lastModified: metadata.lastModified,
+          directoryId: 'root-a',
+        );
+        assets.add(media);
+        metadataByPath[media.path] = metadata;
+      }
+      LibraryCatalogAsset mediaAt(int photo) => assets[photo % photoCount];
+      final analysis = FakeAnalysisRepository();
+      for (var group = 0; group < groupCount; group++) {
+        final firstPhoto = group % photoCount;
+        var secondPhoto = (group + 7) % photoCount;
+        if (secondPhoto == firstPhoto) {
+          secondPhoto = (secondPhoto + 1) % photoCount;
+        }
+        final firstMedia = mediaAt(firstPhoto);
+        final secondMedia = mediaAt(secondPhoto);
+        final seedId = 'u-anchor-$group-0';
+        final otherId = 'u-anchor-$group-1';
+        final id = 'ugroup-${group.toString().padLeft(3, '0')}';
+        Map<String, Object?> faceJson(
+          String anchorId,
+          LibraryCatalogAsset media, {
+          required double similarity,
+        }) => <String, Object?>{
+          'anchorId': anchorId,
+          'assetId': 'asset-unnamed-${media.mediaId}',
+          'mediaId': media.mediaId,
+          'path': media.path,
+          'revision': media.revision,
+          'sourceWidth': 1200,
+          'sourceHeight': 800,
+          'left': 0.2,
+          'top': 0.2,
+          'width': 0.1,
+          'height': 0.1,
+          'similarity': similarity,
+        };
+        analysis.projections[id] = CollectionProjection(
+          id: id,
+          profileId: 'profile-a',
+          kind: CollectionProjectionKind.faceGroupSummary,
+          key: 'unnamed:all:$seedId',
+          recipe: 'people-recipe-1',
+          payload: jsonEncode(<String, Object?>{
+            'kind': 'unnamedFaceGroup',
+            'scopeKey': 'all',
+            'seedAnchorId': seedId,
+            'confidence': 'strong',
+            'faces': <Map<String, Object?>>[
+              faceJson(seedId, firstMedia, similarity: 1),
+              faceJson(otherId, secondMedia, similarity: 0.9),
+            ],
+          }),
+          updatedAt: DateTime.utc(2026),
+        );
+      }
+      final catalog = _CountingCatalog(assets);
+      final metadataReader = _FakeMetadataReader(metadataByPath);
+      final people = _FakePeopleRepository();
+      final service = _service(
+        asset: assets.first,
+        bridge: _FakePeopleBridge(),
+        cache: _FakePeopleCache(),
+        assets: assets,
+        peopleRepository: people,
+        analysisRepository: analysis,
+        metadataReader: metadataReader,
+        catalog: catalog,
+      );
+
+      catalog.resolvedMediaIdBatches.clear();
+      metadataReader.readsByPath.clear();
+
+      final page = await service.pageSuggestions(
+        profileId: 'profile-a',
+        rootDirectoryIds: const <String>[],
+        limit: 50,
+      );
+
+      expect(page.items, hasLength(50));
+      expect(page.hasMore, isTrue);
+      expect(page.nextCursor, isNotNull);
+      expect(page.nextCursor, page.items.last.projectionId);
+      expect(page.items.map((item) => item.projectionId).toList(), <String>[
+        for (var group = 0; group < 50; group++)
+          'ugroup-${group.toString().padLeft(3, '0')}',
+      ]);
+      expect(
+        page.items.every(
+          (item) =>
+              item.confidence == PeopleGroupSuggestionConfidence.strong &&
+              item.faces.length == 2,
+        ),
+        isTrue,
+      );
+      expect(
+        page.items.first.faces.map((face) => face.anchorId).toList(),
+        <String>['u-anchor-0-0', 'u-anchor-0-1'],
+      );
+      expect(catalog.resolvedMediaIdBatches, hasLength(1));
+      expect(
+        catalog.resolvedMediaIdBatches.single.length,
+        lessThanOrEqualTo(256),
+      );
+      final metadataReads = metadataReader.readsByPath.values.fold<int>(
+        0,
+        (sum, count) => sum + count,
+      );
+      expect(metadataReads, lessThanOrEqualTo(photoCount));
+      expect(metadataReads, greaterThan(0));
+      expect(people.assignmentReads, lessThanOrEqualTo(groupCount * 2));
+      expect(people.assignmentReads, greaterThan(0));
+
+      final second = await service.pageSuggestions(
+        profileId: 'profile-a',
+        rootDirectoryIds: const <String>[],
+        afterProjectionId: page.nextCursor,
+        limit: 50,
+      );
+      expect(second.items, hasLength(1));
+      expect(second.hasMore, isFalse);
+      expect(second.nextCursor, isNull);
+      expect(second.items.single.projectionId, 'ugroup-050');
+    },
+  );
+
+  test(
+    'overflowed unnamed page is discarded and retried on generation change',
+    () async {
+      // Two valid two-face groups with limit 1: the first attempt fills the
+      // page exactly (overflow). A generation bump plus revoked visibility
+      // for the second group lands mid-validation, so the overflowed page
+      // must be discarded and retried without serving revoked faces.
+      LibraryCatalogAsset mediaFor(String token) {
+        final metadata = _metadataFor(token);
+        return LibraryCatalogAsset(
+          mediaId: 'media-overflow-$token',
+          path: '/root-a/overflow-$token.jpg',
+          name: 'overflow-$token.jpg',
+          revision: _revision(metadata),
+          type: MediaType.image,
+          size: metadata.size,
+          lastModified: metadata.lastModified,
+          directoryId: 'root-a',
+        );
+      }
+
+      final firstA = mediaFor('a');
+      final firstB = mediaFor('b');
+      final secondA = mediaFor('c');
+      final secondB = mediaFor('d');
+      final assets = <LibraryCatalogAsset>[firstA, firstB, secondA, secondB];
+      final analysis = FakeAnalysisRepository();
+      Map<String, Object?> faceJson(
+        String anchorId,
+        LibraryCatalogAsset media,
+      ) => <String, Object?>{
+        'anchorId': anchorId,
+        'assetId': 'asset-overflow-${media.mediaId}',
+        'mediaId': media.mediaId,
+        'path': media.path,
+        'revision': media.revision,
+        'sourceWidth': 1200,
+        'sourceHeight': 800,
+        'left': 0.2,
+        'top': 0.2,
+        'width': 0.1,
+        'height': 0.1,
+        'similarity': 0.9,
+      };
+      for (final (index, pair) in <(LibraryCatalogAsset, LibraryCatalogAsset)>[
+        (firstA, firstB),
+        (secondA, secondB),
+      ].indexed) {
+        final id = 'ogroup-00$index';
+        analysis.projections[id] = CollectionProjection(
+          id: id,
+          profileId: 'profile-a',
+          kind: CollectionProjectionKind.faceGroupSummary,
+          key: 'unnamed:all:overflow-$index',
+          recipe: 'people-recipe-1',
+          payload: jsonEncode(<String, Object?>{
+            'kind': 'unnamedFaceGroup',
+            'scopeKey': 'all',
+            'seedAnchorId': 'o-anchor-$index-0',
+            'confidence': 'strong',
+            'faces': <Map<String, Object?>>[
+              faceJson('o-anchor-$index-0', pair.$1),
+              faceJson('o-anchor-$index-1', pair.$2),
+            ],
+          }),
+          updatedAt: DateTime.utc(2026),
+        );
+      }
+      final catalog = _CountingCatalog(assets);
+      var bumped = false;
+      final metadataReader = _FakeMetadataReader(
+        <String, MediaAnalysisFileMetadata>{
+          for (final media in assets)
+            media.path: MediaAnalysisFileMetadata(
+              size: media.size,
+              lastModified: media.lastModified,
+            ),
+        },
+        // Stable for the first group's rows; bump the generation and revoke
+        // the second group's visibility while its faces validate.
+        onRead: (path) {
+          if (!bumped && path == secondA.path) {
+            bumped = true;
+            catalog.hiddenMediaIds.add(secondA.mediaId);
+            catalog.delegate.currentGeneration++;
+          }
+        },
+      );
+      final people = _FakePeopleRepository();
+      final service = _service(
+        asset: assets.first,
+        bridge: _FakePeopleBridge(),
+        cache: _FakePeopleCache(),
+        assets: assets,
+        peopleRepository: people,
+        analysisRepository: analysis,
+        metadataReader: metadataReader,
+        catalog: catalog,
+      );
+
+      catalog.resolvedMediaIdBatches.clear();
+      metadataReader.readsByPath.clear();
+
+      final page = await service.pageSuggestions(
+        profileId: 'profile-a',
+        rootDirectoryIds: const <String>[],
+        limit: 1,
+      );
+
+      // The overflowed first attempt is discarded; the retry serves only the
+      // still-visible first group — no revoked faces leak through.
+      expect(bumped, isTrue);
+      expect(page.items, hasLength(1));
+      expect(page.items.single.projectionId, 'ogroup-000');
+      expect(page.items.single.faces.map((face) => face.anchorId), <String>[
+        'o-anchor-0-0',
+        'o-anchor-0-1',
+      ]);
+      expect(page.hasMore, isTrue);
+      expect(page.nextCursor, 'ogroup-000');
+      // Batched resolution discipline holds: one bounded batch per attempt
+      // (initial + retry), never per-face fan-out.
+      expect(catalog.resolvedMediaIdBatches, hasLength(2));
+      expect(
+        catalog.resolvedMediaIdBatches.every((batch) => batch.length <= 256),
+        isTrue,
+      );
+      for (final media in assets) {
+        expect(catalog.resolveCallsForMediaId(media.mediaId), 2);
+      }
+      expect(
+        metadataReader.readsByPath.values.fold<int>(
+          0,
+          (sum, count) => sum + count,
+        ),
+        greaterThan(0),
+      );
+      expect(people.assignmentReads, greaterThan(0));
+    },
+  );
+
+  test(
+    'stable overflow on retry is served with a cursor into served items',
+    () async {
+      // Two valid two-face groups with limit 1: the first attempt fills the
+      // page exactly (overflow), and a catalog write lands mid-validation
+      // WITHOUT revoking anything. The overflowed attempt is discarded, but
+      // the retry revalidates against a stable generation and overflows
+      // again — the final attempt must serve its freshly validated page
+      // with a consistent hasMore/cursor instead of an empty page.
+      LibraryCatalogAsset mediaFor(String token) {
+        final metadata = _metadataFor(token);
+        return LibraryCatalogAsset(
+          mediaId: 'media-stable-$token',
+          path: '/root-a/stable-$token.jpg',
+          name: 'stable-$token.jpg',
+          revision: _revision(metadata),
+          type: MediaType.image,
+          size: metadata.size,
+          lastModified: metadata.lastModified,
+          directoryId: 'root-a',
+        );
+      }
+
+      final firstA = mediaFor('a');
+      final firstB = mediaFor('b');
+      final secondA = mediaFor('c');
+      final secondB = mediaFor('d');
+      final assets = <LibraryCatalogAsset>[firstA, firstB, secondA, secondB];
+      final analysis = FakeAnalysisRepository();
+      Map<String, Object?> faceJson(
+        String anchorId,
+        LibraryCatalogAsset media,
+      ) => <String, Object?>{
+        'anchorId': anchorId,
+        'assetId': 'asset-stable-${media.mediaId}',
+        'mediaId': media.mediaId,
+        'path': media.path,
+        'revision': media.revision,
+        'sourceWidth': 1200,
+        'sourceHeight': 800,
+        'left': 0.2,
+        'top': 0.2,
+        'width': 0.1,
+        'height': 0.1,
+        'similarity': 0.9,
+      };
+      for (final (index, pair) in <(LibraryCatalogAsset, LibraryCatalogAsset)>[
+        (firstA, firstB),
+        (secondA, secondB),
+      ].indexed) {
+        final id = 'sgroup-00$index';
+        analysis.projections[id] = CollectionProjection(
+          id: id,
+          profileId: 'profile-a',
+          kind: CollectionProjectionKind.faceGroupSummary,
+          key: 'unnamed:all:stable-$index',
+          recipe: 'people-recipe-1',
+          payload: jsonEncode(<String, Object?>{
+            'kind': 'unnamedFaceGroup',
+            'scopeKey': 'all',
+            'seedAnchorId': 's-anchor-$index-0',
+            'confidence': 'strong',
+            'faces': <Map<String, Object?>>[
+              faceJson('s-anchor-$index-0', pair.$1),
+              faceJson('s-anchor-$index-1', pair.$2),
+            ],
+          }),
+          updatedAt: DateTime.utc(2026),
+        );
+      }
+      final catalog = _CountingCatalog(assets);
+      var bumped = false;
+      final metadataReader = _FakeMetadataReader(
+        <String, MediaAnalysisFileMetadata>{
+          for (final media in assets)
+            media.path: MediaAnalysisFileMetadata(
+              size: media.size,
+              lastModified: media.lastModified,
+            ),
+        },
+        // Stable for the first group's faces; bump the generation (without
+        // revoking anything) while the second group validates, so the
+        // overflowed first attempt discards and the retry overflows again.
+        onRead: (path) {
+          if (!bumped && path == secondA.path) {
+            bumped = true;
+            catalog.delegate.currentGeneration++;
+          }
+        },
+      );
+      final people = _FakePeopleRepository();
+      final service = _service(
+        asset: assets.first,
+        bridge: _FakePeopleBridge(),
+        cache: _FakePeopleCache(),
+        assets: assets,
+        peopleRepository: people,
+        analysisRepository: analysis,
+        metadataReader: metadataReader,
+        catalog: catalog,
+      );
+
+      catalog.resolvedMediaIdBatches.clear();
+      metadataReader.readsByPath.clear();
+
+      final page = await service.pageSuggestions(
+        profileId: 'profile-a',
+        rootDirectoryIds: const <String>[],
+        limit: 1,
+      );
+
+      // The discarded first attempt retries against a stable generation and
+      // serves the overflowed page: one item, hasMore set, and the cursor
+      // points at the served item (never null, never past unserved rows).
+      expect(bumped, isTrue);
+      expect(page.items, hasLength(1));
+      expect(page.items.single.projectionId, 'sgroup-000');
+      expect(page.hasMore, isTrue);
+      expect(page.nextCursor, isNotNull);
+      expect(page.nextCursor, page.items.last.projectionId);
+      expect(
+        page.items.map((item) => item.projectionId),
+        contains(page.nextCursor),
+      );
+      // One bounded batch per attempt (initial + retry), never per-face.
+      expect(catalog.resolvedMediaIdBatches, hasLength(2));
+      for (final media in assets) {
+        expect(catalog.resolveCallsForMediaId(media.mediaId), 2);
+      }
+    },
+  );
+
+  test(
+    'named page discard retries and serves a cursor into served items',
+    () async {
+      // Four valid named rows with limit 2: the first attempt overflows and
+      // a catalog write lands mid-validation without revoking anything, so
+      // the attempt discards and the retry serves. The cursor must stay
+      // inside the served items on every path that reports hasMore.
+      const personId = 'person-a';
+      final assets = <LibraryCatalogAsset>[];
+      final metadataByPath = <String, MediaAnalysisFileMetadata>{};
+      final anchors = _FakePeopleRepository();
+      final cache = _FakePeopleCache();
+      final analysis = FakeAnalysisRepository();
+      for (var index = 0; index < 4; index++) {
+        final token = 'retry-$index';
+        final metadata = _metadataFor(token);
+        final media = LibraryCatalogAsset(
+          mediaId: 'media-retry-$index',
+          path: '/root-a/retry-$index.jpg',
+          name: 'retry-$index.jpg',
+          revision: _revision(metadata),
+          type: MediaType.image,
+          size: metadata.size,
+          lastModified: metadata.lastModified,
+          directoryId: 'root-a',
+        );
+        assets.add(media);
+        metadataByPath[media.path] = metadata;
+        final anchorId = 'anchor-retry-$index';
+        final face = _cachedFace(
+          media,
+          anchorId,
+          _basis(index),
+          assetId: 'asset-retry-$index',
+        );
+        anchors.anchors[anchorId] = face.anchor;
+        cache.seedProjection(
+          PeopleFaceAnalysisProjection(
+            profileId: 'profile-a',
+            assetId: 'asset-retry-$index',
+            mediaId: media.mediaId,
+            path: media.path,
+            directoryId: media.directoryId,
+            revision: media.revision,
+            modelVersion: 'model-1',
+            recipe: 'people-recipe-1',
+            sourceWidth: 1200,
+            sourceHeight: 800,
+            faces: <PeopleCachedFace>[face],
+            updatedAt: DateTime.utc(2026),
+          ),
+        );
+        final id = 'named-retry-00$index';
+        analysis.projections[id] = CollectionProjection(
+          id: id,
+          profileId: 'profile-a',
+          kind: CollectionProjectionKind.personSuggestion,
+          key: id,
+          recipe: 'people-recipe-1',
+          collectionId: personId,
+          assetId: face.anchor.assetId,
+          revision: face.anchor.revision,
+          payload: jsonEncode(<String, Object?>{
+            'kind': 'namedPersonMatch',
+            'anchorId': anchorId,
+            'assetId': face.anchor.assetId,
+            'revision': face.anchor.revision,
+            'personCollectionId': personId,
+            'similarity': 0.9,
+            'margin': 0.3,
+            'confidence': 'strong',
+          }),
+          updatedAt: DateTime.utc(2026),
+        );
+      }
+      final catalog = _CountingCatalog(assets);
+      var bumped = false;
+      final metadataReader = _FakeMetadataReader(
+        metadataByPath,
+        // One-shot generation write mid-validation, revoking nothing: the
+        // first attempt discards and the retry serves the overflowed page.
+        onRead: (path) {
+          if (!bumped) {
+            bumped = true;
+            catalog.delegate.currentGeneration++;
+          }
+        },
+      );
+      final service = _service(
+        asset: assets.first,
+        bridge: _FakePeopleBridge(),
+        cache: cache,
+        assets: assets,
+        peopleRepository: anchors,
+        collectionsRepository: _PeopleCollectionsRepository(<CollectionEntity>[
+          _person(personId, 'Ada'),
+        ]),
+        analysisRepository: analysis,
+        metadataReader: metadataReader,
+        catalog: catalog,
+      );
+
+      catalog.resolvedMediaIdBatches.clear();
+
+      final page = await service.pageNamedPersonSuggestions(
+        profileId: 'profile-a',
+        personCollectionId: personId,
+        rootDirectoryIds: const <String>[],
+        limit: 2,
+      );
+
+      expect(bumped, isTrue);
+      expect(page.items, hasLength(2));
+      expect(page.hasMore, isTrue);
+      expect(page.nextCursor, isNotNull);
+      expect(page.nextCursor, page.items.last.projectionId);
+      expect(
+        page.items.map((item) => item.projectionId),
+        contains(page.nextCursor),
+      );
+      // One bounded batch per attempt (initial + retry), never per-face.
+      expect(catalog.resolvedMediaIdBatches, hasLength(2));
+    },
+  );
+
+  test(
+    'named retry-null restores the cursor and rescans to a served page',
+    () async {
+      // Four valid named rows with limit 2. The first attempt overflows and
+      // discards on a mid-validation write; the retry re-resolution itself
+      // observes two more writes (resolution null), so the page restores
+      // the pre-page cursor and rescans, then serves the overflowed page.
+      // The cursor never points into discarded rows and the call terminates.
+      const personId = 'person-a';
+      final assets = <LibraryCatalogAsset>[];
+      final metadataByPath = <String, MediaAnalysisFileMetadata>{};
+      final anchors = _FakePeopleRepository();
+      final cache = _FakePeopleCache();
+      final analysis = FakeAnalysisRepository();
+      for (var index = 0; index < 4; index++) {
+        final token = 'retry-null-$index';
+        final metadata = _metadataFor(token);
+        final media = LibraryCatalogAsset(
+          mediaId: 'media-rs-$index',
+          path: '/root-a/rs-$index.jpg',
+          name: 'rs-$index.jpg',
+          revision: _revision(metadata),
+          type: MediaType.image,
+          size: metadata.size,
+          lastModified: metadata.lastModified,
+          directoryId: 'root-a',
+        );
+        assets.add(media);
+        metadataByPath[media.path] = metadata;
+        final anchorId = 'anchor-rs-$index';
+        final face = _cachedFace(
+          media,
+          anchorId,
+          _basis(index),
+          assetId: 'asset-rs-$index',
+        );
+        anchors.anchors[anchorId] = face.anchor;
+        cache.seedProjection(
+          PeopleFaceAnalysisProjection(
+            profileId: 'profile-a',
+            assetId: 'asset-rs-$index',
+            mediaId: media.mediaId,
+            path: media.path,
+            directoryId: media.directoryId,
+            revision: media.revision,
+            modelVersion: 'model-1',
+            recipe: 'people-recipe-1',
+            sourceWidth: 1200,
+            sourceHeight: 800,
+            faces: <PeopleCachedFace>[face],
+            updatedAt: DateTime.utc(2026),
+          ),
+        );
+        final id = 'named-rs-00$index';
+        analysis.projections[id] = CollectionProjection(
+          id: id,
+          profileId: 'profile-a',
+          kind: CollectionProjectionKind.personSuggestion,
+          key: id,
+          recipe: 'people-recipe-1',
+          collectionId: personId,
+          assetId: face.anchor.assetId,
+          revision: face.anchor.revision,
+          payload: jsonEncode(<String, Object?>{
+            'kind': 'namedPersonMatch',
+            'anchorId': anchorId,
+            'assetId': face.anchor.assetId,
+            'revision': face.anchor.revision,
+            'personCollectionId': personId,
+            'similarity': 0.9,
+            'margin': 0.3,
+            'confidence': 'strong',
+          }),
+          updatedAt: DateTime.utc(2026),
+        );
+      }
+      final catalog = _CountingCatalog(assets);
+      var validationBumped = false;
+      var resolves = 0;
+      final metadataReader = _FakeMetadataReader(
+        metadataByPath,
+        // One-shot write mid-validation discards the first attempt;
+        // writes during both internal re-resolution attempts (resolves 2
+        // and 3) force the retry resolution to null.
+        onRead: (path) {
+          if (!validationBumped) {
+            validationBumped = true;
+            catalog.delegate.currentGeneration++;
+          }
+        },
+      );
+      catalog.onResolve = (mediaIds) {
+        resolves++;
+        if (resolves == 2 || resolves == 3) {
+          catalog.delegate.currentGeneration++;
+        }
+      };
+      final service = _service(
+        asset: assets.first,
+        bridge: _FakePeopleBridge(),
+        cache: cache,
+        assets: assets,
+        peopleRepository: anchors,
+        collectionsRepository: _PeopleCollectionsRepository(<CollectionEntity>[
+          _person(personId, 'Ada'),
+        ]),
+        analysisRepository: analysis,
+        metadataReader: metadataReader,
+        catalog: catalog,
+      );
+
+      catalog.resolvedMediaIdBatches.clear();
+
+      final page = await service.pageNamedPersonSuggestions(
+        profileId: 'profile-a',
+        personCollectionId: personId,
+        rootDirectoryIds: const <String>[],
+        limit: 2,
+      );
+
+      expect(validationBumped, isTrue);
+      expect(resolves, 4);
+      // The rescan serves the overflowed page with a cursor into served
+      // items: no row was lost to the discards.
+      expect(page.items, hasLength(2));
+      expect(page.hasMore, isTrue);
+      expect(page.nextCursor, isNotNull);
+      expect(page.nextCursor, page.items.last.projectionId);
+      expect(page.nextCursor, 'named-rs-001');
+      expect(
+        page.items.map((item) => item.projectionId),
+        contains(page.nextCursor),
+      );
+      // Initial resolve, two churned internal re-resolves, one clean rescan.
+      expect(catalog.resolvedMediaIdBatches, hasLength(4));
+    },
+  );
+
+  test(
+    'unnamed retry-null restores the cursor and rescans to a served page',
+    () async {
+      // Two valid two-face groups with limit 1. The overflowing first
+      // attempt discards on a mid-validation write; the retry re-resolution
+      // observes two more writes (resolution null), so the page restores
+      // the pre-page cursor and rescans instead of advancing past unserved
+      // rows, then serves the overflowed page.
+      LibraryCatalogAsset mediaFor(String token) {
+        final metadata = _metadataFor(token);
+        return LibraryCatalogAsset(
+          mediaId: 'media-restable-$token',
+          path: '/root-a/restable-$token.jpg',
+          name: 'restable-$token.jpg',
+          revision: _revision(metadata),
+          type: MediaType.image,
+          size: metadata.size,
+          lastModified: metadata.lastModified,
+          directoryId: 'root-a',
+        );
+      }
+
+      final firstA = mediaFor('a');
+      final firstB = mediaFor('b');
+      final secondA = mediaFor('c');
+      final secondB = mediaFor('d');
+      final assets = <LibraryCatalogAsset>[firstA, firstB, secondA, secondB];
+      final analysis = FakeAnalysisRepository();
+      Map<String, Object?> faceJson(
+        String anchorId,
+        LibraryCatalogAsset media,
+      ) => <String, Object?>{
+        'anchorId': anchorId,
+        'assetId': 'asset-restable-${media.mediaId}',
+        'mediaId': media.mediaId,
+        'path': media.path,
+        'revision': media.revision,
+        'sourceWidth': 1200,
+        'sourceHeight': 800,
+        'left': 0.2,
+        'top': 0.2,
+        'width': 0.1,
+        'height': 0.1,
+        'similarity': 0.9,
+      };
+      for (final (index, pair) in <(LibraryCatalogAsset, LibraryCatalogAsset)>[
+        (firstA, firstB),
+        (secondA, secondB),
+      ].indexed) {
+        final id = 'rgroup-00$index';
+        analysis.projections[id] = CollectionProjection(
+          id: id,
+          profileId: 'profile-a',
+          kind: CollectionProjectionKind.faceGroupSummary,
+          key: 'unnamed:all:restable-$index',
+          recipe: 'people-recipe-1',
+          payload: jsonEncode(<String, Object?>{
+            'kind': 'unnamedFaceGroup',
+            'scopeKey': 'all',
+            'seedAnchorId': 'r-anchor-$index-0',
+            'confidence': 'strong',
+            'faces': <Map<String, Object?>>[
+              faceJson('r-anchor-$index-0', pair.$1),
+              faceJson('r-anchor-$index-1', pair.$2),
+            ],
+          }),
+          updatedAt: DateTime.utc(2026),
+        );
+      }
+      final catalog = _CountingCatalog(assets);
+      var validationBumped = false;
+      var resolves = 0;
+      final metadataReader = _FakeMetadataReader(
+        <String, MediaAnalysisFileMetadata>{
+          for (final media in assets)
+            media.path: MediaAnalysisFileMetadata(
+              size: media.size,
+              lastModified: media.lastModified,
+            ),
+        },
+        onRead: (path) {
+          if (!validationBumped && path == secondA.path) {
+            validationBumped = true;
+            catalog.delegate.currentGeneration++;
+          }
+        },
+      );
+      catalog.onResolve = (mediaIds) {
+        resolves++;
+        if (resolves == 2 || resolves == 3) {
+          catalog.delegate.currentGeneration++;
+        }
+      };
+      final service = _service(
+        asset: assets.first,
+        bridge: _FakePeopleBridge(),
+        cache: _FakePeopleCache(),
+        assets: assets,
+        peopleRepository: _FakePeopleRepository(),
+        analysisRepository: analysis,
+        metadataReader: metadataReader,
+        catalog: catalog,
+      );
+
+      catalog.resolvedMediaIdBatches.clear();
+      metadataReader.readsByPath.clear();
+
+      final page = await service.pageSuggestions(
+        profileId: 'profile-a',
+        rootDirectoryIds: const <String>[],
+        limit: 1,
+      );
+
+      expect(validationBumped, isTrue);
+      expect(resolves, 4);
+      // The rescan serves the overflowed page instead of dropping it: one
+      // item, hasMore set, cursor into served items.
+      expect(page.items, hasLength(1));
+      expect(page.items.single.projectionId, 'rgroup-000');
+      expect(page.hasMore, isTrue);
+      expect(page.nextCursor, isNotNull);
+      expect(page.nextCursor, page.items.last.projectionId);
+      expect(
+        page.items.map((item) => item.projectionId),
+        contains(page.nextCursor),
+      );
+      expect(catalog.resolvedMediaIdBatches, hasLength(4));
+    },
+  );
+
+  test(
+    'named pager degrades to a settled page when resolution never succeeds',
+    () async {
+      // A catalog that writes during every resolution forces every
+      // re-resolution to null. The pager rescans the restored page a
+      // bounded number of times and then returns what settled instead of
+      // looping forever; completing this test IS the termination proof.
+      const personId = 'person-a';
+      final metadata = _metadataFor('churn');
+      final media = LibraryCatalogAsset(
+        mediaId: 'media-churn',
+        path: '/root-a/churn.jpg',
+        name: 'churn.jpg',
+        revision: _revision(metadata),
+        type: MediaType.image,
+        size: metadata.size,
+        lastModified: metadata.lastModified,
+        directoryId: 'root-a',
+      );
+      final anchors = _FakePeopleRepository();
+      final cache = _FakePeopleCache();
+      final analysis = FakeAnalysisRepository();
+      final anchorId = 'anchor-churn';
+      final face = _cachedFace(
+        media,
+        anchorId,
+        _basis(0),
+        assetId: 'asset-churn',
+      );
+      anchors.anchors[anchorId] = face.anchor;
+      cache.seedProjection(
+        PeopleFaceAnalysisProjection(
+          profileId: 'profile-a',
+          assetId: 'asset-churn',
+          mediaId: media.mediaId,
+          path: media.path,
+          directoryId: media.directoryId,
+          revision: media.revision,
+          modelVersion: 'model-1',
+          recipe: 'people-recipe-1',
+          sourceWidth: 1200,
+          sourceHeight: 800,
+          faces: <PeopleCachedFace>[face],
+          updatedAt: DateTime.utc(2026),
+        ),
+      );
+      analysis.projections['named-churn-000'] = CollectionProjection(
+        id: 'named-churn-000',
+        profileId: 'profile-a',
+        kind: CollectionProjectionKind.personSuggestion,
+        key: 'named-churn-000',
+        recipe: 'people-recipe-1',
+        collectionId: personId,
+        assetId: face.anchor.assetId,
+        revision: face.anchor.revision,
+        payload: jsonEncode(<String, Object?>{
+          'kind': 'namedPersonMatch',
+          'anchorId': anchorId,
+          'assetId': face.anchor.assetId,
+          'revision': face.anchor.revision,
+          'personCollectionId': personId,
+          'similarity': 0.9,
+          'margin': 0.3,
+          'confidence': 'strong',
+        }),
+        updatedAt: DateTime.utc(2026),
+      );
+      final catalog = _CountingCatalog(<LibraryCatalogAsset>[media]);
+      // Every resolution observes a concurrent write, so every
+      // re-resolution returns null after its two internal attempts.
+      catalog.onResolve = (mediaIds) {
+        catalog.delegate.currentGeneration++;
+      };
+      final service = _service(
+        asset: media,
+        bridge: _FakePeopleBridge(),
+        cache: cache,
+        assets: <LibraryCatalogAsset>[media],
+        peopleRepository: anchors,
+        collectionsRepository: _PeopleCollectionsRepository(<CollectionEntity>[
+          _person(personId, 'Ada'),
+        ]),
+        analysisRepository: analysis,
+        catalog: catalog,
+      );
+
+      final page = await service.pageNamedPersonSuggestions(
+        profileId: 'profile-a',
+        personCollectionId: personId,
+        rootDirectoryIds: const <String>[],
+        limit: 50,
+      );
+
+      // Bounded rescans (initial fetch plus two rescans, two internal
+      // resolves each), then the settled page: nothing served, hasMore
+      // false, no cursor.
+      expect(catalog.resolvedMediaIdBatches, hasLength(6));
+      expect(page.items, isEmpty);
+      expect(page.hasMore, isFalse);
+      expect(page.nextCursor, isNull);
+    },
+  );
+
+  test('request cache eviction drops the oldest entry at the cap', () {
+    // The shared oldest-first helper pins the memory bound directly:
+    // inserting 600 keys through the production evict-then-insert order
+    // keeps the size capped, drops the oldest keys, and retains the newest.
+    final cache = <String, int>{};
+    for (var index = 0; index < 600; index += 1) {
+      PeopleGroupingServiceImpl.evictOldestIfFull(cache, 512);
+      cache['key-$index'] = index;
+    }
+    expect(cache, hasLength(512));
+    expect(cache.containsKey('key-0'), isFalse);
+    expect(cache['key-599'], 599);
+  });
+
+  test(
+    'request caches stay bounded and correct past 512 scanned entries',
+    () async {
+      // 600 fully-assigned groups: every face validates its source file and
+      // performs an assignment lookup (populating both request caches) yet
+      // yields no suggestion, so one call scans 1200 cache entries without
+      // ever filling the page. Correctness plus single-read discipline pins
+      // the oldest-first eviction contract: no corruption, no refetch storm.
+      const groupCount = 600;
+      final assets = <LibraryCatalogAsset>[];
+      final metadataByPath = <String, MediaAnalysisFileMetadata>{};
+      final people = _FakePeopleRepository();
+      final analysis = FakeAnalysisRepository();
+      for (var group = 0; group < groupCount; group++) {
+        final revisions = <String>[];
+        for (var slot = 0; slot < 2; slot++) {
+          final token = 'cap-$group-$slot';
+          final metadata = _metadataFor(token);
+          final media = LibraryCatalogAsset(
+            mediaId: 'media-cap-$token',
+            path: '/root-a/cap-$token.jpg',
+            name: 'cap-$token.jpg',
+            revision: _revision(metadata),
+            type: MediaType.image,
+            size: metadata.size,
+            lastModified: metadata.lastModified,
+            directoryId: 'root-a',
+          );
+          assets.add(media);
+          revisions.add(media.revision);
+          metadataByPath[media.path] = metadata;
+          people.assignments['c-anchor-$group-$slot'] = FaceAssignment(
+            anchorId: 'c-anchor-$group-$slot',
+            profileId: 'profile-a',
+            personCollectionId: 'person-a',
+            assignedAt: DateTime.utc(2026),
+          );
+        }
+        final id = 'cgroup-${group.toString().padLeft(3, '0')}';
+        analysis.projections[id] = CollectionProjection(
+          id: id,
+          profileId: 'profile-a',
+          kind: CollectionProjectionKind.faceGroupSummary,
+          key: 'unnamed:all:cap-$group',
+          recipe: 'people-recipe-1',
+          payload: jsonEncode(<String, Object?>{
+            'kind': 'unnamedFaceGroup',
+            'scopeKey': 'all',
+            'seedAnchorId': 'c-anchor-$group-0',
+            'confidence': 'strong',
+            'faces': <Map<String, Object?>>[
+              for (var slot = 0; slot < 2; slot++)
+                <String, Object?>{
+                  'anchorId': 'c-anchor-$group-$slot',
+                  'assetId': 'asset-cap-$group-$slot',
+                  'mediaId': 'media-cap-cap-$group-$slot',
+                  'path': '/root-a/cap-cap-$group-$slot.jpg',
+                  'revision': revisions[slot],
+                  'sourceWidth': 1200,
+                  'sourceHeight': 800,
+                  'left': 0.2,
+                  'top': 0.2,
+                  'width': 0.1,
+                  'height': 0.1,
+                  'similarity': 0.9,
+                },
+            ],
+          }),
+          updatedAt: DateTime.utc(2026),
+        );
+      }
+      final catalog = _CountingCatalog(assets);
+      final metadataReader = _FakeMetadataReader(metadataByPath);
+      final service = _service(
+        asset: assets.first,
+        bridge: _FakePeopleBridge(),
+        cache: _FakePeopleCache(),
+        assets: assets,
+        peopleRepository: people,
+        analysisRepository: analysis,
+        metadataReader: metadataReader,
+        catalog: catalog,
+      );
+
+      final page = await service.pageSuggestions(
+        profileId: 'profile-a',
+        rootDirectoryIds: const <String>[],
+        limit: 50,
+      );
+
+      expect(page.items, isEmpty);
+      expect(page.hasMore, isFalse);
+      // 1200 distinct sources and 1200 distinct anchors scanned — well past
+      // the 512-entry cap — each read exactly once: eviction never corrupts
+      // a pending lookup and never triggers a refetch storm.
+      final metadataReads = metadataReader.readsByPath.values.fold<int>(
+        0,
+        (sum, count) => sum + count,
+      );
+      expect(metadataReads, groupCount * 2);
+      expect(metadataReader.readsByPath.length, groupCount * 2);
+      expect(people.assignmentReads, groupCount * 2);
+      // Resolution stays in bounded batches while the scan covers all 1200
+      // distinct media.
+      expect(
+        catalog.resolvedMediaIdBatches.every((batch) => batch.length <= 256),
+        isTrue,
+      );
+      expect(
+        catalog.resolvedMediaIdBatches.expand((batch) => batch).toSet().length,
+        groupCount * 2,
+      );
+    },
+  );
 }
 
 PeopleGroupingServiceImpl _service({
@@ -2830,6 +4046,8 @@ final class _FakePeopleBridge extends Fake implements PeopleAnalysisBridge {
 
 final class _FakePeopleCache extends Fake implements PeopleFaceAnalysisCache {
   final Map<String, PeopleFaceAnalysisProjection> values = {};
+  int getCalls = 0;
+  final Map<String, int> getsByAsset = <String, int>{};
 
   String _key(String profileId, String assetId) => '$profileId\u0000$assetId';
 
@@ -2855,6 +4073,8 @@ final class _FakePeopleCache extends Fake implements PeopleFaceAnalysisCache {
     required String modelVersion,
     required String recipe,
   }) async {
+    getCalls++;
+    getsByAsset.update(assetId, (count) => count + 1, ifAbsent: () => 1);
     final projection = values[_key(profileId, assetId)];
     if (projection == null ||
         projection.revision != revision ||
@@ -2913,6 +4133,8 @@ final class _FakePeopleCache extends Fake implements PeopleFaceAnalysisCache {
 final class _FakePeopleRepository extends Fake
     implements PeopleOrganizationRepository {
   int reconcileCalls = 0;
+  int anchorReads = 0;
+  int assignmentReads = 0;
   int organizationGeneration = 0;
   final Map<String, FaceAnchor> anchors = {};
   final Map<String, FaceAssignment> assignments = {};
@@ -3030,13 +4252,19 @@ final class _FakePeopleRepository extends Fake
   Future<FaceAssignment?> getFaceAssignment({
     required String profileId,
     required String anchorId,
-  }) async => assignments[anchorId];
+  }) async {
+    assignmentReads++;
+    return assignments[anchorId];
+  }
 
   @override
   Future<FaceAnchor?> getFaceAnchor({
     required String profileId,
     required String anchorId,
-  }) async => anchors[anchorId];
+  }) async {
+    anchorReads++;
+    return anchors[anchorId];
+  }
 
   @override
   Future<List<FaceAssignment>> pageFaceAssignments({

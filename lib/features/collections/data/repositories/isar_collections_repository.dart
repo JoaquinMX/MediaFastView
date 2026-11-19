@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
 import 'package:isar/isar.dart';
 import 'package:path/path.dart' as p;
 import 'package:uuid/uuid.dart';
@@ -67,6 +68,75 @@ class IsarCollectionsRepository
       <String, String>{};
   final StreamController<void> _subjectCandidateBootstrapChanges =
       StreamController<void>.broadcast();
+
+  /// Diagnostic storage-read counters for people-summary query-count tests.
+  ///
+  /// Each increment corresponds to one real Isar read issued by the
+  /// collection-summary path (`pageCollections`, [_summaryFor],
+  /// [_filteredPeopleSummary], and pending people-suggestion validation).
+  /// Setup/write paths never touch these counters, so tests can measure the
+  /// summary path without a reset even though one is provided.
+  @visibleForTesting
+  int collectionReads = 0;
+  @visibleForTesting
+  int memberCountReads = 0;
+  @visibleForTesting
+  int memberPageReads = 0;
+  @visibleForTesting
+  int projectionPageReads = 0;
+  @visibleForTesting
+  int assetBulkReads = 0;
+  @visibleForTesting
+  int anchorBulkReads = 0;
+  @visibleForTesting
+  int assignmentBulkReads = 0;
+  @visibleForTesting
+  int faceRejectionBulkReads = 0;
+  @visibleForTesting
+  int photoRemovalBulkReads = 0;
+  @visibleForTesting
+  int assetSingleReads = 0;
+  @visibleForTesting
+  int anchorSingleReads = 0;
+  @visibleForTesting
+  int assignmentSingleReads = 0;
+  @visibleForTesting
+  int decisionSingleReads = 0;
+
+  /// Total storage reads observed through the summary-path counters.
+  @visibleForTesting
+  int get totalStorageReads =>
+      collectionReads +
+      memberCountReads +
+      memberPageReads +
+      projectionPageReads +
+      assetBulkReads +
+      anchorBulkReads +
+      assignmentBulkReads +
+      faceRejectionBulkReads +
+      photoRemovalBulkReads +
+      assetSingleReads +
+      anchorSingleReads +
+      assignmentSingleReads +
+      decisionSingleReads;
+
+  /// Resets the summary-path query counters observed by tests.
+  @visibleForTesting
+  void resetQueryCounts() {
+    collectionReads = 0;
+    memberCountReads = 0;
+    memberPageReads = 0;
+    projectionPageReads = 0;
+    assetBulkReads = 0;
+    anchorBulkReads = 0;
+    assignmentBulkReads = 0;
+    faceRejectionBulkReads = 0;
+    photoRemovalBulkReads = 0;
+    assetSingleReads = 0;
+    anchorSingleReads = 0;
+    assignmentSingleReads = 0;
+    decisionSingleReads = 0;
+  }
 
   Isar get _isar => _database.instance;
 
@@ -137,6 +207,7 @@ class IsarCollectionsRepository
     }
 
     final records = await filtered.limit(pageLimit + 1).findAll();
+    collectionReads += 1;
     final hasMore = records.length > pageLimit;
     final visible = records.take(pageLimit).toList(growable: false);
     final summaries = <CollectionSummary>[];
@@ -201,6 +272,7 @@ class IsarCollectionsRepository
 
     const rawPageSize = 256;
     final records = await filtered.limit(rawPageSize + 1).findAll();
+    collectionReads += 1;
     final pageRecords = records.take(rawPageSize).toList(growable: false);
     final summaries = <CollectionSummary>[];
     String? cursor;
@@ -4121,10 +4193,12 @@ class IsarCollectionsRepository
       record.profileId,
     );
     final total = await members.count();
+    memberCountReads += 1;
     final available = await members
         .filter()
         .availabilityEqualTo(CollectionAssetAvailability.available)
         .count();
+    memberCountReads += 1;
     final pendingSubjects = record.kind == CollectionKind.subject
         ? await _projections
               .filter()
@@ -4166,10 +4240,12 @@ class IsarCollectionsRepository
         query = query.assetIdGreaterThan(afterAssetId);
       }
       final rows = await query.sortByAssetId().limit(257).findAll();
+      memberPageReads += 1;
       if (rows.isEmpty) {
         break;
       }
       final page = rows.take(256).toList(growable: false);
+      assetBulkReads += 1;
       final assets = await _assets.getAll(
         page.map((row) => _assetRecordId(row.assetId)).toList(growable: false),
       );
@@ -4257,12 +4333,14 @@ class IsarCollectionsRepository
       return null;
     }
     final anchor = await _anchors.get(_anchorRecordId(storedCoverFaceAnchorId));
+    anchorSingleReads += 1;
     if (anchor == null ||
         anchor.profileId != record.profileId ||
         anchor.assetId != coverAssetId) {
       return null;
     }
     final asset = await _getAsset(record.profileId, coverAssetId);
+    assetSingleReads += 1;
     if (asset == null ||
         asset.availability != CollectionAssetAvailability.available ||
         asset.revision != anchor.revision ||
@@ -4272,6 +4350,7 @@ class IsarCollectionsRepository
     final assignment = await _assignments.get(
       _assignmentRecordId(storedCoverFaceAnchorId),
     );
+    assignmentSingleReads += 1;
     if (assignment?.profileId != record.profileId ||
         assignment?.personCollectionId != record.collectionId) {
       return null;
@@ -4333,12 +4412,36 @@ class IsarCollectionsRepository
     createdAt: anchor.createdAt,
   );
 
+  /// Bounded pending people-suggestion validation shared by ordinary and
+  /// directory-filtered people summaries.
+  ///
+  /// Projections are traversed in `(assetId, projectionId)` order with at
+  /// most 256 work rows plus one lookahead row per fetch. An asset group that
+  /// straddles a page boundary is validated incrementally per chunk and only
+  /// its identity plus whether an eligible suggestion was already found is
+  /// carried forward, so a giant single-asset group never retains unbounded
+  /// rows. Eligibility is per asset (at least one live unassigned unrejected
+  /// row with no photo removal), so OR-ing per-chunk verdicts matches the
+  /// whole-group verdict exactly. All reference data (assets, anchors,
+  /// assignments, face rejections, photo removals) resolves through `getAll`
+  /// batches of at most 256 keys; this path issues no point reads and no
+  /// per-asset projection rescans.
   Future<int> _countPendingPeopleSuggestions(
     CollectionRecord collection, {
     List<String> directoryPaths = const <String>[],
   }) async {
+    // Canonicalizing once is equivalent to the previous per-asset
+    // `isPathInSubjectDirectoryFilter` check.
+    final canonicalDirectories = canonicalSubjectDirectoryPaths(directoryPaths);
     var count = 0;
     String? afterAssetId;
+    String? afterProjectionId;
+    // Identity of the trailing asset group carried forward while its
+    // completeness is undecided (the lookahead row belonged to the same
+    // asset), plus whether any chunk validated so far was already eligible.
+    // Stored rows are dropped once the chunk verdict is folded in.
+    String? carriedAssetId;
+    var carriedEligible = false;
     while (true) {
       var query = _projections
           .where()
@@ -4351,67 +4454,197 @@ class IsarCollectionsRepository
           .kindEqualTo(CollectionProjectionKind.personSuggestion)
           .and()
           .assetIdIsNotNull();
-      if (afterAssetId != null) {
-        query = query.assetIdGreaterThan(afterAssetId);
+      if (afterAssetId != null && afterProjectionId != null) {
+        final cursorAssetId = afterAssetId;
+        final cursorProjectionId = afterProjectionId;
+        query = query.and().group(
+          (grouped) => grouped
+              .assetIdGreaterThan(cursorAssetId)
+              .or()
+              .assetIdEqualTo(cursorAssetId)
+              .and()
+              .projectionIdGreaterThan(cursorProjectionId),
+        );
       }
-      final page = await query.sortByAssetId().limit(257).findAll();
-      if (page.isEmpty) {
+      final fetched = await query
+          .sortByAssetId()
+          .thenByProjectionId()
+          .limit(257)
+          .findAll();
+      projectionPageReads += 1;
+      if (fetched.isEmpty) {
+        if (carriedAssetId != null && carriedEligible) {
+          count += 1;
+        }
         break;
       }
-      final assetIds = <String>{
-        for (final row in page.take(256))
-          if (row.assetId case final assetId?) assetId,
-      };
-      for (final assetId in assetIds) {
-        if (await _hasPendingPersonSuggestionForAsset(
-          collection: collection,
-          assetId: assetId,
-          directoryPaths: directoryPaths,
-        )) {
+      final hasMore = fetched.length > 256;
+      final workRows = fetched.take(256).toList(growable: false);
+      final lookahead = hasMore ? fetched[256] : null;
+      final groups = <String, List<CollectionProjectionRecord>>{};
+      final groupOrder = <String>[];
+      for (final row in workRows) {
+        final assetId = row.assetId;
+        if (assetId == null) {
+          continue;
+        }
+        final list = groups[assetId];
+        if (list == null) {
+          groups[assetId] = <CollectionProjectionRecord>[row];
+          groupOrder.add(assetId);
+        } else {
+          list.add(row);
+        }
+      }
+      final trailingIncomplete =
+          hasMore &&
+          lookahead?.assetId != null &&
+          groupOrder.isNotEmpty &&
+          groupOrder.last == lookahead!.assetId;
+      final trailingAssetId = trailingIncomplete ? groupOrder.last : null;
+      final headContinues =
+          carriedAssetId != null &&
+          groupOrder.isNotEmpty &&
+          groupOrder.first == carriedAssetId;
+      if (carriedAssetId != null && !headContinues) {
+        // Defensive: the carried asset did not continue, so its verdict is
+        // final.
+        if (carriedEligible) {
+          count += 1;
+        }
+        carriedAssetId = null;
+        carriedEligible = false;
+      }
+      var completeOrder = trailingIncomplete && groupOrder.isNotEmpty
+          ? groupOrder.sublist(0, groupOrder.length - 1)
+          : groupOrder;
+      // One validation call per page. The head chunk, the complete groups,
+      // and the trailing chunk hold disjoint row sets, and eligibility is
+      // monotone per asset (any eligible chunk decides it), so the single
+      // call's per-asset verdicts fold with the carried flag: the head
+      // chunk ORs into `carriedEligible`, complete groups count directly,
+      // and the trailing chunk seeds the next carry. Disjoint chunks keep
+      // every group counted exactly once.
+      final pageGroups = <String, List<CollectionProjectionRecord>>{};
+      final headAssetId = headContinues ? groupOrder.first : null;
+      if (headAssetId != null) {
+        pageGroups[headAssetId] = groups[headAssetId]!;
+      }
+      for (final assetId in completeOrder) {
+        pageGroups.putIfAbsent(assetId, () => groups[assetId]!);
+      }
+      if (trailingAssetId != null) {
+        pageGroups.putIfAbsent(trailingAssetId, () => groups[trailingAssetId]!);
+      }
+      final eligibleIds = pageGroups.isEmpty
+          ? const <String>{}
+          : await _eligiblePendingGroupIds(
+              pageGroups,
+              collection: collection,
+              canonicalDirectories: canonicalDirectories,
+            );
+      if (headContinues) {
+        final headEligible =
+            carriedEligible || eligibleIds.contains(headAssetId);
+        if (trailingAssetId == headAssetId) {
+          // The whole page belongs to the carried asset: fold this chunk's
+          // verdict in and carry only the flag.
+          carriedAssetId = headAssetId;
+          carriedEligible = headEligible;
+          completeOrder = const <String>[];
+        } else {
+          // The carried asset completes in this page: fold the head chunk
+          // verdict in.
+          if (headEligible) {
+            count += 1;
+          }
+          carriedAssetId = null;
+          carriedEligible = false;
+          completeOrder = completeOrder
+              .where((assetId) => assetId != headAssetId)
+              .toList(growable: false);
+        }
+      }
+      if (trailingAssetId != null && trailingAssetId != carriedAssetId) {
+        // A new trailing asset starts here: carry only the verdict flag.
+        carriedAssetId = trailingAssetId;
+        carriedEligible = eligibleIds.contains(trailingAssetId);
+        completeOrder = completeOrder
+            .where((assetId) => assetId != trailingAssetId)
+            .toList(growable: false);
+      }
+      for (final assetId in completeOrder) {
+        if (eligibleIds.contains(assetId)) {
           count += 1;
         }
       }
-      final lastAssetId = page.take(256).last.assetId;
-      if (page.length < 257 || lastAssetId == null) {
+      if (!hasMore) {
+        break;
+      }
+      if (trailingAssetId == null) {
+        carriedAssetId = null;
+        carriedEligible = false;
+      }
+      final lastWork = workRows.last;
+      final lastAssetId = lastWork.assetId;
+      if (lastAssetId == null) {
         break;
       }
       afterAssetId = lastAssetId;
+      afterProjectionId = lastWork.projectionId;
     }
     return count;
   }
 
-  Future<bool> _hasPendingPersonSuggestionForAsset({
+  /// Returns the ids of the given asset groups holding at least one eligible
+  /// pending suggestion. Every reference lookup below is a bounded `getAll`
+  /// batch of at most 256 keys. Chunk row sets validated across pages stay
+  /// disjoint, so per-asset verdicts are monotone and safe to OR-fold with a
+  /// carried flag from earlier chunks.
+  Future<Set<String>> _eligiblePendingGroupIds(
+    Map<String, List<CollectionProjectionRecord>> groups, {
     required CollectionRecord collection,
-    required String assetId,
-    List<String> directoryPaths = const <String>[],
+    required List<String> canonicalDirectories,
   }) async {
-    final asset = await _getAsset(collection.profileId, assetId);
-    if (asset == null ||
-        asset.availability != CollectionAssetAvailability.available ||
-        !isPathInSubjectDirectoryFilter(asset.path, directoryPaths)) {
-      return false;
+    if (groups.isEmpty) {
+      return const <String>{};
     }
-    String? afterProjectionId;
-    while (true) {
-      var query = _projections
-          .where()
-          .anyId()
-          .filter()
-          .profileIdEqualTo(collection.profileId)
-          .and()
-          .collectionIdEqualTo(collection.collectionId)
-          .and()
-          .kindEqualTo(CollectionProjectionKind.personSuggestion)
-          .and()
-          .assetIdEqualTo(assetId);
-      if (afterProjectionId != null) {
-        query = query.projectionIdGreaterThan(afterProjectionId);
+    final assetIds = groups.keys.toList(growable: false);
+    final assetsById = <String, CollectionAssetRecord>{};
+    for (var start = 0; start < assetIds.length; start += 256) {
+      var end = start + 256;
+      if (end > assetIds.length) {
+        end = assetIds.length;
       }
-      final projections = await query.sortByProjectionId().limit(256).findAll();
-      if (projections.isEmpty) {
-        return false;
+      final chunk = assetIds.sublist(start, end);
+      assetBulkReads += 1;
+      final rows = await _assets.getAll(
+        chunk.map(_assetRecordId).toList(growable: false),
+      );
+      for (var index = 0; index < chunk.length; index += 1) {
+        final record = rows[index];
+        if (record != null) {
+          assetsById[chunk[index]] = record;
+        }
       }
-      for (final projection in projections) {
+    }
+    // Structurally valid anchor ids per surviving asset.
+    final anchorsByAsset = <String, Set<String>>{};
+    for (final entry in groups.entries) {
+      final assetId = entry.key;
+      final asset = assetsById[assetId];
+      if (asset == null ||
+          asset.assetId != assetId ||
+          asset.profileId != collection.profileId ||
+          asset.availability != CollectionAssetAvailability.available ||
+          !isPathInCanonicalSubjectDirectoryFilter(
+            asset.path,
+            canonicalDirectories,
+          )) {
+        continue;
+      }
+      final anchorIds = <String>{};
+      for (final projection in entry.value) {
         if (projection.revision != asset.revision) {
           continue;
         }
@@ -4435,54 +4668,182 @@ class IsarCollectionsRepository
         if (anchorId is! String || anchorId.isEmpty) {
           continue;
         }
-        final anchor = await _anchors.get(_anchorRecordId(anchorId));
+        anchorIds.add(anchorId);
+      }
+      if (anchorIds.isNotEmpty) {
+        anchorsByAsset[assetId] = anchorIds;
+      }
+    }
+    if (anchorsByAsset.isEmpty) {
+      return const <String>{};
+    }
+    final allAnchorIds = <String>{
+      for (final anchorIds in anchorsByAsset.values) ...anchorIds,
+    }.toList(growable: false);
+    final anchorsById = <String, FaceAnchorRecord>{};
+    for (var start = 0; start < allAnchorIds.length; start += 256) {
+      var end = start + 256;
+      if (end > allAnchorIds.length) {
+        end = allAnchorIds.length;
+      }
+      final chunk = allAnchorIds.sublist(start, end);
+      anchorBulkReads += 1;
+      final rows = await _anchors.getAll(
+        chunk.map(_anchorRecordId).toList(growable: false),
+      );
+      for (var index = 0; index < chunk.length; index += 1) {
+        final record = rows[index];
+        if (record != null) {
+          anchorsById[chunk[index]] = record;
+        }
+      }
+    }
+    final liveAnchorsByAsset = <String, Set<String>>{};
+    for (final entry in anchorsByAsset.entries) {
+      final asset = assetsById[entry.key]!;
+      final live = <String>{};
+      for (final anchorId in entry.value) {
+        final anchor = anchorsById[anchorId];
         if (anchor == null ||
+            anchor.anchorId != anchorId ||
             anchor.profileId != collection.profileId ||
-            anchor.assetId != assetId ||
+            anchor.assetId != entry.key ||
             anchor.revision != asset.revision) {
           continue;
         }
-        final assignment = await _assignments.get(
-          _assignmentRecordId(anchorId),
-        );
-        if (assignment != null) {
-          continue;
-        }
-        final rejection = await _decisions.get(
-          _decisionRecordId(
-            _faceRejectionDecisionId(
-              collection.profileId,
-              collection.collectionId,
-              anchorId,
-              asset.revision,
-            ),
-          ),
-        );
-        if (rejection?.profileId == collection.profileId &&
-            rejection?.kind == CollectionDecisionKind.faceRejected) {
-          continue;
-        }
-        final removal = await _decisions.get(
-          _decisionRecordId(
-            _photoRemovalDecisionId(
-              collection.profileId,
-              collection.collectionId,
-              assetId,
-              asset.revision,
-            ),
-          ),
-        );
-        if (removal?.profileId == collection.profileId &&
-            removal?.kind == CollectionDecisionKind.photoRemoved) {
-          continue;
-        }
-        return true;
+        live.add(anchorId);
       }
-      if (projections.length < 256) {
-        return false;
+      if (live.isNotEmpty) {
+        liveAnchorsByAsset[entry.key] = live;
       }
-      afterProjectionId = projections.last.projectionId;
     }
+    if (liveAnchorsByAsset.isEmpty) {
+      return const <String>{};
+    }
+    // Any existing assignment blocks the suggestion, matching the previous
+    // per-asset validation semantics.
+    final assignmentAnchorIds = <String>{
+      for (final anchorIds in liveAnchorsByAsset.values) ...anchorIds,
+    }.toList(growable: false);
+    final assignedAnchors = <String>{};
+    for (var start = 0; start < assignmentAnchorIds.length; start += 256) {
+      var end = start + 256;
+      if (end > assignmentAnchorIds.length) {
+        end = assignmentAnchorIds.length;
+      }
+      final chunk = assignmentAnchorIds.sublist(start, end);
+      assignmentBulkReads += 1;
+      final rows = await _assignments.getAll(
+        chunk.map(_assignmentRecordId).toList(growable: false),
+      );
+      for (var index = 0; index < chunk.length; index += 1) {
+        if (rows[index] != null) {
+          assignedAnchors.add(chunk[index]);
+        }
+      }
+    }
+    final unassignedByAsset = <String, Set<String>>{};
+    for (final entry in liveAnchorsByAsset.entries) {
+      final unassigned = entry.value
+          .where((anchorId) => !assignedAnchors.contains(anchorId))
+          .toSet();
+      if (unassigned.isNotEmpty) {
+        unassignedByAsset[entry.key] = unassigned;
+      }
+    }
+    if (unassignedByAsset.isEmpty) {
+      return const <String>{};
+    }
+    final rejectionAnchorIds = <String>{
+      for (final anchorIds in unassignedByAsset.values) ...anchorIds,
+    }.toList(growable: false);
+    final rejectedAnchors = <String>{};
+    final rejectionKeyByAnchor = <String, String>{};
+    for (final entry in unassignedByAsset.entries) {
+      final asset = assetsById[entry.key]!;
+      for (final anchorId in entry.value) {
+        rejectionKeyByAnchor[anchorId] ??= _faceRejectionDecisionId(
+          collection.profileId,
+          collection.collectionId,
+          anchorId,
+          asset.revision,
+        );
+      }
+    }
+    for (var start = 0; start < rejectionAnchorIds.length; start += 256) {
+      var end = start + 256;
+      if (end > rejectionAnchorIds.length) {
+        end = rejectionAnchorIds.length;
+      }
+      final chunk = rejectionAnchorIds.sublist(start, end);
+      faceRejectionBulkReads += 1;
+      final rows = await _decisions.getAll(
+        chunk
+            .map(
+              (anchorId) => _decisionRecordId(rejectionKeyByAnchor[anchorId]!),
+            )
+            .toList(growable: false),
+      );
+      for (var index = 0; index < chunk.length; index += 1) {
+        final record = rows[index];
+        if (record != null &&
+            record.profileId == collection.profileId &&
+            record.kind == CollectionDecisionKind.faceRejected) {
+          rejectedAnchors.add(chunk[index]);
+        }
+      }
+    }
+    final keptByAsset = <String, Set<String>>{};
+    for (final entry in unassignedByAsset.entries) {
+      final kept = entry.value
+          .where((anchorId) => !rejectedAnchors.contains(anchorId))
+          .toSet();
+      if (kept.isNotEmpty) {
+        keptByAsset[entry.key] = kept;
+      }
+    }
+    if (keptByAsset.isEmpty) {
+      return const <String>{};
+    }
+    final removalAssetIds = keptByAsset.keys.toList(growable: false);
+    final removedAssets = <String>{};
+    for (var start = 0; start < removalAssetIds.length; start += 256) {
+      var end = start + 256;
+      if (end > removalAssetIds.length) {
+        end = removalAssetIds.length;
+      }
+      final chunk = removalAssetIds.sublist(start, end);
+      photoRemovalBulkReads += 1;
+      final rows = await _decisions.getAll(
+        chunk
+            .map(
+              (assetId) => _decisionRecordId(
+                _photoRemovalDecisionId(
+                  collection.profileId,
+                  collection.collectionId,
+                  assetId,
+                  assetsById[assetId]!.revision,
+                ),
+              ),
+            )
+            .toList(growable: false),
+      );
+      for (var index = 0; index < chunk.length; index += 1) {
+        final record = rows[index];
+        if (record != null &&
+            record.profileId == collection.profileId &&
+            record.kind == CollectionDecisionKind.photoRemoved) {
+          removedAssets.add(chunk[index]);
+        }
+      }
+    }
+    final eligible = <String>{};
+    for (final assetId in keptByAsset.keys) {
+      if (!removedAssets.contains(assetId)) {
+        eligible.add(assetId);
+      }
+    }
+    return eligible;
   }
 
   Future<CollectionRecord> _requireCollection(

@@ -1,9 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
-import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
 import 'package:uuid/uuid.dart';
 
 import 'package:media_fast_view/features/media_analysis/data/services/media_analysis_inference_scheduler.dart';
@@ -86,6 +86,34 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
   static const int _maximumExemplarsPerPerson = 5;
   static const int _maximumCachedFaceLookups =
       _maximumQueries * _maximumNeighbors;
+  static const int _maximumRequestCacheEntries = 512;
+
+  /// Attempts used to revalidate one suggestion page after a mid-validation
+  /// catalog generation change before the page is served as settled.
+  static const int _suggestionRetryAttempts = 2;
+
+  /// Bounded rescans of one page position after a discard restores the
+  /// pre-page cursor. Sustained catalog churn degrades to the settled page
+  /// instead of rescanning forever: at most three fetch attempts per page
+  /// position (the initial fetch plus two rescans).
+  static const int _maximumPageRescans = 2;
+
+  /// Removes the oldest entry once [cache] reached [cap].
+  ///
+  /// Dart maps iterate in insertion order, so dropping the first key is an
+  /// oldest-first eviction shared by every bounded request cache. The cap is
+  /// a caller-provided bound so request and face caches keep their own
+  /// documented limits; every call site must pass its module cap
+  /// ([_maximumRequestCacheEntries] or [_maximumCachedFaceLookups]), never a
+  /// larger or unbounded value. Exposed for tests to pin the bound without
+  /// driving full scans.
+  @visibleForTesting
+  static void evictOldestIfFull<K, V>(Map<K, V> cache, int cap) {
+    if (cache.length >= cap) {
+      cache.remove(cache.keys.first);
+    }
+  }
+
   static const int _namedIndexFormatVersion = 3;
   static const int _unnamedIndexFormatVersion = 1;
   static const double peopleGroupStrongThreshold = 0.55;
@@ -457,6 +485,7 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
       return cache[key]!;
     }
     final matches = await _matchesCurrentFileRevision(source);
+    evictOldestIfFull(cache, _maximumRequestCacheEntries);
     cache[key] = matches;
     return matches;
   }
@@ -581,21 +610,34 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
     final dismissed = await _reviewDecisions.getDismissedPairKeys(
       profileId: profileId,
     );
+    _requireProfileAvailable(profileId);
     final result = <PeopleGroupSuggestion>[];
     String? cursor = afterProjectionId;
     var hasMoreRows = true;
     var hasMore = false;
+    final assignmentCache = <String, FaceAssignment?>{};
+    final sourceValidationCache = <_CatalogSourceValidationKey, bool>{};
+    // Consecutive page restores without an intervening served page. Each
+    // restore re-fetches the same page position, so the count bounds
+    // rescans under sustained catalog churn; progress resets it.
+    var consecutiveRestores = 0;
     while (hasMoreRows && result.length <= boundedLimit) {
       _requireProfileAvailable(profileId);
+      // Snapshot the cursor before the page: every discard below restores
+      // it, so the next fetch resumes from unserved rows instead of losing
+      // them or pointing into discarded rows.
+      final pageCursor = cursor;
       final rows = await _analysisRepository.getProjectionPage(
         profileId: profileId,
         kind: CollectionProjectionKind.faceGroupSummary,
         afterProjectionId: cursor,
         limit: 256,
       );
+      _requireProfileAvailable(profileId);
       if (rows.isEmpty) {
         break;
       }
+      final candidates = <(CollectionProjection, _DecodedGroupSuggestion)>[];
       for (final row in rows) {
         _requireProfileAvailable(profileId);
         cursor = row.id;
@@ -606,29 +648,142 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
         if (decoded == null || decoded.scopeKey != scopeKey) {
           continue;
         }
-        final suggestion = await _currentSuggestion(
+        candidates.add((row, decoded));
+      }
+      if (candidates.isNotEmpty) {
+        final mediaIds = <String>{
+          for (final candidate in candidates)
+            for (final face in candidate.$2.faces) face.mediaId,
+        };
+        var resolution = await _resolveVisibleMediaIdsInBatches(
           profileId: profileId,
           rootDirectoryIds: roots,
-          projection: row,
-          decoded: decoded,
-          dismissedPairKeys: dismissed,
-          directoryPaths: directories,
+          mediaIds: mediaIds,
+          checkCurrent: () => _requireProfileAvailable(profileId),
         );
-        if (suggestion == null ||
-            (strongOnly &&
-                suggestion.confidence !=
-                    PeopleGroupSuggestionConfidence.strong)) {
-          continue;
-        }
-        result.add(suggestion);
-        if (result.length > boundedLimit) {
-          hasMore = true;
+        _requireProfileAvailable(profileId);
+        if (resolution == null) {
+          // The catalog generation moved twice mid-resolution, so nothing
+          // on this page validated: keep the pre-page cursor and rescan
+          // from unserved rows a bounded number of times, then serve what
+          // settled so far.
+          cursor = pageCursor;
+          hasMore = false;
+          if (consecutiveRestores < _maximumPageRescans) {
+            consecutiveRestores++;
+            continue;
+          }
           break;
+        }
+        {
+          final beforePage = result.length;
+          var generationChanged = false;
+          for (var attempt = 0; attempt < _suggestionRetryAttempts; attempt++) {
+            // The final attempt always serves its freshly validated page: a
+            // residual race can serve items revoked by a concurrent catalog
+            // write, but those entries were visible when validated and the
+            // review screen's refresh clears anything revoked after
+            // validation, instead of producing an empty page with hasMore
+            // set.
+            final isFinalAttempt = attempt + 1 >= _suggestionRetryAttempts;
+            if (attempt > 0) {
+              sourceValidationCache.clear();
+              assignmentCache.clear();
+              result.removeRange(beforePage, result.length);
+              resolution = await _resolveVisibleMediaIdsInBatches(
+                profileId: profileId,
+                rootDirectoryIds: roots,
+                mediaIds: mediaIds,
+                checkCurrent: () => _requireProfileAvailable(profileId),
+              );
+              _requireProfileAvailable(profileId);
+              if (resolution == null) {
+                break;
+              }
+            }
+            final current = resolution;
+            if (current == null) {
+              break;
+            }
+            var overflow = false;
+            for (final candidate in candidates) {
+              _requireProfileAvailable(profileId);
+              final suggestion = await _currentSuggestionWithResolution(
+                profileId: profileId,
+                scopeKey: scopeKey,
+                projection: candidate.$1,
+                decoded: candidate.$2,
+                dismissedPairKeys: dismissed,
+                mediaById: current.mediaById,
+                sourceValidationCache: sourceValidationCache,
+                assignmentCache: assignmentCache,
+                directoryPaths: directories,
+              );
+              _requireProfileAvailable(profileId);
+              if (suggestion == null ||
+                  (strongOnly &&
+                      suggestion.confidence !=
+                          PeopleGroupSuggestionConfidence.strong)) {
+                continue;
+              }
+              result.add(suggestion);
+              if (result.length > boundedLimit) {
+                hasMore = true;
+                overflow = true;
+                break;
+              }
+            }
+            if (overflow) {
+              _requireProfileAvailable(profileId);
+              if (current.generation != _catalog.generation &&
+                  !isFinalAttempt) {
+                generationChanged = true;
+                continue;
+              }
+              generationChanged = false;
+              break;
+            }
+            _requireProfileAvailable(profileId);
+            if (current.generation != _catalog.generation && !isFinalAttempt) {
+              generationChanged = true;
+              continue;
+            }
+            generationChanged = false;
+            break;
+          }
+          if (generationChanged) {
+            result.removeRange(beforePage, result.length);
+            sourceValidationCache.clear();
+            assignmentCache.clear();
+            // The discarded attempt must not advance past unserved rows:
+            // restore the pre-page cursor and drop its overflow flag, then
+            // rescan boundedly or serve what settled so far.
+            cursor = pageCursor;
+            hasMore = false;
+            if (consecutiveRestores < _maximumPageRescans) {
+              consecutiveRestores++;
+              continue;
+            }
+            break;
+          }
+          consecutiveRestores = 0;
+          if (result.length > boundedLimit) {
+            hasMoreRows = false;
+          } else if (rows.length < 256) {
+            hasMoreRows = false;
+          } else {
+            cursor = rows.last.id;
+          }
+          if (result.length > boundedLimit) {
+            break;
+          }
+          continue;
         }
       }
       if (result.length > boundedLimit || rows.length < 256) {
         hasMoreRows = false;
       } else {
+        consecutiveRestores = 0;
         cursor = rows.last.id;
       }
     }
@@ -666,10 +821,12 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
     }
     final roots = rootDirectoryIds.toSet().toList()..sort();
     final directories = canonicalSubjectDirectoryPaths(directoryPaths);
+    final scopeKey = _scopeKey(roots);
     final decisions = await _collectionsRepository.getDecisions(
       profileId: profileId,
       kind: CollectionDecisionKind.faceRejected,
     );
+    _requireProfileAvailable(profileId);
     final rejected = <(String, String, String)>{
       for (final decision in decisions)
         if (decision.collectionId == personCollectionId &&
@@ -680,6 +837,14 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
     final suggestions = <PeopleNamedPersonSuggestion>[];
     var cursor = afterProjectionId;
     var hasMore = false;
+    final anchorCache = <String, FaceAnchor?>{};
+    final assignmentCache = <String, FaceAssignment?>{};
+    final sourceValidationCache = <_CatalogSourceValidationKey, bool>{};
+    final faceProjectionCache = <String, PeopleFaceAnalysisProjection?>{};
+    // Consecutive page restores without an intervening served page, mirroring
+    // the unnamed pager: each restore re-fetches the same page position, so
+    // the count bounds rescans under sustained catalog churn.
+    var consecutiveRestores = 0;
     while (suggestions.length <= boundedLimit) {
       _requireProfileAvailable(profileId);
       final rows = await _analysisRepository.getCollectionProjectionPage(
@@ -689,11 +854,18 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
         afterProjectionId: cursor,
         limit: 100,
       );
+      _requireProfileAvailable(profileId);
       if (rows.isEmpty) {
         hasMore = false;
         break;
       }
+      // Snapshot the cursor before the page: every discard below restores
+      // it, so the next fetch resumes from unserved rows instead of losing
+      // them or pointing into discarded rows.
+      final pageCursor = cursor;
       var overflow = false;
+      final candidates =
+          <(CollectionProjection, _DecodedNamedMatch, FaceAnchor)>[];
       for (final row in rows) {
         _requireProfileAvailable(profileId);
         cursor = row.id;
@@ -705,10 +877,12 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
             decoded.confidence != PeopleNamedSuggestionConfidence.strong) {
           continue;
         }
-        final anchor = await _peopleRepository.getFaceAnchor(
+        final anchor = await _anchorCacheValue(
+          anchorCache,
           profileId: profileId,
           anchorId: decoded.anchorId,
         );
+        _requireProfileAvailable(profileId);
         if (anchor == null ||
             anchor.assetId != decoded.assetId ||
             anchor.revision != decoded.revision ||
@@ -719,78 +893,199 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
             ))) {
           continue;
         }
-        final visible = await _catalog.resolveMediaIds(
+        candidates.add((row, decoded, anchor));
+      }
+      if (candidates.isNotEmpty) {
+        var resolution = await _resolveVisibleMediaIdsInBatches(
           profileId: profileId,
-          mediaIds: <String>[anchor.mediaId],
           rootDirectoryIds: roots,
+          mediaIds: <String>{
+            for (final candidate in candidates) candidate.$3.mediaId,
+          },
+          checkCurrent: () => _requireProfileAvailable(profileId),
         );
-        final source = visible[anchor.mediaId];
-        if (source == null || source.revision != anchor.revision) {
-          continue;
-        }
-        if (!isPathInCanonicalSubjectDirectoryFilter(
-          source.path,
-          directories,
-        )) {
-          continue;
-        }
-        if (await _peopleRepository.getFaceAssignment(
-              profileId: profileId,
-              anchorId: anchor.id,
-            ) !=
-            null) {
-          continue;
-        }
-        final cached = await _faceCache.get(
-          profileId: profileId,
-          assetId: anchor.assetId,
-          revision: anchor.revision,
-          modelVersion: anchor.modelVersion,
-          recipe: row.recipe,
-        );
-        if (cached == null) {
-          continue;
-        }
-        final matchingFaces = cached.faces
-            .where((item) => item.anchor.id == anchor.id)
-            .toList(growable: false);
-        if (matchingFaces.isEmpty) {
-          continue;
-        }
-        if (!await _matchesCurrentFileRevision(source)) {
-          continue;
-        }
-        if (suggestions.length == boundedLimit) {
-          cursor = suggestions.last.projectionId;
-          hasMore = true;
-          overflow = true;
+        _requireProfileAvailable(profileId);
+        if (resolution == null) {
+          // The catalog generation moved twice mid-resolution, so nothing
+          // on this page validated: keep the pre-page cursor and rescan
+          // from unserved rows a bounded number of times, then serve what
+          // settled so far.
+          cursor = pageCursor;
+          hasMore = false;
+          if (consecutiveRestores < _maximumPageRescans) {
+            consecutiveRestores++;
+            continue;
+          }
           break;
         }
-        suggestions.add(
-          PeopleNamedPersonSuggestion(
-            projectionId: row.id,
-            personCollectionId: personCollectionId,
-            personName: person!.name,
-            confidence: decoded.confidence,
-            similarity: decoded.similarity,
-            margin: decoded.margin,
-            face: _faceDto(
-              anchor,
-              source,
-              similarity: decoded.similarity,
-              sourceWidth: cached.sourceWidth,
-              sourceHeight: cached.sourceHeight,
-            ),
-          ),
-        );
-      }
-      if (overflow) {
-        break;
+        {
+          var pageDiscarded = false;
+          for (var attempt = 0; attempt < _suggestionRetryAttempts; attempt++) {
+            // The final attempt always serves its freshly validated page: a
+            // residual race can serve items revoked by a concurrent catalog
+            // write, but those entries were visible when validated and the
+            // review screen's refresh clears anything revoked after
+            // validation, instead of rescanning forever.
+            final isFinalAttempt = attempt + 1 >= _suggestionRetryAttempts;
+            if (attempt > 0) {
+              sourceValidationCache.clear();
+              assignmentCache.clear();
+              resolution = await _resolveVisibleMediaIdsInBatches(
+                profileId: profileId,
+                rootDirectoryIds: roots,
+                mediaIds: <String>{
+                  for (final candidate in candidates) candidate.$3.mediaId,
+                },
+                checkCurrent: () => _requireProfileAvailable(profileId),
+              );
+              _requireProfileAvailable(profileId);
+              if (resolution == null) {
+                pageDiscarded = true;
+                break;
+              }
+            }
+            final current = resolution;
+            if (current == null) {
+              break;
+            }
+            final beforePage = suggestions.length;
+            overflow = false;
+            for (final candidate in candidates) {
+              _requireProfileAvailable(profileId);
+              final row = candidate.$1;
+              final decoded = candidate.$2;
+              final anchor = candidate.$3;
+              final source = current.mediaById[anchor.mediaId];
+              if (source == null || source.revision != anchor.revision) {
+                continue;
+              }
+              if (!isPathInCanonicalSubjectDirectoryFilter(
+                source.path,
+                directories,
+              )) {
+                continue;
+              }
+              if (await _assignmentCacheValue(
+                    assignmentCache,
+                    profileId: profileId,
+                    anchorId: anchor.id,
+                  ) !=
+                  null) {
+                _requireProfileAvailable(profileId);
+                continue;
+              }
+              _requireProfileAvailable(profileId);
+              final cached = await _faceProjectionOnce(
+                cache: faceProjectionCache,
+                profileId: profileId,
+                assetId: anchor.assetId,
+                revision: anchor.revision,
+                modelVersion: anchor.modelVersion,
+                recipe: row.recipe,
+              );
+              _requireProfileAvailable(profileId);
+              if (cached == null) {
+                continue;
+              }
+              var matchesAnchor = false;
+              for (final item in cached.faces) {
+                if (item.anchor.id == anchor.id) {
+                  matchesAnchor = true;
+                  break;
+                }
+              }
+              if (!matchesAnchor) {
+                continue;
+              }
+              if (!await _matchesCurrentFileRevisionOnce(
+                cache: sourceValidationCache,
+                profileId: profileId,
+                scopeKey: scopeKey,
+                source: source,
+              )) {
+                _requireProfileAvailable(profileId);
+                continue;
+              }
+              _requireProfileAvailable(profileId);
+              if (suggestions.length == boundedLimit) {
+                cursor = suggestions.last.projectionId;
+                hasMore = true;
+                overflow = true;
+                break;
+              }
+              suggestions.add(
+                PeopleNamedPersonSuggestion(
+                  projectionId: row.id,
+                  personCollectionId: personCollectionId,
+                  personName: person!.name,
+                  confidence: decoded.confidence,
+                  similarity: decoded.similarity,
+                  margin: decoded.margin,
+                  face: _faceDto(
+                    anchor,
+                    source,
+                    similarity: decoded.similarity,
+                    sourceWidth: cached.sourceWidth,
+                    sourceHeight: cached.sourceHeight,
+                  ),
+                ),
+              );
+            }
+            if (overflow) {
+              _requireProfileAvailable(profileId);
+              if (current.generation != _catalog.generation &&
+                  !isFinalAttempt) {
+                suggestions.removeRange(beforePage, suggestions.length);
+                sourceValidationCache.clear();
+                assignmentCache.clear();
+                pageDiscarded = true;
+                continue;
+              }
+              pageDiscarded = false;
+              break;
+            }
+            _requireProfileAvailable(profileId);
+            if (current.generation != _catalog.generation && !isFinalAttempt) {
+              suggestions.removeRange(beforePage, suggestions.length);
+              sourceValidationCache.clear();
+              assignmentCache.clear();
+              pageDiscarded = true;
+              continue;
+            }
+            pageDiscarded = false;
+            break;
+          }
+          if (pageDiscarded) {
+            // Never serve or advance past rows validated against a stale
+            // generation: restore the pre-page cursor and drop the
+            // discarded overflow flag, then rescan boundedly or serve what
+            // settled so far.
+            cursor = pageCursor;
+            hasMore = false;
+            if (consecutiveRestores < _maximumPageRescans) {
+              consecutiveRestores++;
+              continue;
+            }
+            break;
+          }
+          consecutiveRestores = 0;
+          if (overflow) {
+            break;
+          }
+          _requireProfileAvailable(profileId);
+          hasMore = rows.length == 100;
+          if (!hasMore) {
+            break;
+          }
+          cursor = rows.last.id;
+          continue;
+        }
       }
       hasMore = rows.length == 100;
       if (!hasMore) {
         break;
       }
+      consecutiveRestores = 0;
       cursor = rows.last.id;
     }
     return PeopleNamedPersonSuggestionPage(
@@ -2688,6 +2983,85 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
     }
   }
 
+  Future<PeopleGroupSuggestion?> _currentSuggestionWithResolution({
+    required String profileId,
+    required String scopeKey,
+    required CollectionProjection projection,
+    required _DecodedGroupSuggestion decoded,
+    required Set<String> dismissedPairKeys,
+    required Map<String, LibraryCatalogAsset> mediaById,
+    required Map<_CatalogSourceValidationKey, bool> sourceValidationCache,
+    required Map<String, FaceAssignment?> assignmentCache,
+    List<String> directoryPaths = const <String>[],
+  }) async {
+    final faces = <PeopleGroupSuggestionFace>[];
+    final mediaIds = <String>{};
+    for (final face in decoded.faces) {
+      _requireProfileAvailable(profileId);
+      final source = mediaById[face.mediaId];
+      if (source == null ||
+          source.revision != face.revision ||
+          !mediaIds.add(face.mediaId)) {
+        continue;
+      }
+      if (!await _matchesCurrentFileRevisionOnce(
+        cache: sourceValidationCache,
+        profileId: profileId,
+        scopeKey: scopeKey,
+        source: source,
+      )) {
+        _requireProfileAvailable(profileId);
+        continue;
+      }
+      _requireProfileAvailable(profileId);
+      if (face.anchorId != decoded.seedAnchorId &&
+          dismissedPairKeys.contains(
+            _pairKey(decoded.seedAnchorId, face.anchorId),
+          )) {
+        continue;
+      }
+      if (await _assignmentCacheValue(
+            assignmentCache,
+            profileId: profileId,
+            anchorId: face.anchorId,
+          ) !=
+          null) {
+        _requireProfileAvailable(profileId);
+        continue;
+      }
+      _requireProfileAvailable(profileId);
+      faces.add(_toFaceDto(face, currentPath: source.path));
+    }
+    if (faces.length < 2) {
+      return null;
+    }
+    final strong = faces
+        .skip(1)
+        .every((face) => face.similarity >= peopleGroupStrongThreshold);
+    final directories = canonicalSubjectDirectoryPaths(directoryPaths);
+    final selectedFaces = directories.isEmpty
+        ? faces
+        : faces
+              .where(
+                (face) => isPathInCanonicalSubjectDirectoryFilter(
+                  face.path,
+                  directories,
+                ),
+              )
+              .toList(growable: false);
+    if (selectedFaces.isEmpty) {
+      return null;
+    }
+    return PeopleGroupSuggestion(
+      projectionId: projection.id,
+      recipe: projection.recipe,
+      confidence: strong
+          ? PeopleGroupSuggestionConfidence.strong
+          : PeopleGroupSuggestionConfidence.possible,
+      faces: List<PeopleGroupSuggestionFace>.unmodifiable(selectedFaces),
+    );
+  }
+
   Future<PeopleGroupSuggestion?> _currentSuggestion({
     required String profileId,
     required List<String> rootDirectoryIds,
@@ -2701,31 +3075,47 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
       mediaIds: decoded.faces.map((face) => face.mediaId).toSet(),
       rootDirectoryIds: rootDirectoryIds,
     );
+    _requireProfileAvailable(profileId);
+    final roots = rootDirectoryIds.toSet().toList()..sort();
+    final scopeKey = _scopeKey(roots);
+    final sourceValidationCache = <_CatalogSourceValidationKey, bool>{};
+    final assignmentCache = <String, FaceAssignment?>{};
     final faces = <PeopleGroupSuggestionFace>[];
     final mediaIds = <String>{};
     for (final face in decoded.faces) {
+      _requireProfileAvailable(profileId);
       final source = visible[face.mediaId];
       if (source == null ||
           source.revision != face.revision ||
           !mediaIds.add(face.mediaId)) {
         continue;
       }
-      if (!await _matchesCurrentFileRevision(source)) {
+      if (!await _matchesCurrentFileRevisionOnce(
+        cache: sourceValidationCache,
+        profileId: profileId,
+        scopeKey: scopeKey,
+        source: source,
+      )) {
+        _requireProfileAvailable(profileId);
         continue;
       }
+      _requireProfileAvailable(profileId);
       if (face.anchorId != decoded.seedAnchorId &&
           dismissedPairKeys.contains(
             _pairKey(decoded.seedAnchorId, face.anchorId),
           )) {
         continue;
       }
-      if (await _peopleRepository.getFaceAssignment(
+      if (await _assignmentCacheValue(
+            assignmentCache,
             profileId: profileId,
             anchorId: face.anchorId,
           ) !=
           null) {
+        _requireProfileAvailable(profileId);
         continue;
       }
+      _requireProfileAvailable(profileId);
       faces.add(_toFaceDto(face, currentPath: source.path));
     }
     if (faces.length < 2) {
@@ -2975,6 +3365,7 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
     if (cache.containsKey(anchorId)) {
       return cache[anchorId];
     }
+    evictOldestIfFull(cache, _maximumCachedFaceLookups);
     final anchor = await _peopleRepository.getFaceAnchor(
       profileId: profileId,
       anchorId: anchorId,
@@ -2991,12 +3382,52 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
     if (cache.containsKey(anchorId)) {
       return cache[anchorId];
     }
+    evictOldestIfFull(cache, _maximumRequestCacheEntries);
     final assignment = await _peopleRepository.getFaceAssignment(
       profileId: profileId,
       anchorId: anchorId,
     );
     cache[anchorId] = assignment;
     return assignment;
+  }
+
+  String _faceProjectionCacheKey({
+    required String profileId,
+    required String assetId,
+    required String revision,
+    required String modelVersion,
+    required String recipe,
+  }) =>
+      '$profileId\u0000$assetId\u0000$revision\u0000$modelVersion\u0000$recipe';
+
+  Future<PeopleFaceAnalysisProjection?> _faceProjectionOnce({
+    required Map<String, PeopleFaceAnalysisProjection?> cache,
+    required String profileId,
+    required String assetId,
+    required String revision,
+    required String modelVersion,
+    required String recipe,
+  }) async {
+    final key = _faceProjectionCacheKey(
+      profileId: profileId,
+      assetId: assetId,
+      revision: revision,
+      modelVersion: modelVersion,
+      recipe: recipe,
+    );
+    if (cache.containsKey(key)) {
+      return cache[key];
+    }
+    evictOldestIfFull(cache, _maximumCachedFaceLookups);
+    final projection = await _faceCache.get(
+      profileId: profileId,
+      assetId: assetId,
+      revision: revision,
+      modelVersion: modelVersion,
+      recipe: recipe,
+    );
+    cache[key] = projection;
+    return projection;
   }
 
   Future<PeopleCachedFace?> _cachedFaceForAnchor({
@@ -3008,9 +3439,11 @@ final class PeopleGroupingServiceImpl implements PeopleGroupingService {
     if (cache.containsKey(anchor.id)) {
       return cache[anchor.id];
     }
-    if (cache.length >= _maximumCachedFaceLookups) {
-      cache.clear();
-    }
+    // The cached face is keyed by anchor id and recomputed from the current
+    // source on a miss, so entries never go stale across scans: oldest-first
+    // eviction only drops the least recently inserted lookup, which the next
+    // scan re-derives deterministically from the same inputs.
+    evictOldestIfFull(cache, _maximumCachedFaceLookups);
     if (source.mediaId != anchor.mediaId ||
         source.revision != anchor.revision ||
         source.path != anchor.path) {

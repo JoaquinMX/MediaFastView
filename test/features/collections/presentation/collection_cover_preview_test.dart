@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -9,6 +11,7 @@ import 'package:media_fast_view/features/collections/domain/entities/collection_
 import 'package:media_fast_view/features/collections/domain/entities/collection_types.dart';
 import 'package:media_fast_view/features/collections/domain/repositories/collections_repository.dart';
 import 'package:media_fast_view/features/collections/presentation/collection_summary_comparison.dart';
+import 'package:media_fast_view/features/collections/presentation/providers/collection_cover_asset_provider.dart';
 import 'package:media_fast_view/features/collections/presentation/widgets/collection_summary_card.dart';
 import 'package:media_fast_view/features/media_library/domain/entities/media_entity.dart';
 import 'package:media_fast_view/features/thumbnails/presentation/media_thumbnail.dart';
@@ -16,8 +19,21 @@ import 'package:media_fast_view/features/thumbnails/presentation/thumbnail_provi
 import 'package:media_fast_view/shared/providers/collection_analysis_providers.dart';
 import 'package:media_fast_view/shared/providers/collections_providers.dart';
 import 'package:media_fast_view/shared/providers/settings_providers.dart';
+import 'package:visibility_detector/visibility_detector.dart';
 
 void main() {
+  late Duration previousVisibilityUpdateInterval;
+
+  setUp(() {
+    previousVisibilityUpdateInterval =
+        VisibilityDetectorController.instance.updateInterval;
+    VisibilityDetectorController.instance.updateInterval = Duration.zero;
+  });
+
+  tearDown(() {
+    VisibilityDetectorController.instance.updateInterval =
+        previousVisibilityUpdateInterval;
+  });
   testWidgets('person collection card crops its current assigned cover face', (
     tester,
   ) async {
@@ -150,6 +166,9 @@ void main() {
         overrides: <Override>[
           collectionsRepositoryProvider.overrideWithValue(members),
           libraryMediaCatalogProvider.overrideWithValue(catalog),
+          collectionCoverCatalogGenerationProvider.overrideWith(
+            (ref) => Stream<int>.value(0),
+          ),
           peopleOrganizationRepositoryProvider.overrideWithValue(
             _MappingPeople(),
           ),
@@ -179,7 +198,7 @@ void main() {
         ),
       ),
     );
-    await tester.pumpAndSettle();
+    await _pumpFixedFrames(tester);
 
     expect(find.byKey(const Key('collection-face-cover-crop')), findsOneWidget);
     expect(
@@ -193,18 +212,20 @@ void main() {
     );
     expect(members.memberCalls, 1);
     expect(grouping.faceDetailsCalls, 1);
+    expect(catalog.resolveCalls, 1);
 
     // An equivalent fresh object reuses the settled cover resolution.
     summary.value = _personCover(assetId: 'asset-1', anchorId: 'anchor-1');
-    await tester.pumpAndSettle();
+    await _pumpFixedFrames(tester);
 
     expect(find.byKey(const Key('collection-face-cover-crop')), findsOneWidget);
     expect(members.memberCalls, 1);
     expect(grouping.faceDetailsCalls, 1);
+    expect(catalog.resolveCalls, 1);
 
     // A changed cover asset resolves exactly once and is displayed.
     summary.value = _personCover(assetId: 'asset-2', anchorId: 'anchor-2');
-    await tester.pumpAndSettle();
+    await _pumpFixedFrames(tester);
 
     expect(find.byKey(const Key('collection-face-cover-crop')), findsOneWidget);
     expect(
@@ -218,6 +239,485 @@ void main() {
     );
     expect(members.memberCalls, 2);
     expect(grouping.faceDetailsCalls, 2);
+    expect(catalog.resolveCalls, 2);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('shared cover path resolves once across collection ids', (
+    tester,
+  ) async {
+    final members = _CountingMembers();
+    final catalog = _CountingCatalog();
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: <Override>[
+          collectionsRepositoryProvider.overrideWithValue(members),
+          libraryMediaCatalogProvider.overrideWithValue(catalog),
+          collectionCoverCatalogGenerationProvider.overrideWith(
+            (ref) => Stream<int>.value(0),
+          ),
+          peopleOrganizationRepositoryProvider.overrideWithValue(
+            _MappingPeople(),
+          ),
+          peopleGroupingServiceProvider.overrideWithValue(_AnchorGrouping()),
+          thumbnailDiskCacheEnabledProvider.overrideWithValue(false),
+          thumbnailProvider.overrideWith(
+            (ref, request) async => throw StateError('No decoder in test'),
+          ),
+        ],
+        child: MaterialApp(
+          home: Scaffold(
+            body: Row(
+              children: <Widget>[
+                Expanded(
+                  child: CollectionSummaryCard(
+                    profileId: 'profile-1',
+                    summary: _manualCover(
+                      id: 'card-a',
+                      assetId: 'asset-shared',
+                    ),
+                    onTap: () {},
+                  ),
+                ),
+                Expanded(
+                  child: CollectionSummaryCard(
+                    profileId: 'profile-1',
+                    summary: _manualCover(
+                      id: 'card-b',
+                      assetId: 'asset-shared',
+                    ),
+                    onTap: () {},
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 200));
+    await _pumpFixedFrames(tester);
+
+    expect(find.byKey(const Key('collection-cover-media')), findsNWidgets(2));
+    final paths = tester
+        .widgetList<MediaThumbnail>(
+          find.byKey(const Key('collection-cover-media')),
+        )
+        .map((thumbnail) => thumbnail.media.path)
+        .toSet();
+    expect(paths, <String>{'/profile-1/asset-shared.jpg'});
+    // Membership stays per card; the catalog read is shared.
+    expect(members.memberCalls, 2);
+    expect(catalog.resolveCalls, 1);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'catalog generation change refreshes the shared resolution once',
+    (tester) async {
+      final members = _CountingMembers();
+      final catalog = _CountingCatalog();
+      final generation = StreamController<int>();
+      addTearDown(() => unawaited(generation.close()));
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: <Override>[
+            collectionsRepositoryProvider.overrideWithValue(members),
+            libraryMediaCatalogProvider.overrideWithValue(catalog),
+            collectionCoverCatalogGenerationProvider.overrideWith(
+              (ref) => generation.stream,
+            ),
+            peopleOrganizationRepositoryProvider.overrideWithValue(
+              _MappingPeople(),
+            ),
+            peopleGroupingServiceProvider.overrideWithValue(_AnchorGrouping()),
+            thumbnailDiskCacheEnabledProvider.overrideWithValue(false),
+            thumbnailProvider.overrideWith(
+              (ref, request) async => throw StateError('No decoder in test'),
+            ),
+          ],
+          child: MaterialApp(
+            home: Scaffold(
+              body: Row(
+                children: <Widget>[
+                  Expanded(
+                    child: CollectionSummaryCard(
+                      profileId: 'profile-1',
+                      summary: _manualCover(
+                        id: 'card-a',
+                        assetId: 'asset-shared',
+                      ),
+                      onTap: () {},
+                    ),
+                  ),
+                  Expanded(
+                    child: CollectionSummaryCard(
+                      profileId: 'profile-1',
+                      summary: _manualCover(
+                        id: 'card-b',
+                        assetId: 'asset-shared',
+                      ),
+                      onTap: () {},
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      generation.add(0);
+      await tester.pump(const Duration(milliseconds: 200));
+      await _pumpFixedFrames(tester);
+
+      expect(catalog.resolveCalls, 1);
+      expect(members.memberCalls, 2);
+
+      generation.add(1);
+      await tester.pump(const Duration(milliseconds: 200));
+      await _pumpFixedFrames(tester);
+
+      // One fresh shared resolution serves both cards again.
+      expect(catalog.resolveCalls, 2);
+      // Membership is generation-independent: no card re-ran getMember.
+      expect(members.memberCalls, 2);
+      final paths = tester
+          .widgetList<MediaThumbnail>(
+            find.byKey(const Key('collection-cover-media')),
+          )
+          .map((thumbnail) => thumbnail.media.path)
+          .toSet();
+      expect(paths, <String>{'/profile-1/asset-shared.jpg'});
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('covers do not share results across profiles', (tester) async {
+    final members = _CountingMembers();
+    final catalog = _ProfileCatalog();
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: <Override>[
+          collectionsRepositoryProvider.overrideWithValue(members),
+          libraryMediaCatalogProvider.overrideWithValue(catalog),
+          collectionCoverCatalogGenerationProvider.overrideWith(
+            (ref) => Stream<int>.value(0),
+          ),
+          peopleOrganizationRepositoryProvider.overrideWithValue(
+            _MappingPeople(),
+          ),
+          peopleGroupingServiceProvider.overrideWithValue(_AnchorGrouping()),
+          thumbnailDiskCacheEnabledProvider.overrideWithValue(false),
+          thumbnailProvider.overrideWith(
+            (ref, request) async => throw StateError('No decoder in test'),
+          ),
+        ],
+        child: MaterialApp(
+          home: Scaffold(
+            body: Row(
+              children: <Widget>[
+                Expanded(
+                  child: CollectionSummaryCard(
+                    profileId: 'profile-1',
+                    summary: _manualCover(
+                      id: 'card-a',
+                      assetId: 'asset-shared',
+                    ),
+                    onTap: () {},
+                  ),
+                ),
+                Expanded(
+                  child: CollectionSummaryCard(
+                    profileId: 'profile-2',
+                    summary: _manualCover(
+                      id: 'card-b',
+                      profileId: 'profile-2',
+                      assetId: 'asset-shared',
+                    ),
+                    onTap: () {},
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 200));
+    await _pumpFixedFrames(tester);
+
+    // One resolution per profile scope; the foreign profile keeps no media.
+    // The throwing thumbnail renders the same fallback icon inside the
+    // profile-1 card's error builder, so the icon assert is scoped per card:
+    // profile-2's subtree shows the genuine fallback icon and no media,
+    // while profile-1's subtree shows the resolved media thumbnail.
+    expect(members.memberCalls, 2);
+    expect(catalog.resolveCalls, 2);
+    final cardA = find.byKey(const ValueKey<String>('collection-card-a'));
+    final cardB = find.byKey(const ValueKey<String>('collection-card-b'));
+    final mediaInA = find.descendant(
+      of: cardA,
+      matching: find.byKey(const Key('collection-cover-media')),
+    );
+    expect(mediaInA, findsOneWidget);
+    expect(
+      tester.widget<MediaThumbnail>(mediaInA).media.path,
+      '/profile-1/asset-shared.jpg',
+    );
+    expect(
+      find.descendant(
+        of: cardB,
+        matching: find.byKey(const Key('collection-cover-media')),
+      ),
+      findsNothing,
+    );
+    expect(
+      find.descendant(
+        of: cardB,
+        matching: find.byIcon(Icons.collections_bookmark_outlined),
+      ),
+      findsOneWidget,
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'disposing shared covers releases subscriptions without late work',
+    (tester) async {
+      final members = _CountingMembers();
+      final catalog = _CountingCatalog();
+      var generationListenerCount = 0;
+      var generationCancelCount = 0;
+      final generation = StreamController<int>.broadcast(
+        onListen: () => generationListenerCount++,
+        onCancel: () => generationCancelCount++,
+      );
+      addTearDown(() => unawaited(generation.close()));
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: <Override>[
+            collectionsRepositoryProvider.overrideWithValue(members),
+            libraryMediaCatalogProvider.overrideWithValue(catalog),
+            collectionCoverCatalogGenerationProvider.overrideWith(
+              (ref) => generation.stream,
+            ),
+            peopleOrganizationRepositoryProvider.overrideWithValue(
+              _MappingPeople(),
+            ),
+            peopleGroupingServiceProvider.overrideWithValue(_AnchorGrouping()),
+            thumbnailDiskCacheEnabledProvider.overrideWithValue(false),
+            thumbnailProvider.overrideWith(
+              (ref, request) async => throw StateError('No decoder in test'),
+            ),
+          ],
+          child: MaterialApp(
+            home: Scaffold(
+              body: Row(
+                children: <Widget>[
+                  Expanded(
+                    child: CollectionSummaryCard(
+                      profileId: 'profile-1',
+                      summary: _manualCover(
+                        id: 'card-a',
+                        assetId: 'asset-shared',
+                      ),
+                      onTap: () {},
+                    ),
+                  ),
+                  Expanded(
+                    child: CollectionSummaryCard(
+                      profileId: 'profile-1',
+                      summary: _manualCover(
+                        id: 'card-b',
+                        assetId: 'asset-shared',
+                      ),
+                      onTap: () {},
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      // Settle first: memberships resolve and the shared cover subscribes
+      // to the generation broadcast. Emitting before the subscription
+      // attaches would lose the event on the unbuffered broadcast stream.
+      await tester.pump(const Duration(milliseconds: 200));
+      await _pumpFixedFrames(tester);
+      generation.add(0);
+      await tester.pump(const Duration(milliseconds: 200));
+      await _pumpFixedFrames(tester);
+
+      expect(catalog.resolveCalls, 1);
+      expect(generationListenerCount, 1);
+
+      await tester.pumpWidget(
+        const MaterialApp(home: Scaffold(body: SizedBox())),
+      );
+      await tester.pump(const Duration(milliseconds: 200));
+      await _pumpFixedFrames(tester);
+      generation.add(1);
+      await _pumpFixedFrames(tester);
+      expect(generationCancelCount, 1);
+      expect(catalog.resolveCalls, 1);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'shared cover error shows fallback without stale media, then recovers',
+    (tester) async {
+      final members = _CountingMembers();
+      final catalog = _FlakyCoverCatalog();
+      final generation = StreamController<int>();
+      addTearDown(() => unawaited(generation.close()));
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: <Override>[
+            collectionsRepositoryProvider.overrideWithValue(members),
+            libraryMediaCatalogProvider.overrideWithValue(catalog),
+            collectionCoverCatalogGenerationProvider.overrideWith(
+              (ref) => generation.stream,
+            ),
+            peopleOrganizationRepositoryProvider.overrideWithValue(
+              _MappingPeople(),
+            ),
+            peopleGroupingServiceProvider.overrideWithValue(_AnchorGrouping()),
+            thumbnailDiskCacheEnabledProvider.overrideWithValue(false),
+            thumbnailProvider.overrideWith(
+              (ref, request) async => throw StateError('No decoder in test'),
+            ),
+          ],
+          child: MaterialApp(
+            home: Scaffold(
+              body: Center(
+                child: SizedBox(
+                  width: 320,
+                  height: 246,
+                  child: CollectionSummaryCard(
+                    profileId: 'profile-1',
+                    summary: _manualCover(id: 'card-a', assetId: 'asset-1'),
+                    onTap: () {},
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      generation.add(0);
+      await tester.pump(const Duration(milliseconds: 200));
+      await _pumpFixedFrames(tester);
+
+      // Settled shared resolution displays the cover media.
+      expect(find.byKey(const Key('collection-cover-media')), findsOneWidget);
+      expect(catalog.resolveCalls, 1);
+
+      // A failed shared resolution must fall back, not retain stale media.
+      catalog.shouldThrow = true;
+      generation.add(1);
+      await tester.pump(const Duration(milliseconds: 200));
+      await _pumpFixedFrames(tester);
+
+      expect(find.byKey(const Key('collection-cover-media')), findsNothing);
+      expect(find.byIcon(Icons.collections_bookmark_outlined), findsOneWidget);
+
+      // Recovery on the next generation resolves and displays again.
+      catalog.shouldThrow = false;
+      generation.add(2);
+      await tester.pump(const Duration(milliseconds: 200));
+      await _pumpFixedFrames(tester);
+
+      expect(find.byKey(const Key('collection-cover-media')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('disposing mid-assignment never runs the face branch', (
+    tester,
+  ) async {
+    // The assignment future is completer-gated: pump until the cover
+    // parks on it, dispose the tree, then complete it. The post-await
+    // disposal guards must drop the continuation before getFaceDetails.
+    final catalog = _Catalog();
+    final grouping = _Grouping(_face());
+    final organization = _GatedPeopleOrganization();
+    await tester.pumpWidget(
+      ProviderScope(
+        key: UniqueKey(),
+        overrides: <Override>[
+          collectionsRepositoryProvider.overrideWithValue(_Collections()),
+          libraryMediaCatalogProvider.overrideWithValue(catalog),
+          collectionCoverCatalogGenerationProvider.overrideWith(
+            (ref) => Stream<int>.value(0),
+          ),
+          peopleOrganizationRepositoryProvider.overrideWithValue(organization),
+          peopleGroupingServiceProvider.overrideWithValue(grouping),
+          thumbnailDiskCacheEnabledProvider.overrideWithValue(false),
+          thumbnailProvider.overrideWith(
+            (ref, request) async => throw StateError('No decoder in test'),
+          ),
+        ],
+        child: MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: SizedBox(
+                width: 320,
+                height: 246,
+                child: CollectionSummaryCard(
+                  summary: CollectionSummary(
+                    collection: CollectionEntity(
+                      id: 'person-1',
+                      profileId: 'profile-1',
+                      kind: CollectionKind.person,
+                      name: 'Jordan',
+                      coverAssetId: 'asset-1',
+                      coverFaceAnchorId: 'anchor-1',
+                      createdAt: DateTime.utc(2026),
+                      updatedAt: DateTime.utc(2026),
+                    ),
+                    memberCount: 2,
+                    availableCount: 2,
+                  ),
+                  profileId: 'profile-1',
+                  onTap: () {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    for (
+      var frame = 0;
+      frame < 50 && organization.assignmentCalls == 0;
+      frame++
+    ) {
+      await tester.pump(const Duration(milliseconds: 10));
+    }
+    expect(organization.assignmentCalls, 1);
+
+    // Dispose while the assignment is still pending.
+    await tester.pumpWidget(
+      const MaterialApp(home: Scaffold(body: SizedBox())),
+    );
+    organization.gate.complete(
+      FaceAssignment(
+        anchorId: 'anchor-1',
+        profileId: 'profile-1',
+        personCollectionId: 'person-1',
+        assignedAt: DateTime.utc(2026),
+      ),
+    );
+    await tester.runAsync(() async {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await _pumpFixedFrames(tester);
+
+    // Either disposal guard removed would let the continuation reach the
+    // grouping service exactly once.
+    expect(grouping.faceDetailsCalls, 0);
     expect(tester.takeException(), isNull);
   });
 
@@ -495,17 +995,31 @@ void main() {
   });
 }
 
+Future<void> _pumpFixedFrames(WidgetTester tester) async {
+  for (var frame = 0; frame < 8; frame++) {
+    await tester.pump(const Duration(milliseconds: 50));
+  }
+}
+
 Future<void> _pumpCoverCard(
   WidgetTester tester, {
   required _Catalog catalog,
   required _Grouping grouping,
   required FaceAssignment assignment,
 }) async {
+  // Each pump uses a fresh scope key: pumpWidget otherwise reuses the
+  // previous ProviderScope element (and its container), so hot-swapped
+  // overrides would retrigger the already-settled membership/shared
+  // providers mid-flight and run the face branch twice for one scenario.
   await tester.pumpWidget(
     ProviderScope(
+      key: UniqueKey(),
       overrides: <Override>[
         collectionsRepositoryProvider.overrideWithValue(_Collections()),
         libraryMediaCatalogProvider.overrideWithValue(catalog),
+        collectionCoverCatalogGenerationProvider.overrideWith(
+          (ref) => Stream<int>.value(0),
+        ),
         peopleOrganizationRepositoryProvider.overrideWithValue(
           _PeopleOrganization(assignment),
         ),
@@ -545,7 +1059,7 @@ Future<void> _pumpCoverCard(
       ),
     ),
   );
-  await tester.pumpAndSettle();
+  await _pumpFixedFrames(tester);
 }
 
 PeopleGroupSuggestionFace _face({String revision = 'revision-1'}) =>
@@ -626,6 +1140,21 @@ final class _Catalog extends Fake implements LibraryMediaCatalog {
   }
 }
 
+final class _GatedPeopleOrganization extends Fake
+    implements PeopleOrganizationRepository {
+  final Completer<FaceAssignment?> gate = Completer<FaceAssignment?>();
+  int assignmentCalls = 0;
+
+  @override
+  Future<FaceAssignment?> getFaceAssignment({
+    required String profileId,
+    required String anchorId,
+  }) async {
+    assignmentCalls++;
+    return gate.future;
+  }
+}
+
 final class _PeopleOrganization extends Fake
     implements PeopleOrganizationRepository {
   _PeopleOrganization(this.assignment);
@@ -679,6 +1208,24 @@ CollectionSummary _personCover({
   ),
   memberCount: 2,
   availableCount: 2,
+);
+
+CollectionSummary _manualCover({
+  required String id,
+  String profileId = 'profile-1',
+  required String assetId,
+}) => CollectionSummary(
+  collection: CollectionEntity(
+    id: id,
+    profileId: profileId,
+    kind: CollectionKind.manual,
+    name: id,
+    coverAssetId: assetId,
+    createdAt: DateTime.utc(2026),
+    updatedAt: DateTime.utc(2026),
+  ),
+  memberCount: 3,
+  availableCount: 3,
 );
 
 final class _CountingMembers extends Fake implements CollectionsRepository {
@@ -754,6 +1301,76 @@ final class _MappingPeople extends Fake
     personCollectionId: 'person-1',
     assignedAt: DateTime.utc(2026),
   );
+}
+
+/// Flaky catalog for the error-recovery cover test: resolves normally until
+/// [shouldThrow] flips, then fails every resolution until cleared.
+final class _FlakyCoverCatalog extends Fake implements LibraryMediaCatalog {
+  int resolveCalls = 0;
+  bool shouldThrow = false;
+
+  @override
+  int get generation => 1;
+
+  @override
+  Future<Map<String, LibraryCatalogAsset>> resolvePaths({
+    required String profileId,
+    required Iterable<String> paths,
+    List<String> rootDirectoryIds = const <String>[],
+  }) async {
+    resolveCalls++;
+    if (shouldThrow) {
+      throw StateError('Cover catalog unavailable.');
+    }
+    return <String, LibraryCatalogAsset>{
+      for (final path in paths)
+        path: LibraryCatalogAsset(
+          mediaId: 'current-$path',
+          path: path,
+          name: path.split('/').last,
+          revision: 'r1',
+          type: MediaType.image,
+          size: 120,
+          lastModified: DateTime.utc(2026, 2),
+          directoryId: 'root-a',
+          bookmarkData: 'fresh-profile-bookmark',
+        ),
+    };
+  }
+}
+
+/// Profile-gated catalog: only `profile-1` sees the shared photo.
+final class _ProfileCatalog extends Fake implements LibraryMediaCatalog {
+  int resolveCalls = 0;
+
+  @override
+  int generation = 1;
+
+  @override
+  Future<Map<String, LibraryCatalogAsset>> resolvePaths({
+    required String profileId,
+    required Iterable<String> paths,
+    List<String> rootDirectoryIds = const <String>[],
+  }) async {
+    resolveCalls++;
+    if (profileId != 'profile-1') {
+      return const <String, LibraryCatalogAsset>{};
+    }
+    return <String, LibraryCatalogAsset>{
+      for (final path in paths)
+        path: LibraryCatalogAsset(
+          mediaId: 'current-$path',
+          path: path,
+          name: path.split('/').last,
+          revision: 'r1',
+          type: MediaType.image,
+          size: 120,
+          lastModified: DateTime.utc(2026, 2),
+          directoryId: 'root-1',
+          bookmarkData: 'fresh-profile-bookmark',
+        ),
+    };
+  }
 }
 
 final class _AnchorGrouping extends Fake implements PeopleGroupingService {

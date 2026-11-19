@@ -2,7 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:media_fast_view/features/collections/domain/analysis/people_grouping_service.dart';
+import 'package:media_fast_view/features/collections/domain/entities/collection_asset.dart';
 import 'package:media_fast_view/features/collections/domain/entities/collection_types.dart';
+import 'package:media_fast_view/features/collections/presentation/providers/collection_cover_asset_provider.dart';
 import 'package:media_fast_view/features/media_library/domain/entities/media_entity.dart';
 import 'package:media_fast_view/features/thumbnails/presentation/media_thumbnail.dart';
 import 'package:media_fast_view/shared/providers/collection_analysis_providers.dart';
@@ -20,10 +22,25 @@ typedef CollectionCoverContent = ({
   PeopleGroupSuggestionFace? face,
 });
 
-final collectionCoverMediaProvider = FutureProvider.autoDispose
-    .family<CollectionCoverContent?, CollectionCoverQuery>((ref, query) async {
+typedef _CollectionCoverMembershipQuery = ({
+  String profileId,
+  String collectionId,
+  String assetId,
+});
+
+/// Generation-independent cover membership for one card.
+///
+/// Membership and availability never change on catalog generation refreshes,
+/// so they are resolved once per card and held separately from the
+/// generation-sensitive shared media resolution below. Keeping this provider
+/// free of the shared media future means generation refreshes never re-run
+/// [CollectionsRepository.getMember].
+final _collectionCoverMembershipProvider = FutureProvider.autoDispose
+    .family<CollectionAssetRef?, _CollectionCoverMembershipQuery>((
+      ref,
+      query,
+    ) async {
       final collections = ref.watch(collectionsRepositoryProvider);
-      final catalog = ref.watch(libraryMediaCatalogProvider);
       final member = await collections.getMember(
         profileId: query.profileId,
         collectionId: query.collectionId,
@@ -36,11 +53,78 @@ final collectionCoverMediaProvider = FutureProvider.autoDispose
       if (reference.availability != CollectionAssetAvailability.available) {
         return null;
       }
-      final visible = await catalog.resolvePaths(
-        profileId: query.profileId,
-        paths: <String>[reference.path],
+      return reference;
+    });
+
+final collectionCoverMediaProvider = FutureProvider.autoDispose
+    .family<CollectionCoverContent?, CollectionCoverQuery>((ref, query) async {
+      // Watch every dependency synchronously before the first await.
+      // Riverpod prunes a rebuild's previous dependencies when its
+      // synchronous prefix finishes, so watching after an await would leave
+      // the shared resolution without listeners while this provider is
+      // suspended: both cards rebuild together on a generation refresh, the
+      // shared provider would be disposed and recreated, and the generation
+      // subscription would be lost and re-established (missing the broadcast
+      // event). Membership and face services are keyed from the query; the
+      // shared catalog scope reuses the cached membership path, so on
+      // refreshes it is re-watched in the same synchronous prefix and the
+      // shared resolution survives.
+      final membership = ref.watch(
+        _collectionCoverMembershipProvider((
+          profileId: query.profileId,
+          collectionId: query.collectionId,
+          assetId: query.assetId,
+        )),
       );
-      final current = visible[reference.path];
+      final organization = ref.watch(peopleOrganizationRepositoryProvider);
+      final grouping = ref.watch(peopleGroupingServiceProvider);
+      // Riverpod 2.x `Ref` exposes no `mounted` getter, so track disposal
+      // explicitly: face-service bodies are not auto-cancelled, and without
+      // this guard a post-dispose continuation would still launch the second
+      // face read and complete with stale data.
+      var disposed = false;
+      ref.onDispose(() {
+        disposed = true;
+      });
+      // Pure watch + early-return: the AsyncValue watch alone retriggers on
+      // change, so never also await `.future` here (that double-executes the
+      // body: the resumed await and the watch invalidation each drive one
+      // execution). All watches stay in the synchronous prefix (no awaits
+      // before them) so generation refreshes never suspend mid-flight.
+      final reference = membership.valueOrNull;
+      if (reference == null) {
+        return null;
+      }
+      // Shared catalog resolution: cards from different collections that
+      // point at the same photo reuse one in-flight or mounted read.
+      // Membership (above) and face assignment (below) stay per card.
+      // The scope is intentionally profile-plus-path only:
+      // [CollectionCoverQuery] carries no root-directory ids, so the shared
+      // family key must never gain a root dimension silently. Any future
+      // root-scoped cover MUST extend the family key. The runtime throw below
+      // is an edit-time tripwire (it compares against the '' literal assigned
+      // above): it fails loud in release builds, where asserts are disabled,
+      // if someone wires a root dimension into this scope.
+      final sharedScope = (
+        profileId: query.profileId,
+        path: reference.path,
+        rootDirectoryIdsKey: '',
+      );
+      if (sharedScope.rootDirectoryIdsKey.isNotEmpty) {
+        throw StateError(
+          'Shared cover scope is profile-plus-path only; extend the family '
+          'key before adding root scoping.',
+        );
+      }
+      final shared = ref.watch(collectionCoverAssetProvider(sharedScope));
+      // Consume the shared resolution only when it completed for the current
+      // generation. `valueOrNull` also returns retained data while reloading
+      // or on error; persisting that stale cover on error is wrong. A brief
+      // fallback flash during reload is acceptable.
+      final current = switch (shared) {
+        AsyncData(:final value) => value,
+        _ => null,
+      };
       if (current == null) {
         return null;
       }
@@ -62,21 +146,26 @@ final collectionCoverMediaProvider = FutureProvider.autoDispose
         return (media: media, face: null);
       }
 
-      final assignment = await ref
-          .watch(peopleOrganizationRepositoryProvider)
-          .getFaceAssignment(profileId: query.profileId, anchorId: anchorId);
+      final assignment = await organization.getFaceAssignment(
+        profileId: query.profileId,
+        anchorId: anchorId,
+      );
+      if (disposed) {
+        return null;
+      }
       if (assignment == null ||
           assignment.profileId != query.profileId ||
           assignment.personCollectionId != query.collectionId) {
         return (media: media, face: null);
       }
-      final face = await ref
-          .watch(peopleGroupingServiceProvider)
-          .getFaceDetails(
-            profileId: query.profileId,
-            anchorId: anchorId,
-            rootDirectoryIds: const <String>[],
-          );
+      final face = await grouping.getFaceDetails(
+        profileId: query.profileId,
+        anchorId: anchorId,
+        rootDirectoryIds: const <String>[],
+      );
+      if (disposed) {
+        return null;
+      }
       if (face == null ||
           face.anchorId != anchorId ||
           face.assetId != query.assetId ||

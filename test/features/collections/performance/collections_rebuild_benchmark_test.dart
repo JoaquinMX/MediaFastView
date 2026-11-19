@@ -34,6 +34,7 @@ import 'package:media_fast_view/features/collections/domain/entities/collection_
 import 'package:media_fast_view/features/collections/domain/entities/collection_types.dart';
 import 'package:media_fast_view/features/collections/domain/repositories/collections_repository.dart';
 import 'package:media_fast_view/features/collections/presentation/screens/collections_screen.dart';
+import 'package:media_fast_view/features/collections/presentation/providers/collection_cover_asset_provider.dart';
 import 'package:media_fast_view/features/collections/presentation/screens/people_review_screen.dart';
 import 'package:media_fast_view/features/collections/presentation/widgets/collection_summary_card.dart';
 import 'package:media_fast_view/features/collections/presentation/widgets/people_face_preview.dart';
@@ -44,7 +45,9 @@ import 'package:media_fast_view/shared/providers/collection_lifecycle_providers.
 import 'package:media_fast_view/shared/providers/collections_providers.dart';
 import 'package:media_fast_view/shared/providers/repository_providers.dart';
 import 'package:media_fast_view/features/thumbnails/presentation/thumbnail_providers.dart';
+import 'package:media_fast_view/features/thumbnails/presentation/media_thumbnail.dart';
 import 'package:media_fast_view/shared/providers/settings_providers.dart';
+import 'package:visibility_detector/visibility_detector.dart';
 
 // Recorded BEFORE numbers (pre-fix run). AFTER assertions below require
 // strictly lower rebuild counts for progress-only events.
@@ -53,6 +56,19 @@ const int kBeforeEquivalentRebuilds = 4; // scenario B: full page rebuilt
 const int kBeforeInsertCoverCalls = 1; // scenario D: exactly-once new cover
 
 void main() {
+  late Duration previousVisibilityUpdateInterval;
+
+  setUp(() {
+    previousVisibilityUpdateInterval =
+        VisibilityDetectorController.instance.updateInterval;
+    VisibilityDetectorController.instance.updateInterval = Duration.zero;
+  });
+
+  tearDown(() {
+    VisibilityDetectorController.instance.updateInterval =
+        previousVisibilityUpdateInterval;
+  });
+
   testWidgets('collections rebuild benchmark: progress/refresh/insert churn', (
     tester,
   ) async {
@@ -64,9 +80,9 @@ void main() {
     const cardCount = 4;
     const progressEvents = 5;
     final progress = StreamController<CollectionAnalysisProgress>.broadcast();
-    addTearDown(progress.close);
+    addTearDown(() => unawaited(progress.close()));
     final repository = _BenchmarkCollections(cardCount);
-    addTearDown(repository.dispose);
+    addTearDown(() => unawaited(repository.dispose()));
     final catalog = _BenchmarkCatalog();
     final grouping = _BenchmarkGrouping();
     final people = _BenchmarkPeople();
@@ -81,7 +97,7 @@ void main() {
     );
 
     progress.add(_progress(scanned: 10, path: '/lib/a.jpg'));
-    await tester.pumpAndSettle();
+    await _pumpFixedFrames(tester);
     expect(find.text('Album 00'), findsOneWidget);
 
     Map<String, CollectionSummaryCard> cardsById() {
@@ -110,7 +126,7 @@ void main() {
     expect(previous.length, cardCount);
     for (var i = 1; i <= progressEvents; i++) {
       progress.add(_progress(scanned: 10 + i, path: '/lib/file-$i.jpg'));
-      await tester.pumpAndSettle();
+      await _pumpFixedFrames(tester);
       final current = cardsById();
       for (final id in previous.keys) {
         if (!identical(previous[id], current[id])) {
@@ -135,7 +151,7 @@ void main() {
     final pagesBeforeB = repository.pageCollectionsRequests;
     repository.notifyChange();
     await tester.pump(const Duration(milliseconds: 500));
-    await tester.pumpAndSettle();
+    await _pumpFixedFrames(tester);
     final afterB = cardsById();
     var equivalentRebuilds = 0;
     for (final id in beforeB.keys) {
@@ -162,7 +178,7 @@ void main() {
     );
     repository.notifyChange();
     await tester.pump(const Duration(milliseconds: 500));
-    await tester.pumpAndSettle();
+    await _pumpFixedFrames(tester);
     final renamedVisible = find.text('Renamed Album').evaluate().isNotEmpty;
     final membersAfterC = repository.memberCalls;
     debugPrint(
@@ -175,13 +191,13 @@ void main() {
     repository.addCards(8);
     repository.notifyChange();
     await tester.pump(const Duration(milliseconds: 500));
-    await tester.pumpAndSettle();
+    await _pumpFixedFrames(tester);
     Finder gridScrollable() => find.descendant(
       of: find.byType(CustomScrollView),
       matching: find.byType(Scrollable),
     );
     await tester.drag(gridScrollable(), const Offset(0, -400));
-    await tester.pumpAndSettle();
+    await _pumpFixedFrames(tester);
     double scrollPixels() =>
         tester.state<ScrollableState>(gridScrollable()).position.pixels;
     final scrollBefore = scrollPixels();
@@ -194,7 +210,7 @@ void main() {
     repository.insertFront('a-new', 'Brand New');
     repository.notifyChange();
     await tester.pump(const Duration(milliseconds: 500));
-    await tester.pumpAndSettle();
+    await _pumpFixedFrames(tester);
     final scrollAfter = scrollPixels();
     final insertMemberDelta = repository.memberCalls - membersBeforeD;
     var preservedCount = 0;
@@ -254,6 +270,117 @@ void main() {
     expect(insertMemberDelta, kBeforeInsertCoverCalls);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('scenario E: shared cover resolves once across collection ids', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(800, 2600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final progress = StreamController<CollectionAnalysisProgress>.broadcast();
+    addTearDown(() => unawaited(progress.close()));
+    final repository = _SharedCoverCollections(count: 12, sharedCover: true);
+    addTearDown(() => unawaited(repository.dispose()));
+    final catalog = _BenchmarkCatalog();
+    final grouping = _BenchmarkGrouping();
+    final people = _BenchmarkPeople();
+
+    await _pumpScenarioE(
+      tester,
+      repository: repository,
+      catalog: catalog,
+      grouping: grouping,
+      people: people,
+      progress: progress.stream,
+    );
+
+    Set<String> coverPaths() => tester
+        .widgetList<MediaThumbnail>(find.byType(MediaThumbnail))
+        .map((thumbnail) => thumbnail.media.path)
+        .toSet();
+
+    // Twelve distinct collection ids share one available cover photo with no
+    // face anchors: membership stays per card, the catalog read is shared.
+    expect(repository.memberCalls, 12);
+    expect(catalog.resolveCalls, 1);
+    expect(grouping.faceDetailsCalls, 0);
+    expect(coverPaths(), <String>{'/profile-1/asset-shared.jpg'});
+
+    // Five unrelated progress emissions plus one equivalent refresh add no
+    // new cover media resolutions.
+    final membersBeforeRefresh = repository.memberCalls;
+    final resolvesBeforeRefresh = catalog.resolveCalls;
+    final facesBeforeRefresh = grouping.faceDetailsCalls;
+    for (var i = 1; i <= 5; i++) {
+      progress.add(_progress(scanned: 200 + i, path: '/lib/other-$i.jpg'));
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    await _pumpFixedFrames(tester);
+    repository.notifyChange();
+    await tester.pump(const Duration(milliseconds: 500));
+    await _pumpFixedFrames(tester);
+
+    expect(repository.memberCalls, membersBeforeRefresh);
+    expect(catalog.resolveCalls, resolvesBeforeRefresh);
+    expect(grouping.faceDetailsCalls, facesBeforeRefresh);
+
+    // Retargeting one card to a distinct cover resolves exactly once and the
+    // new cover is displayed while the shared cover remains for the rest.
+    repository.retargetCover('shared-03', 'asset-retargeted');
+    repository.notifyChange();
+    await tester.pump(const Duration(milliseconds: 500));
+    await _pumpFixedFrames(tester);
+
+    expect(catalog.resolveCalls, resolvesBeforeRefresh + 1);
+    expect(repository.memberCalls, membersBeforeRefresh + 1);
+    expect(grouping.faceDetailsCalls, facesBeforeRefresh);
+    final retargeted = coverPaths();
+    expect(retargeted, contains('/profile-1/asset-retargeted.jpg'));
+    expect(retargeted, contains('/profile-1/asset-shared.jpg'));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'scenario E control: distinct cover paths resolve independently',
+    (tester) async {
+      tester.view.physicalSize = const Size(800, 2600);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final repository = _SharedCoverCollections(count: 12, sharedCover: false);
+      addTearDown(() => unawaited(repository.dispose()));
+      final catalog = _BenchmarkCatalog();
+      final grouping = _BenchmarkGrouping();
+      final people = _BenchmarkPeople();
+
+      await _pumpScenarioE(
+        tester,
+        repository: repository,
+        catalog: catalog,
+        grouping: grouping,
+        people: people,
+        progress: const Stream<CollectionAnalysisProgress>.empty(),
+      );
+
+      final paths = tester
+          .widgetList<MediaThumbnail>(find.byType(MediaThumbnail))
+          .map((thumbnail) => thumbnail.media.path)
+          .toSet();
+      expect(repository.memberCalls, 12);
+      expect(catalog.resolveCalls, 12);
+      expect(paths.length, 12);
+      expect(tester.takeException(), isNull);
+    },
+  );
+}
+
+Future<void> _pumpFixedFrames(WidgetTester tester) async {
+  for (var frame = 0; frame < 8; frame++) {
+    await tester.pump(const Duration(milliseconds: 50));
+  }
 }
 
 CollectionAnalysisProgress _progress({
@@ -308,6 +435,9 @@ Future<void> _pumpBenchmark(
         peopleFaceCatalogGenerationProvider.overrideWith(
           (ref) => Stream<int>.value(0),
         ),
+        collectionCoverCatalogGenerationProvider.overrideWith(
+          (ref) => Stream<int>.value(0),
+        ),
         trackedDirectoriesProvider.overrideWith((ref) async => const []),
         peopleSuggestionGenerationProvider(
           'profile-1',
@@ -323,7 +453,7 @@ Future<void> _pumpBenchmark(
       child: const MaterialApp(home: CollectionsScreen()),
     ),
   );
-  await tester.pumpAndSettle();
+  await _pumpFixedFrames(tester);
 }
 
 final class _BenchmarkCollections extends Fake
@@ -555,4 +685,164 @@ final class _EmptyAnalysisRepository extends Fake
     String? afterProjectionId,
     int limit = 256,
   }) async => const <CollectionProjection>[];
+}
+
+/// Scenario E repository: twelve cards sharing one cover photo (or one
+/// distinct cover per card for the control), with no face anchors.
+final class _SharedCoverCollections extends Fake
+    implements CollectionsRepository {
+  _SharedCoverCollections({required int count, required this.sharedCover}) {
+    for (var i = 0; i < count; i++) {
+      final id = 'shared-${i.toString().padLeft(2, '0')}';
+      _names[id] = 'Shared ${i.toString().padLeft(2, '0')}';
+      _covers[id] = sharedCover ? 'asset-shared' : 'asset-$id';
+    }
+  }
+
+  final bool sharedCover;
+  final Map<String, String> _names = <String, String>{};
+  final Map<String, String> _covers = <String, String>{};
+  final StreamController<void> _changes = StreamController<void>.broadcast();
+  int memberCalls = 0;
+  int pageCollectionsRequests = 0;
+
+  List<String> get ids => _names.keys.toList()..sort();
+
+  Future<void> dispose() => _changes.close();
+  void notifyChange() => _changes.add(null);
+
+  /// Points one card at a new cover photo without touching the others.
+  void retargetCover(String id, String assetId) {
+    _covers[id] = assetId;
+  }
+
+  CollectionSummary _fresh(String id) => CollectionSummary(
+    collection: CollectionEntity(
+      id: id,
+      profileId: 'profile-1',
+      kind: CollectionKind.manual,
+      name: _names[id]!,
+      coverAssetId: _covers[id],
+      createdAt: DateTime.utc(2026),
+      updatedAt: DateTime.utc(2026),
+    ),
+    memberCount: 3,
+    availableCount: 3,
+  );
+
+  @override
+  Stream<void> watchCollectionChanges({required String profileId}) async* {
+    yield null;
+    yield* _changes.stream;
+  }
+
+  @override
+  Future<CollectionSummaryPage> pageCollections({
+    required String profileId,
+    String? afterCollectionId,
+    CollectionKind? kind,
+    String? nameQuery,
+    int limit = 100,
+  }) async {
+    pageCollectionsRequests++;
+    var result = ids.map(_fresh).toList(growable: false);
+    if (afterCollectionId != null) {
+      result = result
+          .where((s) => s.collection.id.compareTo(afterCollectionId) > 0)
+          .toList(growable: false);
+    }
+    final page = result.take(limit).toList(growable: false);
+    return CollectionSummaryPage(
+      collections: page,
+      nextCursor: result.length > limit ? page.last.collection.id : null,
+      hasMore: result.length > limit,
+    );
+  }
+
+  @override
+  Future<CollectionMember?> getMember({
+    required String profileId,
+    required String collectionId,
+    required String assetId,
+  }) async {
+    memberCalls++;
+    return CollectionMember(
+      asset: CollectionAssetRef(
+        assetId: assetId,
+        profileId: profileId,
+        mediaId: 'media-$collectionId',
+        path: '/profile-1/$assetId.jpg',
+        name: '$assetId.jpg',
+        revision: 'r1',
+        type: MediaType.image,
+        size: 100,
+        lastModified: DateTime.utc(2026),
+        directoryId: 'root-1',
+        availability: CollectionAssetAvailability.available,
+        lastObservedAt: DateTime.utc(2026),
+        bookmarkData: 'old-bookmark',
+      ),
+      contributions: const <CollectionMembershipContribution>[],
+    );
+  }
+
+  @override
+  Future<List<CollectionDecision>> getDecisions({
+    required String profileId,
+    CollectionDecisionKind? kind,
+  }) async => const <CollectionDecision>[];
+}
+
+Future<void> _pumpScenarioE(
+  WidgetTester tester, {
+  required _SharedCoverCollections repository,
+  required _BenchmarkCatalog catalog,
+  required _BenchmarkGrouping grouping,
+  required _BenchmarkPeople people,
+  required Stream<CollectionAnalysisProgress> progress,
+}) async {
+  await tester.pumpWidget(
+    ProviderScope(
+      overrides: <Override>[
+        activeProfileIdProvider.overrideWith(
+          () => ActiveProfileIdNotifier('profile-1'),
+        ),
+        collectionsRepositoryProvider.overrideWithValue(repository),
+        isarCollectionsRepositoryProvider.overrideWithValue(
+          _EmptyAnalysisRepository(),
+        ),
+        libraryMediaCatalogProvider.overrideWithValue(catalog),
+        collectionCoverCatalogGenerationProvider.overrideWith(
+          (ref) => Stream<int>.value(0),
+        ),
+        peopleOrganizationRepositoryProvider.overrideWithValue(people),
+        peopleGroupingServiceProvider.overrideWithValue(grouping),
+        collectionLifecycleStatusProvider.overrideWith(
+          (ref) => Stream<CollectionLifecycleState>.value(
+            const CollectionLifecycleState(profileId: 'profile-1', ready: true),
+          ),
+        ),
+        collectionAnalysisProgressProvider.overrideWith((ref) => progress),
+        collectionAnalysisSelectionProvider(
+          'profile-1',
+        ).overrideWith((ref) async => null),
+        peopleFaceCatalogGenerationProvider.overrideWith(
+          (ref) => Stream<int>.value(0),
+        ),
+        peopleSuggestionGenerationProvider(
+          'profile-1',
+        ).overrideWith((ref) => Stream<int>.value(0)),
+        peopleNamedSuggestionGenerationProvider(
+          'profile-1',
+        ).overrideWith((ref) => Stream<int>.value(0)),
+        trackedDirectoriesProvider.overrideWith((ref) async => const []),
+        thumbnailDiskCacheEnabledProvider.overrideWithValue(false),
+        thumbnailProvider.overrideWith(
+          (ref, request) async => throw StateError('No decoder in test'),
+        ),
+      ],
+      child: const MaterialApp(home: CollectionsScreen()),
+    ),
+  );
+  await _pumpFixedFrames(tester);
 }
