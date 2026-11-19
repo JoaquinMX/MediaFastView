@@ -54,6 +54,13 @@ class _SlideshowVideoPlayerState extends State<SlideshowVideoPlayer> {
   PlaybackSpeedApplier? _playbackSpeedApplier;
   bool _hasCompleted = false;
 
+  /// Terminal init-failure flag. Set once the active generation's controller
+  /// fails to initialize; it is view-model-local UI state (not a structural
+  /// revision bump) that swaps the endless spinner for a static error
+  /// affordance and stops all listener/progress activity for the failed
+  /// controller. Reset on every new init generation (path change / retry).
+  bool _hasInitFailed = false;
+
   /// Generation guard for async controller initialization. Each
   /// [_initializeController] run captures the generation it started with and
   /// abandons its work (disposing the controller it created) when a newer
@@ -154,6 +161,7 @@ class _SlideshowVideoPlayerState extends State<SlideshowVideoPlayer> {
     }
 
     _hasCompleted = false;
+    _hasInitFailed = false;
     _sentPosition = null;
     _sentDuration = null;
     _sentProgress = null;
@@ -268,9 +276,33 @@ class _SlideshowVideoPlayerState extends State<SlideshowVideoPlayer> {
         // disposed or abandoned, so there is nothing to report against.
         return;
       }
+      // Terminal failure for this generation: detach so no further listener
+      // emissions or progress publications fire, release the broken
+      // controller without stalling init (same no-stall rationale as above),
+      // and publish the static error affordance. No retry loop: a path change
+      // starts a fresh generation that resets [_hasInitFailed].
+      controller.removeListener(_onVideoUpdate);
+      _controller = null;
+      _playbackSpeedApplier?.dispose();
+      _playbackSpeedApplier = null;
+      unawaited(
+        controller.dispose().then(
+          (_) {},
+          onError: (Object disposeError) {
+            LoggingService.instance.error(
+              'Failed to dispose failed slideshow video for '
+              '${widget.media.path}: $disposeError',
+            );
+          },
+        ),
+      );
       LoggingService.instance.error(
         'Failed to initialize slideshow video for ${widget.media.path}: $error',
       );
+      _hasInitFailed = true;
+      if (mounted) {
+        setState(() {});
+      }
     }
   }
 
@@ -432,6 +464,18 @@ class _SlideshowVideoPlayerState extends State<SlideshowVideoPlayer> {
 
   @override
   Widget build(BuildContext context) {
+    // NOTE (round-2): init failure previously fell through to the spinner
+    // below (controller null / uninitialized), rendering an endless loading
+    // indicator for a dead player. The terminal [_hasInitFailed] state now
+    // renders a static error affordance instead: no spinner, no retry loop.
+    if (_hasInitFailed) {
+      return Center(
+        child: Semantics(
+          label: 'Video could not be loaded',
+          child: Icon(Icons.error_outline, size: 64, color: Colors.white),
+        ),
+      );
+    }
     final controller = _activeController;
     if (controller == null || !controller.value.isInitialized) {
       return const Center(

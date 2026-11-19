@@ -252,6 +252,63 @@ void main() {
     expect(find.byIcon(Icons.favorite), findsNWidgets(2));
   });
 
+  testWidgets('idle button does not rebuild during silent background refresh', (
+    tester,
+  ) async {
+    final favorites = _Favorites()..seedMedia(<String>['a']);
+    final media = _Media()
+      ..cache.addAll(<MediaEntity>[_media('a'), _media('b')]);
+    var aBuilds = 0;
+    var bBuilds = 0;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: <Override>[
+          favoritesRepositoryProvider.overrideWith(
+            (ref) => FavoritesRepositoryNotifier(favorites),
+          ),
+          favoriteMediaUseCaseProvider.overrideWithValue(
+            FavoriteMediaUseCase(media, GetMediaUseCase(media)),
+          ),
+        ],
+        child: MaterialApp(
+          home: Scaffold(
+            body: Column(
+              children: <Widget>[
+                _CountingButton(
+                  media: _media('a'),
+                  onBuild: () => aBuilds++,
+                ),
+                _CountingButton(
+                  media: _media('b'),
+                  onBuild: () => bBuilds++,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byIcon(Icons.favorite), findsOneWidget);
+    expect(find.byIcon(Icons.favorite_border), findsOneWidget);
+    final aBefore = aBuilds;
+    final bBefore = bBuilds;
+
+    // Silent background refresh: content already visible, so no loading
+    // flash and neither item's membership nor busy state flips.
+    final element = tester.element(find.byType(Scaffold));
+    final container = ProviderScope.containerOf(element);
+    await container
+        .read(favoritesViewModelProvider.notifier)
+        .loadFavorites();
+    await tester.pumpAndSettle();
+
+    expect(aBuilds, aBefore);
+    expect(bBuilds, bBefore);
+    expect(find.byIcon(Icons.favorite), findsOneWidget);
+    expect(find.byIcon(Icons.favorite_border), findsOneWidget);
+  });
+
   testWidgets('failed persistence does not report a successful inversion', (
     tester,
   ) async {

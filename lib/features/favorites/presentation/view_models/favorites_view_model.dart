@@ -206,15 +206,21 @@ class FavoritesViewModel extends StateNotifier<FavoritesState> {
     return _serialize(() async {
       _generation++;
       try {
-        final favorites = await _favoritesRepository.getFavorites();
-        if (favorites.isEmpty) {
+        // Typed id reads only: no hydrated FavoriteEntity fetch. Both lists
+        // are fetched concurrently, unioned, and removed in one typeless
+        // batch.
+        final results = await Future.wait(<Future<List<String>>>[
+          _favoritesRepository.getFavoriteMediaIds(),
+          _favoritesRepository.getFavoriteDirectoryIds(),
+        ]);
+        final ids = <String>{...results[0], ...results[1]};
+        if (ids.isEmpty) {
           if (mounted) {
             state = const FavoritesEmpty();
           }
           return;
         }
 
-        final ids = <String>{for (final fav in favorites) fav.itemId};
         _trackPending(ids, true);
         try {
           await _favoritesRepository.removeFavorites(ids.toList());
@@ -620,21 +626,39 @@ final favoritesPendingIdsProvider = StateProvider.autoDispose<Set<String>>(
 );
 
 /// Set-backed snapshot of favorited media ids from the latest loaded state.
+///
+/// Watches only the media id list via [ProviderContainer.select], so a
+/// directory-only change (same list identity) neither rebuilds this provider
+/// nor allocates a new set.
 final favoriteMediaIdsProvider = Provider.autoDispose<Set<String>>((ref) {
-  final state = ref.watch(favoritesViewModelProvider);
-  if (state is FavoritesLoaded) {
-    return Set<String>.unmodifiable(state.favorites);
+  final favorites = ref.watch(
+    favoritesViewModelProvider.select(
+      (state) => state is FavoritesLoaded ? state.favorites : const <String>[],
+    ),
+  );
+  if (favorites.isEmpty) {
+    return const <String>{};
   }
-  return const <String>{};
+  return Set<String>.unmodifiable(favorites);
 });
 
 /// Set-backed snapshot of favorited directory ids from the latest loaded state.
+///
+/// Watches only the directory id list via [ProviderContainer.select], so a
+/// media-only change (same list identity) neither rebuilds this provider
+/// nor allocates a new set.
 final favoriteDirectoryIdsProvider = Provider.autoDispose<Set<String>>((ref) {
-  final state = ref.watch(favoritesViewModelProvider);
-  if (state is FavoritesLoaded) {
-    return Set<String>.unmodifiable(state.directoryFavorites);
+  final directoryFavorites = ref.watch(
+    favoritesViewModelProvider.select(
+      (state) => state is FavoritesLoaded
+          ? state.directoryFavorites
+          : const <String>[],
+    ),
+  );
+  if (directoryFavorites.isEmpty) {
+    return const <String>{};
   }
-  return const <String>{};
+  return Set<String>.unmodifiable(directoryFavorites);
 });
 
 /// Membership selector for a single media id.
@@ -645,7 +669,9 @@ final isMediaFavoriteProvider = Provider.autoDispose.family<bool, String>((
   ref,
   itemId,
 ) {
-  return ref.watch(favoriteMediaIdsProvider).contains(itemId);
+  return ref.watch(
+    favoriteMediaIdsProvider.select((ids) => ids.contains(itemId)),
+  );
 });
 
 /// Membership selector for a single directory id.
@@ -656,7 +682,9 @@ final isDirectoryFavoriteProvider = Provider.autoDispose.family<bool, String>((
   ref,
   itemId,
 ) {
-  return ref.watch(favoriteDirectoryIdsProvider).contains(itemId);
+  return ref.watch(
+    favoriteDirectoryIdsProvider.select((ids) => ids.contains(itemId)),
+  );
 });
 
 /// True while a load is running without visible content yet.

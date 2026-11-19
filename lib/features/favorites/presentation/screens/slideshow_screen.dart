@@ -16,6 +16,16 @@ import '../view_models/slideshow_view_model.dart';
 import '../widgets/slideshow_overlay.dart';
 import '../widgets/slideshow_video_player.dart';
 
+/// Injectable clock for the controls-hide deadline. Production defaults to
+/// [DateTime.now]; tests override it with a steppable fake clock because
+/// `tester.pump` advances the fake-async timer queue without advancing wall
+/// time, so deadline arithmetic on [DateTime.now] could never be asserted in
+/// widget tests. This is file-local state, not widget API: the
+/// [SlideshowScreen] constructor is unchanged. Tests may reassign this seam
+/// only temporarily and MUST restore it in teardown.
+@visibleForTesting
+DateTime Function() slideshowControlsHideNow = DateTime.now;
+
 /// Full-screen slideshow screen for viewing favorite media items.
 class SlideshowScreen extends ConsumerStatefulWidget {
   const SlideshowScreen({super.key, required this.mediaList});
@@ -30,6 +40,20 @@ class _SlideshowScreenState extends ConsumerState<SlideshowScreen> {
   late final FocusNode _focusNode;
   bool _areControlsVisible = true;
   Timer? _controlsHideTimer;
+
+  /// Number of hide timers allocated by [_armControlsHideTimer].
+  ///
+  /// Test-only allocation evidence: rapid pointer activity must not churn
+  /// timers (zone interception cannot observe creations because re-arms
+  /// happen in timer-callback dispatch, not in the pumping zone), so widget
+  /// tests read this counter instead. Production behavior is unchanged.
+  @visibleForTesting
+  int get hideTimerCreations => _hideTimerCreations;
+  int _hideTimerCreations = 0;
+
+  /// The timer uses [_lastControlsActivity] to re-arm for the remaining window
+  /// when it fires early, so rapid pointer events allocate O(1) timers.
+  DateTime _lastControlsActivity = slideshowControlsHideNow();
   Duration _controlsHideDelay = AppConfig.defaultSlideshowControlsHideDelay;
   final ValueNotifier<Duration?> _seekNotifier = ValueNotifier(null);
 
@@ -58,6 +82,7 @@ class _SlideshowScreenState extends ConsumerState<SlideshowScreen> {
   @override
   void dispose() {
     _controlsHideTimer?.cancel();
+    _controlsHideTimer = null;
     _focusNode.dispose();
     // Screen-owned seek notifier: detach the view-model callback first so a
     // late seek can never touch the disposed notifier, then dispose it along
@@ -119,9 +144,11 @@ class _SlideshowScreenState extends ConsumerState<SlideshowScreen> {
       ),
     );
   }
+
   void _toggleControlsVisibility() {
     if (_areControlsVisible) {
       _controlsHideTimer?.cancel();
+      _controlsHideTimer = null;
       setState(() => _areControlsVisible = false);
     } else {
       setState(() => _areControlsVisible = true);
@@ -133,20 +160,64 @@ class _SlideshowScreenState extends ConsumerState<SlideshowScreen> {
     if (!_areControlsVisible) {
       setState(() => _areControlsVisible = true);
     }
-    _restartControlsHideTimer();
+    _noteControlsActivity();
+  }
+
+  /// Hot path: records activity and arms a timer only when none is
+  /// outstanding. The outstanding timer re-arms itself for the remainder if
+  /// it fires before the deadline (see [_onControlsHideTimerFired]).
+  void _noteControlsActivity() {
+    _lastControlsActivity = slideshowControlsHideNow();
+    if (_controlsHideTimer == null || !_controlsHideTimer!.isActive) {
+      _armControlsHideTimer();
+    }
+  }
+
+  /// Arms a single timer for the remaining inactivity window.
+  void _armControlsHideTimer() {
+    if (_controlsHideTimer?.isActive ?? false) {
+      return;
+    }
+    _hideTimerCreations++;
+    final remaining = SlideshowControlsHidePolicy.remainingDelay(
+      now: slideshowControlsHideNow(),
+      lastActivity: _lastControlsActivity,
+      hideDelay: _controlsHideDelay,
+    );
+    _controlsHideTimer = Timer(remaining, _onControlsHideTimerFired);
+  }
+
+  void _onControlsHideTimerFired() {
+    _controlsHideTimer = null;
+    final remaining = SlideshowControlsHidePolicy.remainingDelay(
+      now: slideshowControlsHideNow(),
+      lastActivity: _lastControlsActivity,
+      hideDelay: _controlsHideDelay,
+    );
+    if (remaining > Duration.zero) {
+      // Fired early: more activity arrived after arming. Re-arm for the
+      // remainder so hide lands on last-activity + delay. Routes through
+      // the single creation site so the allocation counter observes it.
+      _armControlsHideTimer();
+      return;
+    }
+    if (mounted) {
+      setState(() => _areControlsVisible = false);
+    }
   }
 
   bool get _shouldHideMouse =>
       !_areControlsVisible &&
       (Platform.isMacOS || Platform.isWindows || Platform.isLinux);
 
+  /// Cold path (init, hide-delay change, tap-to-show): resets the deadline to
+  /// now + delay and arms a fresh timer. Pointer activity must use
+  /// [_noteControlsActivity] instead so rapid hovers do not churn timers.
   void _restartControlsHideTimer() {
     _controlsHideTimer?.cancel();
-    _controlsHideTimer = Timer(_controlsHideDelay, () {
-      if (mounted) {
-        setState(() => _areControlsVisible = false);
-      }
-    });
+    _controlsHideTimer = null;
+    _lastControlsActivity = slideshowControlsHideNow();
+    _armControlsHideTimer();
   }
 
   void _handlePlayPause() {
@@ -278,6 +349,30 @@ class _SlideshowScreenState extends ConsumerState<SlideshowScreen> {
   }
 }
 
+/// Pure deadline arithmetic for the controls-hide timer.
+///
+/// [remainingDelay] returns `hideDelay - (now - lastActivity)`, clamped to
+/// the interval from zero to [hideDelay]. The state keeps a deadline
+/// and a single outstanding [Timer]; pointer activity only refreshes
+/// `lastActivity`, and the timer callback re-arms for [remainingDelay] when
+/// it fires early, so hide lands on last-activity + delay.
+abstract final class SlideshowControlsHidePolicy {
+  /// Remaining time until `lastActivity + hideDelay`, clamped to [hideDelay].
+  static Duration remainingDelay({
+    required DateTime now,
+    required DateTime lastActivity,
+    required Duration hideDelay,
+  }) {
+    var remaining = hideDelay - now.difference(lastActivity);
+    if (remaining.isNegative) {
+      remaining = Duration.zero;
+    }
+    if (remaining > hideDelay) {
+      remaining = hideDelay;
+    }
+    return remaining;
+  }
+}
 
 /// Decode policy for full-screen still images.
 ///
@@ -343,9 +438,7 @@ class _SlideshowMediaHost extends ConsumerWidget {
     ref.watch(
       slideshowViewModelProvider(mediaList).select((s) => s.structuralKey),
     );
-    final viewModel = ref.read(
-      slideshowViewModelProvider(mediaList).notifier,
-    );
+    final viewModel = ref.read(slideshowViewModelProvider(mediaList).notifier);
     final currentMedia = viewModel.currentMedia;
 
     if (currentMedia == null) {
@@ -413,9 +506,7 @@ class _SlideshowOverlayHost extends ConsumerWidget {
     ref.watch(
       slideshowViewModelProvider(mediaList).select((s) => s.structuralKey),
     );
-    final viewModel = ref.read(
-      slideshowViewModelProvider(mediaList).notifier,
-    );
+    final viewModel = ref.read(slideshowViewModelProvider(mediaList).notifier);
     final snapshot = ref.read(slideshowViewModelProvider(mediaList));
     return SlideshowOverlay(
       state: snapshot,

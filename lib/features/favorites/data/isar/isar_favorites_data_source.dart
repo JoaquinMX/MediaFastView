@@ -9,9 +9,8 @@ import '../models/favorite_model.dart';
 import 'favorite_collection.dart';
 
 /// Signature for constructing a [FavoriteCollectionStore] bound to Isar.
-typedef FavoriteCollectionStoreBuilder = FavoriteCollectionStore Function(
-  IsarDatabase database,
-);
+typedef FavoriteCollectionStoreBuilder =
+    FavoriteCollectionStore Function(IsarDatabase database);
 
 /// Data source that persists favorites using Isar collections.
 ///
@@ -24,11 +23,11 @@ class IsarFavoritesDataSource {
     FavoriteCollectionStoreBuilder? favoriteStoreBuilder,
     MediaCollectionStoreBuilder? mediaStoreBuilder,
     DirectoryCollectionStoreBuilder? directoryStoreBuilder,
-  })  : _favoriteStoreBuilder =
-            favoriteStoreBuilder ?? _defaultFavoriteStoreBuilder,
-        _mediaStoreBuilder = mediaStoreBuilder ?? _defaultMediaStoreBuilder,
-        _directoryStoreBuilder =
-            directoryStoreBuilder ?? _defaultDirectoryStoreBuilder;
+  }) : _favoriteStoreBuilder =
+           favoriteStoreBuilder ?? _defaultFavoriteStoreBuilder,
+       _mediaStoreBuilder = mediaStoreBuilder ?? _defaultMediaStoreBuilder,
+       _directoryStoreBuilder =
+           directoryStoreBuilder ?? _defaultDirectoryStoreBuilder;
 
   final IsarDatabase _database;
 
@@ -39,11 +38,22 @@ class IsarFavoritesDataSource {
   final MediaCollectionStoreBuilder _mediaStoreBuilder;
   final DirectoryCollectionStoreBuilder _directoryStoreBuilder;
 
-  late final FavoriteCollectionStore _favoriteStore =
-      _favoriteStoreBuilder(_database);
+  /// Maximum concurrent link/resolution reads issued in one window.
+  ///
+  /// Both [_mapModels] and [_resolveFavoriteIds] fan out independent reads;
+  /// they proceed in sequential chunks of at most this size so a large batch
+  /// (e.g. thousands of ids via clear-all flows) cannot open unbounded
+  /// concurrent queries. Within each chunk reads still run concurrently via
+  /// [Future.wait]; chunks concatenate in order.
+  static const int resolveBatchSize = 32;
+
+  late final FavoriteCollectionStore _favoriteStore = _favoriteStoreBuilder(
+    _database,
+  );
   late final MediaCollectionStore _mediaStore = _mediaStoreBuilder(_database);
-  late final DirectoryCollectionStore _directoryStore =
-      _directoryStoreBuilder(_database);
+  late final DirectoryCollectionStore _directoryStore = _directoryStoreBuilder(
+    _database,
+  );
 
   /// Retrieves this profile's favorites sorted by creation time.
   Future<List<FavoriteModel>> getFavorites() async {
@@ -67,7 +77,8 @@ class IsarFavoritesDataSource {
   /// Deletes by profile rather than clearing the collection — a bare `clear()`
   /// here would wipe every other profile's favorites too.
   Future<void> saveFavorites(List<FavoriteModel> favorites) async {
-    final collections = await _mapModels(favorites);
+    final deduped = _dedupeByNaturalKey(favorites, profileId);
+    final collections = await _mapModels(deduped);
     await _executeSafely(() async {
       await _favoriteStore.writeTxn(() async {
         await _favoriteStore.deleteByProfileId(profileId);
@@ -85,27 +96,26 @@ class IsarFavoritesDataSource {
 
   /// Adds multiple [favorites] ensuring existing entries are replaced.
   ///
-  /// A single bulk write replaces the per-row puts: repeats of one natural key
-  /// collapse to the last occurrence first, matching sequential-put last-wins
-  /// semantics while touching each row once.
+  /// Inputs are deduped by the target profile's natural key *before* link
+  /// resolution, so repeats never pay for media/directory lookups: only
+  /// survivors are mapped. First-key position is retained with last-value
+  /// wins, matching sequential-put equivalence while touching each row once.
   Future<void> addFavorites(List<FavoriteModel> favorites) async {
     if (favorites.isEmpty) {
       return;
     }
 
-    final collections = await _mapModels(favorites);
+    final deduped = _dedupeByNaturalKey(favorites, profileId);
+    final collections = await _mapModels(deduped);
     await _executeSafely(() async {
       await _favoriteStore.writeTxn(() async {
-        await _favoriteStore.putAll(_dedupeByNaturalKey(collections));
+        await _favoriteStore.putAll(collections);
       });
     }, 'Failed to add favorites');
   }
 
   /// Removes the favorite identified by [itemId].
-  Future<void> removeFavorite(
-    String itemId, {
-    FavoriteItemType? type,
-  }) async {
+  Future<void> removeFavorite(String itemId, {FavoriteItemType? type}) async {
     await removeFavorites(<String>[itemId], type: type);
   }
 
@@ -135,7 +145,11 @@ class IsarFavoritesDataSource {
   ///
   /// A typed removal addresses rows directly through the deterministic
   /// composite id; a typeless one fans out across both types first, so the
-  /// write txn never has to read. Inputs are deduplicated either way.
+  /// write txn never has to read. Inputs are deduplicated either way. The
+  /// typeless fan-out is processed in sequential chunks of at most
+  /// [resolveBatchSize]: lookups within a chunk run concurrently and the
+  /// results are unioned (order-independent), while chunks run one after
+  /// another to bound peak concurrency.
   ///
   /// Read-your-write note: ids resolved here can go stale if a concurrent
   /// writer adds the same natural key between resolution and `deleteByIds`
@@ -151,14 +165,28 @@ class IsarFavoritesDataSource {
   ) async {
     await _ensureReady();
     if (type != null) {
-      return itemIds.toSet()
+      return itemIds
+          .toSet()
           .map((itemId) => favoriteCollectionId(profileId, itemId, type))
           .toList(growable: false);
     }
+    final uniqueIds = itemIds.toSet();
+    if (uniqueIds.isEmpty) {
+      return const <Id>[];
+    }
+    final uniqueList = uniqueIds.toList(growable: false);
     final ids = <Id>{};
-    for (final itemId in itemIds.toSet()) {
-      final matches = await _favoriteStore.getByItemId(profileId, itemId);
-      ids.addAll(matches.map((collection) => collection.id));
+    for (var start = 0; start < uniqueList.length; start += resolveBatchSize) {
+      final end = (start + resolveBatchSize < uniqueList.length)
+          ? start + resolveBatchSize
+          : uniqueList.length;
+      final chunk = uniqueList.sublist(start, end);
+      final matches = await Future.wait(
+        chunk.map((itemId) => _favoriteStore.getByItemId(profileId, itemId)),
+      );
+      for (final rows in matches) {
+        ids.addAll(rows.map((collection) => collection.id));
+      }
     }
     return ids.toList(growable: false);
   }
@@ -192,14 +220,14 @@ class IsarFavoritesDataSource {
   }
 
   /// Checks whether [itemId] is marked as favorite optionally scoping by [type].
-  Future<bool> isFavorite(
-    String itemId, {
-    FavoriteItemType? type,
-  }) async {
+  Future<bool> isFavorite(String itemId, {FavoriteItemType? type}) async {
     await _ensureReady();
     if (type != null) {
-      final existing =
-          await _favoriteStore.getByCompositeId(profileId, itemId, type);
+      final existing = await _favoriteStore.getByCompositeId(
+        profileId,
+        itemId,
+        type,
+      );
       return existing != null;
     }
     final matches = await _favoriteStore.getByItemId(profileId, itemId);
@@ -237,8 +265,11 @@ class IsarFavoritesDataSource {
   }) async {
     await _ensureReady();
     try {
-      final collections =
-          await _favoriteStore.getAddedAfter(profileId, threshold, type: type);
+      final collections = await _favoriteStore.getAddedAfter(
+        profileId,
+        threshold,
+        type: type,
+      );
       collections.sort((a, b) => a.addedAt.compareTo(b.addedAt));
       return collections
           .map((collection) => collection.toModel())
@@ -304,26 +335,36 @@ class IsarFavoritesDataSource {
 
   /// Collapses repeats of one natural key to the last occurrence.
   ///
-  /// The composite unique index would replace them on write anyway; deduping
-  /// first keeps the batch to one row per key with last-wins semantics, the
-  /// same outcome sequential puts produced.
-  static List<FavoriteCollection> _dedupeByNaturalKey(
-    List<FavoriteCollection> collections,
+  /// Runs on the input models *before* link resolution so duplicates never
+  /// pay for media/directory lookups. Keyed by the target [profileId] —
+  /// not the model's own field — because writes are stamped with the data
+  /// source's profile on mapping. The composite unique index would replace
+  /// repeats on write anyway; deduping first keeps the batch to one row per
+  /// key with last-wins semantics, the same outcome sequential puts produced.
+  /// First-key position is retained (a re-assignment does not move the key),
+  /// so the surviving rows stay in first-seen order.
+  static List<FavoriteModel> _dedupeByNaturalKey(
+    List<FavoriteModel> favorites,
+    String profileId,
   ) {
-    if (collections.length < 2) {
-      return collections;
+    if (favorites.length < 2) {
+      return favorites;
     }
-    final unique = <String, FavoriteCollection>{};
-    for (final collection in collections) {
-      unique[favoriteKey(
-        collection.profileId,
-        collection.itemId,
-        collection.itemType,
-      )] = collection;
+    final unique = <String, FavoriteModel>{};
+    for (final favorite in favorites) {
+      unique[favoriteKey(profileId, favorite.itemId, favorite.itemType)] =
+          favorite;
     }
     return unique.values.toList(growable: false);
   }
 
+  /// Maps models to collections, resolving media/directory links.
+  ///
+  /// Link lookups are independent per row, so each chunk of at most
+  /// [resolveBatchSize] rows runs concurrently via [Future.wait] while chunks
+  /// run sequentially to bound peak concurrency. Chunk results concatenate
+  /// in input order, so output order is preserved exactly as a single
+  /// unbounded [Future.wait] would produce.
   Future<List<FavoriteCollection>> _mapModels(
     List<FavoriteModel> favorites,
   ) async {
@@ -332,8 +373,14 @@ class IsarFavoritesDataSource {
     }
     await _ensureReady();
     final mapped = <FavoriteCollection>[];
-    for (final favorite in favorites) {
-      mapped.add(await _mapModel(favorite));
+    for (var start = 0; start < favorites.length; start += resolveBatchSize) {
+      final end = (start + resolveBatchSize < favorites.length)
+          ? start + resolveBatchSize
+          : favorites.length;
+      final chunk = await Future.wait(
+        favorites.sublist(start, end).map(_mapModel),
+      );
+      mapped.addAll(chunk);
     }
     return mapped;
   }
@@ -346,12 +393,14 @@ class IsarFavoritesDataSource {
     final collection = favorite.copyWith(profileId: profileId).toCollection();
     switch (favorite.itemType) {
       case FavoriteItemType.media:
-        collection.media.value =
-            await _mediaStore.getByMediaId(favorite.itemId);
+        collection.media.value = await _mediaStore.getByMediaId(
+          favorite.itemId,
+        );
         break;
       case FavoriteItemType.directory:
-        collection.directory.value =
-            await _directoryStore.getByDirectoryId(favorite.itemId);
+        collection.directory.value = await _directoryStore.getByDirectoryId(
+          favorite.itemId,
+        );
         break;
     }
     return collection;
@@ -393,7 +442,6 @@ class IsarFavoritesDataSource {
   ) {
     return IsarDirectoryCollectionStore(database);
   }
-
 }
 
 /// Contract abstracting access to persisted [FavoriteCollection] records.
@@ -597,11 +645,7 @@ class IsarFavoriteCollectionStore
     if (type != null) {
       query = query.itemTypeEqualTo(type);
     }
-    return query
-        .sortByAddedAt()
-        .thenByItemId()
-        .thenByItemType()
-        .findAll();
+    return query.sortByAddedAt().thenByItemId().thenByItemType().findAll();
   }
 
   @override
