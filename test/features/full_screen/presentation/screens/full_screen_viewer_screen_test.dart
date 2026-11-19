@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mockito/mockito.dart';
 
+import 'package:media_fast_view/core/utils/batch_update_result.dart';
 import 'package:media_fast_view/features/full_screen/domain/entities/viewer_state_entity.dart';
 import 'package:media_fast_view/features/full_screen/presentation/screens/full_screen_viewer_screen.dart';
 import 'package:media_fast_view/features/full_screen/presentation/view_models/full_screen_view_model.dart';
@@ -15,6 +16,7 @@ import 'package:media_fast_view/features/full_screen/presentation/widgets/full_s
 import 'package:media_fast_view/features/media_library/domain/entities/media_entity.dart';
 import 'package:media_fast_view/features/settings/domain/entities/playback_settings.dart';
 import 'package:media_fast_view/features/tagging/domain/entities/tag_entity.dart';
+import 'package:media_fast_view/features/tagging/presentation/widgets/tag_chip.dart';
 import 'package:media_fast_view/shared/providers/active_profile_provider.dart';
 import 'package:media_fast_view/shared/widgets/media_progress_indicator.dart';
 
@@ -325,6 +327,67 @@ void main() {
 
     await tester.pumpWidget(const SizedBox());
     await tester.pump();
+  });
+
+  testWidgets('tag edit flips the metadata chip after ticks did not', (
+    tester,
+  ) async {
+    // Pins the identity-select contract at widget level: position ticks
+    // reuse the identical tagIds list (no metadata rebuild), while a tag
+    // edit installs a new list and the TagOverlay chip flips to selected.
+    final tag = TagEntity(
+      id: 'tag-1',
+      name: 'Pinned',
+      color: 0xFF0000FF,
+      createdAt: DateTime.utc(2026),
+    );
+    final favorites = MockFavoritesRepository();
+    final tags = MockTagLookup();
+    final assign = MockAssignTagUseCase();
+    final tagCache = MockTagCacheRefresher();
+    when(favorites.isFavorite(any)).thenAnswer((_) async => false);
+    when(tags.getAllTags()).thenAnswer((_) async => [tag]);
+    when(tags.getTagsByIds(any)).thenAnswer((_) async => [tag]);
+    when(assign.setTagsForMedia(any, any)).thenAnswer(
+      (_) async => const BatchUpdateResult(successfulIds: ['t-a.png']),
+    );
+    when(tags.refresh()).thenAnswer((_) async {});
+    when(tagCache.refresh()).thenAnswer((_) async {});
+    final viewModel = FullScreenViewModel(
+      MockLoadMediaForViewingUseCase(),
+      MockFavoritesViewModel(),
+      favorites,
+      assign,
+      tags,
+      tagCache,
+      const PlaybackSettings(
+        autoplayVideos: false,
+        loopVideos: false,
+        startMuted: false,
+      ),
+    );
+    final items = [await fileMedia(tester, 't-a.png')];
+    await pumpDirectoryViewer(tester, viewModel, items);
+
+    TagChip chip() =>
+        tester.widget<TagChip>(find.byKey(const ValueKey('tag_overlay_tag-1')));
+    expect(chip().selected, isFalse);
+    final chipBeforeTicks = chip();
+
+    viewModel.updateVideoPosition(const Duration(seconds: 1));
+    viewModel.updateVideoPosition(const Duration(seconds: 2));
+    await tester.pump();
+    expect(chip().selected, isFalse);
+    // No metadata rebuild across ticks: the same chip instance survives.
+    expect(identical(chip(), chipBeforeTicks), isTrue);
+
+    await tester.runAsync(
+      () => viewModel.setTagsForCurrentMedia(const ['tag-1']),
+    );
+    await tester.pump();
+    final loaded = viewModel.state as FullScreenLoaded;
+    expect(loaded.currentMedia.tagIds, ['tag-1']);
+    expect(chip().selected, isTrue);
   });
 
   testWidgets('fresh notifier initializes from initState without priming', (

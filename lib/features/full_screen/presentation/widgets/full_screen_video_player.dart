@@ -42,7 +42,7 @@ class FullScreenVideoPlayer extends StatefulWidget {
   final ValueChanged<bool> onPlayingStateUpdate;
   final PlaybackSpeedRejectedCallback? onPlaybackSpeedRejected;
 
-  /// P1 contract — active-player input (optional).
+  /// Optional active-player input.
   ///
   /// Names the media item the shared player should currently drive. Null
   /// (the default) means "drive the on-screen media" (see
@@ -93,7 +93,8 @@ class FullScreenVideoPlayerState extends State<FullScreenVideoPlayer>
   // init clears it, while stop-during-init suppresses that media's autoplay.
   bool _appActive = true;
   bool _stopRequested = false;
-  String? _stopRequestedMediaKey;
+  String? _stopRequestedMediaId;
+  String? _stopRequestedMediaPath;
   bool _disposed = false;
 
   @override
@@ -153,7 +154,8 @@ class FullScreenVideoPlayerState extends State<FullScreenVideoPlayer>
     final explicitPlayIntent = widget.isPlaying && !oldWidget.isPlaying;
     if (explicitPlayIntent) {
       _stopRequested = false;
-      _stopRequestedMediaKey = null;
+      _stopRequestedMediaId = null;
+      _stopRequestedMediaPath = null;
     }
 
     if (widget.media.id != oldWidget.media.id ||
@@ -221,14 +223,14 @@ class FullScreenVideoPlayerState extends State<FullScreenVideoPlayer>
     );
   }
 
-  static String _mediaKey(MediaEntity media) => '${media.id}\n${media.path}';
-
   bool _isMediaCurrent(MediaEntity media) {
     return widget.media.id == media.id && widget.media.path == media.path;
   }
 
   bool _stopRequestedFor(MediaEntity media) {
-    return _stopRequested && _stopRequestedMediaKey == _mediaKey(media);
+    return _stopRequested &&
+        _stopRequestedMediaId == media.id &&
+        _stopRequestedMediaPath == media.path;
   }
 
   bool _attemptCurrent(int generation, MediaEntity media) {
@@ -313,7 +315,8 @@ class FullScreenVideoPlayerState extends State<FullScreenVideoPlayer>
     // A stop issued for previous media does not suppress this attempt.
     if (_stopRequested && !_stopRequestedFor(media)) {
       _stopRequested = false;
-      _stopRequestedMediaKey = null;
+      _stopRequestedMediaId = null;
+      _stopRequestedMediaPath = null;
     }
 
     if (recreateController || _controller == null) {
@@ -632,7 +635,8 @@ class FullScreenVideoPlayerState extends State<FullScreenVideoPlayer>
       return;
     }
     _stopRequested = true;
-    _stopRequestedMediaKey = _mediaKey(widget.media);
+    _stopRequestedMediaId = widget.media.id;
+    _stopRequestedMediaPath = widget.media.path;
     // Do NOT bump the init generation here: every play site already honors
     // the stop request via _stopRequestedFor, and invalidating the in-flight
     // init would prevent this media from ever installing (it must still

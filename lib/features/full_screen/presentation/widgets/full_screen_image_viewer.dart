@@ -13,9 +13,8 @@ import 'full_screen_image_provider.dart';
 /// [MediaQuery]. Fitting stays [BoxFit.contain]; zoom and the error surface
 /// are unchanged.
 ///
-/// P3 contract: [activeMediaId] is the optional active-player input. It is a
-/// no-op for still images (there is no player to gate) and defaults to null,
-/// so this widget behaves sanely whether or not P3's input has landed.
+/// [activeMediaId] names the media the shared player should drive. It is a
+/// no-op for still images (there is no player to gate) and defaults to null.
 class FullScreenImageViewer extends StatelessWidget {
   const FullScreenImageViewer({
     super.key,
@@ -32,7 +31,7 @@ class FullScreenImageViewer extends StatelessWidget {
   /// the viewport and DPR.
   final int? cacheWidthOverride;
 
-  /// P3 active-player input. Optional no-op for images; defaults to null.
+  /// Active-player input. Optional no-op for images; defaults to null.
   final String? activeMediaId;
 
   @override

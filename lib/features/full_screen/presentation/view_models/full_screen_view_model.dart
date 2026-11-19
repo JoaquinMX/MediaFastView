@@ -1134,6 +1134,10 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
     final updatedTagIds = List<String>.unmodifiable(sanitizedTagIds);
     final previousTagSet = media.tagIds.toSet();
     final newTagSet = sanitizedTagIds;
+    // Content-identical save: the durable write and cache refreshes below
+    // still run (they also pick up external edits), but no state is emitted
+    // so identity-based selects correctly report no change — matching the
+    // old join-based behavior where an equal join never rebuilt.
 
     try {
       await _assignTagUseCase.setTagsForMedia([media.id], updatedTagIds);
@@ -1150,13 +1154,18 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
           removedCount: previousTagSet.difference(newTagSet).length,
         );
       }
-      _syncPagedWindowMedia(media.id, updatedMedia);
+      final tagsUnchanged =
+          newTagSet.length == previousTagSet.length &&
+          newTagSet.containsAll(previousTagSet);
+      if (!tagsUnchanged) {
+        _syncPagedWindowMedia(media.id, updatedMedia);
 
-      state = currentState.copyWith(
-        mediaList: updatedMediaList,
-        currentMediaTags: resolvedTags,
-        shortcutTags: shortcutTags,
-      );
+        state = currentState.copyWith(
+          mediaList: updatedMediaList,
+          currentMediaTags: resolvedTags,
+          shortcutTags: shortcutTags,
+        );
+      }
 
       await _refreshTagCaches();
 

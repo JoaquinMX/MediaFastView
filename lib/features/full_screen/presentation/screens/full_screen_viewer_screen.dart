@@ -81,20 +81,14 @@ class FullScreenViewerScreen extends ConsumerStatefulWidget {
   final List<DirectoryNavigationTarget>? siblingDirectories;
   final int? currentDirectoryIndex;
 
-  /// P2 contract — neighbor getter (consumption side, optional).
-  ///
-  /// When P2 lands a dedicated `FullScreenViewModel.adjacentMedia(offset)`
-  /// getter, callers may inject it here as `((offset) => ...)`; while the
-  /// input is deferred, null falls back to reading the loaded media list
-  /// directly (see [resolveFullScreenNeighbor]). Never required for this
-  /// partition to compile or behave sanely.
+  /// Optional neighbor getter for precaching (usually
+  /// `viewModel.neighborMediaGetter`). Null falls back to reading the
+  /// loaded media list directly (see [resolveFullScreenNeighbor]).
   final MediaEntity? Function(int offset)? neighborMediaGetter;
 
-  /// P3 contract — active-player input (consumption side, optional).
-  ///
   /// Names the media item the shared player should currently drive. Null
-  /// (the default while P3's input is deferred) is a no-op that drives the
-  /// on-screen media (see [shouldDriveFullScreenPlayer]).
+  /// (the default) is a no-op that drives the on-screen media (see
+  /// [shouldDriveFullScreenPlayer]).
   final String? activePlayerMediaId;
 
   @override
@@ -188,11 +182,13 @@ class _FullScreenViewerScreenState
       ),
     );
     // Neighbor precache trigger: identity key only. Position ticks and hover
-    // leave the key unchanged, so they never reschedule precache.
-    ref.listen<String?>(
+    // leave the key unchanged, so they never reschedule precache. The key is
+    // a record (value equality, no per-evaluation string interpolation) since
+    // this select re-evaluates on every state emission including ticks.
+    ref.listen<({String id, String path})?>(
       fullScreenViewModelProvider.select(
         (state) => state is FullScreenLoaded
-            ? '${state.currentMedia.id}\n${state.currentMedia.path}'
+            ? (id: state.currentMedia.id, path: state.currentMedia.path)
             : null,
       ),
       (previous, next) {
@@ -374,10 +370,16 @@ class _FullScreenViewerScreenState
     });
   }
 
-  /// Media surface subtree. Selects identity (id/path/type/tag list) plus the
-  /// playback settings the player must observe — never position/duration, so
-  /// ticks rebuild only the timeline overlay. Same-ID path or tag changes
-  /// still rebuild via the path and tag key (not MediaEntity equality).
+  /// Media surface subtree. Selects identity (id/path/type/tag-list
+  /// instance) plus the playback settings the player must observe — never
+  /// position/duration, so ticks rebuild only the timeline overlay.
+  /// Same-ID path or tag changes still rebuild: a path change swaps the
+  /// path value and every tag mutation installs a new tagIds list instance
+  /// (see TagMutationService.toggleTagForMedia and
+  /// FullScreenViewModel.setTagsForCurrentMedia), while position-only
+  /// updates reuse the identical list via copyWith — so selecting the list
+  /// itself (identity equality) fires exactly when tags change and costs no
+  /// per-tick join allocation.
   Widget _buildMediaContent() {
     return Consumer(
       builder: (context, ref, _) {
@@ -388,7 +390,7 @@ class _FullScreenViewerScreenState
                     id: state.currentMedia.id,
                     path: state.currentMedia.path,
                     type: state.currentMedia.type,
-                    tagKey: state.currentMedia.tagIds.join('\x1f'),
+                    tagIds: state.currentMedia.tagIds,
                     isPlaying: state.isPlaying,
                     isMuted: state.isMuted,
                     isLooping: state.isLooping,
@@ -850,8 +852,8 @@ class _FullScreenViewerScreenState
             child: CircularProgressIndicator(color: Colors.white),
           );
         }
-        // P3 consumption: only drive the player for the active item; the
-        // default null input keeps driving the on-screen media.
+        // Only drive the player for the active item; the default null
+        // input keeps driving the on-screen media.
         final drivePlayer = shouldDriveFullScreenPlayer(
           currentMediaId: media.id,
           activeMediaId: widget.activePlayerMediaId,

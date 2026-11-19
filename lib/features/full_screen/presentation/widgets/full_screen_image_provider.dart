@@ -44,15 +44,12 @@ bool isFullScreenImagePrecachable(MediaEntity media) {
   return media.type == MediaType.image;
 }
 
-/// P2 contract — neighbor getter (consumption side).
+/// Neighbor resolution for precaching.
 ///
 /// Returns the eligible image neighbor at [currentIndex] + [offset], or null
-/// when out of range or not precachable. P2 may land a dedicated
-/// `FullScreenViewModel.adjacentMedia(int offset)` getter; pass it as
-/// [neighborGetter] and it is preferred, with a defensive fallback to the
-/// plain [mediaList] read so this partition behaves sanely while that input
-/// is deferred. Any throw from the injected getter also falls back instead of
-/// breaking the viewer.
+/// when out of range or not precachable. A null [neighborGetter] (or one that
+/// throws) falls back to the plain [mediaList] read. A non-null getter
+/// returning null means "no eligible neighbor".
 MediaEntity? resolveFullScreenNeighbor({
   required List<MediaEntity> mediaList,
   required int currentIndex,
@@ -65,7 +62,7 @@ MediaEntity? resolveFullScreenNeighbor({
       if (viaGetter != null) {
         return isFullScreenImagePrecachable(viaGetter) ? viaGetter : null;
       }
-      // A landed getter returning null means "no eligible neighbor".
+      // A getter returning null means "no eligible neighbor".
       return null;
     } catch (_) {
       // Fall through to the list-based fallback.
@@ -79,14 +76,11 @@ MediaEntity? resolveFullScreenNeighbor({
   return isFullScreenImagePrecachable(candidate) ? candidate : null;
 }
 
-/// P3 contract — active-player input (consumption side).
+/// Whether [currentMediaId] is the item the shared player should drive.
 ///
-/// P3 may land an `activeMediaId` (or similarly named) input identifying which
-/// media the shared player should currently drive. `null` (the default while
-/// that input is deferred) means "drive the on-screen media", which preserves
-/// today's behavior. Returns false when a deferred input names a different
-/// item, in which case callers should pause/not start playback for
-/// [currentMediaId].
+/// A null [activeMediaId] (the default) means "drive the on-screen media".
+/// Returns false when a non-null id names a different item, in which case
+/// callers should pause/not start playback for [currentMediaId].
 bool shouldDriveFullScreenPlayer({
   required String currentMediaId,
   String? activeMediaId,

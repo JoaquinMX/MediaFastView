@@ -121,6 +121,73 @@ void main() {
     verify(tagCacheRefresher.refresh()).called(1);
   });
 
+  test(
+    'timeline-only updates reuse the tagIds list; tag edits install a new one',
+    () async {
+      // Identity-select contract for the media-surface and metadata selects:
+      // they watch the tagIds list instance (identity equality) instead of a
+      // per-tick join, so ticks must reuse it and tag edits must replace it.
+      final item = media('media-1');
+      final tag = TagEntity(
+        id: 'tag-1',
+        name: 'Favorite',
+        color: 0xFF0000FF,
+        createdAt: DateTime(2023, 1, 1),
+      );
+      viewModel.state = loadedState([item]);
+
+      final before = (viewModel.state as FullScreenLoaded).currentMedia.tagIds;
+      viewModel.updateVideoPosition(const Duration(seconds: 1));
+      viewModel.updateVideoDuration(const Duration(seconds: 5));
+      viewModel.updatePlayingState(true);
+      final afterTicks = viewModel.state as FullScreenLoaded;
+      expect(afterTicks.currentPosition, const Duration(seconds: 1));
+      expect(identical(afterTicks.currentMedia.tagIds, before), isTrue);
+
+      when(
+        assignTagUseCase.assignTagToMedia(item.id, tag),
+      ).thenAnswer((_) async {});
+      when(tagLookup.getTagsByIds(['tag-1'])).thenAnswer((_) async => [tag]);
+      when(tagLookup.refresh()).thenAnswer((_) async {});
+      when(tagCacheRefresher.refresh()).thenAnswer((_) async {});
+
+      final result = await viewModel.toggleTagOnCurrentMedia(tag);
+      expect(result.outcome, TagMutationOutcome.added);
+      final afterEdit = viewModel.state as FullScreenLoaded;
+      expect(afterEdit.currentMedia.tagIds, ['tag-1']);
+      expect(identical(afterEdit.currentMedia.tagIds, before), isFalse);
+    },
+  );
+
+  test(
+    'setTagsForCurrentMedia with identical tags emits no new state',
+    () async {
+      // No-op saves keep the durable write + cache refreshes (they also pick
+      // up external edits) but must not emit: identity-based selects would
+      // otherwise rebuild once where the old join-based select would not.
+      final item = media('media-1', tagIds: const ['tag-1']);
+      viewModel.state = loadedState([item]);
+
+      when(assignTagUseCase.setTagsForMedia(any, any)).thenAnswer(
+        (_) async => const BatchUpdateResult(successfulIds: ['media-1']),
+      );
+      when(
+        tagLookup.getTagsByIds(any),
+      ).thenAnswer((_) async => const <TagEntity>[]);
+      when(tagLookup.refresh()).thenAnswer((_) async {});
+      when(tagCacheRefresher.refresh()).thenAnswer((_) async {});
+
+      final before = viewModel.state;
+      final result = await viewModel.setTagsForCurrentMedia(const ['tag-1']);
+
+      expect(result.addedCount, 0);
+      expect(result.removedCount, 0);
+      expect(identical(viewModel.state, before), isTrue);
+      verify(assignTagUseCase.setTagsForMedia(any, any)).called(1);
+      verify(tagCacheRefresher.refresh()).called(1);
+    },
+  );
+
   test('toggleTagOnCurrentMedia removes tag and refreshes caches', () async {
     final tag = TagEntity(
       id: 'tag-1',

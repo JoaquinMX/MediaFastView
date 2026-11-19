@@ -7,16 +7,4 @@ abstract class MediaViewerRepository {
 
   /// Get media by ID
   Future<MediaEntity?> getMediaById(String mediaId);
-
-  /// Navigate to next media in the list
-  Future<MediaEntity?> getNextMedia(
-    String currentMediaId,
-    List<String> mediaIds,
-  );
-
-  /// Navigate to previous media in the list
-  Future<MediaEntity?> getPreviousMedia(
-    String currentMediaId,
-    List<String> mediaIds,
-  );
 }
