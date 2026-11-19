@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
@@ -210,21 +211,43 @@ class ThumbnailDiskCache {
     }
   }
 
+  /// How many file sizes are statted concurrently by [sizeInBytes].
+  static const int _sizeStatConcurrency = 32;
+
   Future<int> sizeInBytes() async {
     final directory = await _cacheDirectory();
     if (!await directory.exists()) {
       return 0;
     }
 
-    var total = 0;
+    // Collect first, stat second: the listing stays a cheap sequential
+    // stream while the per-file latency-bound stats overlap in bounded
+    // chunks instead of paying one round trip per file in series.
+    final files = <File>[];
     await for (final entity in directory.list(recursive: true)) {
       if (entity is File && !entity.path.endsWith('.tmp')) {
-        try {
-          total += await entity.length();
-        } on FileSystemException {
-          // A concurrent clear or trim may remove a file between listing and
-          // stat. It simply no longer contributes to the cache size.
-        }
+        files.add(entity);
+      }
+    }
+    var total = 0;
+    for (var i = 0; i < files.length; i += _sizeStatConcurrency) {
+      final chunk = files.sublist(
+        i,
+        min(i + _sizeStatConcurrency, files.length),
+      );
+      final sizes = await Future.wait(
+        chunk.map((file) async {
+          try {
+            return await file.length();
+          } on FileSystemException {
+            // A concurrent clear or trim may remove a file between listing
+            // and stat. It simply no longer contributes to the cache size.
+            return 0;
+          }
+        }),
+      );
+      for (final size in sizes) {
+        total += size;
       }
     }
     return total;

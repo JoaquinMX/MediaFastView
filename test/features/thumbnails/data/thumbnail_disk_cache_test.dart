@@ -377,4 +377,36 @@ void main() {
       expect(await entry.length(), 64);
     }
   });
+
+  test('sizeInBytes sums many entries across stat chunks', () async {
+    final roomyCache = ThumbnailDiskCache(
+      directoryResolver: () async => temporaryDirectory,
+      maximumBytes: 1024 * 1024,
+    );
+    // More than one _sizeStatConcurrency chunk of distinct entries.
+    const count = 70;
+    const bytesEach = 64;
+    for (var i = 0; i < count; i++) {
+      await roomyCache.write(
+        _request(path: '/library/sized-$i.jpg'),
+        List<int>.filled(bytesEach, i % 256),
+      );
+    }
+    // Abandoned staging files never count toward the size.
+    final storage = Directory(
+      p.join(temporaryDirectory.path, 'thumbnails', 'v1'),
+    );
+    var sawSubdirectory = false;
+    await for (final entity in storage.list()) {
+      if (entity is Directory) {
+        sawSubdirectory = true;
+        await File(
+          p.join(entity.path, 'orphan.jpg.tmp'),
+        ).writeAsBytes(List<int>.filled(1000, 7));
+      }
+    }
+    expect(sawSubdirectory, isTrue);
+
+    expect(await roomyCache.sizeInBytes(), count * bytesEach);
+  });
 }
