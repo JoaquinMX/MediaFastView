@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
@@ -63,8 +64,16 @@ class ThumbnailDiskCache {
     return sha256.convert(utf8.encode(fingerprint)).toString();
   }
 
-  Future<File?> read(ThumbnailRequest request) async {
-    final file = await _fileForKey(keyFor(request));
+  // Async (not expression) delegation: a synchronous throw from keyFor
+  // surfaces as a failed future, exactly like the pre-refactor body.
+  Future<File?> read(ThumbnailRequest request) async =>
+      readForKey(keyFor(request));
+
+  /// Reads the entry for a precomputed [keyFor] result. Takes the key
+  /// alone (no request) so a caller cannot pass a key that belongs to a
+  /// different request; [read] remains the request-based entry point.
+  Future<File?> readForKey(String key) async {
+    final file = await _fileForKey(key);
     try {
       final stat = await file.stat();
       if (stat.type != FileSystemEntityType.file || stat.size <= 0) {
@@ -84,12 +93,26 @@ class ThumbnailDiskCache {
     }
   }
 
+  // Empty payloads are rejected before hashing, preserving the base
+  // precedence (empty check first, key second). Async delegation keeps the
+  // failed-future contract for a synchronous keyFor throw, as with [read].
   Future<File> write(ThumbnailRequest request, List<int> bytes) async {
     if (bytes.isEmpty) {
       throw const FileSystemException('Cannot cache an empty thumbnail');
     }
+    return writeForKey(keyFor(request), bytes);
+  }
 
-    final key = keyFor(request);
+  /// Persists [bytes] under a precomputed [keyFor] result. Takes the key
+  /// alone (no request) so a caller cannot persist under a mismatched key;
+  /// [write] remains the request-based entry point. Lets the coordinator
+  /// hash once per load and reuse the key from lookup through persistence
+  /// instead of hashing again on write.
+  Future<File> writeForKey(String key, List<int> bytes) async {
+    if (bytes.isEmpty) {
+      throw const FileSystemException('Cannot cache an empty thumbnail');
+    }
+
     final target = await _fileForKey(key);
     await target.parent.create(recursive: true);
 
@@ -195,23 +218,70 @@ class ThumbnailDiskCache {
     }
   }
 
+  /// Shared chunk size for stat fan-out in [sizeInBytes] and [_trimEntries].
+  static const int _sizeStatConcurrency = 32;
+
+  /// Stats [files] in bounded-concurrency chunks. A file that disappears
+  /// mid-scan yields a null stat so each caller applies its own
+  /// best-effort policy (skip for trim, count zero for size).
+  static Future<List<({File file, FileStat? stat})>> _statInChunks(
+    List<File> files,
+  ) async {
+    final out = <({File file, FileStat? stat})>[];
+    for (var i = 0; i < files.length; i += _sizeStatConcurrency) {
+      final chunk = files.sublist(
+        i,
+        min(i + _sizeStatConcurrency, files.length),
+      );
+      final stats = await Future.wait(
+        chunk.map((file) async {
+          try {
+            return (file: file, stat: await file.stat() as FileStat?);
+          } on FileSystemException {
+            // A concurrent clear or trim may remove a file between listing
+            // and stat; the caller decides how the gap counts.
+            return (file: file, stat: null);
+          }
+        }),
+      );
+      out.addAll(stats);
+    }
+    return out;
+  }
+
   Future<int> sizeInBytes() async {
     final directory = await _cacheDirectory();
     if (!await directory.exists()) {
       return 0;
     }
 
+    // The listing stays a cheap sequential stream while the per-file
+    // latency-bound stats overlap in bounded chunks — a bounded-latency
+    // improvement (listing still dominates on local disks), not a
+    // throughput claim. A rolling buffer keeps memory at O(chunk) instead
+    // of materializing every candidate path.
     var total = 0;
+    var buffer = <File>[];
+    Future<void> flush() async {
+      if (buffer.isEmpty) {
+        return;
+      }
+      final stats = await ThumbnailDiskCache._statInChunks(buffer);
+      buffer = <File>[];
+      for (final entry in stats) {
+        total += entry.stat?.size ?? 0;
+      }
+    }
+
     await for (final entity in directory.list(recursive: true)) {
       if (entity is File && !entity.path.endsWith('.tmp')) {
-        try {
-          total += await entity.length();
-        } on FileSystemException {
-          // A concurrent clear or trim may remove a file between listing and
-          // stat. It simply no longer contributes to the cache size.
+        buffer.add(entity);
+        if (buffer.length >= _sizeStatConcurrency) {
+          await flush();
         }
       }
     }
+    await flush();
     return total;
   }
 
@@ -281,8 +351,35 @@ class ThumbnailDiskCache {
       return;
     }
 
+    // Stat with the same bounded-concurrency fan-out as sizeInBytes instead
+    // of paying one serial stat per file on every scan. A rolling buffer
+    // feeds each chunk straight into the entry list, so no second full-size
+    // list exists beside it; abandoned temporaries are still reaped inline
+    // during the streaming listing.
     final entries = <({File file, int size, DateTime modified})>[];
     var total = 0;
+    var buffer = <File>[];
+    Future<void> flush() async {
+      if (buffer.isEmpty) {
+        return;
+      }
+      final stats = await _statInChunks(buffer);
+      buffer = <File>[];
+      for (final candidate in stats) {
+        final stat = candidate.stat;
+        if (stat == null) {
+          // Ignore entries that disappear during the scan.
+          continue;
+        }
+        entries.add((
+          file: candidate.file,
+          size: stat.size,
+          modified: stat.modified,
+        ));
+        total += stat.size;
+      }
+    }
+
     await for (final entity in directory.list(recursive: true)) {
       if (entity is! File) {
         continue;
@@ -299,14 +396,12 @@ class ThumbnailDiskCache {
         }
         continue;
       }
-      try {
-        final stat = await entity.stat();
-        entries.add((file: entity, size: stat.size, modified: stat.modified));
-        total += stat.size;
-      } on FileSystemException {
-        // Ignore entries that disappear during the scan.
+      buffer.add(entity);
+      if (buffer.length >= _sizeStatConcurrency) {
+        await flush();
       }
     }
+    await flush();
 
     if (total <= maximumBytes) {
       return;

@@ -101,12 +101,12 @@ class _GatedReadCache extends ThumbnailDiskCache {
   int reads = 0;
 
   @override
-  Future<File?> read(ThumbnailRequest request) {
+  Future<File?> readForKey(String key) {
     reads += 1;
     if (gateFirstRead && reads == 1) {
       return gate.future;
     }
-    return super.read(request);
+    return super.readForKey(key);
   }
 }
 
@@ -116,9 +116,21 @@ class _CountingCache extends ThumbnailDiskCache {
   int reads = 0;
 
   @override
-  Future<File?> read(ThumbnailRequest request) {
+  Future<File?> readForKey(String key) {
     reads += 1;
-    return super.read(request);
+    return super.readForKey(key);
+  }
+}
+
+class _KeyCountingCache extends ThumbnailDiskCache {
+  _KeyCountingCache({required super.directoryResolver});
+
+  int keyCalls = 0;
+
+  @override
+  String keyFor(ThumbnailRequest request) {
+    keyCalls += 1;
+    return super.keyFor(request);
   }
 }
 
@@ -128,7 +140,7 @@ class _NeverReadCache extends ThumbnailDiskCache {
   int reads = 0;
 
   @override
-  Future<File?> read(ThumbnailRequest request) {
+  Future<File?> readForKey(String key) {
     reads += 1;
     return Completer<File?>().future;
   }
@@ -557,6 +569,148 @@ void main() {
     expect(neverCache.reads, 2);
     expect(timedTimerCount, 1);
     await expectLater(timedPending, throwsA(isA<TimeoutException>()));
+  });
+
+  test('computes the cache key once per load', () async {
+    final countingCache = _KeyCountingCache(
+      directoryResolver: () async => temporaryDirectory,
+    );
+    final countingCoordinator = ThumbnailCoordinator(
+      generator: generator,
+      cache: countingCache,
+    );
+    addTearDown(countingCoordinator.dispose);
+
+    // Disk-enabled load: one hash feeds the shared-lookup key, the disk
+    // read itself, and the job-dedup key (previously three hashes).
+    final diskFuture = countingCoordinator.load(
+      _diskRequest('/library/key-once.jpg'),
+    );
+    // Absorb unhandled errors if an intermediate expect fails below:
+    // the pending load still settles, but must not fault the next test.
+    unawaited(diskFuture.then((_) {}, onError: (_) {}));
+    for (
+      var i = 0;
+      i < 100 && generator.generations.isEmpty;
+      i++
+    ) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    expect(countingCache.keyCalls, 1);
+    expect(generator.generations, hasLength(1));
+    generator.complete(0);
+    await diskFuture;
+    expect(countingCache.keyCalls, 1);
+
+    // Memory-only load: still a single hash for the job-dedup key.
+    final memoryFuture = countingCoordinator.load(
+      _request('/library/key-once-memory.jpg'),
+    );
+    unawaited(memoryFuture.then((_) {}, onError: (_) {}));
+    for (
+      var i = 0;
+      i < 100 && generator.generations.length < 2;
+      i++
+    ) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    expect(countingCache.keyCalls, 2);
+    generator.complete(1);
+    await memoryFuture;
+    expect(countingCache.keyCalls, 2);
+
+    // Disk-hit path: reloading the same disk-enabled request re-hashes
+    // exactly once and resolves from the cache with no new generation.
+    final hitFuture = countingCoordinator.load(
+      _diskRequest('/library/key-once.jpg'),
+    );
+    unawaited(hitFuture.then((_) {}, onError: (_) {}));
+    final hit = await hitFuture;
+    expect(hit.isCacheHit, isTrue);
+    expect(countingCache.keyCalls, 3);
+    expect(generator.generations, hasLength(2));
+  });
+
+  test('dispatches queued visible jobs in FIFO order', () async {
+    const count = 20;
+    final futures = <Future<ThumbnailResult>>[
+      for (var i = 0; i < count; i++)
+        coordinator.load(_request('/library/fifo-$i.jpg')),
+    ];
+    await Future<void>.delayed(Duration.zero);
+
+    // Only the concurrency budget starts; the rest wait in queue order.
+    expect(generator.generations, hasLength(2));
+    for (var i = 0; i < count; i++) {
+      expect(
+        generator.generations[i].request.path,
+        '/library/fifo-$i.jpg',
+      );
+      generator.complete(i);
+      await Future<void>.delayed(Duration.zero);
+    }
+    for (final future in futures) {
+      expect((await future).isCacheHit, isFalse);
+    }
+  });
+
+  test('bookmark swap on a queued job stays under one cache key', () async {
+    ThumbnailRequest diskRequest(String path, String? bookmark) {
+      return ThumbnailRequest(
+        path: path,
+        mediaType: MediaType.image,
+        sourceSize: 10,
+        sourceLastModified: DateTime.utc(2025),
+        thumbnailSize: ThumbnailSize.medium,
+        diskCacheEnabled: true,
+        bookmarkData: bookmark,
+      );
+    }
+
+    // Occupy both decoder slots so the disk loads below stay queued and
+    // the second one joins (and swaps) the first's job pre-start.
+    final blocker1 = coordinator.load(_request('/library/block-1.jpg'));
+    final blocker2 = coordinator.load(_request('/library/block-2.jpg'));
+    for (
+      var i = 0;
+      i < 100 && generator.generations.length < 2;
+      i++
+    ) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    expect(generator.generations, hasLength(2));
+
+    final first = coordinator.load(diskRequest('/library/swap.jpg', null));
+    unawaited(first.then((_) {}, onError: (_) {}));
+    final second = coordinator.load(diskRequest('/library/swap.jpg', 'x'));
+    unawaited(second.then((_) {}, onError: (_) {}));
+    await Future<void>.delayed(Duration.zero);
+    // One job for both subscribers: no native work started while blocked.
+    expect(generator.generations, hasLength(2));
+
+    generator.complete(0);
+    await blocker1;
+    generator.complete(1);
+    await blocker2;
+    for (
+      var i = 0;
+      i < 100 && generator.generations.length < 3;
+      i++
+    ) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    expect(generator.generations, hasLength(3));
+    generator.complete(2);
+    expect((await first).isCacheHit, isFalse);
+    expect((await second).isCacheHit, isFalse);
+
+    // The write landed under the shared key: reloading with the bookmark
+    // resolves from the cache even though the job was created bookmarkless.
+    final hit = await coordinator.load(
+      diskRequest('/library/swap.jpg', 'x'),
+    );
+    expect(hit.isCacheHit, isTrue);
+    expect(generator.generations, hasLength(3));
   });
 
   test('dispose drops in-flight disk lookups', () async {

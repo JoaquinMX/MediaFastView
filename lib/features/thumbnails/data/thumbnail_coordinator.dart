@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:io';
 
 import 'package:uuid/uuid.dart';
@@ -72,8 +73,15 @@ class ThumbnailCoordinator {
   /// timeout only when the caller needs a time bound as well.
   final Duration? diskLookupTimeout;
 
-  final List<_ThumbnailJob> _visibleQueue = <_ThumbnailJob>[];
-  final List<_ThumbnailJob> _backgroundQueue = <_ThumbnailJob>[];
+  // FIFO scheduling queues. ListQueue gives O(1) head dequeue while
+  // draining; a grid that queues hundreds of tiles used to pay an O(n)
+  // memmove per dispatch with List.removeAt(0). Only dequeue, the hot
+  // path, became O(1): promotion and cancellation removals stay O(n) per
+  // job, so a scroll burst cancelling n queued tiles still costs O(n^2)
+  // in the worst case.
+  final ListQueue<_ThumbnailJob> _visibleQueue = ListQueue<_ThumbnailJob>();
+  final ListQueue<_ThumbnailJob> _backgroundQueue =
+      ListQueue<_ThumbnailJob>();
   final Map<String, _ThumbnailJob> _jobs = <String, _ThumbnailJob>{};
   final Map<String, Future<File?>> _inflightDiskReads =
       <String, Future<File?>>{};
@@ -123,8 +131,13 @@ class ThumbnailCoordinator {
       throw const ThumbnailCancelledException();
     }
 
+    // One content hash per load: it feeds both the shared disk lookup and
+    // the job-dedup key below. The base computed it up to four times per
+    // disk miss (lookup, read, enqueue, write); one remains, because the
+    // job-dedup key needs it.
+    final cacheKey = _cache.keyFor(request);
     if (request.diskCacheEnabled) {
-      final cached = await _sharedDiskLookup(request);
+      final cached = await _sharedDiskLookup(cacheKey);
       if (_isDisposed || cancellationToken?.isCancelled == true) {
         throw const ThumbnailCancelledException();
       }
@@ -138,6 +151,7 @@ class ThumbnailCoordinator {
 
     return _enqueue(
       request,
+      cacheKey: cacheKey,
       priority: priority,
       cancellationToken: cancellationToken,
       onProgress: onProgress,
@@ -147,17 +161,19 @@ class ThumbnailCoordinator {
   /// Shares one disk read between concurrent equivalent loads. Each caller
   /// awaits the same future, so a cache hit resolves for everyone without
   /// creating a generation job (and without consuming a decoder slot), while
-  /// per-subscriber cancellation still applies after the await. When
-  /// [diskLookupTimeout] is non-null the shared lookup is bounded by it: on
-  /// timeout the key is dropped so a wedged read cannot pin the key forever
-  /// and later loads retry. When null (the default) no zone Timer is armed.
-  Future<File?> _sharedDiskLookup(ThumbnailRequest request) {
-    final lookupKey = 'disk:${_cache.keyFor(request)}';
+  /// per-subscriber cancellation still applies after the await. Takes the
+  /// key alone so a caller cannot pass a key that belongs to a different
+  /// request. When [diskLookupTimeout] is non-null the shared lookup is
+  /// bounded by it: on timeout the key is dropped so a wedged read cannot
+  /// pin the key forever and later loads retry. When null (the default) no
+  /// zone Timer is armed.
+  Future<File?> _sharedDiskLookup(String cacheKey) {
+    final lookupKey = 'disk:$cacheKey';
     final ongoing = _inflightDiskReads[lookupKey];
     if (ongoing != null) {
       return ongoing;
     }
-    final Future<File?> read = _cache.read(request);
+    final Future<File?> read = _cache.readForKey(cacheKey);
     final Duration? bound = diskLookupTimeout;
     late final Future<File?> lookup;
     if (bound == null) {
@@ -196,11 +212,11 @@ class ThumbnailCoordinator {
 
   Future<ThumbnailResult> _enqueue(
     ThumbnailRequest request, {
+    required String cacheKey,
     required ThumbnailPriority priority,
     ThumbnailCancellationToken? cancellationToken,
     ThumbnailPreparationProgressCallback? onProgress,
   }) {
-    final cacheKey = _cache.keyFor(request);
     final jobKey = '${request.diskCacheEnabled ? 'disk' : 'memory'}:$cacheKey';
     var job = _jobs[jobKey];
     if (job == null) {
@@ -208,6 +224,7 @@ class ThumbnailCoordinator {
         key: jobKey,
         requestId: _uuid.v4(),
         request: request,
+        cacheKey: cacheKey,
         priority: priority,
       );
       _jobs[jobKey] = job;
@@ -265,8 +282,15 @@ class ThumbnailCoordinator {
       return;
     }
 
-    _visibleQueue.remove(job);
-    _backgroundQueue.remove(job);
+    // A queued job always sits in the queue matching its priority:
+    // promotion moves it between queues and updates the field together.
+    // Removing from that queue alone avoids a second O(n) scan per cancel.
+    switch (job.priority) {
+      case ThumbnailPriority.visible:
+        _visibleQueue.remove(job);
+      case ThumbnailPriority.background:
+        _backgroundQueue.remove(job);
+    }
     _jobs.remove(job.key);
     _drain();
   }
@@ -279,10 +303,10 @@ class ThumbnailCoordinator {
     while (_activeCount < maximumConcurrent) {
       final _ThumbnailJob? job;
       if (_visibleQueue.isNotEmpty) {
-        job = _visibleQueue.removeAt(0);
+        job = _visibleQueue.removeFirst();
       } else if (_backgroundQueue.isNotEmpty &&
           _activeBackgroundCount < maximumBackgroundConcurrent) {
-        job = _backgroundQueue.removeAt(0);
+        job = _backgroundQueue.removeFirst();
       } else {
         break;
       }
@@ -324,7 +348,7 @@ class ThumbnailCoordinator {
       late final ThumbnailPayload payload;
       if (job.request.diskCacheEnabled) {
         try {
-          final file = await _cache.write(job.request, native.bytes);
+          final file = await _cache.writeForKey(job.cacheKey, native.bytes);
           payload = FileThumbnailPayload(file.path);
         } catch (_) {
           payload = MemoryThumbnailPayload(native.bytes);
@@ -428,12 +452,19 @@ class _ThumbnailJob {
     required this.key,
     required this.requestId,
     required this.request,
+    required this.cacheKey,
     required this.priority,
   });
 
   final String key;
   final String requestId;
   ThumbnailRequest request;
+  /// Content hash computed once at load time; reused by the disk read
+  /// and the write so neither re-hashes the request. Only valid because
+  /// bookmarkData (the one field _enqueue may swap post-hoc) is not part
+  /// of the keyFor fingerprint; adding any swapped field to the
+  /// fingerprint must recompute this key.
+  final String cacheKey;
   ThumbnailPriority priority;
   bool isRunning = false;
   ThumbnailPreparationProgress? latestProgress;

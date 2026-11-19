@@ -349,6 +349,48 @@ void main() {
     expect(await tinyCache.sizeInBytes(), lessThanOrEqualTo(20));
   });
 
+  test('trim evicts oldest entries across stat chunks', () async {
+    // More than one _sizeStatConcurrency chunk of distinct entries, with
+    // the quota set so eviction must span chunks.
+    final tinyCache = ThumbnailDiskCache(
+      directoryResolver: () async => temporaryDirectory,
+      maximumBytes: 600,
+    );
+    const count = 40;
+    const bytesEach = 16;
+    final base = DateTime.utc(2025);
+    for (var i = 0; i < count; i++) {
+      final file = await tinyCache.write(
+        _request(path: '/library/chunk-$i.jpg'),
+        List<int>.filled(bytesEach, i % 256),
+      );
+      await file.setLastModified(base.add(Duration(seconds: i)));
+    }
+    expect(await tinyCache.sizeInBytes(), count * bytesEach);
+
+    await tinyCache.trim();
+
+    // 90% target of 600 = 540: 640 - 7*16 = 528, so the 7 oldest go.
+    final target = (600 * 0.9).floor();
+    expect(await tinyCache.sizeInBytes(), lessThanOrEqualTo(target));
+    expect(
+      await tinyCache.read(_request(path: '/library/chunk-0.jpg')),
+      isNull,
+    );
+    expect(
+      await tinyCache.read(_request(path: '/library/chunk-6.jpg')),
+      isNull,
+    );
+    expect(
+      await tinyCache.read(_request(path: '/library/chunk-7.jpg')),
+      isNotNull,
+    );
+    expect(
+      await tinyCache.read(_request(path: '/library/chunk-39.jpg')),
+      isNotNull,
+    );
+  });
+
   test('concurrent writes survive concurrent trims without losing data',
       () async {
     final roomyCache = ThumbnailDiskCache(
@@ -376,5 +418,37 @@ void main() {
       expect(entry!.path, written[i].path);
       expect(await entry.length(), 64);
     }
+  });
+
+  test('sizeInBytes sums many entries across stat chunks', () async {
+    final roomyCache = ThumbnailDiskCache(
+      directoryResolver: () async => temporaryDirectory,
+      maximumBytes: 1024 * 1024,
+    );
+    // More than one _sizeStatConcurrency chunk of distinct entries.
+    const count = 70;
+    const bytesEach = 64;
+    for (var i = 0; i < count; i++) {
+      await roomyCache.write(
+        _request(path: '/library/sized-$i.jpg'),
+        List<int>.filled(bytesEach, i % 256),
+      );
+    }
+    // Abandoned staging files never count toward the size.
+    final storage = Directory(
+      p.join(temporaryDirectory.path, 'thumbnails', 'v1'),
+    );
+    var sawSubdirectory = false;
+    await for (final entity in storage.list()) {
+      if (entity is Directory) {
+        sawSubdirectory = true;
+        await File(
+          p.join(entity.path, 'orphan.jpg.tmp'),
+        ).writeAsBytes(List<int>.filled(1000, 7));
+      }
+    }
+    expect(sawSubdirectory, isTrue);
+
+    expect(await roomyCache.sizeInBytes(), count * bytesEach);
   });
 }

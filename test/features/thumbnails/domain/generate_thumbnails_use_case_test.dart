@@ -55,7 +55,7 @@ class _FailingWriteCache extends ThumbnailDiskCache {
   _FailingWriteCache({required super.directoryResolver});
 
   @override
-  Future<File> write(ThumbnailRequest request, List<int> bytes) {
+  Future<File> writeForKey(String key, List<int> bytes) {
     throw const FileSystemException('Disk unavailable');
   }
 }
@@ -590,5 +590,104 @@ void main() {
     expect(result.total, 1);
     expect(result.generated, 1);
     expect(countingCache.trims, 1);
+  });
+
+  test('resolves the deepest bookmarked root for nested libraries', () async {
+    DirectoryEntity directory(
+      String id,
+      String path, {
+      String? bookmark,
+    }) {
+      return DirectoryEntity(
+        id: id,
+        path: path,
+        name: id,
+        thumbnailPath: null,
+        tagIds: const <String>[],
+        lastModified: DateTime.utc(2025),
+        bookmarkData: bookmark,
+      );
+    }
+
+    final useCase = GenerateThumbnailsUseCase(
+      mediaRepository: _MediaRepositoryFake(<MediaEntity>[
+        _media('/Photos/2024/nested.jpg', MediaType.image),
+        _media('/Photos/top.jpg', MediaType.image),
+        _media('/Unrelated/outside.jpg', MediaType.image),
+        // Shares a string prefix with /Photos but is not inside it:
+        // containment is p.isWithin, never startsWith.
+        _media('/Photos-archive/stray.jpg', MediaType.image),
+      ]),
+      directoryRepository: _DirectoryRepositoryFake(<DirectoryEntity>[
+        directory('root', '/Photos', bookmark: 'root-bookmark'),
+        directory('nested', '/Photos/2024', bookmark: 'nested-bookmark'),
+        // Bookmark-less directories never resolve, however deep.
+        directory('plain', '/Unrelated'),
+      ]),
+      coordinator: coordinator,
+      cache: cache,
+    );
+
+    final result = await useCase(
+      cancellationToken: ThumbnailCancellationToken(),
+    );
+
+    expect(result.status, ThumbnailBatchStatus.completed);
+    expect(result.total, 4);
+    expect(generator.requests, hasLength(4));
+    final bookmarksByPath = <String, String?>{
+      for (final request in generator.requests)
+        request.path: request.bookmarkData,
+    };
+    // Deepest covering root wins; uncovered paths resolve to null.
+    expect(bookmarksByPath['/Photos/2024/nested.jpg'], 'nested-bookmark');
+    expect(bookmarksByPath['/Photos/top.jpg'], 'root-bookmark');
+    expect(bookmarksByPath['/Unrelated/outside.jpg'], isNull);
+    expect(bookmarksByPath['/Photos-archive/stray.jpg'], isNull);
+  });
+
+  test('equal-length roots keep directory order; empty bookmark is kept',
+      () async {
+    DirectoryEntity directory(String id, String path, {String? bookmark}) {
+      return DirectoryEntity(
+        id: id,
+        path: path,
+        name: id,
+        thumbnailPath: null,
+        tagIds: const <String>[],
+        lastModified: DateTime.utc(2025),
+        bookmarkData: bookmark,
+      );
+    }
+
+    final useCase = GenerateThumbnailsUseCase(
+      mediaRepository: _MediaRepositoryFake(<MediaEntity>[
+        _media('/Photos/dup.jpg', MediaType.image),
+        _media('/Empty/e.jpg', MediaType.image),
+      ]),
+      directoryRepository: _DirectoryRepositoryFake(<DirectoryEntity>[
+        // Same path twice: the tie-break keeps the first directory.
+        directory('first', '/Photos', bookmark: 'first-bookmark'),
+        directory('second', '/Photos', bookmark: 'second-bookmark'),
+        // Empty string is a bookmark, not a missing one — same as the
+        // retired resolveBookmarkForPath helper, which only skipped null.
+        directory('empty', '/Empty', bookmark: ''),
+      ]),
+      coordinator: coordinator,
+      cache: cache,
+    );
+
+    final result = await useCase(
+      cancellationToken: ThumbnailCancellationToken(),
+    );
+
+    expect(result.status, ThumbnailBatchStatus.completed);
+    expect(generator.requests, hasLength(2));
+    final bookmarksByPath = <String, String?>{
+      for (final request in generator.requests)
+        request.path: request.bookmarkData,
+    };
+    expect(bookmarksByPath['/Photos/dup.jpg'], 'first-bookmark');
+    expect(bookmarksByPath['/Empty/e.jpg'], '');
   });
 }
