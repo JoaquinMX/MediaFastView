@@ -132,7 +132,7 @@ void main() {
         child: const MaterialApp(
           home: Scaffold(
             body: TagFilterChips(
-              selectedTagIds: const [],
+              selectedTagIds: [],
               onSelectionChanged: _ignoreSelection,
             ),
           ),

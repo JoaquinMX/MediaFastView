@@ -2,10 +2,8 @@ import 'package:isar/isar.dart';
 
 import '../../../../core/error/app_error.dart';
 import '../../../../core/services/isar_database.dart';
-import '../../../media_library/data/isar/directory_collection.dart';
 import '../../../media_library/data/isar/isar_directory_data_source.dart';
 import '../../../media_library/data/isar/isar_media_data_source.dart';
-import '../../../media_library/data/isar/media_collection.dart';
 import '../../../media_library/data/models/tag_model.dart';
 import 'tag_collection.dart';
 
@@ -139,7 +137,7 @@ class IsarTagDataSource {
       if (media == null || media.tagIds.isEmpty) {
         return const <TagModel>[];
       }
-      return _resolveTagsForIds(media.tagIds);
+      return await _resolveTagsForIds(media.tagIds);
     } catch (error, stackTrace) {
       Error.throwWithStackTrace(
         PersistenceError('Failed to load media tags: $error'),
@@ -156,7 +154,7 @@ class IsarTagDataSource {
       if (directory == null || directory.tagIds.isEmpty) {
         return const <TagModel>[];
       }
-      return _resolveTagsForIds(directory.tagIds);
+      return await _resolveTagsForIds(directory.tagIds);
     } catch (error, stackTrace) {
       Error.throwWithStackTrace(
         PersistenceError('Failed to load directory tags: $error'),

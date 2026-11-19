@@ -1,4 +1,6 @@
 import '../../../../core/utils/batch_update_result.dart';
+import '../../../media_library/domain/entities/directory_entity.dart';
+import '../../../media_library/domain/entities/media_entity.dart';
 import '../../../media_library/domain/repositories/directory_repository.dart';
 import '../../../media_library/domain/repositories/media_repository.dart';
 
@@ -55,7 +57,16 @@ class ClearTagAssignmentsUseCase {
   /// reasons, so callers such as [ClearTagsUseCase] abort before deleting
   /// tag definitions that failed rows still reference.
   Future<void> call() async {
-    final directories = await directoryRepository.getDirectories();
+    // Both discovery reads are independent, so they run in one concurrent
+    // group. The mutation batches below stay serial: Isar admits a single
+    // writer, and the empty-payload zero-call gates are per repository.
+    final discovered = await Future.wait([
+      directoryRepository.getDirectories(),
+      mediaRepository.getAllMedia(),
+    ]);
+    final directories = discovered[0] as List<DirectoryEntity>;
+    final mediaItems = discovered[1] as List<MediaEntity>;
+
     final directoryPayload = <String, List<String>>{};
     for (final directory in directories) {
       if (directory.tagIds.isNotEmpty) {
@@ -68,7 +79,6 @@ class ClearTagAssignmentsUseCase {
           await directoryRepository.updateDirectoryTagsBatch(directoryPayload);
     }
 
-    final mediaItems = await mediaRepository.getAllMedia();
     BatchUpdateResult? mediaResult;
     if (mediaItems.isNotEmpty) {
       final mediaPayload = <String, List<String>>{};

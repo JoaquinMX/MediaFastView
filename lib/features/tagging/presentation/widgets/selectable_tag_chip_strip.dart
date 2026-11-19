@@ -53,6 +53,11 @@ class SelectableTagChipStrip extends StatelessWidget {
   /// Callback invoked when the overflow chip is tapped.
   final VoidCallback? onOverflowPressed;
 
+  /// The placeholder All chip's tag; nobody reads its date, so one shared
+  /// timestamp avoids a clock call on every strip build.
+  static final DateTime _allChipCreatedAt =
+      DateTime.fromMillisecondsSinceEpoch(0);
+
   @override
   Widget build(BuildContext context) {
     // One lookup structure per build: display membership checks below are O(1)
@@ -120,7 +125,7 @@ class SelectableTagChipStrip extends StatelessWidget {
         id: '__all__',
         name: allChipLabel,
         color: allChipColor.toARGB32(),
-        createdAt: DateTime.now(),
+        createdAt: _allChipCreatedAt,
       ),
       selected: isAllSelected,
       compact: true,
