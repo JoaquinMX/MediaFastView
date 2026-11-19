@@ -25,8 +25,17 @@ class DuplicateGroup {
       candidates.where((candidate) => candidate.id != keeperId).toList();
 
   /// Bytes freed if every non-keeper copy is trashed.
-  int get reclaimableBytes =>
-      removable.fold(0, (sum, candidate) => sum + candidate.sizeBytes);
+  ///
+  /// Computed in a single pass without allocating the [removable] list.
+  int get reclaimableBytes {
+    var total = 0;
+    for (final candidate in candidates) {
+      if (candidate.id != keeperId) {
+        total += candidate.sizeBytes;
+      }
+    }
+    return total;
+  }
 
   int get copyCount => candidates.length;
 

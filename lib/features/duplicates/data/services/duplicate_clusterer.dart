@@ -38,44 +38,69 @@ class DuplicateClusterer {
 /// run the expensive part in a worker isolate. The result preserves the input
 /// order used by [DuplicateClusterer.cluster].
 List<List<int>> clusterHashIndexes(List<int> hashes, int threshold) {
-  if (hashes.length < 2) {
+  if (hashes.length < 2 || threshold < 0) {
     return const [];
   }
-
-  final tree = _BkTree();
+  // Collapse equal hashes before building any search structure. Each distinct
+  // hash keeps a posting list so components can be expanded in input order.
+  final positionsByHash = <int, List<int>>{};
   for (var i = 0; i < hashes.length; i++) {
-    tree.insert(hashes[i], i);
+    positionsByHash.putIfAbsent(hashes[i], () => <int>[]).add(i);
   }
+  final distinctHashes = positionsByHash.keys.toList(growable: false);
+  final union = _UnionFind(distinctHashes.length);
 
-  final union = _UnionFind(hashes.length);
-
-  // Exact hashes are stored in one BK-tree node. Joining all indices in that
-  // node for every query is quadratic for a common library of identical
-  // exports. One representative preserves the same connected component.
-  final exactRepresentatives = <int, int>{};
-  for (var i = 0; i < hashes.length; i++) {
-    final representative = exactRepresentatives[hashes[i]];
-    if (representative == null) {
-      exactRepresentatives[hashes[i]] = i;
-    } else {
-      union.unite(representative, i);
-    }
-  }
-
-  for (final i in exactRepresentatives.values) {
-    for (final j in tree.within(hashes[i], threshold)) {
-      if (hashes[j] == hashes[i]) {
-        continue;
+  // Radius zero has no fuzzy edges, so exact-hash postings are already the
+  // complete answer and no union-find or tree traversal is needed.
+  if (threshold > 0 && distinctHashes.length > 1) {
+    // A bounded pairwise scan avoids tree allocation for small distinct sets.
+    // Bound the quadratic work by distinct hashes rather than input rows.
+    if (distinctHashes.length <= 512) {
+      for (var i = 0; i < distinctHashes.length; i++) {
+        for (var j = i + 1; j < distinctHashes.length; j++) {
+          if (hammingDistance(distinctHashes[i], distinctHashes[j]) <=
+              threshold) {
+            union.unite(i, j);
+          }
+        }
       }
-      union.unite(i, j);
+    } else {
+      final tree = _BkTree();
+      for (var i = 0; i < distinctHashes.length; i++) {
+        tree.insert(distinctHashes[i], i);
+      }
+      for (var i = 0; i < distinctHashes.length; i++) {
+        for (final j in tree.within(distinctHashes[i], threshold)) {
+          if (j > i) {
+            union.unite(i, j);
+          }
+        }
+      }
     }
   }
 
   final byRoot = <int, List<int>>{};
-  for (var i = 0; i < hashes.length; i++) {
-    byRoot.putIfAbsent(union.find(i), () => []).add(i);
+  for (var i = 0; i < distinctHashes.length; i++) {
+    byRoot.putIfAbsent(union.find(i), () => <int>[]).add(i);
   }
-  return byRoot.values.where((group) => group.length >= 2).toList();
+  final groups = <List<int>>[];
+  for (final group in byRoot.values) {
+    var memberCount = 0;
+    for (final distinctIndex in group) {
+      memberCount += positionsByHash[distinctHashes[distinctIndex]]!.length;
+    }
+    if (memberCount < 2) {
+      continue;
+    }
+    final expanded = <int>[];
+    for (final distinctIndex in group) {
+      expanded.addAll(positionsByHash[distinctHashes[distinctIndex]]!);
+    }
+    expanded.sort();
+    groups.add(expanded);
+  }
+  groups.sort((a, b) => a.first.compareTo(b.first));
+  return groups;
 }
 
 /// A BK-tree over 64-bit hashes in Hamming space. Nodes sharing an exact hash

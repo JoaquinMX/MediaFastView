@@ -649,4 +649,207 @@ void main() {
       expect(first.single.copyCount, 3);
     });
   });
+
+  group('P3 scan plumbing', () {
+    List<List<String>> membershipOf(List<DuplicateGroup> groups) => [
+      for (final group in groups)
+        <String>[for (final c in group.candidates) c.id]..sort(),
+    ];
+
+    test('sensitivity round trip keeps all three thresholds correct', () async {
+      MediaEntity media(String id) => buildMedia(id, size: 1000);
+      // a-pair distance 1 (groups at every threshold); b-pair distance 10
+      // (strict 4 and balanced 8 miss, loose 12 hits). Bases are far apart
+      // so the pairs never merge with each other.
+      final library = <MediaEntity>[
+        media('a1'),
+        media('a2'),
+        media('b1'),
+        media('b2'),
+      ];
+      final store = <String, PerceptualHash>{
+        library[0].id: _hashFor(library[0], 0x00000000),
+        library[1].id: _hashFor(library[1], 0x00000001),
+        library[2].id: _hashFor(library[2], 0xFFFF0000),
+        library[3].id: _hashFor(library[3], 0xFFFF0000 ^ 0x3FF),
+      };
+      final repository = DuplicateRepositoryImpl(
+        mediaRepository: _FakeMediaRepository(library),
+        hashDataSource: _FakeHashDataSource(store),
+        dismissedDataSource: _FakeDismissedDataSource(),
+      );
+
+      final strict = await repository.loadGroups(
+        sensitivity: DuplicateSensitivity.strict,
+        keeperStrategy: KeeperStrategy.highestResolution,
+      );
+      final balanced = await repository.loadGroups(
+        sensitivity: DuplicateSensitivity.balanced,
+        keeperStrategy: KeeperStrategy.highestResolution,
+      );
+      final loose = await repository.loadGroups(
+        sensitivity: DuplicateSensitivity.loose,
+        keeperStrategy: KeeperStrategy.highestResolution,
+      );
+      // Round trip back to the first threshold: a bounded single-snapshot
+      // cache must still answer correctly instead of aliasing the last
+      // threshold's result.
+      final strictAgain = await repository.loadGroups(
+        sensitivity: DuplicateSensitivity.strict,
+        keeperStrategy: KeeperStrategy.highestResolution,
+      );
+
+      expect(membershipOf(strict), hasLength(1));
+      expect(membershipOf(balanced), hasLength(1));
+      expect(membershipOf(loose), hasLength(2));
+      expect(membershipOf(strictAgain), membershipOf(strict));
+      expect(membershipOf(loose).toSet(), hasLength(2));
+    });
+
+    test('order and metadata changes reshape membership exactly', () async {
+      MediaEntity media(String id) => buildMedia(id, size: 1000);
+      final library = <MediaEntity>[media('a1'), media('a2'), media('b1')];
+      final store = <String, PerceptualHash>{
+        library[0].id: _hashFor(library[0], 0),
+        library[1].id: _hashFor(library[1], 1),
+        library[2].id: _hashFor(library[2], 0xFFFF),
+      };
+      // One repository instance throughout: the reversed-order and
+      // metadata-change loads below must defeat a live snapshot cache,
+      // not a brand-new instance with nothing cached.
+      final fakeMedia = _FakeMediaRepository(library);
+      final repository = DuplicateRepositoryImpl(
+        mediaRepository: fakeMedia,
+        hashDataSource: _FakeHashDataSource(store),
+        dismissedDataSource: _FakeDismissedDataSource(),
+      );
+      final baseline = await repository.loadGroups(
+        sensitivity: DuplicateSensitivity.strict,
+        keeperStrategy: KeeperStrategy.highestResolution,
+      );
+      expect(membershipOf(baseline), hasLength(1));
+
+      // Reversed input order on the SAME instance: same membership sets,
+      // no stale index reuse.
+      fakeMedia.media = library.reversed.toList();
+      final reversedGroups = await repository.loadGroups(
+        sensitivity: DuplicateSensitivity.strict,
+        keeperStrategy: KeeperStrategy.highestResolution,
+      );
+      expect(membershipOf(reversedGroups), membershipOf(baseline));
+
+      // Metadata-only change without a hash refresh makes the row stale, so
+      // the group dissolves on the next load of the same instance.
+      final changed = library[1].copyWith(size: library[1].size + 1);
+      fakeMedia.media = <MediaEntity>[library[0], changed, library[2]];
+      final afterMetadata = await repository.loadGroups(
+        sensitivity: DuplicateSensitivity.strict,
+        keeperStrategy: KeeperStrategy.highestResolution,
+      );
+      expect(afterMetadata, isEmpty);
+    });
+
+    test('overlapping loads agree and remap onto fresh objects', () async {
+      MediaEntity media(String id) => buildMedia(id, size: 1000);
+      final library = <MediaEntity>[
+        media('a1'),
+        media('a2'),
+        media('b1'),
+        media('b2'),
+      ];
+      final store = <String, PerceptualHash>{
+        library[0].id: _hashFor(library[0], 0),
+        library[1].id: _hashFor(library[1], 1),
+        library[2].id: _hashFor(library[2], 0xFF00FF00),
+        library[3].id: _hashFor(library[3], 0xFF00FF01),
+      };
+      final repository = DuplicateRepositoryImpl(
+        mediaRepository: _FakeMediaRepository(library),
+        hashDataSource: _FakeHashDataSource(store),
+        dismissedDataSource: _FakeDismissedDataSource(),
+      );
+      final results = await Future.wait([
+        repository.loadGroups(
+          sensitivity: DuplicateSensitivity.strict,
+          keeperStrategy: KeeperStrategy.highestResolution,
+        ),
+        repository.loadGroups(
+          sensitivity: DuplicateSensitivity.balanced,
+          keeperStrategy: KeeperStrategy.largestFile,
+        ),
+        repository.loadGroups(
+          sensitivity: DuplicateSensitivity.loose,
+          keeperStrategy: KeeperStrategy.newest,
+        ),
+      ]);
+      for (final groups in results) {
+        expect(membershipOf(groups), hasLength(2));
+        for (final group in groups) {
+          for (final candidate in group.candidates) {
+            expect(
+              library.any((media) => identical(media, candidate.media)),
+              isTrue,
+            );
+          }
+        }
+      }
+      // A dismissal applied after the overlap still filters every threshold.
+      await repository.dismissGroup(results.first.first.signature);
+      final afterDismiss = await repository.loadGroups(
+        sensitivity: DuplicateSensitivity.loose,
+        keeperStrategy: KeeperStrategy.highestResolution,
+      );
+      expect(afterDismiss, hasLength(1));
+    });
+
+    test('corrupt and undecodable inputs are skipped, not fatal', () async {
+      final good = buildMedia('good');
+      final corrupt = buildMedia('corrupt');
+      final missing = buildMedia('missing');
+      final repository = DuplicateRepositoryImpl(
+        mediaRepository: _FakeMediaRepository([good, corrupt, missing]),
+        hashDataSource: _FakeHashDataSource(<String, PerceptualHash>{
+          good.id: _hashFor(good, 0),
+          // Stale fingerprint: treated as undecodable and skipped.
+          corrupt.id: _hashFor(
+            corrupt,
+            0,
+          ).copyWith(fingerprint: 'stale-source'),
+        }),
+        dismissedDataSource: _FakeDismissedDataSource(),
+      );
+      final groups = await repository.loadGroups(
+        sensitivity: DuplicateSensitivity.strict,
+        keeperStrategy: KeeperStrategy.highestResolution,
+      );
+      expect(groups, isEmpty);
+
+      final singleton = DuplicateRepositoryImpl(
+        mediaRepository: _FakeMediaRepository([good]),
+        hashDataSource: _FakeHashDataSource(<String, PerceptualHash>{
+          good.id: _hashFor(good, 0),
+        }),
+        dismissedDataSource: _FakeDismissedDataSource(),
+      );
+      expect(
+        await singleton.loadGroups(
+          sensitivity: DuplicateSensitivity.strict,
+          keeperStrategy: KeeperStrategy.highestResolution,
+        ),
+        isEmpty,
+      );
+      final empty = DuplicateRepositoryImpl(
+        mediaRepository: _FakeMediaRepository(const []),
+        hashDataSource: _FakeHashDataSource(const {}),
+        dismissedDataSource: _FakeDismissedDataSource(),
+      );
+      expect(
+        await empty.loadGroups(
+          sensitivity: DuplicateSensitivity.strict,
+          keeperStrategy: KeeperStrategy.highestResolution,
+        ),
+        isEmpty,
+      );
+    });
+  });
 }

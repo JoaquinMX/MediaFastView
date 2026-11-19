@@ -198,7 +198,11 @@ Future<List<double>> _measureMs(
   return (library: library, store: store);
 }
 
-List<ImageLookupQuery> _queries(int count, int seed) {
+List<ImageLookupQuery> _queries(
+  int count,
+  int seed, {
+  List<int> planted = const <int>[],
+}) {
   final lcg = _Lcg(seed);
   return <ImageLookupQuery>[
     for (var i = 0; i < count; i++)
@@ -209,10 +213,25 @@ List<ImageLookupQuery> _queries(int count, int seed) {
           size: 500,
           lastModified: DateTime(2024),
         ),
-        hash: lcg.next(),
+        hash: i < planted.length ? planted[i] : lcg.next(),
         width: 800,
         height: 600,
       ),
+  ];
+}
+
+/// Planted query hashes at fixed small distances from a real library hash,
+/// so every benchmark cell computes a non-zero match set: the exact pool
+/// hash plus 1/5/10-bit flips exercise exact, strict-only, balanced-only,
+/// and loose-only matches against the 256-hash duplicate pool.
+List<int> _plantedHashes(
+  ({List<MediaEntity> library, Map<String, PerceptualHash> store}) fixture,
+  int count,
+) {
+  final first = fixture.store[fixture.library.first.id]!.hash;
+  const flips = [0, 1, 0x1F, 0x3FF, 0x1FFFF];
+  return <int>[
+    for (var i = 0; i < count; i++) first ^ flips[i % flips.length],
   ];
 }
 
@@ -239,7 +258,11 @@ void main() {
         for (final size in sizes) {
           final fixture = _fixture(size, 48876);
           for (final queryCount in queryCounts) {
-            final queries = _queries(queryCount, 40487);
+            final queries = _queries(
+              queryCount,
+              40487,
+              planted: _plantedHashes(fixture, queryCount),
+            );
             for (final sensitivity in DuplicateSensitivity.values) {
               // Cold: a fresh repository rebuilds the per-type indexes.
               var coldChecksum = 0;
@@ -419,15 +442,22 @@ void main() {
         );
         final coldMs = stopwatch.elapsedMilliseconds;
 
-        // Incremental rescan persists in chunks: the first persisted group
-        // lands long before the scan completes.
+        // Cold incremental scan persists as it goes (every item flushes), so
+        // the first persisted group lands long before the scan completes.
         firstPersistMs[0] = -1;
         stopwatch.reset();
+        final incrementalStore = _FakeHashDataSource(
+          <String, PerceptualHash>{},
+        );
+        incrementalStore.clockMs = () {
+          if (firstPersistMs[0] < 0) {
+            firstPersistMs[0] = stopwatch.elapsedMilliseconds;
+          }
+          return 0;
+        };
         final incrementalRepository = DuplicateRepositoryImpl(
           mediaRepository: _FakeMediaRepository(library),
-          hashDataSource: _FakeHashDataSource(
-            Map<String, PerceptualHash>.from(coldStore.store),
-          ),
+          hashDataSource: incrementalStore,
           dismissedDataSource: _FakeDismissedDataSource(),
           hasher: _TrackingHasher(),
         );
@@ -437,6 +467,7 @@ void main() {
             .toList();
         stopwatch.stop();
         expect(incrementalEvents.last.isComplete, isTrue);
+        expect(incrementalStore.store, hasLength(library.length));
 
         // Warm: everything is reused, no decode, no write.
         final warmHasher = _TrackingHasher();
@@ -477,7 +508,11 @@ void main() {
           ),
           dismissedDataSource: _FakeDismissedDataSource(),
         );
-        final queries = _queries(64, 40487);
+        final queries = _queries(
+          64,
+          40487,
+          planted: _plantedHashes(fixture, 64),
+        );
         var stop = false;
         var maxGapMs = 0.0;
         var last = DateTime.now();

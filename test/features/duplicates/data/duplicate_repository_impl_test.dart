@@ -134,6 +134,23 @@ class _GatedHasher extends PerceptualHasher {
   }
 }
 
+class _ThrowingImageHasher extends PerceptualHasher {
+  _ThrowingImageHasher(this.results, this.throwFor);
+
+  final Map<String, ImageHashResult?> results;
+  final Set<String> throwFor;
+  final List<String> hashedPaths = <String>[];
+
+  @override
+  Future<ImageHashResult?> hashFile(String path) async {
+    hashedPaths.add(path);
+    if (throwFor.contains(path)) {
+      throw StateError('undecodable image');
+    }
+    return results[path];
+  }
+}
+
 class _FakeVideoThumbnailHasher implements VideoThumbnailHasher {
   _FakeVideoThumbnailHasher(this.results);
 
@@ -435,6 +452,44 @@ void main() {
       expect(last.failed, 0);
       expect(hashDataSource.writes, isEmpty);
     });
+
+    test(
+      'image fast path banks successes and counts a throwing decode',
+      () async {
+        final first = buildMedia('fast-first');
+        final corrupt = buildMedia('fast-corrupt');
+        final last = buildMedia('fast-last');
+        final hasher = _ThrowingImageHasher(
+          <String, ImageHashResult?>{
+            first.path: const ImageHashResult(hash: 1, width: 64, height: 64),
+            last.path: const ImageHashResult(hash: 2, width: 64, height: 64),
+          },
+          <String>{corrupt.path},
+        );
+        final store = _FakeHashDataSource(<String, PerceptualHash>{});
+        final repository = DuplicateRepositoryImpl(
+          mediaRepository: _FakeMediaRepository([first, corrupt, last]),
+          hashDataSource: store,
+          dismissedDataSource: _FakeDismissedDataSource(),
+          hasher: hasher,
+        );
+
+        final events = await repository.hashLibrary().toList();
+
+        expect(events.last.isComplete, isTrue);
+        expect(events.last.processed, 3);
+        expect(events.last.failed, 1);
+        // Sequential decode in input order, shared persistence: the two
+        // successes land, the throwing file counts as failed.
+        expect(hasher.hashedPaths, <String>[
+          first.path,
+          corrupt.path,
+          last.path,
+        ]);
+        expect(store.store.keys, containsAll([first.id, last.id]));
+        expect(store.store.keys, isNot(contains(corrupt.id)));
+      },
+    );
 
     test(
       'incremental scan emits each persisted item before completion',
