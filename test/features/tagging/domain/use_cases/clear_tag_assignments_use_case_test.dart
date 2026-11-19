@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_fast_view/core/utils/batch_update_result.dart';
 import 'package:media_fast_view/features/media_library/domain/entities/directory_entity.dart';
@@ -26,9 +28,19 @@ class _FakeDirectories implements DirectoryRepository {
   int batchCalls = 0;
   Map<String, List<String>>? lastPayload;
 
+  /// When set, [getDirectories] reports started and waits on this gate.
+  Completer<List<DirectoryEntity>>? readGate;
+  bool readStarted = false;
+
   @override
-  Future<List<DirectoryEntity>> getDirectories() async =>
-      List<DirectoryEntity>.unmodifiable(directories);
+  Future<List<DirectoryEntity>> getDirectories() async {
+    readStarted = true;
+    final gate = readGate;
+    if (gate != null) {
+      return gate.future;
+    }
+    return List<DirectoryEntity>.unmodifiable(directories);
+  }
 
   @override
   Future<BatchUpdateResult> updateDirectoryTagsBatch(
@@ -108,9 +120,19 @@ class _FakeMedia implements MediaRepository {
   int batchCalls = 0;
   Map<String, List<String>>? lastPayload;
 
+  /// When set, [getAllMedia] reports started and waits on this gate.
+  Completer<List<MediaEntity>>? readGate;
+  bool readStarted = false;
+
   @override
-  Future<List<MediaEntity>> getAllMedia() async =>
-      List<MediaEntity>.unmodifiable(items);
+  Future<List<MediaEntity>> getAllMedia() async {
+    readStarted = true;
+    final gate = readGate;
+    if (gate != null) {
+      return gate.future;
+    }
+    return List<MediaEntity>.unmodifiable(items);
+  }
 
   @override
   Future<BatchUpdateResult> updateMediaTagsBatch(
@@ -299,6 +321,32 @@ void main() {
 
       expect(directories.batchCalls, 0);
       expect(mediaItems.batchCalls, 0);
+    });
+
+    test('discovers directories and media in one concurrent group', () async {
+      final directories = _FakeDirectories([directory('d1', ['a'])]);
+      final mediaItems = _FakeMedia([media('m1', ['a'])]);
+      directories.readGate = Completer<List<DirectoryEntity>>();
+      mediaItems.readGate = Completer<List<MediaEntity>>();
+      final useCase = ClearTagAssignmentsUseCase(
+        directoryRepository: directories,
+        mediaRepository: mediaItems,
+      );
+
+      final pending = useCase();
+      // Let both discovery reads start. Serial reads would leave the second
+      // unstarted while the first waits on its gate.
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+      expect(directories.readStarted, isTrue);
+      expect(mediaItems.readStarted, isTrue);
+
+      directories.readGate!.complete(directories.directories);
+      mediaItems.readGate!.complete(mediaItems.items);
+      await pending;
+
+      expect(directories.batchCalls, 1);
+      expect(mediaItems.batchCalls, 1);
     });
 
     test('directory batch partial failure throws and keeps definitions',

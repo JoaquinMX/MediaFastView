@@ -40,34 +40,38 @@ class GetTagUsageUseCase {
     final List<DirectoryEntity> directories =
         results[2] as List<DirectoryEntity>;
 
-    final usage = <String, TagUsage>{
-      for (final tag in tags) tag.id: TagUsage.none,
-    };
+    // Only tags that still exist get a row. An id left on an item by a tag
+    // that has since been deleted would otherwise invent a row nothing can
+    // act on.
+    final knownIds = <String>{for (final tag in tags) tag.id};
 
-    void tally(String tagId, {required bool isDirectory}) {
-      // Only count against tags that still exist. An id left on an item by a tag
-      // that has since been deleted would otherwise invent a row nothing can act
-      // on.
-      final current = usage[tagId];
-      if (current == null) {
-        return;
-      }
-      usage[tagId] = isDirectory
-          ? current.copyWith(directoryCount: current.directoryCount + 1)
-          : current.copyWith(mediaCount: current.mediaCount + 1);
-    }
+    // Plain int counters, materialized into TagUsage once per tag at the end.
+    // The previous shape copyWith-ed a TagUsage per assignment — one alloc
+    // per tag reference on every item — to reach the same totals.
+    final mediaCounts = <String, int>{};
+    final directoryCounts = <String, int>{};
 
     for (final item in media) {
       for (final tagId in item.tagIds) {
-        tally(tagId, isDirectory: false);
+        if (knownIds.contains(tagId)) {
+          mediaCounts[tagId] = (mediaCounts[tagId] ?? 0) + 1;
+        }
       }
     }
     for (final directory in directories) {
       for (final tagId in directory.tagIds) {
-        tally(tagId, isDirectory: true);
+        if (knownIds.contains(tagId)) {
+          directoryCounts[tagId] = (directoryCounts[tagId] ?? 0) + 1;
+        }
       }
     }
 
-    return usage;
+    return <String, TagUsage>{
+      for (final tag in tags)
+        tag.id: TagUsage(
+          mediaCount: mediaCounts[tag.id] ?? 0,
+          directoryCount: directoryCounts[tag.id] ?? 0,
+        ),
+    };
   }
 }
