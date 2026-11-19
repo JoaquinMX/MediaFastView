@@ -55,7 +55,7 @@ class _FailingWriteCache extends ThumbnailDiskCache {
   _FailingWriteCache({required super.directoryResolver});
 
   @override
-  Future<File> write(ThumbnailRequest request, List<int> bytes) {
+  Future<File> writeForKey(ThumbnailRequest request, String key, List<int> bytes) {
     throw const FileSystemException('Disk unavailable');
   }
 }

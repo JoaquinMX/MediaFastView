@@ -63,8 +63,14 @@ class ThumbnailDiskCache {
     return sha256.convert(utf8.encode(fingerprint)).toString();
   }
 
-  Future<File?> read(ThumbnailRequest request) async {
-    final file = await _fileForKey(keyFor(request));
+  Future<File?> read(ThumbnailRequest request) =>
+      readForKey(request, keyFor(request));
+
+  /// Reads the entry for a precomputed [keyFor] result. Lets hot paths hash
+  /// the request once and reuse the key for lookup bookkeeping and the read
+  /// itself instead of hashing twice per load.
+  Future<File?> readForKey(ThumbnailRequest request, String key) async {
+    final file = await _fileForKey(key);
     try {
       final stat = await file.stat();
       if (stat.type != FileSystemEntityType.file || stat.size <= 0) {
@@ -84,12 +90,21 @@ class ThumbnailDiskCache {
     }
   }
 
-  Future<File> write(ThumbnailRequest request, List<int> bytes) async {
+  Future<File> write(ThumbnailRequest request, List<int> bytes) =>
+      writeForKey(request, keyFor(request), bytes);
+
+  /// Persists [bytes] under a precomputed [keyFor] result. Lets the
+  /// coordinator hash once per load and reuse the key from lookup through
+  /// persistence instead of hashing again on write.
+  Future<File> writeForKey(
+    ThumbnailRequest request,
+    String key,
+    List<int> bytes,
+  ) async {
     if (bytes.isEmpty) {
       throw const FileSystemException('Cannot cache an empty thumbnail');
     }
 
-    final key = keyFor(request);
     final target = await _fileForKey(key);
     await target.parent.create(recursive: true);
 
