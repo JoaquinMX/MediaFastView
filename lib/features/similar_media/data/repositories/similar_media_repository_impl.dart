@@ -265,173 +265,227 @@ class SimilarMediaRepositoryImpl implements SimilarMediaRepository {
       );
     }
 
-    List<SimilarMediaMatch> matchesSnapshot =
-        const <SimilarMediaMatch>[];
-    List<SimilarMediaIssue> issuesSnapshot =
-        const <SimilarMediaIssue>[];
-    onUpdate?.call(
-      SimilarMediaUpdate(
-        progress: SimilarMediaProgress(
-          processed: 0,
-          total: eligible.length,
-          currentMediaId: eligible.first.id,
-          currentMediaName: eligible.first.name,
-          currentMediaPath: eligible.first.path,
-          storageWarning: storageWarning,
+    List<SimilarMediaMatch> matchesSnapshot = const <SimilarMediaMatch>[];
+    List<SimilarMediaIssue> issuesSnapshot = const <SimilarMediaIssue>[];
+    if (onUpdate != null) {
+      onUpdate.call(
+        SimilarMediaUpdate(
+          progress: SimilarMediaProgress(
+            processed: 0,
+            total: eligible.length,
+            currentMediaId: eligible.first.id,
+            currentMediaName: eligible.first.name,
+            currentMediaPath: eligible.first.path,
+            storageWarning: storageWarning,
+          ),
+          matches: matchesSnapshot,
+          issues: issuesSnapshot,
         ),
-        matches: matchesSnapshot,
-        issues: issuesSnapshot,
-      ),
-    );
-    if (cancellation?.isCancelled ?? false) {
-      cancelled = true;
-    } else {
-      for (var index = 0; index < eligible.length; index++) {
-        if (cancellation?.isCancelled ?? false) {
-          cancelled = true;
-          break;
+      );
+    }
+    // One search-local visual-comparison scope: a single lazily allocated
+    // UUID prefix plus per-comparison ordinals, and a single cancellation
+    // listener that only ever cancels the currently active request. Shared
+    // preparation keeps its own per-prepare listeners inside
+    // MediaAnalysisRepositoryImpl; only comparison listeners are collapsed
+    // here (N per search -> 1 per search).
+    String? comparisonPrefix;
+    var comparisonOrdinal = 0;
+    String? activeComparisonRequestId;
+    void Function()? removeComparisonListener;
+    void ensureComparisonListener() {
+      if (cancellation == null || removeComparisonListener != null) {
+        return;
+      }
+      removeComparisonListener = cancellation.addListener(() {
+        final requestId = activeComparisonRequestId;
+        if (requestId != null) {
+          _cancelNative(requestId);
         }
-        final media = eligible[index];
-        SimilarMediaMatch? match;
-        SimilarMediaIssue? issue;
-        var comparisonStarted = false;
-        final resolvedCandidateBookmark =
-            media.bookmarkData ?? resolveBookmarkForPath(media.path, directories);
-        try {
-          final preparedCandidate = await _descriptionForMedia(
-            media,
-            bookmarkData: resolvedCandidateBookmark,
-            recipe: query.mode.recipe,
-            timestampMs: null,
-            generation: generation,
-            retryFailed: retryFailed,
-            cancellation: cancellation,
-          );
-          final resultMedia = media.copyWith(
-            size: preparedCandidate.metadata.size,
-            lastModified: preparedCandidate.metadata.lastModified,
-            bookmarkData: resolvedCandidateBookmark,
-          );
-          final candidate = preparedCandidate.descriptor;
-          if (query.mode == SimilarMediaMode.visual) {
-            comparisonStarted = true;
-            match = await _visualMatch(
-              query,
-              resultMedia,
-              sourceDescription,
-              candidate,
-              cancellation,
-            );
-          } else {
-            match = _subjectMatchWithPrepared(
-              resultMedia,
-              query,
-              sourceDescription,
-              candidate,
-              preparedSourceSubjects,
-            );
-          }
-          if (cancellation?.isCancelled ?? false) {
-            throw const SimilarMediaNativeCancelledException();
-          }
-        } on _SimilarMediaFileUnavailable catch (error) {
-          issue = SimilarMediaIssue(
-            kind: SimilarMediaIssueKind.sourceUnavailable,
-            message: error.message,
-            mediaId: media.id,
-            mediaPath: error.path,
-            retryable: true,
-            stage: 'opening',
-            createdAt: DateTime.now(),
-          );
-        } on _SuppressedFailure catch (error) {
-          issue = _suppressedIssue(
-            error,
-            mediaId: media.id,
-            mediaPath: media.path,
-          );
-        } on SimilarMediaNativeCancelledException {
-          cancelled = true;
-          break;
-        } catch (error) {
+      });
+      // DuplicateScanCancellation.addListener fires synchronously when
+      // already cancelled; the active slot is still null here so no stale
+      // native cancel fires. The recheck below surfaces cancellation
+      // before any native dispatch.
+    }
+
+    try {
+      if (cancellation?.isCancelled ?? false) {
+        cancelled = true;
+      } else {
+        for (var index = 0; index < eligible.length; index++) {
           if (cancellation?.isCancelled ?? false) {
             cancelled = true;
             break;
           }
-          if (comparisonStarted) {
-            operationFailed = true;
-            issue = _nativeIssue(
-              error,
-              message: 'Could not compare visual descriptors: $error',
+          final media = eligible[index];
+          SimilarMediaMatch? match;
+          SimilarMediaIssue? issue;
+          var comparisonStarted = false;
+          final resolvedCandidateBookmark =
+              media.bookmarkData ??
+              resolveBookmarkForPath(media.path, directories);
+          try {
+            final preparedCandidate = await _descriptionForMedia(
+              media,
+              bookmarkData: resolvedCandidateBookmark,
+              recipe: query.mode.recipe,
+              timestampMs: null,
+              generation: generation,
+              retryFailed: retryFailed,
+              cancellation: cancellation,
             );
-          } else {
-            issue = _nativeIssue(
+            final candidate = preparedCandidate.descriptor;
+            if (query.mode == SimilarMediaMode.visual) {
+              comparisonStarted = true;
+              // Pre-dispatch cancellation recheck before allocating any
+              // comparison identity: cancelled or failed preparations must not
+              // consume a UUID prefix/ordinal.
+              if (cancellation?.isCancelled ?? false) {
+                throw const SimilarMediaNativeCancelledException();
+              }
+              comparisonPrefix ??= _uuid.v4();
+              ensureComparisonListener();
+              if (cancellation?.isCancelled ?? false) {
+                throw const SimilarMediaNativeCancelledException();
+              }
+              final requestId =
+                  'similar-compare-$comparisonPrefix-${comparisonOrdinal++}';
+              final resultMedia = _refreshMedia(
+                media,
+                preparedCandidate.metadata,
+                resolvedCandidateBookmark,
+              );
+              match = await _visualMatch(
+                query,
+                resultMedia,
+                sourceDescription,
+                candidate,
+                cancellation,
+                requestId,
+                (id) => activeComparisonRequestId = id,
+              );
+            } else {
+              match = _subjectMatchWithPrepared(
+                media,
+                query,
+                sourceDescription,
+                candidate,
+                preparedSourceSubjects,
+                preparedCandidate.metadata,
+                resolvedCandidateBookmark,
+              );
+            }
+            if (cancellation?.isCancelled ?? false) {
+              throw const SimilarMediaNativeCancelledException();
+            }
+          } on _SimilarMediaFileUnavailable catch (error) {
+            issue = SimilarMediaIssue(
+              kind: SimilarMediaIssueKind.sourceUnavailable,
+              message: error.message,
+              mediaId: media.id,
+              mediaPath: error.path,
+              retryable: true,
+              stage: 'opening',
+              createdAt: DateTime.now(),
+            );
+          } on _SuppressedFailure catch (error) {
+            issue = _suppressedIssue(
               error,
-              message: 'Could not describe ${media.name}: $error',
               mediaId: media.id,
               mediaPath: media.path,
             );
+          } on SimilarMediaNativeCancelledException {
+            cancelled = true;
+            break;
+          } catch (error) {
+            if (cancellation?.isCancelled ?? false) {
+              cancelled = true;
+              break;
+            }
+            if (comparisonStarted) {
+              operationFailed = true;
+              issue = _nativeIssue(
+                error,
+                message: 'Could not compare visual descriptors: $error',
+              );
+            } else {
+              issue = _nativeIssue(
+                error,
+                message: 'Could not describe ${media.name}: $error',
+                mediaId: media.id,
+                mediaPath: media.path,
+              );
+            }
           }
-        }
 
-        if (cancellation?.isCancelled ?? false) {
-          cancelled = true;
-          break;
-        }
-        processed++;
-        if (match != null) {
-          if (_insertBoundedMatch(matches, match, query.resultLimit)) {
-            matchesSnapshot = List<SimilarMediaMatch>.unmodifiable(matches);
+          if (cancellation?.isCancelled ?? false) {
+            cancelled = true;
+            break;
           }
-        }
-        if (issue != null) {
-          if (issues.length < maxRetainedIssues) {
-            issues.add(issue);
-          } else if (issue.isOperationIssue) {
-            // A fatal operation issue (mediaId null) drives
-            // hasOperationError and must survive capping: evict the oldest
-            // per-candidate note instead, counting the eviction as omitted.
-            // (At most one fatal fits per search — the loop breaks below —
-            // so the retained list grows by one entry only when every
-            // retained entry is already an operation issue.)
-            if (_evictOldestNonOperationIssue(issues)) {
+          processed++;
+          if (match != null) {
+            if (_insertBoundedMatch(matches, match, query.resultLimit)) {
+              if (onUpdate != null) {
+                matchesSnapshot = List<SimilarMediaMatch>.unmodifiable(matches);
+              }
+            }
+          }
+          if (issue != null) {
+            if (issues.length < maxRetainedIssues) {
+              issues.add(issue);
+            } else if (issue.isOperationIssue) {
+              // A fatal operation issue (mediaId null) drives
+              // hasOperationError and must survive capping: evict the oldest
+              // per-candidate note instead, counting the eviction as omitted.
+              // (At most one fatal fits per search — the loop breaks below —
+              // so the retained list grows by one entry only when every
+              // retained entry is already an operation issue.)
+              if (_evictOldestNonOperationIssue(issues)) {
+                droppedIssueCount++;
+              }
+              issues.add(issue);
+            } else {
               droppedIssueCount++;
             }
-            issues.add(issue);
-          } else {
-            droppedIssueCount++;
+            if (onUpdate != null) {
+              issuesSnapshot = _withIssueSummary(issues, droppedIssueCount);
+            }
           }
-          issuesSnapshot = _withIssueSummary(issues, droppedIssueCount);
-        }
-        final bool isFatal = operationFailed;
-        final MediaEntity? upcoming = isFatal
-            ? media
-            : (index + 1 < eligible.length ? eligible[index + 1] : null);
-        final progress = SimilarMediaProgress(
-          processed: processed,
-          total: eligible.length,
-          currentMediaId: upcoming?.id,
-          currentMediaName: upcoming?.name,
-          currentMediaPath: upcoming?.path,
-          storageWarning: storageWarning,
-        );
-        onUpdate?.call(
-          SimilarMediaUpdate(
-            progress: progress,
-            matches: matchesSnapshot,
-            issues: issuesSnapshot,
-            match: match,
-            issue: issue,
-          ),
-        );
-        if (cancellation?.isCancelled ?? false) {
-          cancelled = true;
-          break;
-        }
-        if (isFatal) {
-          break;
+          final bool isFatal = operationFailed;
+          if (onUpdate != null) {
+            final MediaEntity? upcoming = isFatal
+                ? media
+                : (index + 1 < eligible.length ? eligible[index + 1] : null);
+            final progress = SimilarMediaProgress(
+              processed: processed,
+              total: eligible.length,
+              currentMediaId: upcoming?.id,
+              currentMediaName: upcoming?.name,
+              currentMediaPath: upcoming?.path,
+              storageWarning: storageWarning,
+            );
+            onUpdate.call(
+              SimilarMediaUpdate(
+                progress: progress,
+                matches: matchesSnapshot,
+                issues: issuesSnapshot,
+                match: match,
+                issue: issue,
+              ),
+            );
+          }
+          if (cancellation?.isCancelled ?? false) {
+            cancelled = true;
+            break;
+          }
+          if (isFatal) {
+            break;
+          }
         }
       }
+    } finally {
+      removeComparisonListener?.call();
     }
 
     final progress = SimilarMediaProgress(
@@ -538,20 +592,42 @@ class SimilarMediaRepositoryImpl implements SimilarMediaRepository {
     }
   }
 
+  /// Refreshes size/lastModified/bookmark without copying when unchanged.
+  MediaEntity _refreshMedia(
+    MediaEntity media,
+    SimilarMediaFileMetadata metadata,
+    String? bookmarkData,
+  ) {
+    if (media.size == metadata.size &&
+        media.lastModified == metadata.lastModified &&
+        media.bookmarkData == bookmarkData) {
+      return media;
+    }
+    return media.copyWith(
+      size: metadata.size,
+      lastModified: metadata.lastModified,
+      bookmarkData: bookmarkData,
+    );
+  }
+
   Future<SimilarMediaMatch> _visualMatch(
     SimilarMediaQuery query,
     MediaEntity media,
     SimilarMediaDescriptor source,
     SimilarMediaDescriptor candidate,
     DuplicateScanCancellation? cancellation,
+    String requestId,
+    void Function(String?) setActiveRequest,
   ) async {
     if (cancellation?.isCancelled ?? false) {
       throw const SimilarMediaNativeCancelledException();
     }
-    final requestId = 'similar-compare-${_uuid.v4()}';
-    final removeCancellationListener = cancellation?.addListener(
-      () => _cancelNative(requestId),
-    );
+    // Publish the in-flight request so the single search-local listener
+    // cancels exactly this native comparison. The slot is cleared in the
+    // finally below — outside the awaited native work — so a delayed
+    // cancellation can never target a completed request, and unique
+    // prefix+ordinal ids keep any in-flight cancel from aliasing later work.
+    setActiveRequest(requestId);
     try {
       if (cancellation?.isCancelled ?? false) {
         throw const SimilarMediaNativeCancelledException();
@@ -578,7 +654,7 @@ class SimilarMediaRepositoryImpl implements SimilarMediaRepository {
         candidateDurationMs: candidate.durationMs,
       );
     } finally {
-      removeCancellationListener?.call();
+      setActiveRequest(null);
     }
   }
 
@@ -588,15 +664,20 @@ class SimilarMediaRepositoryImpl implements SimilarMediaRepository {
     SimilarMediaDescriptor source,
     SimilarMediaDescriptor candidate,
     SimilarMediaPreparedSubjects? preparedSource,
+    SimilarMediaFileMetadata metadata,
+    String? bookmarkData,
   ) {
     final score = preparedSource == null
         ? _scorer.subjectScore(source, candidate)
         : _scorer.subjectScoreWithPreparedSource(preparedSource, candidate);
     if (score == null) {
+      // Subject misses produce no match: defer the MediaEntity refresh copy
+      // until a score exists so misses allocate nothing.
       return null;
     }
+    final resultMedia = _refreshMedia(media, metadata, bookmarkData);
     return SimilarMediaMatch(
-      media: media,
+      media: resultMedia,
       distance: score.distance,
       score: score.similarity,
       sourceTimestampMs:

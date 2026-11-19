@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -1472,6 +1473,288 @@ void main() {
       expect(viewModel.state.history, isEmpty);
     },
   );
+
+  test(
+    'progress-only ticks traverse matches once and share canonical collections',
+    () async {
+      final repository = _TickRepository();
+      final viewModel = SimilarMediaViewModel(
+        profileId: 'profile-a',
+        findSimilarMedia: FindSimilarMediaUseCase(repository),
+        repository: repository,
+        historyEnabled: false,
+      );
+      addTearDown(viewModel.dispose);
+      addTearDown(repository.releaseAll);
+      final source = SimilarMediaSource(
+        media: _source('/tmp/single-pass.jpg'),
+      );
+
+      final search = viewModel.start(source, mode: SimilarMediaMode.visual);
+      await repository.started.future;
+      MediaEntity mediaFor(String id) => MediaEntity(
+        id: id,
+        path: '/tmp/$id.jpg',
+        name: '$id.jpg',
+        type: MediaType.image,
+        size: 1,
+        lastModified: DateTime(2026),
+        tagIds: <String>[],
+        directoryId: 'library',
+      );
+      final matchA = SimilarMediaMatch(
+        media: mediaFor('single-a'),
+        distance: 0.1,
+      );
+      final matchB = SimilarMediaMatch(
+        media: mediaFor('single-b'),
+        distance: 0.2,
+      );
+      final matchC = SimilarMediaMatch(
+        media: mediaFor('single-c'),
+        distance: 0.3,
+      );
+      repository.emit(
+        SimilarMediaUpdate(
+          progress: const SimilarMediaProgress(processed: 1, total: 3),
+          matches: <SimilarMediaMatch>[matchA, matchB, matchC],
+          issues: const <SimilarMediaIssue>[],
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      final before = viewModel.state.modeState(SimilarMediaMode.visual);
+      expect(before.matches, hasLength(3));
+      expect(before.stableMatchIds, <String>[
+        'single-a',
+        'single-b',
+        'single-c',
+      ]);
+
+      // Equal content in a fresh list: the view model must reuse the first
+      // deep comparison for both the matches and the stable-id decision, so
+      // the counting list observes exactly one indexed traversal.
+      final counting = _AccessCountingMatchList(
+        <SimilarMediaMatch>[matchA, matchB, matchC],
+      );
+      repository.emit(
+        SimilarMediaUpdate(
+          progress: const SimilarMediaProgress(processed: 2, total: 3),
+          matches: counting,
+          issues: const <SimilarMediaIssue>[],
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      final after = viewModel.state.modeState(SimilarMediaMode.visual);
+
+      expect(after.progress.processed, 2);
+      expect(
+        counting.readCount,
+        3,
+        reason: 'expected a single deep traversal of the 3 matches',
+      );
+      expect(identical(after.matches, before.matches), isTrue);
+      expect(identical(after.stableMatchIds, before.stableMatchIds), isTrue);
+      expect(after.stableMatchIds, <String>[
+        'single-a',
+        'single-b',
+        'single-c',
+      ]);
+
+      repository.complete();
+      await search;
+    },
+  );
+
+  test(
+    'repeated capped-summary ticks retain issue identity with exact omission; changed diagnostics publish',
+    () async {
+      final repository = _TickRepository();
+      final viewModel = SimilarMediaViewModel(
+        profileId: 'profile-a',
+        findSimilarMedia: FindSimilarMediaUseCase(repository),
+        repository: repository,
+        historyEnabled: false,
+      );
+      addTearDown(viewModel.dispose);
+      addTearDown(repository.releaseAll);
+      final source = SimilarMediaSource(
+        media: _source('/tmp/capped-ticks.jpg'),
+      );
+
+      final search = viewModel.start(source, mode: SimilarMediaMode.visual);
+      await repository.started.future;
+      List<SimilarMediaIssue> genuineBatch() => <SimilarMediaIssue>[
+        for (var index = 0; index < 100; index++)
+          SimilarMediaIssue(
+            kind: SimilarMediaIssueKind.nativeFailure,
+            message: 'Candidate $index failed.',
+            mediaId: 'issue-$index',
+          ),
+      ];
+      const summaryMessage =
+          '50 additional candidate issues omitted '
+          '(showing first 100 of 150 total failures).';
+      SimilarMediaIssue summary() => const SimilarMediaIssue(
+        kind: SimilarMediaIssueKind.nativeFailure,
+        message: summaryMessage,
+        mediaId: 'omitted-issues-summary',
+        retryable: false,
+      );
+      repository.emit(
+        SimilarMediaUpdate(
+          progress: const SimilarMediaProgress(processed: 1, total: 3),
+          matches: const <SimilarMediaMatch>[],
+          issues: <SimilarMediaIssue>[...genuineBatch(), summary()],
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      final before = viewModel.state.modeState(SimilarMediaMode.visual);
+      expect(before.issues, hasLength(101));
+      expect(before.issues.last.message, summaryMessage);
+
+      // Same capped content in fresh objects plus a progress-only bump: the
+      // canonical capped list must be retained by identity with exact counts.
+      repository.emit(
+        SimilarMediaUpdate(
+          progress: const SimilarMediaProgress(processed: 2, total: 3),
+          matches: const <SimilarMediaMatch>[],
+          issues: <SimilarMediaIssue>[...genuineBatch(), summary()],
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      final repeated = viewModel.state.modeState(SimilarMediaMode.visual);
+      expect(repeated.progress.processed, 2);
+      expect(identical(repeated.issues, before.issues), isTrue);
+      expect(repeated.issues, hasLength(101));
+      expect(repeated.issues.last.message, summaryMessage);
+
+      // Changed diagnostics with the same shape must still publish.
+      final changedBatch = genuineBatch();
+      changedBatch[0] = const SimilarMediaIssue(
+        kind: SimilarMediaIssueKind.nativeFailure,
+        message: 'Candidate 0 failed with new diagnostics.',
+        mediaId: 'issue-0',
+        diagnosticDetails: 'second',
+      );
+      repository.emit(
+        SimilarMediaUpdate(
+          progress: const SimilarMediaProgress(processed: 3, total: 3),
+          matches: const <SimilarMediaMatch>[],
+          issues: <SimilarMediaIssue>[...changedBatch, summary()],
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      final changed = viewModel.state.modeState(SimilarMediaMode.visual);
+      expect(identical(changed.issues, before.issues), isFalse);
+      expect(
+        changed.issues.firstWhere((issue) => issue.mediaId == 'issue-0').message,
+        'Candidate 0 failed with new diagnostics.',
+      );
+      expect(changed.issues, hasLength(101));
+      expect(changed.issues.last.message, summaryMessage);
+
+      repository.complete();
+      await search;
+    },
+  );
+
+  test(
+    'public constructors and copyWith defensively copy mutable inputs after emission',
+    () {
+      MediaEntity mediaFor(String id) => MediaEntity(
+        id: id,
+        path: '/tmp/$id.jpg',
+        name: '$id.jpg',
+        type: MediaType.image,
+        size: 1,
+        lastModified: DateTime(2026),
+        tagIds: <String>[],
+        directoryId: 'library',
+      );
+      SimilarMediaMatch matchFor(String id) =>
+          SimilarMediaMatch(media: mediaFor(id), distance: 0.1);
+
+      // Reused mutable incoming lists: identity caching must not hide a
+      // post-emission mutation.
+      final mutableMatches = <SimilarMediaMatch>[matchFor('mutable-1')];
+      final mutableIssues = <SimilarMediaIssue>[
+        const SimilarMediaIssue(
+          kind: SimilarMediaIssueKind.noConcept,
+          message: 'mutable',
+        ),
+      ];
+      final mutableIds = <String>['mutable-1'];
+      final modeState = SimilarMediaModeState(
+        matches: mutableMatches,
+        issues: mutableIssues,
+        stableMatchIds: mutableIds,
+      );
+      mutableMatches.add(matchFor('mutable-2'));
+      mutableIssues.clear();
+      mutableIds.clear();
+      expect(
+        modeState.matches.map((match) => match.media.id),
+        <String>['mutable-1'],
+      );
+      expect(modeState.issues, hasLength(1));
+      expect(modeState.stableMatchIds, <String>['mutable-1']);
+
+      // copyWith with a fresh mutable list carrying equal content still owns
+      // its copy: mutating the input afterwards leaves state unaffected.
+      final equalMutable = <SimilarMediaMatch>[modeState.matches.single];
+      final copiedMode = modeState.copyWith(matches: equalMutable);
+      equalMutable.clear();
+      expect(copiedMode.matches, hasLength(1));
+      expect(
+        () => copiedMode.matches.add(matchFor('nope')),
+        throwsUnsupportedError,
+      );
+
+      // External modes/history collections are defensively copied too, and
+      // the resulting state collections are unmodifiable views.
+      final mutableModes = <SimilarMediaMode, SimilarMediaModeState>{
+        SimilarMediaMode.visual: modeState,
+        SimilarMediaMode.subject: SimilarMediaModeState(),
+      };
+      final mutableHistory = <SimilarMediaHistorySnapshot>[];
+      final viewState = SimilarMediaViewState(
+        modes: mutableModes,
+        history: mutableHistory,
+      );
+      mutableModes.remove(SimilarMediaMode.visual);
+      mutableHistory.add(
+        SimilarMediaHistorySnapshot(
+          id: 'late-history',
+          profileId: 'profile-a',
+          createdAt: DateTime(2026),
+          query: SimilarMediaQuery(
+            source: SimilarMediaSource(media: _source('/tmp/late.jpg')),
+            mode: SimilarMediaMode.visual,
+          ),
+          matches: const <SimilarMediaMatch>[],
+          issues: const <SimilarMediaIssue>[],
+        ),
+      );
+      expect(
+        viewState.modes[SimilarMediaMode.visual]?.matches,
+        hasLength(1),
+      );
+      expect(viewState.history, isEmpty);
+      expect(
+        () => viewState.modes[SimilarMediaMode.visual] = modeState,
+        throwsUnsupportedError,
+      );
+
+      final replacementModes =
+          <SimilarMediaMode, SimilarMediaModeState>{...viewState.modes};
+      final copiedView = viewState.copyWith(modes: replacementModes);
+      replacementModes.remove(SimilarMediaMode.visual);
+      expect(
+        copiedView.modes[SimilarMediaMode.visual]?.matches,
+        hasLength(1),
+      );
+    },
+  );
 }
 
 ImageLookupSource _source(String path) => ImageLookupSource(
@@ -2071,5 +2354,31 @@ class _IncompleteNoIssueRepository extends _FakeRepository {
       issues: const <SimilarMediaIssue>[],
       progress: const SimilarMediaProgress(processed: 2, total: 5),
     );
+  }
+}
+
+/// Input list that counts indexed reads so tests can prove how many deep
+/// traversals the view model performs over an update payload.
+class _AccessCountingMatchList with ListMixin<SimilarMediaMatch> {
+  _AccessCountingMatchList(this._inner);
+
+  final List<SimilarMediaMatch> _inner;
+  int readCount = 0;
+
+  @override
+  int get length => _inner.length;
+
+  @override
+  set length(int value) => _inner.length = value;
+
+  @override
+  SimilarMediaMatch operator [](int index) {
+    readCount++;
+    return _inner[index];
+  }
+
+  @override
+  void operator []=(int index, SimilarMediaMatch value) {
+    _inner[index] = value;
   }
 }

@@ -2,9 +2,9 @@ import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
-import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
@@ -25,14 +25,26 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
     Directory? rootDirectory,
     Future<Directory> Function()? directoryResolver,
     this.maximumEntries = 32,
+    @visibleForTesting Future<String> Function(Map<String, dynamic>)?
+    encodeForTest,
   }) : assert(maximumEntries > 0),
        _rootDirectory = rootDirectory,
-       _directoryResolver = directoryResolver ?? getApplicationSupportDirectory;
+       _directoryResolver = directoryResolver ?? getApplicationSupportDirectory,
+       _encodeForTest = encodeForTest;
 
   static const int _maximumRecordBytes = 8 * 1024 * 1024;
   final Directory? _rootDirectory;
   final Future<Directory> Function() _directoryResolver;
   final int maximumEntries;
+
+  /// Test hook observing persistence serialization. Typed validation rejects
+  /// incomplete descriptors before [_commit], so a counting wrapper here
+  /// proves the rejection path performs no serialization work.
+  ///
+  /// Test-only: must stay null outside tests. Production code never passes
+  /// a serializer; the default isolate-aware encoder is the only supported
+  /// persistence path.
+  final Future<String> Function(Map<String, dynamic>)? _encodeForTest;
 
   /// Single bounded working set of validated typed outcomes. Resident reads
   /// clone the canonical entry so callers never observe or mutate shared
@@ -109,11 +121,10 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
         return;
       }
       final canonical = _cloneDescription(description);
-      final row = _descriptionToJson(canonical);
-      if (_descriptionFromJson(row) == null) {
+      if (!_isValidDescription(canonical)) {
         throw const FormatException('Incomplete similarity descriptor.');
       }
-      await _commit(profileId, row, canonical, generation, isStillValid);
+      await _commit(profileId, canonical, generation, isStillValid);
     });
   }
 
@@ -130,13 +141,7 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
         return;
       }
       final canonical = _cloneFailure(failure);
-      await _commit(
-        profileId,
-        _failureToJson(canonical),
-        canonical,
-        generation,
-        isStillValid,
-      );
+      await _commit(profileId, canonical, generation, isStillValid);
     });
   }
 
@@ -173,7 +178,15 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
     if (_deletedProfiles.contains(profileId)) {
       return null;
     }
-    final key = _key(profileId, path, timestampMs);
+    // Normalize once and reuse the digests for both the memory key and the
+    // disk identity, preserving the version-1 filename scheme.
+    final normalizedPath = _normalizedPath(path);
+    final profileDigest = _digest(profileId);
+    final selectionDigest = _selectionKeyForNormalized(
+      normalizedPath,
+      timestampMs,
+    );
+    final key = _keyForDigests(profileDigest, selectionDigest);
     final volatileHit = _volatileFailures.remove(key);
     if (volatileHit != null) {
       _volatileFailures[key] = volatileHit;
@@ -187,7 +200,7 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
       return cached;
     }
     try {
-      final file = await _fileFor(profileId, path, timestampMs);
+      final file = await _fileForDigests(profileDigest, selectionDigest);
       if (!await file.exists()) {
         return null;
       }
@@ -199,7 +212,7 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
       final contents = await file.readAsString();
       final decoded = await _decodeCacheRecord(contents);
       if (decoded is! Map<String, dynamic> ||
-          decoded['path'] != p.normalize(p.absolute(path)) ||
+          decoded['path'] != normalizedPath ||
           decoded['timestampMs'] != timestampMs ||
           decoded['version'] != 1) {
         throw const FormatException('Invalid similarity cache identity.');
@@ -225,7 +238,6 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
 
   Future<void> _commit(
     String profileId,
-    Map<String, dynamic> row,
     Object outcome,
     int generation,
     bool Function()? isStillValid,
@@ -245,11 +257,25 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
     } else {
       return;
     }
-    final key = _key(profileId, outcomePath, outcomeTimestamp);
+    // The canonical outcome path is already normalized by its clone; the
+    // single normalization below is idempotent and its digests back both the
+    // memory key and the version-1 disk filename.
+    final normalizedPath = _normalizedPath(outcomePath);
+    final profileDigest = _digest(profileId);
+    final selectionDigest = _selectionKeyForNormalized(
+      normalizedPath,
+      outcomeTimestamp,
+    );
+    final key = _keyForDigests(profileDigest, selectionDigest);
     File? temporary;
     try {
-      final file = await _fileFor(profileId, outcomePath, outcomeTimestamp);
-      final contents = await _encodeCacheRecord(row);
+      final file = await _fileForDigests(profileDigest, selectionDigest);
+      // Row serialization happens here, after the validity rechecks above:
+      // rejected or cancelled writes never reach any serialization work.
+      final Map<String, dynamic> row = outcome is SimilarMediaCachedDescription
+          ? _descriptionToJson(outcome)
+          : _failureToJson(outcome as SimilarMediaCachedFailure);
+      final contents = await (_encodeForTest ?? _encodeCacheRecord)(row);
       if (contents.length > _maximumRecordBytes) {
         throw const FormatException(
           'Similarity cache record exceeds its limit.',
@@ -343,26 +369,30 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
       generationFor(profileId) == generation &&
       (isStillValid == null || isStillValid());
 
-  Future<Directory> _profileDirectory(String profileId) async {
+  Future<Directory> _profileDirectory(String profileId) =>
+      _profileDirectoryForDigest(_digest(profileId));
+
+  Future<Directory> _profileDirectoryForDigest(String profileDigest) async {
     final root = _rootDirectory ?? await _directoryResolver();
-    return Directory(p.join(root.path, 'similar_media', _digest(profileId)));
+    return Directory(p.join(root.path, 'similar_media', profileDigest));
   }
 
-  Future<File> _fileFor(
-    String profileId,
-    String path,
-    int? timestampMs,
+  Future<File> _fileForDigests(
+    String profileDigest,
+    String selectionDigest,
   ) async => File(
     p.join(
-      (await _profileDirectory(profileId)).path,
-      '${_selectionKey(path, timestampMs)}.json',
+      (await _profileDirectoryForDigest(profileDigest)).path,
+      '$selectionDigest.json',
     ),
   );
 
-  String _selectionKey(String path, int? timestampMs) =>
-      _digest(jsonEncode([p.normalize(p.absolute(path)), timestampMs]));
-  String _key(String profileId, String path, int? timestampMs) =>
-      '${_digest(profileId)}/${_selectionKey(path, timestampMs)}';
+  String _normalizedPath(String path) => p.normalize(p.absolute(path));
+
+  String _selectionKeyForNormalized(String normalizedPath, int? timestampMs) =>
+      _digest(jsonEncode([normalizedPath, timestampMs]));
+  String _keyForDigests(String profileDigest, String selectionDigest) =>
+      '$profileDigest/$selectionDigest';
   String _digest(String value) => sha256.convert(utf8.encode(value)).toString();
 
   Future<T> _synchronized<T>(
@@ -394,16 +424,137 @@ String _bounded(String value, int limit) =>
     value.length <= limit ? value : value.substring(0, limit);
 
 // Separate entry points keep repository callbacks and synchronization futures
-// out of the closure graph sent to the worker isolate.
-Future<String> _encodeCacheRecord(Map<String, dynamic> row) =>
-    Isolate.run(() => jsonEncode(row));
+// out of the closure graph sent to the worker isolate. Records under
+// [_isolateJsonThresholdBytes] of payload encode/decode inline: measurements
+// show Isolate.run adds ~70-190us of fixed overhead while direct
+// jsonEncode/jsonDecode of such payloads costs <100us, so isolates only pay
+// off for larger records that must stay off the main isolate.
+const int _isolateJsonThresholdBytes = 64 * 1024;
 
-Future<dynamic> _decodeCacheRecord(String contents) =>
-    Isolate.run(() => jsonDecode(contents));
+Future<String> _encodeCacheRecord(Map<String, dynamic> row) async {
+  if (_cacheRowPayloadLength(row) < _isolateJsonThresholdBytes) {
+    return jsonEncode(row);
+  }
+  return Isolate.run(() => jsonEncode(row));
+}
 
-/// Defensive copy with a normalized path. The canonical bytes stay private:
-/// callers can neither poison the working set through write arguments nor
-/// through bytes returned from reads.
+/// Payload estimate without an extra serialization pass: the persisted row
+/// already holds base64 descriptor strings, so summing their lengths
+/// (at most 12 short reads) plus the variable-length identity strings and
+/// every subject-map key approximates the encoded size. Numeric confidences
+/// use a fixed per-entry allowance instead of formatting, keeping the
+/// traversal allocation-free (a counting walk, no new collections). The sum
+/// under-counts JSON punctuation and number spellings, so records near the
+/// threshold may still encode inline; the threshold is a heuristic for
+/// isolate offload, not a bound on the encoded size.
+int _cacheRowPayloadLength(Map<String, dynamic> row) {
+  var total = 0;
+  final descriptors = row['visualDescriptors'];
+  if (descriptors is List) {
+    for (final descriptor in descriptors) {
+      if (descriptor is String) {
+        total += descriptor.length;
+      }
+    }
+  }
+  total += _subjectMapLength(row['subjects']);
+  final frameSubjects = row['frameSubjects'];
+  if (frameSubjects is List) {
+    for (final entry in frameSubjects) {
+      total += _subjectMapLength(entry);
+    }
+  }
+  for (final key in <String>['path', 'fingerprint', 'recipe']) {
+    final value = row[key];
+    if (value is String) {
+      total += value.length;
+    }
+  }
+  return total;
+}
+
+/// Counting length of one subject map: every key plus a fixed allowance per
+/// entry for the numeric confidence, separators, and nesting punctuation.
+int _subjectMapLength(Object? value) {
+  if (value is! Map) {
+    return 0;
+  }
+  var total = 0;
+  for (final entry in value.entries) {
+    final key = entry.key;
+    if (key is String) {
+      total += key.length;
+    }
+    total += 8;
+  }
+  return total;
+}
+
+Future<dynamic> _decodeCacheRecord(String contents) async {
+  if (contents.length < _isolateJsonThresholdBytes) {
+    return jsonDecode(contents);
+  }
+  return Isolate.run(() => jsonDecode(contents));
+}
+
+/// Typed write validation matching the read-path (_descriptionFromJson)
+/// acceptance rules without a JSON/base64 decode/re-encode round-trip.
+bool _isValidDescription(SimilarMediaCachedDescription value) {
+  final descriptor = value.descriptor;
+  final count = descriptor.visualDescriptors.length;
+  if (count == 0 || count > 12) {
+    return false;
+  }
+  if (descriptor.frameTimestampsMs.length != count ||
+      descriptor.frameSubjects.length != count) {
+    return false;
+  }
+  if (descriptor.visualDescriptors.any((bytes) => bytes.isEmpty)) {
+    return false;
+  }
+  if (descriptor.frameTimestampsMs.any((stamp) => stamp != null && stamp < 0)) {
+    return false;
+  }
+  final durationMs = descriptor.durationMs;
+  if (durationMs != null && durationMs <= 0) {
+    return false;
+  }
+  if (!_validConfidences(descriptor.subjects)) {
+    return false;
+  }
+  return descriptor.frameSubjects.every(_validConfidences);
+}
+
+bool _validConfidences(Map<String, double> subjects) {
+  for (final confidence in subjects.values) {
+    if (!confidence.isFinite || confidence < 0 || confidence > 1) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Defensive copy with a normalized path. The shared descriptor constructor
+/// (MediaAnalysisDescription in
+/// lib/features/media_analysis/domain/entities/media_analysis_description.dart)
+/// copies every collection into unmodifiable views: descriptor bytes via
+/// Uint8List.fromList per entry, subjects via Map.unmodifiable(subjects),
+/// and each inner frameSubjects map via Map.unmodifiable(entry) inside a
+/// list mapping — so nested maps are deep enough (fresh outer map per inner
+/// map; values are doubles) that passing the canonical references through
+/// retains the ownership boundary without a second copy here: callers can
+/// neither poison the working set through write arguments nor through
+/// bytes/maps returned from reads.
+/// Load-bearing dependency: this clone performs NO local deep copy of the
+/// subject maps or bytes beyond that constructor. If the shared constructor
+/// ever stops copying (aliases caller lists/maps, drops an unmodifiable
+/// view, or shares an inner frameSubjects map), the store's ownership
+/// boundary breaks silently. The dedicated end-to-end clone-contract test in
+/// test/features/similar_media/data/similar_media_cache_capacity_test.dart
+/// (write with caller-held mutable subjects/frameSubjects maps, mutate the
+/// caller maps, warm read unaffected; then attempt to mutate the maps
+/// returned by readDescription, next read unaffected) fails loudly on any
+/// such constructor change.
 SimilarMediaCachedDescription _cloneDescription(
   SimilarMediaCachedDescription value,
 ) {
@@ -413,15 +564,15 @@ SimilarMediaCachedDescription _cloneDescription(
     recipe: value.recipe,
     timestampMs: value.timestampMs,
     descriptor: SimilarMediaDescriptor(
-      recipe: value.descriptor.recipe,
-      visualDescriptors: value.descriptor.visualDescriptors
-          .map(Uint8List.fromList)
-          .toList(),
-      subjects: Map<String, double>.of(value.descriptor.subjects),
-      frameTimestampsMs: List<int?>.of(value.descriptor.frameTimestampsMs),
-      frameSubjects: value.descriptor.frameSubjects
-          .map(Map<String, double>.of)
-          .toList(),
+      // Normalize to the canonical outer recipe before validation,
+      // reproducing the old JSON round-trip result: the writer persists
+      // only value.recipe and the reader rebuilds descriptor.recipe from
+      // that same field, so a native-echo mismatch is inert.
+      recipe: value.recipe,
+      visualDescriptors: value.descriptor.visualDescriptors,
+      subjects: value.descriptor.subjects,
+      frameTimestampsMs: value.descriptor.frameTimestampsMs,
+      frameSubjects: value.descriptor.frameSubjects,
       timestampMs: value.descriptor.timestampMs,
       durationMs: value.descriptor.durationMs,
     ),

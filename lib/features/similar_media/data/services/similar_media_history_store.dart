@@ -29,6 +29,21 @@ class SimilarMediaHistoryStore {
       <String, List<SimilarMediaHistorySnapshot>>{};
   final Set<String> _loaded = <String>{};
   final Map<String, SimilarMediaMode> _lastModes = <String, SimilarMediaMode>{};
+  // Last mode confirmed on disk per profile. Comparing only the in-memory
+  // mode would suppress a retry after a failed persistence, so unchanged
+  // writes are skipped only when the persisted value already matches.
+  final Map<String, SimilarMediaMode?> _persistedModes =
+      <String, SimilarMediaMode?>{};
+  // Filesystem path of the last confirmed history file per profile, so the
+  // suppression skip below revalidates with one cheap stat instead of
+  // re-resolving the support directory (which counts as storage IO).
+  final Map<String, String> _confirmedHistoryPaths = <String, String>{};
+  // Length and mtime recorded at the same flush (or load) time as the path
+  // above. Existence alone cannot confirm the persisted mode: a replaced or
+  // truncated file keeps the same name, so the skip requires both to match
+  // and any mismatch forces one re-flush.
+  final Map<String, int> _confirmedHistoryLengths = <String, int>{};
+  final Map<String, int> _confirmedHistoryMtimes = <String, int>{};
   final Map<String, Future<void>> _operations = <String, Future<void>>{};
   final Map<String, int> _generations = <String, int>{};
   final Set<String> _deletedProfiles = <String>{};
@@ -66,6 +81,34 @@ class SimilarMediaHistoryStore {
         return;
       }
       await _loadProfile(profileId);
+      if (_lastModes[profileId] == mode &&
+          _persistedModes[profileId] == mode) {
+        // Already persisted: skip the redundant disk write. A failed
+        // persistence leaves _persistedModes stale, so the retry below still
+        // flushes instead of being suppressed. The file may also have been
+        // removed or replaced externally after a successful persist, so one
+        // cheap stat on the last confirmed path re-validates the length and
+        // mtime recorded at flush time before skipping; a missing path, a
+        // length/mtime mismatch, or a never-confirmed path falls through to
+        // one re-flush.
+        final confirmed = _confirmedHistoryPaths[profileId];
+        if (confirmed != null) {
+          try {
+            final stat = await File(confirmed).stat();
+            if (stat.type != FileSystemEntityType.notFound &&
+                stat.size == _confirmedHistoryLengths[profileId] &&
+                stat.modified.microsecondsSinceEpoch ==
+                    _confirmedHistoryMtimes[profileId]) {
+              return;
+            }
+          } on FileSystemException {
+            // A confirmation-stat failure (EACCES/EIO/ENOTDIR) falls through
+            // to the normal _flush below so failure semantics (warn +
+            // invalidate) match every other persistence failure instead of
+            // escaping the save call.
+          }
+        }
+      }
       _lastModes[profileId] = mode;
       await _flush(profileId, _memory[profileId] ?? const []);
     });
@@ -112,6 +155,10 @@ class SimilarMediaHistoryStore {
     return _synchronized(profileId, () async {
       _memory[profileId] = <SimilarMediaHistorySnapshot>[];
       _lastModes.remove(profileId);
+      _persistedModes[profileId] = null;
+      _confirmedHistoryPaths.remove(profileId);
+      _confirmedHistoryLengths.remove(profileId);
+      _confirmedHistoryMtimes.remove(profileId);
       _loaded.add(profileId);
       try {
         final file = await _fileFor(profileId);
@@ -136,6 +183,10 @@ class SimilarMediaHistoryStore {
     return _synchronized(profileId, () async {
       _memory[profileId] = <SimilarMediaHistorySnapshot>[];
       _lastModes.remove(profileId);
+      _persistedModes[profileId] = null;
+      _confirmedHistoryPaths.remove(profileId);
+      _confirmedHistoryLengths.remove(profileId);
+      _confirmedHistoryMtimes.remove(profileId);
       _loaded.add(profileId);
       try {
         final file = await _fileFor(profileId);
@@ -155,14 +206,34 @@ class SimilarMediaHistoryStore {
     }
     _loaded.add(profileId);
     final values = <SimilarMediaHistorySnapshot>[];
+    // Tracks an unrecognised on-disk lastMode token: the in-memory mode still
+    // coerces to visual for callers, but the persisted record must NOT be
+    // treated as confirmed, or a later saveLastMode(visual) would skip
+    // forever and leave the stale token on disk.
+    var unknownLastModeToken = false;
     try {
       final file = await _fileFor(profileId);
+      _confirmedHistoryPaths[profileId] = file.path;
       if (await file.exists()) {
+        final stat = await file.stat();
+        if (stat.size > _maximumHistoryRecordBytes) {
+          throw const FormatException(
+            'Similar-media history record exceeds its limit.',
+          );
+        }
+        _confirmedHistoryLengths[profileId] = stat.size;
+        _confirmedHistoryMtimes[profileId] =
+            stat.modified.microsecondsSinceEpoch;
         final decoded = await _decodeHistoryJson(await file.readAsString());
         final rawSnapshots = decoded is Map ? decoded['snapshots'] : decoded;
         if (decoded is Map && decoded['lastMode'] is String) {
+          final token = decoded['lastMode'] as String;
+          final known = SimilarMediaMode.values.any(
+            (mode) => mode.name == token,
+          );
+          unknownLastModeToken = !known;
           _lastModes[profileId] = SimilarMediaMode.values.firstWhere(
-            (mode) => mode.name == decoded['lastMode'],
+            (mode) => mode.name == token,
             orElse: () => SimilarMediaMode.visual,
           );
         }
@@ -182,6 +253,11 @@ class SimilarMediaHistoryStore {
     }
     values.sort((first, second) => second.createdAt.compareTo(first.createdAt));
     _memory[profileId] = values;
+    // An unrecognised token coerces in memory but is never treated as
+    // persisted, so the next saveLastMode(visual) rewrites/normalizes the
+    // record instead of skipping on the coerced value.
+    _persistedModes[profileId] =
+        unknownLastModeToken ? null : _lastModes[profileId];
   }
 
   Future<void> _flush(
@@ -192,15 +268,44 @@ class SimilarMediaHistoryStore {
       final file = await _fileFor(profileId);
       await file.parent.create(recursive: true);
       final temp = File('${file.path}.tmp');
-      final encoded = await _encodeHistoryJson(<String, dynamic>{
-        'version': 1,
-        'lastMode': _lastModes[profileId]?.name,
-        'snapshots': values.map(_toJson).toList(growable: false),
-      });
+      final encoded = await _encodeHistoryJson(
+        <String, dynamic>{
+          'version': 1,
+          'lastMode': _lastModes[profileId]?.name,
+          'snapshots': values.map(_toJson).toList(growable: false),
+        },
+        _historyPayloadBytes(values),
+      );
       await temp.writeAsString(encoded, flush: true);
       await temp.rename(file.path);
+      // The path and mode are confirmed by the successful atomic rename
+      // above; only the length/mtime fast-path confirmation below may still
+      // fail. A stat failure here must not produce a spurious persistence
+      // warning or invalidate the persisted mode: it drops only the
+      // confirmation so the next unchanged save does at most one re-flush.
+      _confirmedHistoryPaths[profileId] = file.path;
+      _persistedModes[profileId] = _lastModes[profileId];
       _storageWarnings.remove(profileId);
+      try {
+        final stat = await file.stat();
+        _confirmedHistoryLengths[profileId] = stat.size;
+        _confirmedHistoryMtimes[profileId] =
+            stat.modified.microsecondsSinceEpoch;
+      } catch (_) {
+        _confirmedHistoryLengths.remove(profileId);
+        _confirmedHistoryMtimes.remove(profileId);
+      }
     } catch (error) {
+      // A failed flush may leave snapshots memory-only while the on-disk
+      // file (and its mode) is unchanged: invalidate the persisted-mode
+      // record so a later saveLastMode with the unchanged mode retries the
+      // flush instead of hitting the stat fast path. Only the
+      // failure path invalidates, so the hot-path skip still avoids
+      // redundant writes and a successful retry re-arms it exactly once.
+      _persistedModes[profileId] = null;
+      _confirmedHistoryPaths.remove(profileId);
+      _confirmedHistoryLengths.remove(profileId);
+      _confirmedHistoryMtimes.remove(profileId);
       _warn(profileId, 'Could not persist similar-media history: $error');
     }
   }
@@ -451,8 +556,69 @@ class SimilarMediaHistoryStore {
 String _boundedHistoryWarning(String value) =>
     value.length <= 2000 ? value : value.substring(0, 2000);
 
-Future<String> _encodeHistoryJson(Map<String, dynamic> value) =>
-    Isolate.run(() => jsonEncode(value));
+// Upper bound for one history record on load. The legitimate payload is at
+// most 20 snapshots of matches/issues whose variable-length strings stay in
+// the KB range (bookmark payloads, diagnostics), so 32 MiB is comfortably
+// above it. The check runs on the file length before readAsString, mirroring
+// the cache store analogue: an externally replaced or corrupt record is
+// ignored with a profile warning and the next atomic _flush rewrites it.
+const int _maximumHistoryRecordBytes = 32 * 1024 * 1024;
 
-Future<dynamic> _decodeHistoryJson(String value) =>
-    Isolate.run(() => jsonDecode(value));
+// Small histories encode inline: measurements show Isolate.run adds
+// ~70-190us of fixed overhead while direct jsonEncode of such payloads costs
+// <100us. The byte estimate below sums the variable-length strings
+// (paths, names, security-scoped bookmark payloads, diagnostics) without an
+// extra serialization pass: bookmark payloads alone vary into multi-KB, so a
+// pure snapshot/match/issue count would ignore the dominant bytes.
+// The 64KiB threshold matches the cache-store isolate analogue; larger
+// histories stay off the main isolate.
+const int _historyInlineByteThreshold = 64 * 1024;
+
+int _historyPayloadBytes(List<SimilarMediaHistorySnapshot> values) {
+  var total = 0;
+  for (final snapshot in values) {
+    final source = snapshot.query.source.media;
+    total +=
+        source.path.length +
+        source.name.length +
+        (source.bookmarkData?.length ?? 0) +
+        (source.originalUrl?.length ?? 0) +
+        (source.cachedAssetId?.length ?? 0);
+    for (final match in snapshot.matches) {
+      total +=
+          match.media.id.length +
+          match.media.path.length +
+          match.media.name.length +
+          match.media.directoryId.length +
+          (match.media.bookmarkData?.length ?? 0);
+      for (final subject in match.sharedSubjects) {
+        total += subject.length;
+      }
+    }
+    for (final issue in snapshot.issues) {
+      total +=
+          issue.message.length +
+          (issue.mediaId?.length ?? 0) +
+          (issue.mediaPath?.length ?? 0) +
+          (issue.diagnosticDetails?.length ?? 0);
+    }
+  }
+  return total;
+}
+
+Future<String> _encodeHistoryJson(
+  Map<String, dynamic> value,
+  int payloadBytes,
+) async {
+  if (payloadBytes < _historyInlineByteThreshold) {
+    return jsonEncode(value);
+  }
+  return Isolate.run(() => jsonEncode(value));
+}
+
+Future<dynamic> _decodeHistoryJson(String value) async {
+  if (value.length < _historyInlineByteThreshold) {
+    return jsonDecode(value);
+  }
+  return Isolate.run(() => jsonDecode(value));
+}

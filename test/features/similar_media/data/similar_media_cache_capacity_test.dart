@@ -3,9 +3,11 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_fast_view/features/similar_media/data/services/similar_media_cache_store.dart';
 import 'package:media_fast_view/features/similar_media/domain/entities/similar_media_descriptor.dart';
+import 'package:path/path.dart' as p;
 
 void main() {
   test(
@@ -1015,6 +1017,743 @@ void main() {
       isNull,
     );
   });
+
+  test(
+    'typed validation rejects invalid descriptors without serialization',
+    () async {
+      final root = await Directory.systemTemp.createTemp('similar-validate-');
+      addTearDown(() => root.delete(recursive: true));
+      var encodeCalls = 0;
+      final store = SimilarMediaCacheStore(
+        rootDirectory: root,
+        encodeForTest: (row) async {
+          encodeCalls++;
+          return jsonEncode(row);
+        },
+      );
+
+      Future<void> expectRejected(
+        SimilarMediaDescriptor descriptor,
+        String reason,
+      ) async {
+        await expectLater(
+          store.writeDescription(
+            profileId: 'travel',
+            description: SimilarMediaCachedDescription(
+              path: '/video.mp4',
+              fingerprint: 'v1',
+              recipe: 'recipe1',
+              descriptor: descriptor,
+            ),
+          ),
+          throwsFormatException,
+          reason: reason,
+        );
+      }
+
+      SimilarMediaDescriptor descriptor({
+        required List<Uint8List> visual,
+        Map<String, double> subjects = const {'coast': 0.8},
+        List<int?>? frameTimestampsMs,
+        List<Map<String, double>>? frameSubjects,
+        int? durationMs,
+      }) => SimilarMediaDescriptor(
+        recipe: 'recipe1',
+        visualDescriptors: visual,
+        subjects: subjects,
+        frameTimestampsMs: frameTimestampsMs,
+        frameSubjects: frameSubjects,
+        durationMs: durationMs,
+      );
+
+      Uint8List bytes(List<int> values) => Uint8List.fromList(values);
+
+      // Empty and excessive descriptor lists.
+      await expectRejected(
+        descriptor(visual: const []),
+        'empty descriptor list must be rejected',
+      );
+      await expectRejected(
+        descriptor(visual: List.generate(13, (_) => bytes([1]))),
+        'more than 12 descriptors must be rejected',
+      );
+      // Inconsistent frame lengths.
+      await expectRejected(
+        descriptor(visual: [bytes([1])], frameTimestampsMs: const [1, 2]),
+        'frame timestamp length mismatch must be rejected',
+      );
+      await expectRejected(
+        descriptor(
+          visual: [bytes([1])],
+          frameSubjects: const [
+            {'coast': 0.5},
+            {'coast': 0.5},
+          ],
+        ),
+        'frame subject length mismatch must be rejected',
+      );
+      // Empty descriptor bytes.
+      await expectRejected(
+        descriptor(visual: [Uint8List(0)]),
+        'empty descriptor bytes must be rejected',
+      );
+      // Negative frame timestamps.
+      await expectRejected(
+        descriptor(
+          visual: [bytes([1]), bytes([2])],
+          frameTimestampsMs: const [10, -3],
+        ),
+        'negative frame timestamps must be rejected',
+      );
+      // Invalid confidences in subjects and frame subjects.
+      for (final confidence in [-0.1, 1.5, double.nan, double.infinity]) {
+        await expectRejected(
+          descriptor(
+            visual: [bytes([1])],
+            subjects: {'coast': confidence},
+          ),
+          'subject confidence $confidence must be rejected',
+        );
+        await expectRejected(
+          descriptor(
+            visual: [bytes([1])],
+            frameSubjects: [
+              {'coast': confidence},
+            ],
+          ),
+          'frame subject confidence $confidence must be rejected',
+        );
+      }
+      // Invalid durations.
+      await expectRejected(
+        descriptor(visual: [bytes([1])], durationMs: 0),
+        'zero duration must be rejected',
+      );
+      await expectRejected(
+        descriptor(visual: [bytes([1])], durationMs: -5),
+        'negative duration must be rejected',
+      );
+
+      // The counting encode wrapper proves the rejection path performs no
+      // serialization: validation throws before any row is built or encoded.
+      expect(encodeCalls, 0);
+
+      // Boundary values are still accepted: 12 descriptors, confidences at
+      // 0.0/1.0, null timestamps, and a null duration.
+      await store.writeDescription(
+        profileId: 'travel',
+        description: SimilarMediaCachedDescription(
+          path: '/boundary.mp4',
+          fingerprint: 'v1',
+          recipe: 'recipe1',
+          descriptor: descriptor(
+            visual: List.generate(12, (_) => bytes([7])),
+            subjects: const {'low': 0.0, 'high': 1.0},
+          ),
+        ),
+      );
+      final accepted = await store.readDescription(
+        profileId: 'travel',
+        path: '/boundary.mp4',
+        fingerprint: 'v1',
+        recipe: 'recipe1',
+      );
+      expect(accepted, isNotNull);
+      expect(accepted!.descriptor.visualDescriptors, hasLength(12));
+      // The hook is actually wired: the one accepted write encoded exactly
+      // once, so the zero above is a real guard rather than a dead counter.
+      expect(encodeCalls, 1);
+
+      // Rejections never poison later writes for the same key.
+      await store.writeDescription(
+        profileId: 'travel',
+        description: _description(path: '/video.mp4', bytes: [9]),
+      );
+      expect(
+        (await store.readDescription(
+          profileId: 'travel',
+          path: '/video.mp4',
+          fingerprint: 'v1',
+        ))!
+            .descriptor
+            .visualDescriptors
+            .single,
+        [9],
+      );
+    },
+  );
+
+  test(
+    'caller descriptor byte mutation cannot poison warm or reopened reads',
+    () async {
+      final root = await Directory.systemTemp.createTemp('similar-own-');
+      addTearDown(() => root.delete(recursive: true));
+      final store = SimilarMediaCacheStore(rootDirectory: root);
+      final description = _description(path: '/video.mp4', bytes: [1, 2, 3]);
+      await store.writeDescription(
+        profileId: 'travel',
+        description: description,
+      );
+      // Mutate the caller's descriptor bytes after the write completes.
+      description.descriptor.visualDescriptors.single[0] = 99;
+      description.descriptor.visualDescriptors.single[1] = 88;
+      // The warm resident entry retains the original bytes.
+      final warm = await store.readDescription(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+        recipe: 'recipe1',
+      );
+      expect(warm, isNotNull);
+      expect(warm!.descriptor.visualDescriptors.single, [1, 2, 3]);
+      // The reopened disk entry retains the original bytes.
+      final reopened = SimilarMediaCacheStore(rootDirectory: root);
+      final cold = await reopened.readDescription(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+        recipe: 'recipe1',
+      );
+      expect(cold, isNotNull);
+      expect(cold!.descriptor.visualDescriptors.single, [1, 2, 3]);
+      // Mutating returned read bytes cannot poison later resident reads.
+      warm.descriptor.visualDescriptors.single[0] = 77;
+      final again = await store.readDescription(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+        recipe: 'recipe1',
+      );
+      expect(again!.descriptor.visualDescriptors.single, [1, 2, 3]);
+    },
+  );
+
+  test('caller subject-map mutation cannot poison later resident reads',
+      () async {
+    final root = await Directory.systemTemp.createTemp('similar-subjects-');
+    addTearDown(() => root.delete(recursive: true));
+    final store = SimilarMediaCacheStore(rootDirectory: root);
+    // Mutable caller-owned maps: the shared descriptor constructor copies
+    // the outer subjects map and every inner frameSubjects map into
+    // unmodifiable views, so post-write mutation must not leak inward. If
+    // the clone aliased the caller's maps, the warm read below would
+    // observe the poisoned values.
+    final subjects = <String, double>{'coast': 0.8};
+    final frameSubjects = <Map<String, double>>[
+      <String, double>{'coast': 0.5},
+    ];
+    await store.writeDescription(
+      profileId: 'travel',
+      description: SimilarMediaCachedDescription(
+        path: '/video.mp4',
+        fingerprint: 'v1',
+        recipe: 'recipe1',
+        descriptor: SimilarMediaDescriptor(
+          recipe: 'recipe1',
+          visualDescriptors: [Uint8List.fromList([1])],
+          subjects: subjects,
+          frameSubjects: frameSubjects,
+        ),
+      ),
+    );
+    subjects['coast'] = 0.1;
+    subjects['intruder'] = 0.9;
+    frameSubjects.single['coast'] = 0.1;
+    frameSubjects.single['intruder'] = 0.9;
+    final warm = await store.readDescription(
+      profileId: 'travel',
+      path: '/video.mp4',
+      fingerprint: 'v1',
+      recipe: 'recipe1',
+    );
+    expect(warm, isNotNull);
+    expect(warm!.descriptor.subjects, {'coast': 0.8});
+    expect(
+      warm.descriptor.frameSubjects,
+      [
+        {'coast': 0.5},
+      ],
+    );
+  });
+
+  test('warm reads hand out independent subject-map copies', () async {
+    final root = await Directory.systemTemp.createTemp('similar-maps-');
+    addTearDown(() => root.delete(recursive: true));
+    final store = SimilarMediaCacheStore(rootDirectory: root);
+    await store.writeDescription(
+      profileId: 'travel',
+      description: SimilarMediaCachedDescription(
+        path: '/video.mp4',
+        fingerprint: 'v1',
+        recipe: 'recipe1',
+        descriptor: SimilarMediaDescriptor(
+          recipe: 'recipe1',
+          visualDescriptors: [Uint8List.fromList([1])],
+          subjects: const {'coast': 0.8},
+          frameSubjects: const [
+            {'coast': 0.5},
+          ],
+        ),
+      ),
+    );
+    final first = await store.readDescription(
+      profileId: 'travel',
+      path: '/video.mp4',
+      fingerprint: 'v1',
+      recipe: 'recipe1',
+    );
+    final second = await store.readDescription(
+      profileId: 'travel',
+      path: '/video.mp4',
+      fingerprint: 'v1',
+      recipe: 'recipe1',
+    );
+    expect(first, isNotNull);
+    expect(second, isNotNull);
+    // Equal content, independent objects: no map is shared with the
+    // canonical entry or between reads. If the read clone aliased the
+    // canonical maps, these identities would collapse.
+    expect(second!.descriptor.subjects, first!.descriptor.subjects);
+    expect(
+      identical(second.descriptor.subjects, first.descriptor.subjects),
+      isFalse,
+    );
+    expect(second.descriptor.frameSubjects, first.descriptor.frameSubjects);
+    expect(
+      identical(
+        second.descriptor.frameSubjects.single,
+        first.descriptor.frameSubjects.single,
+      ),
+      isFalse,
+    );
+    // The handed-out views are unmodifiable, so read callers cannot poison
+    // the working set even by attempting a write.
+    expect(
+      () => first.descriptor.subjects['coast'] = 0.1,
+      throwsUnsupportedError,
+    );
+    expect(
+      () => first.descriptor.frameSubjects.single['coast'] = 0.1,
+      throwsUnsupportedError,
+    );
+    final third = await store.readDescription(
+      profileId: 'travel',
+      path: '/video.mp4',
+      fingerprint: 'v1',
+      recipe: 'recipe1',
+    );
+    expect(third!.descriptor.subjects, {'coast': 0.8});
+    expect(
+      third.descriptor.frameSubjects,
+      [
+        {'coast': 0.5},
+      ],
+    );
+  });
+
+  test('normalized path aliases share one version-1 record file', () async {
+    final root = await Directory.systemTemp.createTemp('similar-alias-');
+    addTearDown(() => root.delete(recursive: true));
+    final store = SimilarMediaCacheStore(rootDirectory: root);
+    await store.writeDescription(
+      profileId: 'travel',
+      description: _description(path: '/photos/../video.mp4', bytes: [4, 5]),
+    );
+    // Warm reads resolve aliases through the shared normalized identity.
+    final warm = await store.readDescription(
+      profileId: 'travel',
+      path: '/./video.mp4',
+      fingerprint: 'v1',
+      recipe: 'recipe1',
+    );
+    expect(warm, isNotNull);
+    expect(warm!.descriptor.visualDescriptors.single, [4, 5]);
+    // Reopened reads resolve the same disk record through another alias.
+    final reopened = SimilarMediaCacheStore(rootDirectory: root);
+    final cold = await reopened.readDescription(
+      profileId: 'travel',
+      path: '/video.mp4',
+      fingerprint: 'v1',
+      recipe: 'recipe1',
+    );
+    expect(cold, isNotNull);
+    expect(cold!.descriptor.visualDescriptors.single, [4, 5]);
+    // Exactly one record file exists, named with the legacy version-1
+    // scheme: sha256(profile) directory and sha256([normalized, ts]) file.
+    final normalized = p.normalize(p.absolute('/video.mp4'));
+    final expectedSelection = sha256
+        .convert(utf8.encode(jsonEncode([normalized, null])))
+        .toString();
+    final expectedProfile = sha256.convert(utf8.encode('travel')).toString();
+    final files = <File>[];
+    await for (final entity in root.list(recursive: true, followLinks: false)) {
+      if (entity is File && entity.path.endsWith('.json')) {
+        files.add(entity);
+      }
+    }
+    expect(files, hasLength(1));
+    expect(p.basenameWithoutExtension(files.single.path), expectedSelection);
+    expect(p.basename(p.dirname(files.single.path)), expectedProfile);
+  });
+
+  test('write validation and disk-read validation accept the same corpus',
+      () async {
+    // Differential parity pin: [_isValidDescription] (write set) and the
+    // disk-read validator (read set) share no mechanical link, so this
+    // corpus asserts they accept/reject the same descriptors behaviorally.
+    // Each entry is offered to writeDescription and, independently, as a
+    // hand-crafted version-1 record written straight to disk and read back;
+    // no @visibleForTesting exposure is used on either side.
+    Uint8List corpusBytes(List<int> values) => Uint8List.fromList(values);
+    SimilarMediaDescriptor corpusDescriptor({
+      required List<Uint8List> visual,
+      Map<String, double> subjects = const {'coast': 0.8},
+      List<int?>? frameTimestampsMs,
+      List<Map<String, double>>? frameSubjects,
+      int? durationMs,
+      String recipe = 'recipe1',
+    }) =>
+        SimilarMediaDescriptor(
+          recipe: recipe,
+          visualDescriptors: visual,
+          subjects: subjects,
+          frameTimestampsMs: frameTimestampsMs,
+          frameSubjects: frameSubjects,
+          durationMs: durationMs,
+        );
+
+    final corpus = <({String name, SimilarMediaDescriptor Function() build, bool nanJson})>[
+      (
+        name: 'valid minimal',
+        build: () => corpusDescriptor(visual: [corpusBytes([1])]),
+        nanJson: false,
+      ),
+      (
+        name: 'valid boundary',
+        build: () => corpusDescriptor(
+          visual: List.generate(12, (_) => corpusBytes([7])),
+          subjects: const {'low': 0.0, 'high': 1.0},
+        ),
+        nanJson: false,
+      ),
+      (
+        name: 'empty visual list',
+        build: () => corpusDescriptor(visual: const []),
+        nanJson: false,
+      ),
+      (
+        name: 'thirteen visuals',
+        build: () => corpusDescriptor(
+          visual: List.generate(13, (_) => corpusBytes([1])),
+        ),
+        nanJson: false,
+      ),
+      (
+        name: 'timestamp length mismatch',
+        build: () => corpusDescriptor(
+          visual: [corpusBytes([1])],
+          frameTimestampsMs: const [1, 2],
+        ),
+        nanJson: false,
+      ),
+      (
+        name: 'frame-subject length mismatch',
+        build: () => corpusDescriptor(
+          visual: [corpusBytes([1])],
+          frameSubjects: const [
+            {'coast': 0.5},
+            {'coast': 0.5},
+          ],
+        ),
+        nanJson: false,
+      ),
+      (
+        name: 'empty descriptor bytes',
+        build: () => corpusDescriptor(visual: [Uint8List(0)]),
+        nanJson: false,
+      ),
+      (
+        name: 'negative frame timestamp',
+        build: () => corpusDescriptor(
+          visual: [corpusBytes([1]), corpusBytes([2])],
+          frameTimestampsMs: const [10, -3],
+        ),
+        nanJson: false,
+      ),
+      (
+        name: 'subject confidence above one',
+        build: () => corpusDescriptor(
+          visual: [corpusBytes([1])],
+          subjects: const {'coast': 1.5},
+        ),
+        nanJson: false,
+      ),
+      (
+        name: 'subject confidence NaN',
+        build: () => corpusDescriptor(
+          visual: [corpusBytes([1])],
+          subjects: const {'coast': double.nan},
+        ),
+        nanJson: true,
+      ),
+      (
+        name: 'frame-subject confidence negative',
+        build: () => corpusDescriptor(
+          visual: [corpusBytes([1])],
+          frameSubjects: const [
+            {'coast': -0.2},
+          ],
+        ),
+        nanJson: false,
+      ),
+      (
+        name: 'zero duration',
+        build: () => corpusDescriptor(
+          visual: [corpusBytes([1])],
+          durationMs: 0,
+        ),
+        nanJson: false,
+      ),
+      (
+        name: 'negative duration',
+        build: () => corpusDescriptor(
+          visual: [corpusBytes([1])],
+          durationMs: -3,
+        ),
+        nanJson: false,
+      ),
+      (
+        // The write path normalizes the stored descriptor to the outer
+        // recipe (reproducing the old JSON round-trip, where the reader
+        // rebuilds descriptor.recipe from row['recipe']), so the mismatch
+        // is accepted and reads back normalized.
+        name: 'mismatched outer and descriptor recipes',
+        build: () => corpusDescriptor(
+          visual: [corpusBytes([1])],
+          recipe: 'recipe2',
+        ),
+        nanJson: false,
+      ),
+    ];
+
+    Future<bool> writeAccepts(
+      SimilarMediaDescriptor descriptor,
+      String path,
+    ) async {
+      final writeRoot = await Directory.systemTemp.createTemp(
+        'similar-parity-write-',
+      );
+      addTearDown(() => writeRoot.delete(recursive: true));
+      final store = SimilarMediaCacheStore(rootDirectory: writeRoot);
+      try {
+        await store.writeDescription(
+          profileId: 'travel',
+          description: SimilarMediaCachedDescription(
+            path: path,
+            fingerprint: 'v1',
+            recipe: 'recipe1',
+            descriptor: descriptor,
+          ),
+        );
+        return true;
+      } on FormatException {
+        return false;
+      }
+    }
+
+    // Mirrors the persisted version-1 description row field for field; the
+    // record is written straight to its digest-derived file without going
+    // through the store, so the read path is exercised independently.
+    Future<bool> readAccepts(
+      SimilarMediaDescriptor descriptor,
+      String path, {
+      required bool nanJson,
+    }) async {
+      final readRoot = await Directory.systemTemp.createTemp(
+        'similar-parity-read-',
+      );
+      addTearDown(() => readRoot.delete(recursive: true));
+      final normalized = p.normalize(p.absolute(path));
+      final profileDigest = sha256.convert(utf8.encode('travel')).toString();
+      final selectionDigest =
+          sha256.convert(utf8.encode(jsonEncode([normalized, null]))).toString();
+      final file = File(
+        p.join(
+          readRoot.path,
+          'similar_media',
+          profileDigest,
+          '$selectionDigest.json',
+        ),
+      );
+      await file.parent.create(recursive: true);
+      var encoded = jsonEncode(<String, dynamic>{
+        'version': 1,
+        'kind': 'description',
+        'path': normalized,
+        'fingerprint': 'v1',
+        'recipe': 'recipe1',
+        'timestampMs': null,
+        'durationMs': descriptor.durationMs,
+        'visualDescriptors':
+            descriptor.visualDescriptors.map(base64Encode).toList(),
+        'frameTimestampsMs': descriptor.frameTimestampsMs,
+        'frameSubjects': descriptor.frameSubjects,
+        'subjects': nanJson ? <String, double>{'coast': 0.5} : descriptor.subjects,
+      });
+      if (nanJson) {
+        // JSON cannot represent NaN: a corrupted record carries a bare NaN
+        // token, which the read path must reject (decode failure -> null).
+        // The placeholder encodes 0.5 (in range), so non-finiteness is the
+        // only possible reject reason for this row.
+        encoded = encoded.replaceFirst('"coast":0.5', '"coast":NaN');
+      }
+      await file.writeAsString(encoded, flush: true);
+      final probe = SimilarMediaCacheStore(rootDirectory: readRoot);
+      final hit = await probe.readDescription(
+        profileId: 'travel',
+        path: path,
+        fingerprint: 'v1',
+        recipe: 'recipe1',
+      );
+      return hit != null;
+    }
+
+    for (var index = 0; index < corpus.length; index++) {
+      final entry = corpus[index];
+      final path = '/corpus-$index.mp4';
+      final descriptor = entry.build();
+      final wrote = await writeAccepts(descriptor, path);
+      if (entry.name.startsWith('valid')) {
+        expect(wrote, isTrue, reason: '${entry.name} must be accepted.');
+      }
+      final read = await readAccepts(
+        descriptor,
+        path,
+        nanJson: entry.nanJson,
+      );
+      if (entry.name == 'mismatched outer and descriptor recipes') {
+        // Write normalizes the stored descriptor to the outer recipe
+        // (old round-trip result), so both sides accept and the read-back
+        // descriptor.recipe equals the outer recipe.
+        expect(wrote, isTrue, reason: 'mismatched recipes must normalize.');
+        expect(read, isTrue, reason: 'rebuilt record stays consistent.');
+        final normalizeRoot = await Directory.systemTemp.createTemp(
+          'similar-parity-normalize-',
+        );
+        addTearDown(() => normalizeRoot.delete(recursive: true));
+        final normalizeStore = SimilarMediaCacheStore(
+          rootDirectory: normalizeRoot,
+        );
+        await normalizeStore.writeDescription(
+          profileId: 'travel',
+          description: SimilarMediaCachedDescription(
+            path: path,
+            fingerprint: 'v1',
+            recipe: 'recipe1',
+            descriptor: descriptor,
+          ),
+        );
+        final normalized = await normalizeStore.readDescription(
+          profileId: 'travel',
+          path: path,
+          fingerprint: 'v1',
+          recipe: 'recipe1',
+        );
+        expect(normalized, isNotNull);
+        expect(normalized!.recipe, 'recipe1');
+        expect(normalized.descriptor.recipe, 'recipe1');
+        continue;
+      }
+      expect(
+        read,
+        wrote,
+        reason: 'parity for ${entry.name}: write=$wrote read=$read',
+      );
+    }
+  });
+
+  test(
+    'store-path clone contract rides the shared constructor copy both ways',
+    () async {
+      // Pins the load-bearing shared-constructor contract end to end:
+      // MediaAnalysisDescription
+      // (lib/features/media_analysis/domain/entities/media_analysis_description.dart)
+      // copies visualDescriptors via Uint8List.fromList, subjects via
+      // Map.unmodifiable, and every inner frameSubjects map via
+      // Map.unmodifiable(entry). The store performs no second deep copy, so
+      // if that constructor ever aliases caller maps or drops an
+      // unmodifiable view, this test fails loudly.
+      final root = await Directory.systemTemp.createTemp(
+        'similar-clone-contract-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final store = SimilarMediaCacheStore(rootDirectory: root);
+      final subjects = <String, double>{'coast': 0.8};
+      final frameSubjects = <Map<String, double>>[
+        <String, double>{'coast': 0.5},
+      ];
+      await store.writeDescription(
+        profileId: 'travel',
+        description: SimilarMediaCachedDescription(
+          path: '/video.mp4',
+          fingerprint: 'v1',
+          recipe: 'recipe1',
+          descriptor: SimilarMediaDescriptor(
+            recipe: 'recipe1',
+            visualDescriptors: [Uint8List.fromList([1])],
+            subjects: subjects,
+            frameSubjects: frameSubjects,
+          ),
+        ),
+      );
+      // Write side: mutating the caller-held maps after the write completes
+      // must not leak into the canonical resident entry.
+      subjects['coast'] = 0.1;
+      subjects['intruder'] = 0.9;
+      frameSubjects.single['coast'] = 0.1;
+      frameSubjects.single['intruder'] = 0.9;
+      final warm = await store.readDescription(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+        recipe: 'recipe1',
+      );
+      expect(warm, isNotNull);
+      expect(warm!.descriptor.subjects, {'coast': 0.8});
+      expect(
+        warm.descriptor.frameSubjects,
+        [
+          {'coast': 0.5},
+        ],
+      );
+      // Read side: the handed-out maps are the constructor's unmodifiable
+      // views, so mutation attempts throw and the next read is unaffected.
+      // If the constructor ever aliased mutable maps, these would succeed
+      // and poison the working set instead of throwing.
+      expect(
+        () => warm.descriptor.subjects['coast'] = 0.1,
+        throwsUnsupportedError,
+      );
+      expect(
+        () => warm.descriptor.frameSubjects.single['coast'] = 0.1,
+        throwsUnsupportedError,
+      );
+      final again = await store.readDescription(
+        profileId: 'travel',
+        path: '/video.mp4',
+        fingerprint: 'v1',
+        recipe: 'recipe1',
+      );
+      expect(again, isNotNull);
+      expect(again!.descriptor.subjects, {'coast': 0.8});
+      expect(
+        again.descriptor.frameSubjects,
+        [
+          {'coast': 0.5},
+        ],
+      );
+    },
+  );
 }
 
 SimilarMediaCachedFailure _failure() => SimilarMediaCachedFailure(
