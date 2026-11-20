@@ -308,11 +308,12 @@ class FavoritesViewModel extends StateNotifier<FavoritesState> {
 
       // Invalidate loads that read before this commit.
       _generation++;
+      final committed = FavoritesBatchResult(
+        added: additions.length,
+        removed: removals.length,
+      );
       if (!mounted) {
-        return FavoritesBatchResult(
-          added: additions.length,
-          removed: removals.length,
-        );
+        return committed;
       }
 
       _applyMediaCommit(
@@ -320,12 +321,16 @@ class FavoritesViewModel extends StateNotifier<FavoritesState> {
         removals: removals,
         mediaById: mediaById,
       );
-      await _startLoad(background: state is FavoritesLoaded);
+      // Reconcile in the background: the committed outcome above is final,
+      // so user-visible feedback must never wait on unbounded resolution.
+      // Awaiting the reload wedged the toggle (no heart flip, no SnackBar,
+      // quiet console) whenever a load was slow or stuck -- e.g. a stale
+      // favorite whose media no longer resolves -- because the toggle joins
+      // the in-flight load.
+      final background = state is FavoritesLoaded;
+      unawaited(_refreshAfterCommit(background));
 
-      return FavoritesBatchResult(
-        added: additions.length,
-        removed: removals.length,
-      );
+      return committed;
     } catch (e) {
       LoggingService.instance.error('Favorites batch toggle failed: $e');
       if (mounted) {
@@ -383,20 +388,21 @@ class FavoritesViewModel extends StateNotifier<FavoritesState> {
       }
 
       _generation++;
-      if (!mounted) {
-        return FavoritesBatchResult(
-          added: additions.length,
-          removed: removals.length,
-        );
-      }
-
-      _applyDirectoryCommit(additions: additions, removals: removals);
-      await _startLoad(background: state is FavoritesLoaded);
-
-      return FavoritesBatchResult(
+      final committed = FavoritesBatchResult(
         added: additions.length,
         removed: removals.length,
       );
+      if (!mounted) {
+        return committed;
+      }
+
+      _applyDirectoryCommit(additions: additions, removals: removals);
+      // Same background-reconciliation contract as [_toggleMediaBatch]:
+      // the committed outcome is final; never gate it on the reload.
+      final background = state is FavoritesLoaded;
+      unawaited(_refreshAfterCommit(background));
+
+      return committed;
     } catch (e) {
       LoggingService.instance.error('Favorites batch toggle failed: $e');
       if (mounted) {
@@ -406,6 +412,24 @@ class FavoritesViewModel extends StateNotifier<FavoritesState> {
       return const FavoritesBatchResult.empty();
     } finally {
       _trackPending(selectedIds, false);
+    }
+  }
+
+  /// Best-effort post-commit refresh shared by the toggle batches.
+  ///
+  /// Never awaited by toggles: the commit result is already final, and
+  /// awaiting unbounded resolution wedged user feedback with zero logging.
+  /// Failures log loudly instead of failing silently.
+  Future<void> _refreshAfterCommit(bool background) async {
+    try {
+      await _startLoad(background: background);
+    } catch (error, stackTrace) {
+      LoggingService.instance.error(
+        'Background favorites refresh failed: $error',
+      );
+      LoggingService.instance.debug(
+        'Background refresh stack trace: $stackTrace',
+      );
     }
   }
 
