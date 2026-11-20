@@ -156,17 +156,21 @@ class _FakeMediaRepository implements MediaRepository {
 }
 
 /// Hand-written double for [TagsViewModel]: the viewer screen only calls
-/// `refreshFavorites` on it. Uses codegen-style [noSuchMethod] overrides so
-/// `when`/`verify` capture correctly without a build_runner cycle.
+/// `refreshFavorites` on it.
+///
+/// Mockito `when`/`verify` are deliberately NOT used for [refreshFavorites]:
+/// the tap handler runs unawaited and its invocation can execute inside
+/// `tester.runAsync`'s zone, where mockito invocation recording is
+/// unreliable (proven: body executed but `verify().called(2)` saw 1).
+/// A plain field counter records every call in every zone.
 class _MockTagsViewModel extends Mock implements TagsViewModel {
   int refreshCalls = 0;
 
   @override
-  Future<void> refreshFavorites() => super.noSuchMethod(
-        Invocation.method(#refreshFavorites, const []),
-        returnValue: Future<void>.value(),
-        returnValueForMissingStub: Future<void>.value(),
-      ) as Future<void>;
+  Future<void> refreshFavorites() {
+    refreshCalls++;
+    return Future<void>.value();
+  }
 
   @override
   TagsState get state => super.noSuchMethod(
@@ -291,8 +295,9 @@ void main() {
       );
       addTearDown(favoritesViewModel.dispose);
       final viewModel = buildWiredViewer(favoritesRepo, favoritesViewModel);
+      // No mockito stubbing: _MockTagsViewModel.refreshFavorites records
+      // every call in a plain field (zone-proof across runAsync).
       final tagsDouble = _MockTagsViewModel();
-      when(tagsDouble.refreshFavorites()).thenAnswer((_) async {});
 
       final items = [await fileMedia(tester, 'w-a.png')];
       mediaRepo.cache.addAll(items);
@@ -312,7 +317,7 @@ void main() {
       );
       expect(find.byIcon(Icons.favorite), findsOneWidget);
       expect(find.text('Added to favorites'), findsOneWidget);
-      verify(tagsDouble.refreshFavorites()).called(1);
+      expect(tagsDouble.refreshCalls, 1);
 
       await tester.tap(find.byIcon(Icons.favorite));
       await tester.runAsync(() => pumpRealSettle(tester));
@@ -323,6 +328,7 @@ void main() {
       );
       expect(find.byIcon(Icons.favorite_border), findsOneWidget);
       expect(find.text('Removed from favorites'), findsOneWidget);
+      expect(tagsDouble.refreshCalls, 2);
 
       await tester.pumpWidget(const SizedBox());
       await tester.pump();
@@ -341,8 +347,9 @@ void main() {
       );
       addTearDown(favoritesViewModel.dispose);
       final viewModel = buildWiredViewer(favoritesRepo, favoritesViewModel);
+      // No mockito stubbing: _MockTagsViewModel.refreshFavorites records
+      // every call in a plain field (zone-proof across runAsync).
       final tagsDouble = _MockTagsViewModel();
-      when(tagsDouble.refreshFavorites()).thenAnswer((_) async {});
 
       final items = [await fileMedia(tester, 'x-a.png')];
       mediaRepo.cache.addAll(items);
@@ -382,8 +389,9 @@ void main() {
       );
       addTearDown(favoritesViewModel.dispose);
       final viewModel = buildWiredViewer(favoritesRepo, favoritesViewModel);
+      // No mockito stubbing: _MockTagsViewModel.refreshFavorites records
+      // every call in a plain field (zone-proof across runAsync).
       final tagsDouble = _MockTagsViewModel();
-      when(tagsDouble.refreshFavorites()).thenAnswer((_) async {});
 
       final items = [await fileMedia(tester, 'f-a.png')];
       mediaRepo.cache.addAll(items);
@@ -398,6 +406,9 @@ void main() {
         findsOneWidget,
         reason: 'a failed toggle must surface feedback, not fail silently',
       );
+      // The failed attempt must not corrupt visible state either.
+      expect(find.byIcon(Icons.favorite_border), findsOneWidget);
+      expect(favoritesRepo.values.containsKey('f-a.png'), isFalse);
 
       await tester.pumpWidget(const SizedBox());
       await tester.pump();

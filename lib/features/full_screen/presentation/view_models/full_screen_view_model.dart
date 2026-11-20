@@ -1309,6 +1309,12 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
       final result = await _favoritesViewModel.toggleFavoritesForMedia(
         <MediaEntity>[currentState.currentMedia],
       );
+      if (!mounted) {
+        // Disposed mid-toggle (review-a nit): the outcome has nowhere to
+        // go; the store already committed. Made explicit rather than
+        // relying on the catch below to absorb the disposed `state` read.
+        return null;
+      }
       final nextState = state;
       if (nextState is! FullScreenLoaded ||
           nextState.currentMedia.id != currentState.currentMedia.id) {
