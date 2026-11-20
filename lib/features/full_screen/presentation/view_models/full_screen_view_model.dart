@@ -1295,9 +1295,15 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
   /// store actually added or removed the item, so a failure or no-op never
   /// presents an assumed inversion. A navigation that lands mid-toggle
   /// keeps its own freshly loaded signal and is left untouched.
-  Future<void> toggleFavorite() async {
+  ///
+  /// Returns `null` when there is no outcome to report (nothing loaded, or
+  /// the viewer navigated to a different item mid-toggle). Any non-null
+  /// result describes a completed attempt: [FavoritesBatchResult.hasChanges]
+  /// tells success from a failure/no-op, so the UI can surface feedback
+  /// instead of failing silently.
+  Future<FavoritesBatchResult?> toggleFavorite() async {
     final currentState = state;
-    if (currentState is! FullScreenLoaded) return;
+    if (currentState is! FullScreenLoaded) return null;
 
     try {
       final result = await _favoritesViewModel.toggleFavoritesForMedia(
@@ -1307,15 +1313,18 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
       if (nextState is! FullScreenLoaded ||
           nextState.currentMedia.id != currentState.currentMedia.id) {
         // Navigated away mid-toggle; the store still committed.
-        return;
+        return null;
       }
       if (!result.hasChanges) {
-        // Failure or no-op: do not report an assumed inversion.
-        return;
+        // Failure or no-op: do not report an assumed inversion; the
+        // caller surfaces this as a failure instead of staying silent.
+        return result;
       }
       state = nextState.copyWith(isFavorite: result.added > 0);
+      return result;
     } catch (e) {
       LoggingService.instance.error('Fullscreen favorite toggle failed: $e');
+      return const FavoritesBatchResult.empty();
     }
   }
 
