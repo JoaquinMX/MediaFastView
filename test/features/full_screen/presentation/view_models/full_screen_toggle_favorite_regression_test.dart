@@ -1,5 +1,6 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:mockito/mockito.dart';
 
 import 'package:media_fast_view/core/utils/batch_update_result.dart';
 import 'package:media_fast_view/features/favorites/domain/entities/favorite_entity.dart';
@@ -15,18 +16,43 @@ import 'package:media_fast_view/features/media_library/domain/repositories/media
 import 'package:media_fast_view/features/media_library/domain/use_cases/get_media_use_case.dart';
 import 'package:media_fast_view/features/settings/domain/entities/playback_settings.dart';
 import 'package:media_fast_view/shared/providers/repository_providers.dart';
+import 'package:media_fast_view/shared/providers/settings_providers.dart';
+import 'package:media_fast_view/shared/utils/tag_cache_refresher.dart';
+import 'package:media_fast_view/shared/utils/tag_mutation_service.dart';
 
-import '../../full_screen/presentation/mocks.dart';
+import '../mocks.dart';
 
 MediaEntity _media(String id) => MediaEntity(
   id: id,
-  path: '/$id.jpg',
+  path: '/tmp/$id.jpg',
   name: '$id.jpg',
   type: MediaType.image,
-  size: 1,
-  lastModified: DateTime(2025),
+  size: 0,
+  lastModified: DateTime(2024, 1, 1),
   tagIds: const <String>[],
-  directoryId: 'dir',
+  directoryId: 'dir-1',
+);
+
+FullScreenLoaded _loaded(MediaEntity item, {bool isFavorite = false}) =>
+    FullScreenLoaded(
+      mediaList: <MediaEntity>[item],
+      currentIndex: 0,
+      isPlaying: false,
+      isMuted: false,
+      isLooping: false,
+      playbackSpeed: 1.0,
+      currentPosition: Duration.zero,
+      totalDuration: Duration.zero,
+      isFavorite: isFavorite,
+      currentMediaTags: const [],
+      allTags: const [],
+      shortcutTags: const [],
+    );
+
+const _playbackSettings = PlaybackSettings(
+  autoplayVideos: false,
+  loopVideos: false,
+  startMuted: false,
 );
 
 class _Favorites implements FavoritesRepository {
@@ -136,34 +162,79 @@ class _Media implements MediaRepository {
   Future<void> clearAllMedia() => throw UnimplementedError();
 }
 
-const _playbackSettings = PlaybackSettings(
-  autoplayVideos: false,
-  loopVideos: false,
-  startMuted: false,
-);
-
-FullScreenLoaded _loaded(MediaEntity item, {bool isFavorite = false}) =>
-    FullScreenLoaded(
-      mediaList: <MediaEntity>[item],
-      currentIndex: 0,
-      isPlaying: false,
-      isMuted: false,
-      isLooping: false,
-      playbackSpeed: 1.0,
-      currentPosition: Duration.zero,
-      totalDuration: Duration.zero,
-      isFavorite: isFavorite,
-      currentMediaTags: const [],
-      allTags: const [],
-      shortcutTags: const [],
-    );
+FullScreenViewModel _viewer({
+  required FavoritesViewModel favoritesViewModel,
+  required FavoritesRepository favoritesRepository,
+}) {
+  final viewModel = FullScreenViewModel(
+    MockLoadMediaForViewingUseCase(),
+    favoritesViewModel,
+    favoritesRepository,
+    MockAssignTagUseCase(),
+    MockTagLookup(),
+    MockTagCacheRefresher(),
+    _playbackSettings,
+  );
+  addTearDown(viewModel.dispose);
+  return viewModel;
+}
 
 void main() {
-  test(
-    'mechanism: provider-created VM with no listeners is auto-disposed',
-    () async {
+  group('fullscreen toggle reports the committed outcome', () {
+    test('no-op result leaves the viewer signal untouched', () async {
+      final favoritesViewModel = MockFavoritesViewModel();
+      final viewModel = _viewer(
+        favoritesViewModel: favoritesViewModel,
+        favoritesRepository: MockFavoritesRepository(),
+      );
+      viewModel.state = _loaded(_media('a'), isFavorite: false);
+
+      when(
+        favoritesViewModel.toggleFavoritesForMedia(any),
+      ).thenAnswer((_) async => const FavoritesBatchResult.empty());
+
+      await viewModel.toggleFavorite();
+
+      // A failure or no-op must never present an assumed inversion.
+      expect((viewModel.state as FullScreenLoaded).isFavorite, isFalse);
+      verify(
+        favoritesViewModel.toggleFavoritesForMedia(
+          argThat(
+            predicate<List<MediaEntity>>(
+              (items) => items.length == 1 && items.single.id == 'a',
+            ),
+          ),
+        ),
+      ).called(1);
+    });
+
+    test('committed add flips the signal on, committed remove flips it off', () async {
+      final favoritesViewModel = MockFavoritesViewModel();
+      final viewModel = _viewer(
+        favoritesViewModel: favoritesViewModel,
+        favoritesRepository: MockFavoritesRepository(),
+      );
+      final item = _media('a');
+      viewModel.state = _loaded(item, isFavorite: false);
+
+      when(
+        favoritesViewModel.toggleFavoritesForMedia(any),
+      ).thenAnswer((_) async => const FavoritesBatchResult(added: 1, removed: 0));
+      await viewModel.toggleFavorite();
+      expect((viewModel.state as FullScreenLoaded).isFavorite, isTrue);
+
+      when(
+        favoritesViewModel.toggleFavoritesForMedia(any),
+      ).thenAnswer((_) async => const FavoritesBatchResult(added: 0, removed: 1));
+      await viewModel.toggleFavorite();
+      expect((viewModel.state as FullScreenLoaded).isFavorite, isFalse);
+    });
+  });
+
+  group('fullscreen provider keeps the favorites view model alive', () {
+    test('toggle persists and flips through the provider graph', () async {
       final favorites = _Favorites();
-      final media = _Media();
+      final media = _Media()..cache.add(_media('a'));
       final container = ProviderContainer(
         overrides: <Override>[
           favoritesRepositoryProvider.overrideWith(
@@ -172,57 +243,68 @@ void main() {
           favoriteMediaUseCaseProvider.overrideWithValue(
             FavoriteMediaUseCase(media, GetMediaUseCase(media)),
           ),
+          loadMediaForViewingUseCaseProvider.overrideWithValue(
+            MockLoadMediaForViewingUseCase(),
+          ),
+          assignTagUseCaseProvider.overrideWithValue(
+            MockAssignTagUseCase(),
+          ),
+          tagLookupProvider.overrideWithValue(MockTagLookup()),
+          tagCacheRefresherProvider.overrideWithValue(
+            MockTagCacheRefresher(),
+          ),
+          videoPlaybackSettingsProvider.overrideWithValue(_playbackSettings),
+          tagMutationServiceProvider.overrideWithValue(
+            TagMutationService(
+              assignTagUseCase: MockAssignTagUseCase(),
+              tagLookup: MockTagLookup(),
+              tagCacheRefresher: MockTagCacheRefresher(),
+            ),
+          ),
         ],
       );
       addTearDown(container.dispose);
 
-      // Exactly what full_screen_view_model.dart does: ref.read without watch.
-      final vm = container.read(favoritesViewModelProvider.notifier);
-      expect(vm.mounted, isTrue);
-      // Let auto-dispose run with no listeners attached.
+      // The overlay watches the viewer; that subscription is what keeps the
+      // whole chain (including the favorites view model) alive.
+      container.listen<FullScreenState>(fullScreenViewModelProvider, (
+        previous,
+        next,
+      ) {});
+      final viewModel = container.read(fullScreenViewModelProvider.notifier);
+      viewModel.state = _loaded(_media('a'), isFavorite: false);
+
+      // Let any unlistened auto-dispose run: with the fix the viewer holds
+      // the favorites view model, so it must survive this.
       await Future<void>.delayed(const Duration(milliseconds: 50));
       expect(
-        vm.mounted,
-        isFalse,
-        reason: 'unlistened autoDispose VM should be disposed',
+        container.read(favoritesViewModelProvider.notifier).mounted,
+        isTrue,
       );
-    },
-  );
 
-  test(
-    'FULLSCREEN MECHANISM: toggle through a disposed VM persists nothing',
-    () async {
-      final favorites = _Favorites();
-      final mediaRepo = _Media()..cache.add(_media('a'));
-      final favoritesViewModel = FavoritesViewModel(
-        favorites,
-        FavoriteMediaUseCase(mediaRepo, GetMediaUseCase(mediaRepo)),
-      );
-      // Simulate the auto-dispose that happens in the fullscreen tree, where
-      // nothing watches favoritesViewModelProvider.
-      favoritesViewModel.dispose();
-      expect(favoritesViewModel.mounted, isFalse);
-
-      final viewModel = FullScreenViewModel(
-        MockLoadMediaForViewingUseCase(),
-        favoritesViewModel,
-        favorites,
-        MockAssignTagUseCase(),
-        MockTagLookup(),
-        MockTagCacheRefresher(),
-        _playbackSettings,
-      );
-      addTearDown(viewModel.dispose);
-
-      viewModel.state = _loaded(_media('a'), isFavorite: false);
       await viewModel.toggleFavorite();
-
       expect(
         favorites.values.containsKey('a'),
         isTrue,
-        reason:
-            'full-screen toggle ON must persist even when the VM was recreated/disposed',
+        reason: 'fullscreen toggle ON must persist through the provider graph',
       );
-    },
-  );
+      expect(
+        (container.read(fullScreenViewModelProvider) as FullScreenLoaded)
+            .isFavorite,
+        isTrue,
+      );
+
+      await viewModel.toggleFavorite();
+      expect(
+        favorites.values.containsKey('a'),
+        isFalse,
+        reason: 'fullscreen toggle OFF must persist through the provider graph',
+      );
+      expect(
+        (container.read(fullScreenViewModelProvider) as FullScreenLoaded)
+            .isFavorite,
+        isFalse,
+      );
+    });
+  });
 }

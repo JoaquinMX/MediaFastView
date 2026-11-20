@@ -1289,15 +1289,31 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
     }
   }
 
-  /// Toggle favorite status
+  /// Toggle favorite status.
+  ///
+  /// Reports the committed outcome: the viewer signal flips only when the
+  /// store actually added or removed the item, so a failure or no-op never
+  /// presents an assumed inversion. A navigation that lands mid-toggle
+  /// keeps its own freshly loaded signal and is left untouched.
   Future<void> toggleFavorite() async {
     final currentState = state;
     if (currentState is! FullScreenLoaded) return;
 
     try {
-      await _favoritesViewModel.toggleFavorite(currentState.currentMedia);
-      final newFavoriteStatus = !currentState.isFavorite;
-      state = currentState.copyWith(isFavorite: newFavoriteStatus);
+      final result = await _favoritesViewModel.toggleFavoritesForMedia(
+        <MediaEntity>[currentState.currentMedia],
+      );
+      final nextState = state;
+      if (nextState is! FullScreenLoaded ||
+          nextState.currentMedia.id != currentState.currentMedia.id) {
+        // Navigated away mid-toggle; the store still committed.
+        return;
+      }
+      if (!result.hasChanges) {
+        // Failure or no-op: do not report an assumed inversion.
+        return;
+      }
+      state = nextState.copyWith(isFavorite: result.added > 0);
     } catch (e) {
       // Handle error - maybe show a snackbar
     }
@@ -1618,7 +1634,11 @@ final fullScreenViewModelProvider =
     ) {
       final viewModel = FullScreenViewModel(
         ref.watch(loadMediaForViewingUseCaseProvider),
-        ref.read(favoritesViewModelProvider.notifier),
+        // Watched, not read: the viewer holds this notifier for the whole
+        // session, so it must subscribe and keep the auto-dispose view
+        // model alive. A bare read leaves it unlistened; it is disposed
+        // and every toggle through it silently no-ops on `mounted`.
+        ref.watch(favoritesViewModelProvider.notifier),
         ref.watch(favoritesRepositoryProvider),
         ref.watch(assignTagUseCaseProvider),
         ref.watch(tagLookupProvider),
