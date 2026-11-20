@@ -292,6 +292,25 @@ FavoritesLoaded _loaded(FavoritesViewModel viewModel) {
   return state as FavoritesLoaded;
 }
 
+/// Waits for the background post-commit refresh to settle.
+///
+/// Toggles return the committed result without awaiting the reload, so
+/// reload-derived state (repository call counts, published Loaded/Empty,
+/// selector values) settles eventually. Bounded poll: fails loudly on
+/// timeout instead of hanging.
+Future<void> _waitForRefresh(
+  bool Function() settled, {
+  Duration timeout = const Duration(seconds: 5),
+}) async {
+  final deadline = DateTime.now().add(timeout);
+  while (!settled()) {
+    if (DateTime.now().isAfter(deadline)) {
+      fail('background refresh did not settle in time');
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+  }
+}
+
 class _RecordingObserver extends ProviderObserver {
   _RecordingObserver(this.events);
 
@@ -404,6 +423,14 @@ void main() {
         expect(result.added, 1);
         expect(result.removed, 0);
         expect(favoritesRepository.mediaIds, <String>{'a', 'b'});
+        // The post-commit refresh runs in the background: wait for it
+        // to publish (not just to read) before asserting reload-derived
+        // counts and published state.
+        await _waitForRefresh(() {
+          final state = viewModel.state;
+          return state is FavoritesLoaded &&
+              state.favorites.toSet().containsAll(<String>{'a', 'b'});
+        });
         // One typed snapshot for the batch decision plus one for the
         // post-commit refresh; no per-item checks, no directory read for the
         // decision itself.
@@ -442,6 +469,8 @@ void main() {
       expect(favoritesRepository.removeFavoritesCalls, 1);
       // Removal-only batch persists no media.
       expect(mediaRepository.upsertCalls, 0);
+      // The post-commit refresh publishes Empty in the background.
+      await _waitForRefresh(() => viewModel.state is FavoritesEmpty);
       expect(viewModel.state, isA<FavoritesEmpty>());
     });
 
@@ -920,6 +949,11 @@ void main() {
       await container
           .read(favoritesViewModelProvider.notifier)
           .toggleFavoritesForMedia(<MediaEntity>[_media('b')]);
+      // The toggle returns at commit; the background refresh reconciles
+      // VM state (a racing reload may briefly hold Loading) eventually.
+      await _waitForRefresh(
+        () => container.read(isMediaFavoriteProvider('b')) == true,
+      );
       expect(container.read(isMediaFavoriteProvider('b')), isTrue);
       expect(container.read(isMediaFavoriteProvider('a')), isFalse);
       expect(container.read(isFavoriteBusyProvider('b')), isFalse);
