@@ -11,9 +11,7 @@ import 'package:media_fast_view/features/favorites/domain/entities/favorite_enti
 import 'package:media_fast_view/features/favorites/domain/entities/favorite_item_type.dart';
 import 'package:media_fast_view/features/favorites/domain/repositories/favorites_repository.dart';
 import 'package:media_fast_view/features/favorites/domain/use_cases/favorite_media_use_case.dart';
-import 'package:media_fast_view/features/full_screen/domain/entities/viewer_state_entity.dart';
 import 'package:media_fast_view/features/full_screen/presentation/screens/full_screen_viewer_screen.dart';
-import 'package:media_fast_view/features/full_screen/presentation/view_models/full_screen_view_model.dart';
 import 'package:media_fast_view/features/full_screen/presentation/widgets/full_screen_controls_overlay.dart';
 import 'package:media_fast_view/features/media_library/domain/entities/directory_media_counts.dart';
 import 'package:media_fast_view/features/media_library/domain/entities/media_entity.dart';

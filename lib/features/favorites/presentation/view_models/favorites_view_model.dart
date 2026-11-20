@@ -324,9 +324,9 @@ class FavoritesViewModel extends StateNotifier<FavoritesState> {
       // Reconcile in the background: the committed outcome above is final,
       // so user-visible feedback must never wait on unbounded resolution.
       // Awaiting the reload wedged the toggle (no heart flip, no SnackBar,
-      // quiet console) whenever a load was slow or stuck -- e.g. a stale
-      // favorite whose media no longer resolves -- because the toggle joins
-      // the in-flight load.
+      // quiet console) whenever a load was slow or stuck, whatever the
+      // stall source: the toggle joined the in-flight load (see the
+      // `_startLoad` coalescing above).
       final background = state is FavoritesLoaded;
       unawaited(_refreshAfterCommit(background));
 
@@ -421,6 +421,15 @@ class FavoritesViewModel extends StateNotifier<FavoritesState> {
   /// awaiting unbounded resolution wedged user feedback with zero logging.
   /// Failures log loudly instead of failing silently.
   Future<void> _refreshAfterCommit(bool background) async {
+    if (!mounted) {
+      // A refresh that never runs (disposed view model) leaves no trace by
+      // design; log it so a missing refresh stays distinguishable from a
+      // hung one in device logs.
+      LoggingService.instance.debug(
+        'Background favorites refresh skipped: view model disposed.',
+      );
+      return;
+    }
     try {
       await _startLoad(background: background);
     } catch (error, stackTrace) {
@@ -457,6 +466,21 @@ class FavoritesViewModel extends StateNotifier<FavoritesState> {
     required Map<String, MediaEntity> mediaById,
   }) {
     final current = state;
+    if (current is FavoritesEmpty) {
+      // Empty authoritatively means zero favorites of either type, so an
+      // add batch publishes its exact result instead of leaving selectors
+      // stale until the background refresh lands. (A removal-only batch
+      // from Empty is a no-op the refresh confirms.)
+      if (additions.isEmpty) {
+        return;
+      }
+      state = FavoritesLoaded(
+        favorites: [for (final addition in additions) addition.itemId],
+        media: [for (final addition in additions) mediaById[addition.itemId]!],
+        directoryFavorites: const <String>[],
+      );
+      return;
+    }
     if (current is! FavoritesLoaded) {
       return;
     }
@@ -481,12 +505,28 @@ class FavoritesViewModel extends StateNotifier<FavoritesState> {
     );
   }
 
-  /// Applies a committed directory toggle to the visible state.
+  /// Applies a committed directory toggle to the visible state. An add
+  /// batch from [FavoritesEmpty] publishes its exact result (Empty means
+  /// zero of either type); anything else outside [FavoritesLoaded] waits
+  /// for the background refresh.
   void _applyDirectoryCommit({
     required List<FavoriteEntity> additions,
     required List<String> removals,
   }) {
     final current = state;
+    if (current is FavoritesEmpty) {
+      if (additions.isEmpty) {
+        return;
+      }
+      state = FavoritesLoaded(
+        favorites: const <String>[],
+        media: const <MediaEntity>[],
+        directoryFavorites: [
+          for (final addition in additions) addition.itemId,
+        ],
+      );
+      return;
+    }
     if (current is! FavoritesLoaded) {
       return;
     }

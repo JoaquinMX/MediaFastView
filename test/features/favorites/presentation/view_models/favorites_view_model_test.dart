@@ -571,6 +571,13 @@ void main() {
         expect(result.added, 1);
         expect(result.removed, 1);
         expect(favoritesRepository.directoryIds, <String>{'d2'});
+        // The post-commit refresh runs in the background: wait for it to
+        // publish before asserting reload-derived counts.
+        await _waitForRefresh(() {
+          final state = viewModel.state;
+          return state is FavoritesLoaded &&
+              state.directoryFavorites.contains('d2');
+        });
         // One typed snapshot for the batch decision plus one for the
         // post-commit refresh; no per-item checks.
         expect(favoritesRepository.getFavoriteDirectoryIdsCalls, 2);
@@ -635,7 +642,8 @@ void main() {
       mediaRepository.cache = [_media('a'), _media('b')];
 
       // The first media-ids read captures ['a'], then waits; the toggle
-      // commits ['a', 'b'] and joins the in-flight refresh while it is gated.
+      // commits ['a', 'b'] and its background refresh joins the in-flight
+      // load while it is gated.
       final gate = Completer<void>();
       favoritesRepository.gateMediaIds = gate;
       final staleLoad = viewModel.loadFavorites();
@@ -645,8 +653,9 @@ void main() {
         _media('a'),
         _media('b'),
       ]);
-      // Let the toggle snapshot, commit, and join the in-flight load before
-      // releasing the gate; the toggle awaits the reconciled refresh.
+      // Let the toggle snapshot and commit before releasing the gate; the
+      // background refresh joins the in-flight load and the stale snapshot
+      // is dropped.
       await Future<void>.delayed(const Duration(milliseconds: 10));
       gate.complete();
       final toggleResult = await toggleFuture;

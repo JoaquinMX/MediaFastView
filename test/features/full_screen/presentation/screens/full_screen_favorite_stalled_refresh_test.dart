@@ -30,7 +30,8 @@ import '../../support/full_screen_test_fakes.dart';
 /// Round-3 failing-first repro: the toggle's user-visible outcome must not be
 /// gated on the post-commit background refresh.
 ///
-/// Setup models an on-device stall the round-1/round-2 tests fake away: one
+/// Setup models one hypothesized on-device stall shape (the round-1/
+/// round-2 tests fake this layer away with instant doubles): one
 /// pre-existing favorite (`ghost.png`) whose media is absent from the cache
 /// and whose per-id repository lookup never completes (slow/hung filesystem
 /// resolution on-device). The shared startup load wedges on it, and the
@@ -298,6 +299,20 @@ void main() {
       // The viewer itself still loads: its favorite read is direct and
       // instant, so the heart renders while the shared load is wedged.
       expect(find.byIcon(Icons.favorite_border), findsOneWidget);
+
+      // The loaded heart must be enabled: a disabled button with the
+      // explicit idle color looks identical to an enabled one.
+      final heartButton = tester.widget<IconButton>(
+        find.ancestor(
+          of: find.byIcon(Icons.favorite_border),
+          matching: find.byType(IconButton),
+        ),
+      );
+      expect(
+        heartButton.onPressed,
+        isNotNull,
+        reason: 'loaded viewer heart must be enabled (onPressed non-null)',
+      );
 
       await tester.tap(find.byIcon(Icons.favorite_border));
       // Bounded wait: the committed outcome must arrive without the stalled
