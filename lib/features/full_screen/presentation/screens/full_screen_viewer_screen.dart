@@ -705,7 +705,25 @@ class _FullScreenViewerScreenState
   }
 
   Future<void> _toggleFavoriteAndRefreshTags() async {
-    await _viewModel.toggleFavorite();
+    final outcome = await _viewModel.toggleFavorite();
+    if (!mounted) {
+      return;
+    }
+    // Surface the outcome: a null outcome means nothing to report (the
+    // viewer was not on a loaded item, or it navigated away mid-toggle
+    // while the store still committed). Anything else completed, so the
+    // user gets confirmation or — critically — a visible failure instead
+    // of a silent no-op.
+    if (outcome != null) {
+      _showTagFeedback(
+        outcome.hasChanges
+            ? (outcome.added > 0
+                  ? 'Added to favorites'
+                  : 'Removed from favorites')
+            : 'Couldn\'t update favorite. Please try again.',
+        isError: !outcome.hasChanges,
+      );
+    }
     await ref.read(tagsViewModelProvider.notifier).refreshFavorites();
   }
 
