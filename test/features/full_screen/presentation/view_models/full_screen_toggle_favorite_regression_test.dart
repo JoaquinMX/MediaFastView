@@ -229,6 +229,34 @@ void main() {
       await viewModel.toggleFavorite();
       expect((viewModel.state as FullScreenLoaded).isFavorite, isFalse);
     });
+
+    test('mid-toggle navigation keeps its own freshly loaded signal', () async {
+      final favoritesViewModel = MockFavoritesViewModel();
+      final viewModel = _viewer(
+        favoritesViewModel: favoritesViewModel,
+        favoritesRepository: MockFavoritesRepository(),
+      );
+      viewModel.state = _loaded(_media('a'), isFavorite: false);
+
+      // The store commit lands while the viewer has already navigated to a
+      // different item whose own signal must not be clobbered.
+      when(favoritesViewModel.toggleFavoritesForMedia(any)).thenAnswer((
+        invocation,
+      ) async {
+        viewModel.state = _loaded(_media('b'), isFavorite: false);
+        return const FavoritesBatchResult(added: 1, removed: 0);
+      });
+
+      await viewModel.toggleFavorite();
+
+      final state = viewModel.state as FullScreenLoaded;
+      expect(state.currentMedia.id, 'b');
+      expect(
+        state.isFavorite,
+        isFalse,
+        reason: 'navigated-away signal must be left untouched',
+      );
+    });
   });
 
   group('fullscreen provider keeps the favorites view model alive', () {
@@ -274,13 +302,18 @@ void main() {
       final viewModel = container.read(fullScreenViewModelProvider.notifier);
       viewModel.state = _loaded(_media('a'), isFavorite: false);
 
-      // Let any unlistened auto-dispose run: with the fix the viewer holds
-      // the favorites view model, so it must survive this.
+      // Capture the instance the viewer holds, then let any unlistened
+      // auto-dispose run: with the fix the viewer subscribes, so the very
+      // same instance must survive. (Re-reading the provider here would
+      // resurrect a fresh instance and prove nothing.)
+      final held = container.read(favoritesViewModelProvider.notifier);
       await Future<void>.delayed(const Duration(milliseconds: 50));
       expect(
-        container.read(favoritesViewModelProvider.notifier).mounted,
+        identical(container.read(favoritesViewModelProvider.notifier), held),
         isTrue,
+        reason: 'viewer must keep the same favorites VM instance alive',
       );
+      expect(held.mounted, isTrue);
 
       await viewModel.toggleFavorite();
       expect(

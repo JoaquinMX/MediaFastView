@@ -223,6 +223,46 @@ void main() {
     expect(callbacks, <bool>[true, false]);
   });
 
+  test('TOOLBAR PATTERN: read-at-tap with live listeners persists', () async {
+    // The media/directory multi-select toolbars and the tags screen call
+    // `ref.read(favoritesViewModelProvider.notifier)` at tap time. That
+    // pattern is only safe because those trees hold live subscriptions
+    // (grid view models listen; selection app bars / filter chips watch).
+    // This pins the lifecycle side of the contract: with a listener
+    // present the read-at-tap toggle persists both ways.
+    final favorites = _Favorites();
+    final media = _Media()..cache.add(_media('a'));
+    final container = ProviderContainer(
+      overrides: <Override>[
+        favoritesRepositoryProvider.overrideWith(
+          (ref) => FavoritesRepositoryNotifier(favorites),
+        ),
+        favoriteMediaUseCaseProvider.overrideWithValue(
+          FavoriteMediaUseCase(media, GetMediaUseCase(media)),
+        ),
+      ],
+    );
+    addTearDown(container.dispose);
+
+    // Mimics the grid view model / app bar subscription.
+    container.listen<FavoritesState>(favoritesViewModelProvider, (
+      previous,
+      next,
+    ) {});
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+
+    // Toolbar tap pattern: read at tap time, toggle the selection.
+    await container
+        .read(favoritesViewModelProvider.notifier)
+        .toggleFavoritesForMedia(<MediaEntity>[_media('a')]);
+    expect(favorites.values.containsKey('a'), isTrue);
+
+    await container
+        .read(favoritesViewModelProvider.notifier)
+        .toggleFavoritesForMedia(<MediaEntity>[_media('a')]);
+    expect(favorites.values.containsKey('a'), isFalse);
+  });
+
   test('FULL-SCREEN PATH: viewer toggle flips persisted state both ways', () async {
     final favorites = _Favorites();
     final mediaRepo = _Media()..cache.add(_media('a'));

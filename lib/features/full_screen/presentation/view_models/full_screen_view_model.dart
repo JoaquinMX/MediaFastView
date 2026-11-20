@@ -1315,7 +1315,7 @@ class FullScreenViewModel extends StateNotifier<FullScreenState> {
       }
       state = nextState.copyWith(isFavorite: result.added > 0);
     } catch (e) {
-      // Handle error - maybe show a snackbar
+      LoggingService.instance.error('Fullscreen favorite toggle failed: $e');
     }
   }
 
@@ -1638,6 +1638,11 @@ final fullScreenViewModelProvider =
         // session, so it must subscribe and keep the auto-dispose view
         // model alive. A bare read leaves it unlistened; it is disposed
         // and every toggle through it silently no-ops on `mounted`.
+        // Watching the notifier (not the state) rebuilds this provider
+        // only if the notifier instance itself is recreated; per-toggle
+        // state changes do not rebuild the viewer. Residual, pre-existing:
+        // the viewer heart re-syncs on its own toggle or on navigation,
+        // not on a favorite changed elsewhere while it stays on one item.
         ref.watch(favoritesViewModelProvider.notifier),
         ref.watch(favoritesRepositoryProvider),
         ref.watch(assignTagUseCaseProvider),
