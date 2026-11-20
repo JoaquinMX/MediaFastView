@@ -391,5 +391,6 @@ this repo.
 1. FakeAsync teardown: always `unawaited(close())` in `addTearDown`, NEVER `await` a `StreamController.close()` there — awaiting deadlocks when no pump follows (cost several cycles when it bit twice).
 2. `VisibilityDetector` in widget tests: set `VisibilityDetectorController.instance.updateInterval = Duration.zero` in `setUp` and restore the previous interval in `addTearDown`. The package's 500 ms debounce timer otherwise leaks across tests (`A Timer is still pending even after the widget tree was disposed`) — this caused the tagging/media_library cross-feature failures.
 3. Real file/platform IO in `testWidgets` only via `tester.runAsync`; no unbounded `pumpAndSettle`; drive dialog tests with fixed pump ticks.
+4. Mockito `verify().called(n)` is unreliable for unawaited tap-handler chains executing inside `tester.runAsync`'s zone — the call happens (proven by body counters + side effects) but isn't recorded. Use a zone-proof hand-rolled counter for those assertions; `when()` stubbing (set up pre-`runAsync`, in test zone) stays fine.
 
 
