@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:media_fast_view/core/error/app_error.dart';
 import 'package:media_fast_view/features/media_library/data/isar/directory_collection.dart';
 import 'package:media_fast_view/features/media_library/data/isar/isar_directory_data_source.dart';
 import 'package:media_fast_view/features/media_library/data/models/directory_model.dart';
@@ -9,6 +10,13 @@ import '../../../../helpers/in_memory_isar_stores.dart';
 
 const String _profile = 'profile-1';
 const String _otherProfile = 'profile-2';
+
+class _FailingTagStore extends InMemoryTagCollectionStore {
+  @override
+  Future<List<TagCollection>> getByTagIds(List<String> tagIds) async {
+    throw StateError('tag lookup failed');
+  }
+}
 
 void main() {
   group('IsarDirectoryDataSource', () {
@@ -65,6 +73,20 @@ void main() {
         bookmarkData: 'bookmark-$id',
       );
     }
+
+    test('wraps asynchronous tag lookup failure when loading directories', () async {
+      await store.put(buildDirectory(id: 'dir-1').toCollection());
+      final source = IsarDirectoryDataSource(
+        database,
+        profileId: _profile,
+        directoryStoreBuilder: (_) => store,
+        tagStoreBuilder: (_) => _FailingTagStore(),
+      );
+      await expectLater(
+        source.getDirectories(),
+        throwsA(isA<PersistenceError>()),
+      );
+    });
 
     test('returns empty list when no directories persisted', () async {
       final directories = await dataSource.getDirectories();
