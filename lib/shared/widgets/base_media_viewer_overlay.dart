@@ -197,17 +197,8 @@ class BaseMediaViewerOverlay extends StatelessWidget {
           onTagTapped: onTagTapped,
           leadingAction: leadingAction,
           trailingActions: trailingActions,
-          progress:
-              progress ??
-              const MediaProgressData(currentIndex: 0, totalItems: 0),
-          playback:
-              playback ??
-              const MediaPlaybackData(
-                isPlaying: false,
-                isLooping: false,
-                isShuffleEnabled: false,
-                isMuted: false,
-              ),
+          progress: progress,
+          playback: playback,
           onPlayPause: onPlayPause,
           onNext: onNext,
           onPrevious: onPrevious,

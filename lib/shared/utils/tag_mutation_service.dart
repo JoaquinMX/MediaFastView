@@ -82,6 +82,7 @@ class TagMutationService {
         LoggingService.instance.debug(
           'Tag cache refresh stack trace: $stackTrace',
         );
+        return <void>[];
       }),
     );
   }

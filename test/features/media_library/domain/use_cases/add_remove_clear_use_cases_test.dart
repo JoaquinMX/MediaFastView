@@ -15,6 +15,7 @@ import 'package:media_fast_view/shared/utils/directory_id_utils.dart';
 import 'add_remove_clear_use_cases_test.mocks.dart';
 
 @GenerateMocks([DirectoryRepository, MediaRepository, FavoritesRepository])
+// ignore: unused_element
 void _dummy() {}
 
 void main() {

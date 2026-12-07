@@ -1,7 +1,4 @@
-import 'dart:convert';
-
 import 'package:isar/isar.dart';
-import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
 import '../../../../core/error/app_error.dart';
@@ -216,7 +213,7 @@ class IsarMediaDataSource {
         'filtered media has ${collections.length} items for directoryId: '
         '$directoryId',
       );
-      return _toScopedModels(collections);
+      return await _toScopedModels(collections);
     } catch (error, stackTrace) {
       Error.throwWithStackTrace(
         PersistenceError('Failed to load media for directory: $error'),
@@ -1452,15 +1449,6 @@ class IsarMediaDataSource {
     return <String>{
       for (final row in rows)
         if (row.profileId != profileId) row.tagId,
-    };
-  }
-
-  /// The subset of [tagIds] owned by this profile.
-  Future<Set<String>> _profileTagIds(Iterable<String> tagIds) async {
-    final rows = await _resolveTags(tagIds);
-    return <String>{
-      for (final row in rows)
-        if (row.profileId == profileId) row.tagId,
     };
   }
 

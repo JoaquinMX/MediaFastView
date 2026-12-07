@@ -1,6 +1,3 @@
-import 'dart:convert';
-
-import 'package:crypto/crypto.dart';
 import 'package:isar/isar.dart';
 
 import '../../../../core/error/app_error.dart';
@@ -51,7 +48,7 @@ class IsarDirectoryDataSource {
     await _ensureReady();
     try {
       final collections = await _store.getByProfileId(profileId);
-      return _toScopedModels(collections);
+      return await _toScopedModels(collections);
     } catch (error, stackTrace) {
       Error.throwWithStackTrace(
         PersistenceError('Failed to load directories: $error'),

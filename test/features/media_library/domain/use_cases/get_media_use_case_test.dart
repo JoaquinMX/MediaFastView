@@ -9,6 +9,7 @@ import 'package:media_fast_view/features/media_library/domain/use_cases/get_medi
 import 'get_media_use_case_test.mocks.dart';
 
 @GenerateMocks([MediaRepository])
+// ignore: unused_element
 void _dummy() {}
 
 void main() {

@@ -3,8 +3,6 @@ import 'package:media_fast_view/features/media_library/data/isar/media_collectio
 import 'package:media_fast_view/features/media_library/data/models/media_model.dart';
 import 'package:media_fast_view/features/media_library/domain/entities/media_entity.dart';
 
-import '../../../../helpers/isar_id.dart';
-
 void main() {
   group('MediaCollectionMapper', () {
     test('toCollection preserves all fields with correct id mapping', () {
@@ -89,10 +87,7 @@ void main() {
 
       expect(roundTrip.tagIds, isA<List<String>>());
       // Verify the list cannot be modified
-      expect(
-        () => (roundTrip.tagIds as List<String>).add('tag3'),
-        throwsUnsupportedError,
-      );
+      expect(() => roundTrip.tagIds.add('tag3'), throwsUnsupportedError);
     });
   });
 }
