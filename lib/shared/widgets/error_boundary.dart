@@ -4,10 +4,7 @@ import '../../core/error/error_handler.dart';
 
 /// Widget that catches and handles errors at the app level.
 class ErrorBoundary extends StatefulWidget {
-  const ErrorBoundary({
-    super.key,
-    required this.child,
-  });
+  const ErrorBoundary({super.key, required this.child});
 
   final Widget child;
 
@@ -44,27 +41,18 @@ class _ErrorBoundaryState extends State<ErrorBoundary> {
   Widget _buildErrorScreen() {
     return MaterialApp(
       home: Scaffold(
-        appBar: AppBar(
-          title: const Text('Error'),
-        ),
+        appBar: AppBar(title: const Text('Error')),
         body: Center(
           child: Padding(
             padding: const EdgeInsets.all(16),
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                const Icon(
-                  Icons.error_outline,
-                  size: 64,
-                  color: Colors.red,
-                ),
+                const Icon(Icons.error_outline, size: 64, color: Colors.red),
                 const SizedBox(height: 16),
                 const Text(
                   'Something went wrong',
-                  style: TextStyle(
-                    fontSize: 20,
-                    fontWeight: FontWeight.bold,
-                  ),
+                  style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
                 ),
                 const SizedBox(height: 8),
                 Text(

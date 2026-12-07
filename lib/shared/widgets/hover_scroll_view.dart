@@ -45,10 +45,12 @@ class _HoverScrollViewState extends State<HoverScrollView> {
       return;
     }
 
-    final delta = switch (widget.scrollDirection) {
-          Axis.horizontal => event.scrollDelta.dy != 0
-              ? event.scrollDelta.dy
-              : event.scrollDelta.dx,
+    final delta =
+        switch (widget.scrollDirection) {
+          Axis.horizontal =>
+            event.scrollDelta.dy != 0
+                ? event.scrollDelta.dy
+                : event.scrollDelta.dx,
           Axis.vertical => event.scrollDelta.dy,
         } *
         widget.scrollAmountMultiplier;
@@ -58,8 +60,10 @@ class _HoverScrollViewState extends State<HoverScrollView> {
     }
 
     final position = _controller.position;
-    final targetOffset = (_controller.offset + delta)
-        .clamp(position.minScrollExtent, position.maxScrollExtent);
+    final targetOffset = (_controller.offset + delta).clamp(
+      position.minScrollExtent,
+      position.maxScrollExtent,
+    );
 
     if (targetOffset != _controller.offset) {
       _controller.jumpTo(targetOffset);

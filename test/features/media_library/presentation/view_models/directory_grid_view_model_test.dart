@@ -155,9 +155,7 @@ class InMemoryDirectoryRepository implements DirectoryRepository {
     for (final entry in directoryTags.entries) {
       final index = _directories.indexWhere((dir) => dir.id == entry.key);
       if (index != -1) {
-        _directories[index] = _directories[index].copyWith(
-          tagIds: entry.value,
-        );
+        _directories[index] = _directories[index].copyWith(tagIds: entry.value);
         successfulIds.add(entry.key);
       } else {
         failureReasons[entry.key] = 'Unknown directory ${entry.key}';
@@ -971,13 +969,8 @@ void main() {
 
     await viewModel.removeDirectory('missing-id');
 
-    final after =
-        container.read(directoryViewModelProvider) as DirectoryLoaded;
-    expect(after.directories.map((dir) => dir.id).toList(), [
-      '1',
-      '2',
-      '3',
-    ]);
+    final after = container.read(directoryViewModelProvider) as DirectoryLoaded;
+    expect(after.directories.map((dir) => dir.id).toList(), ['1', '2', '3']);
     expect(after.selectedDirectoryIds, {'1'});
     expect(identical(before.directories, after.directories), isTrue);
   });
@@ -1029,8 +1022,7 @@ void main() {
         container.read(directoryViewModelProvider) as DirectoryLoaded;
 
     viewModel.changeSortOption(DirectorySortOption.nameDescending);
-    final after =
-        container.read(directoryViewModelProvider) as DirectoryLoaded;
+    final after = container.read(directoryViewModelProvider) as DirectoryLoaded;
     expect(after.directories.map((dir) => dir.id).toList(), ['3', '2', '1']);
     expect(identical(before.directories, after.directories), isFalse);
     expect(after.selectedDirectoryIds, {'1'});
@@ -1060,10 +1052,7 @@ void main() {
       callsBeforeClear,
       reason: 'clear must patch locally instead of refetching',
     );
-    expect(
-      container.read(directoryViewModelProvider),
-      isA<DirectoryEmpty>(),
-    );
+    expect(container.read(directoryViewModelProvider), isA<DirectoryEmpty>());
   });
 
   test('addDirectories validates only new paths and reuses counts', () async {
@@ -1089,21 +1078,12 @@ void main() {
     expect(result.successfulPaths, ['/new/dir']);
     expect(result.failureReasonsByPath, isEmpty);
     // One incremental catalog fetch, not a full reload cascade.
-    expect(
-      directoryRepository.getDirectoriesCallCount,
-      callsAfterLoad + 1,
-    );
+    expect(directoryRepository.getDirectoriesCallCount, callsAfterLoad + 1);
     // Only the new path pays for validation; cached partitions are reused.
-    expect(
-      countingDataSource.validateCalls,
-      validationsAfterLoad + 1,
-    );
-    final state =
-        container.read(directoryViewModelProvider) as DirectoryLoaded;
+    expect(countingDataSource.validateCalls, validationsAfterLoad + 1);
+    final state = container.read(directoryViewModelProvider) as DirectoryLoaded;
     expect(state.directories, hasLength(4));
-    final added = state.directories.firstWhere(
-      (dir) => dir.path == '/new/dir',
-    );
+    final added = state.directories.firstWhere((dir) => dir.path == '/new/dir');
     expect(added.mediaCounts.totalMediaCount, 0);
     expect(added.mediaCounts.taggedMediaCount, 0);
   });

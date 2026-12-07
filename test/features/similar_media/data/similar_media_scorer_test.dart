@@ -101,14 +101,18 @@ void main() {
   test('subject score falls back to aggregate subjects', () {
     final source = SimilarMediaDescriptor(
       recipe: 'test',
-      visualDescriptors: [Uint8List.fromList([1])],
+      visualDescriptors: [
+        Uint8List.fromList([1]),
+      ],
       subjects: const {'cat': 0.9},
       frameSubjects: const <Map<String, double>>[],
       frameTimestampsMs: const <int?>[7000],
     );
     final candidate = SimilarMediaDescriptor(
       recipe: 'test',
-      visualDescriptors: [Uint8List.fromList([2])],
+      visualDescriptors: [
+        Uint8List.fromList([2]),
+      ],
       subjects: const {'cat': 0.9},
       frameSubjects: const <Map<String, double>>[],
       frameTimestampsMs: const <int?>[8000],

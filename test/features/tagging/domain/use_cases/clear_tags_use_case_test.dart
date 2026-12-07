@@ -12,7 +12,7 @@ import 'package:media_fast_view/features/tagging/domain/use_cases/clear_tags_use
 
 class _FakeDirectories implements DirectoryRepository {
   _FakeDirectories(this.directories, this.log, [Map<String, String>? failures])
-      : failures = failures ?? const <String, String>{};
+    : failures = failures ?? const <String, String>{};
 
   List<DirectoryEntity> directories;
   final List<String> log;
@@ -39,8 +39,9 @@ class _FakeDirectories implements DirectoryRepository {
       }
       final index = directories.indexWhere((d) => d.id == entry.key);
       if (index >= 0) {
-        directories[index] =
-            directories[index].copyWith(tagIds: List<String>.from(entry.value));
+        directories[index] = directories[index].copyWith(
+          tagIds: List<String>.from(entry.value),
+        );
       }
       successfulIds.add(entry.key);
     }
@@ -51,8 +52,10 @@ class _FakeDirectories implements DirectoryRepository {
   }
 
   @override
-  Future<void> addDirectory(DirectoryEntity directory,
-      {bool silent = false}) async {
+  Future<void> addDirectory(
+    DirectoryEntity directory, {
+    bool silent = false,
+  }) async {
     directories.add(directory);
   }
 
@@ -79,13 +82,17 @@ class _FakeDirectories implements DirectoryRepository {
 
   @override
   Future<void> updateDirectoryBookmark(
-          String directoryId, String? bookmarkData) =>
-      throw UnimplementedError();
+    String directoryId,
+    String? bookmarkData,
+  ) => throw UnimplementedError();
 
   @override
-  Future<void> updateDirectoryMetadata(String directoryId,
-          {String? path, String? name, String? bookmarkData}) =>
-      throw UnimplementedError();
+  Future<void> updateDirectoryMetadata(
+    String directoryId, {
+    String? path,
+    String? name,
+    String? bookmarkData,
+  }) => throw UnimplementedError();
 
   @override
   Future<void> updateDirectoryTags(String directoryId, List<String> tagIds) =>
@@ -94,7 +101,7 @@ class _FakeDirectories implements DirectoryRepository {
 
 class _FakeMedia implements MediaRepository {
   _FakeMedia(this.items, this.log, [Map<String, String>? failures])
-      : failures = failures ?? const <String, String>{};
+    : failures = failures ?? const <String, String>{};
 
   List<MediaEntity> items;
   final List<String> log;
@@ -121,8 +128,9 @@ class _FakeMedia implements MediaRepository {
       }
       final index = items.indexWhere((m) => m.id == entry.key);
       if (index >= 0) {
-        items[index] =
-            items[index].copyWith(tagIds: List<String>.from(entry.value));
+        items[index] = items[index].copyWith(
+          tagIds: List<String>.from(entry.value),
+        );
       }
       successfulIds.add(entry.key);
     }
@@ -141,9 +149,10 @@ class _FakeMedia implements MediaRepository {
 
   @override
   Future<List<MediaEntity>> filterMediaByTagsForDirectory(
-          List<String> tagIds, String directoryPath,
-          {String? bookmarkData}) =>
-      throw UnimplementedError();
+    List<String> tagIds,
+    String directoryPath, {
+    String? bookmarkData,
+  }) => throw UnimplementedError();
 
   @override
   Future<Map<String, DirectoryMediaCounts>> getDirectoryMediaCounts() =>
@@ -157,9 +166,10 @@ class _FakeMedia implements MediaRepository {
       throw UnimplementedError();
 
   @override
-  Future<List<MediaEntity>> getMediaForDirectoryPath(String directoryPath,
-          {String? bookmarkData}) =>
-      throw UnimplementedError();
+  Future<List<MediaEntity>> getMediaForDirectoryPath(
+    String directoryPath, {
+    String? bookmarkData,
+  }) => throw UnimplementedError();
 
   @override
   Future<int> pruneMissingMedia() => throw UnimplementedError();
@@ -173,8 +183,7 @@ class _FakeMedia implements MediaRepository {
       throw UnimplementedError();
 
   @override
-  Future<int> rescanLibrary(
-          {void Function(int done, int total)? onProgress}) =>
+  Future<int> rescanLibrary({void Function(int done, int total)? onProgress}) =>
       throw UnimplementedError();
 
   @override
@@ -210,8 +219,7 @@ class _FakeTags implements TagRepository {
       tags.where((tag) => tag.id == id).firstOrNull;
 
   @override
-  Future<List<TagEntity>> getTags() async =>
-      List<TagEntity>.unmodifiable(tags);
+  Future<List<TagEntity>> getTags() async => List<TagEntity>.unmodifiable(tags);
 
   @override
   Future<void> updateTag(TagEntity tag) async {
@@ -223,44 +231,40 @@ class _FakeTags implements TagRepository {
 }
 
 DirectoryEntity directory(String id, List<String> tagIds) => DirectoryEntity(
-      id: id,
-      path: '/Photos/$id',
-      name: id,
-      thumbnailPath: null,
-      tagIds: tagIds,
-      lastModified: DateTime(2024),
-    );
+  id: id,
+  path: '/Photos/$id',
+  name: id,
+  thumbnailPath: null,
+  tagIds: tagIds,
+  lastModified: DateTime(2024),
+);
 
 MediaEntity media(String id, List<String> tagIds) => MediaEntity(
-      id: id,
-      path: '/Photos/$id.jpg',
-      name: '$id.jpg',
-      type: MediaType.image,
-      size: 1,
-      lastModified: DateTime(2024),
-      tagIds: tagIds,
-      directoryId: 'dir',
-    );
+  id: id,
+  path: '/Photos/$id.jpg',
+  name: '$id.jpg',
+  type: MediaType.image,
+  size: 1,
+  lastModified: DateTime(2024),
+  tagIds: tagIds,
+  directoryId: 'dir',
+);
 
-TagEntity tagDef(String id) => TagEntity(
-      id: id,
-      name: id,
-      color: 0xFF2196F3,
-      createdAt: DateTime(2024),
-    );
+TagEntity tagDef(String id) =>
+    TagEntity(id: id, name: id, color: 0xFF2196F3, createdAt: DateTime(2024));
 
 void main() {
   group('ClearTagsUseCase', () {
     test('clears assignments before definitions', () async {
       final log = <String>[];
-      final directories = _FakeDirectories(
-        [directory('d1', ['a']), directory('d2', const [])],
-        log,
-      );
-      final mediaItems = _FakeMedia(
-        [media('m1', ['a']), media('m2', const [])],
-        log,
-      );
+      final directories = _FakeDirectories([
+        directory('d1', ['a']),
+        directory('d2', const []),
+      ], log);
+      final mediaItems = _FakeMedia([
+        media('m1', ['a']),
+        media('m2', const []),
+      ], log);
       final tags = _FakeTags([tagDef('a'), tagDef('b')], log);
       final useCase = ClearTagsUseCase(
         tagRepository: tags,
@@ -302,43 +306,50 @@ void main() {
       expect(tags.tags, isEmpty);
     });
 
-    test('a failed assignment batch aborts before definitions are deleted',
-        () async {
-      final log = <String>[];
-      final directories = _FakeDirectories(
-        [directory('d1', ['a'])],
-        log,
-        const {'d1': 'disk error'},
-      );
-      final mediaItems = _FakeMedia([media('m1', ['a'])], log);
-      final tags = _FakeTags([tagDef('a'), tagDef('b')], log);
-      final useCase = ClearTagsUseCase(
-        tagRepository: tags,
-        clearTagAssignmentsUseCase: ClearTagAssignmentsUseCase(
-          directoryRepository: directories,
-          mediaRepository: mediaItems,
-        ),
-      );
+    test(
+      'a failed assignment batch aborts before definitions are deleted',
+      () async {
+        final log = <String>[];
+        final directories = _FakeDirectories(
+          [
+            directory('d1', ['a']),
+          ],
+          log,
+          const {'d1': 'disk error'},
+        );
+        final mediaItems = _FakeMedia([
+          media('m1', ['a']),
+        ], log);
+        final tags = _FakeTags([tagDef('a'), tagDef('b')], log);
+        final useCase = ClearTagsUseCase(
+          tagRepository: tags,
+          clearTagAssignmentsUseCase: ClearTagAssignmentsUseCase(
+            directoryRepository: directories,
+            mediaRepository: mediaItems,
+          ),
+        );
 
-      await expectLater(useCase(), throwsA(isA<ClearTagAssignmentsException>()));
+        await expectLater(
+          useCase(),
+          throwsA(isA<ClearTagAssignmentsException>()),
+        );
 
-      // Definitions survive because the failed directory row still references
-      // them; clearTags was never reached.
-      expect(log.contains('clearTags'), isFalse);
-      expect(tags.tags.map((t) => t.id), ['a', 'b']);
-      expect(
-        directories.directories.single.tagIds,
-        ['a'],
-      );
-    });
+        // Definitions survive because the failed directory row still references
+        // them; clearTags was never reached.
+        expect(log.contains('clearTags'), isFalse);
+        expect(tags.tags.map((t) => t.id), ['a', 'b']);
+        expect(directories.directories.single.tagIds, ['a']);
+      },
+    );
 
     test('successful batches delete definitions exactly once', () async {
       final log = <String>[];
-      final directories = _FakeDirectories(
-        [directory('d1', ['a'])],
-        log,
-      );
-      final mediaItems = _FakeMedia([media('m1', ['a'])], log);
+      final directories = _FakeDirectories([
+        directory('d1', ['a']),
+      ], log);
+      final mediaItems = _FakeMedia([
+        media('m1', ['a']),
+      ], log);
       final tags = _FakeTags([tagDef('a')], log);
       final useCase = ClearTagsUseCase(
         tagRepository: tags,

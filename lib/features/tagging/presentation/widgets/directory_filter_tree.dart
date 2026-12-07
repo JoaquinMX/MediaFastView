@@ -156,9 +156,9 @@ class _DirectoryFilterTreeState extends State<DirectoryFilterTree> {
       return 1;
     }
 
-    final fits = ((availableWidth + _columnSpacing) /
-            (_minColumnWidth + _columnSpacing))
-        .floor();
+    final fits =
+        ((availableWidth + _columnSpacing) / (_minColumnWidth + _columnSpacing))
+            .floor();
     return fits.clamp(1, blockCount);
   }
 
@@ -283,11 +283,7 @@ class _DirectoryFilterTreeState extends State<DirectoryFilterTree> {
                 value: selectionState,
                 onChanged: (_) => _onCheckboxChanged(node, selectionState),
               ),
-              Icon(
-                Icons.folder,
-                size: 18,
-                color: theme.colorScheme.primary,
-              ),
+              Icon(Icons.folder, size: 18, color: theme.colorScheme.primary),
               const SizedBox(width: 8),
               Expanded(
                 child: Text(

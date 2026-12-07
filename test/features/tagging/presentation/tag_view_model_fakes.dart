@@ -95,9 +95,7 @@ class FakeSavedFilterRepository implements SavedFilterRepository {
 
   @override
   Future<void> removeTagId(String tagId) async {
-    _rewrite(
-      (tagIds) => tagIds.where((id) => id != tagId).toSet(),
-    );
+    _rewrite((tagIds) => tagIds.where((id) => id != tagId).toSet());
   }
 
   void _rewrite(Set<String> Function(Set<String>) rewrite) {
@@ -131,11 +129,8 @@ class FakeTagViewModel extends TagViewModel {
          savedFilters ?? FakeSavedFilterRepository(),
        );
 
-  FakeTagViewModel._(
-    TagState initialState,
-    this.repository,
-    this.savedFilters,
-  ) : super(
+  FakeTagViewModel._(TagState initialState, this.repository, this.savedFilters)
+    : super(
         repository,
         CreateTagUseCase(repository),
         UpdateTagUseCase(repository),

@@ -105,9 +105,10 @@ class TagViewModel extends StateNotifier<TagState> {
 
       // Update state optimistically
       state = switch (state) {
-        TagLoaded(:final tags) => tags.length <= 1
-          ? const TagEmpty()
-          : TagLoaded(tags.where((tag) => tag.id != tagId).toList()),
+        TagLoaded(:final tags) =>
+          tags.length <= 1
+              ? const TagEmpty()
+              : TagLoaded(tags.where((tag) => tag.id != tagId).toList()),
         _ => state, // Keep current state if not loaded
       };
     } catch (e) {

@@ -90,9 +90,7 @@ void main() {
     await tags.put(_tag('tag-a'));
     await tags.put(_tag('tag-b'));
     await favorites.put(_favorite('media-1'));
-    await favorites.put(
-      _favorite('dir-1', type: FavoriteItemType.directory),
-    );
+    await favorites.put(_favorite('dir-1', type: FavoriteItemType.directory));
     await filters.put(_filter('filter-1'));
   }
 

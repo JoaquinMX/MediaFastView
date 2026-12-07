@@ -121,9 +121,7 @@ class ProfileSwitcher extends ConsumerWidget {
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
-              Flexible(
-                child: Text(name, overflow: TextOverflow.ellipsis),
-              ),
+              Flexible(child: Text(name, overflow: TextOverflow.ellipsis)),
               const Icon(Icons.arrow_drop_down),
             ],
           ),
@@ -140,9 +138,7 @@ class ProfileSwitcher extends ConsumerWidget {
     switch (action) {
       case _Switch(:final profileId):
         try {
-          await ref
-              .read(activeProfileIdProvider.notifier)
-              .switchTo(profileId);
+          await ref.read(activeProfileIdProvider.notifier).switchTo(profileId);
         } catch (error) {
           LoggingService.instance.warning(
             'Profile switch failed: ${_redactPaths('$error')}',
@@ -173,10 +169,7 @@ sealed class _SwitcherAction {
 /// reading a plain title, and tapping it opens profile management so the app
 /// is never left without an in-app recovery route. Loading keeps the bare
 /// text; only error and missing-active states use this.
-Widget _unavailable(
-  BuildContext context,
-  String fallbackTitle,
-) {
+Widget _unavailable(BuildContext context, String fallbackTitle) {
   return Semantics(
     label: '$fallbackTitle (profiles unavailable)',
     button: true,
@@ -187,9 +180,7 @@ Widget _unavailable(
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
-          Flexible(
-            child: Text(fallbackTitle, overflow: TextOverflow.ellipsis),
-          ),
+          Flexible(child: Text(fallbackTitle, overflow: TextOverflow.ellipsis)),
           const SizedBox(width: 4),
           const Icon(
             Icons.cloud_off_outlined,

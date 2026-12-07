@@ -111,7 +111,11 @@ class PermissionError extends AppError {
 
 /// Error for invalid bookmark requiring user re-selection.
 class BookmarkInvalidError extends PermissionError {
-  const BookmarkInvalidError(super.message, this.directoryId, this.directoryPath);
+  const BookmarkInvalidError(
+    super.message,
+    this.directoryId,
+    this.directoryPath,
+  );
 
   final String directoryId;
   final String directoryPath;

@@ -750,9 +750,7 @@ void main() {
       );
       addTearDown(viewModel.dispose);
       addTearDown(repository.releaseAll);
-      final source = SimilarMediaSource(
-        media: _source('/tmp/identity.jpg'),
-      );
+      final source = SimilarMediaSource(media: _source('/tmp/identity.jpg'));
 
       final search = viewModel.start(source, mode: SimilarMediaMode.visual);
       await repository.started.future;
@@ -802,70 +800,67 @@ void main() {
     },
   );
 
-  test(
-    'mode and view state defensively copy external mutable collections',
-    () {
-      final mutableMatches = <SimilarMediaMatch>[
-        SimilarMediaMatch(
-          media: MediaEntity(
-            id: 'defensive-1',
-            path: '/tmp/defensive-1.jpg',
-            name: 'defensive-1.jpg',
-            type: MediaType.image,
-            size: 1,
-            lastModified: DateTime(2026),
-            tagIds: <String>[],
-            directoryId: 'library',
-          ),
-          distance: 0.1,
+  test('mode and view state defensively copy external mutable collections', () {
+    final mutableMatches = <SimilarMediaMatch>[
+      SimilarMediaMatch(
+        media: MediaEntity(
+          id: 'defensive-1',
+          path: '/tmp/defensive-1.jpg',
+          name: 'defensive-1.jpg',
+          type: MediaType.image,
+          size: 1,
+          lastModified: DateTime(2026),
+          tagIds: <String>[],
+          directoryId: 'library',
         ),
-      ];
-      final mutableIssues = <SimilarMediaIssue>[
-        const SimilarMediaIssue(
-          kind: SimilarMediaIssueKind.noConcept,
-          message: 'defensive',
-        ),
-      ];
-      final mutableIds = <String>['defensive-1'];
-      final modeState = SimilarMediaModeState(
-        matches: mutableMatches,
-        issues: mutableIssues,
-        stableMatchIds: mutableIds,
-      );
-      mutableMatches.clear();
-      mutableIssues.clear();
-      mutableIds.clear();
-      expect(modeState.matches, hasLength(1));
-      expect(modeState.issues, hasLength(1));
-      expect(modeState.stableMatchIds, hasLength(1));
+        distance: 0.1,
+      ),
+    ];
+    final mutableIssues = <SimilarMediaIssue>[
+      const SimilarMediaIssue(
+        kind: SimilarMediaIssueKind.noConcept,
+        message: 'defensive',
+      ),
+    ];
+    final mutableIds = <String>['defensive-1'];
+    final modeState = SimilarMediaModeState(
+      matches: mutableMatches,
+      issues: mutableIssues,
+      stableMatchIds: mutableIds,
+    );
+    mutableMatches.clear();
+    mutableIssues.clear();
+    mutableIds.clear();
+    expect(modeState.matches, hasLength(1));
+    expect(modeState.issues, hasLength(1));
+    expect(modeState.stableMatchIds, hasLength(1));
 
-      final extra = <SimilarMediaMatch>[modeState.matches.single];
-      final copied = modeState.copyWith(matches: extra);
-      extra.clear();
-      expect(copied.matches, hasLength(1));
+    final extra = <SimilarMediaMatch>[modeState.matches.single];
+    final copied = modeState.copyWith(matches: extra);
+    extra.clear();
+    expect(copied.matches, hasLength(1));
 
-      final snapshot = SimilarMediaHistorySnapshot(
-        id: 'defensive-history',
-        profileId: 'profile-a',
-        createdAt: DateTime(2026),
-        query: SimilarMediaQuery(
-          source: SimilarMediaSource(media: _source('/tmp/defensive.jpg')),
-          mode: SimilarMediaMode.visual,
-        ),
-        matches: const <SimilarMediaMatch>[],
-        issues: const <SimilarMediaIssue>[],
-      );
-      final mutableHistory = <SimilarMediaHistorySnapshot>[snapshot];
-      final viewState = SimilarMediaViewState(history: mutableHistory);
-      mutableHistory.clear();
-      expect(viewState.history, hasLength(1));
+    final snapshot = SimilarMediaHistorySnapshot(
+      id: 'defensive-history',
+      profileId: 'profile-a',
+      createdAt: DateTime(2026),
+      query: SimilarMediaQuery(
+        source: SimilarMediaSource(media: _source('/tmp/defensive.jpg')),
+        mode: SimilarMediaMode.visual,
+      ),
+      matches: const <SimilarMediaMatch>[],
+      issues: const <SimilarMediaIssue>[],
+    );
+    final mutableHistory = <SimilarMediaHistorySnapshot>[snapshot];
+    final viewState = SimilarMediaViewState(history: mutableHistory);
+    mutableHistory.clear();
+    expect(viewState.history, hasLength(1));
 
-      final replacement = <SimilarMediaHistorySnapshot>[snapshot];
-      final copiedView = viewState.copyWith(history: replacement);
-      replacement.clear();
-      expect(copiedView.history, hasLength(1));
-    },
-  );
+    final replacement = <SimilarMediaHistorySnapshot>[snapshot];
+    final copiedView = viewState.copyWith(history: replacement);
+    replacement.clear();
+    expect(copiedView.history, hasLength(1));
+  });
 
   test(
     'changed matches replace content and preserve first-seen stable order',
@@ -895,8 +890,14 @@ void main() {
         tagIds: <String>[],
         directoryId: 'library',
       );
-      final matchA = SimilarMediaMatch(media: mediaFor('order-a'), distance: 0.8);
-      final matchB = SimilarMediaMatch(media: mediaFor('order-b'), distance: 0.2);
+      final matchA = SimilarMediaMatch(
+        media: mediaFor('order-a'),
+        distance: 0.8,
+      );
+      final matchB = SimilarMediaMatch(
+        media: mediaFor('order-b'),
+        distance: 0.2,
+      );
       repository.emit(
         SimilarMediaUpdate(
           progress: const SimilarMediaProgress(processed: 1, total: 3),
@@ -919,10 +920,10 @@ void main() {
       );
       await Future<void>.delayed(Duration.zero);
       final reordered = viewModel.state.modeState(SimilarMediaMode.visual);
-      expect(
-        reordered.matches.map((match) => match.media.id),
-        <String>['order-b', 'order-a'],
-      );
+      expect(reordered.matches.map((match) => match.media.id), <String>[
+        'order-b',
+        'order-a',
+      ]);
       expect(reordered.stableMatchIds, <String>['order-a', 'order-b']);
 
       repository.emit(
@@ -943,40 +944,37 @@ void main() {
     },
   );
 
-  test(
-    'terminal completion publishes refreshed source atomically',
-    () async {
-      final repository = _AtomicRepository();
-      final viewModel = SimilarMediaViewModel(
-        profileId: 'profile-a',
-        findSimilarMedia: FindSimilarMediaUseCase(repository),
-        repository: repository,
-        historyEnabled: false,
-      );
-      addTearDown(viewModel.dispose);
-      final states = <SimilarMediaViewState>[];
-      viewModel.addListener((_) => states.add(viewModel.state));
+  test('terminal completion publishes refreshed source atomically', () async {
+    final repository = _AtomicRepository();
+    final viewModel = SimilarMediaViewModel(
+      profileId: 'profile-a',
+      findSimilarMedia: FindSimilarMediaUseCase(repository),
+      repository: repository,
+      historyEnabled: false,
+    );
+    addTearDown(viewModel.dispose);
+    final states = <SimilarMediaViewState>[];
+    viewModel.addListener((_) => states.add(viewModel.state));
 
-      await viewModel.start(
-        SimilarMediaSource(media: _source('/tmp/atomic.jpg')),
-        mode: SimilarMediaMode.visual,
-      );
+    await viewModel.start(
+      SimilarMediaSource(media: _source('/tmp/atomic.jpg')),
+      mode: SimilarMediaMode.visual,
+    );
 
-      final terminals = states
-          .where(
-            (state) =>
-                state.modeState(SimilarMediaMode.visual).phase ==
-                SimilarMediaModePhase.complete,
-          )
-          .toList(growable: false);
-      expect(terminals, hasLength(1));
-      expect(terminals.single.source?.media.size, 42);
-      expect(
-        terminals.single.modeState(SimilarMediaMode.visual).matches,
-        hasLength(1),
-      );
-    },
-  );
+    final terminals = states
+        .where(
+          (state) =>
+              state.modeState(SimilarMediaMode.visual).phase ==
+              SimilarMediaModePhase.complete,
+        )
+        .toList(growable: false);
+    expect(terminals, hasLength(1));
+    expect(terminals.single.source?.media.size, 42);
+    expect(
+      terminals.single.modeState(SimilarMediaMode.visual).matches,
+      hasLength(1),
+    );
+  });
 
   test('repeated identical storage warnings do not emit', () async {
     final repository = _WarningRepository(warning: 'disk low');
@@ -1010,7 +1008,10 @@ void main() {
     // afterwards must be suppressed.
     expect(count, 2);
     expect(
-      viewModel.state.modeState(SimilarMediaMode.subject).progress.storageWarning,
+      viewModel.state
+          .modeState(SimilarMediaMode.subject)
+          .progress
+          .storageWarning,
       'disk low',
     );
   });
@@ -1028,9 +1029,7 @@ void main() {
       addTearDown(viewModel.dispose);
       addTearDown(repository.releaseAll);
       final first = SimilarMediaSource(media: _source('/tmp/stale-one.jpg'));
-      final second = SimilarMediaSource(
-        media: _source('/tmp/stale-two.jpg'),
-      );
+      final second = SimilarMediaSource(media: _source('/tmp/stale-two.jpg'));
 
       final firstSearch = viewModel.start(first, mode: SimilarMediaMode.visual);
       await repository.started(0);
@@ -1078,74 +1077,76 @@ void main() {
     },
   );
 
-  test('metadata-only refresh with same id and distance updates matches',
-      () async {
-    final repository = _TickRepository();
-    final viewModel = SimilarMediaViewModel(
-      profileId: 'profile-a',
-      findSimilarMedia: FindSimilarMediaUseCase(repository),
-      repository: repository,
-      historyEnabled: false,
-    );
-    addTearDown(viewModel.dispose);
-    addTearDown(repository.releaseAll);
-    final source = SimilarMediaSource(media: _source('/tmp/refresh.jpg'));
+  test(
+    'metadata-only refresh with same id and distance updates matches',
+    () async {
+      final repository = _TickRepository();
+      final viewModel = SimilarMediaViewModel(
+        profileId: 'profile-a',
+        findSimilarMedia: FindSimilarMediaUseCase(repository),
+        repository: repository,
+        historyEnabled: false,
+      );
+      addTearDown(viewModel.dispose);
+      addTearDown(repository.releaseAll);
+      final source = SimilarMediaSource(media: _source('/tmp/refresh.jpg'));
 
-    final search = viewModel.start(source, mode: SimilarMediaMode.visual);
-    await repository.started.future;
-    final beforeMatch = SimilarMediaMatch(
-      media: MediaEntity(
-        id: 'refresh-1',
-        path: '/tmp/refresh-1.jpg',
-        name: 'refresh-1.jpg',
-        type: MediaType.image,
-        size: 1,
-        lastModified: DateTime(2026),
-        tagIds: <String>[],
-        directoryId: 'library',
-      ),
-      distance: 0.3,
-    );
-    repository.emit(
-      SimilarMediaUpdate(
-        progress: const SimilarMediaProgress(processed: 1, total: 3),
-        matches: <SimilarMediaMatch>[beforeMatch],
-        issues: const <SimilarMediaIssue>[],
-      ),
-    );
-    await Future<void>.delayed(Duration.zero);
-    final before = viewModel.state.modeState(SimilarMediaMode.visual);
-    expect(before.matches.single.media.name, 'refresh-1.jpg');
+      final search = viewModel.start(source, mode: SimilarMediaMode.visual);
+      await repository.started.future;
+      final beforeMatch = SimilarMediaMatch(
+        media: MediaEntity(
+          id: 'refresh-1',
+          path: '/tmp/refresh-1.jpg',
+          name: 'refresh-1.jpg',
+          type: MediaType.image,
+          size: 1,
+          lastModified: DateTime(2026),
+          tagIds: <String>[],
+          directoryId: 'library',
+        ),
+        distance: 0.3,
+      );
+      repository.emit(
+        SimilarMediaUpdate(
+          progress: const SimilarMediaProgress(processed: 1, total: 3),
+          matches: <SimilarMediaMatch>[beforeMatch],
+          issues: const <SimilarMediaIssue>[],
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      final before = viewModel.state.modeState(SimilarMediaMode.visual);
+      expect(before.matches.single.media.name, 'refresh-1.jpg');
 
-    final afterMatch = SimilarMediaMatch(
-      media: MediaEntity(
-        id: 'refresh-1',
-        path: '/tmp/refresh-1.jpg',
-        name: 'renamed.jpg',
-        type: MediaType.image,
-        size: 99,
-        lastModified: DateTime(2027),
-        tagIds: <String>[],
-        directoryId: 'library',
-      ),
-      distance: 0.3,
-    );
-    repository.emit(
-      SimilarMediaUpdate(
-        progress: const SimilarMediaProgress(processed: 2, total: 3),
-        matches: <SimilarMediaMatch>[afterMatch],
-        issues: const <SimilarMediaIssue>[],
-      ),
-    );
-    await Future<void>.delayed(Duration.zero);
-    final after = viewModel.state.modeState(SimilarMediaMode.visual);
-    expect(after.matches.single.media.name, 'renamed.jpg');
-    expect(after.matches.single.media.size, 99);
-    expect(identical(after.matches, before.matches), isFalse);
+      final afterMatch = SimilarMediaMatch(
+        media: MediaEntity(
+          id: 'refresh-1',
+          path: '/tmp/refresh-1.jpg',
+          name: 'renamed.jpg',
+          type: MediaType.image,
+          size: 99,
+          lastModified: DateTime(2027),
+          tagIds: <String>[],
+          directoryId: 'library',
+        ),
+        distance: 0.3,
+      );
+      repository.emit(
+        SimilarMediaUpdate(
+          progress: const SimilarMediaProgress(processed: 2, total: 3),
+          matches: <SimilarMediaMatch>[afterMatch],
+          issues: const <SimilarMediaIssue>[],
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      final after = viewModel.state.modeState(SimilarMediaMode.visual);
+      expect(after.matches.single.media.name, 'renamed.jpg');
+      expect(after.matches.single.media.size, 99);
+      expect(identical(after.matches, before.matches), isFalse);
 
-    repository.complete();
-    await search;
-  });
+      repository.complete();
+      await search;
+    },
+  );
 
   test('issue diagnostics refresh with same message updates issues', () async {
     final repository = _TickRepository();
@@ -1253,31 +1254,33 @@ void main() {
     await search;
   });
 
-  test('fatal use-case throw keeps counters and does not claim completion',
-      () async {
-    final repository = _ThrowingRepository();
-    final viewModel = SimilarMediaViewModel(
-      profileId: 'profile-a',
-      findSimilarMedia: FindSimilarMediaUseCase(repository),
-      repository: repository,
-      historyEnabled: false,
-    );
-    addTearDown(viewModel.dispose);
-    final source = SimilarMediaSource(media: _source('/tmp/fatal.jpg'));
+  test(
+    'fatal use-case throw keeps counters and does not claim completion',
+    () async {
+      final repository = _ThrowingRepository();
+      final viewModel = SimilarMediaViewModel(
+        profileId: 'profile-a',
+        findSimilarMedia: FindSimilarMediaUseCase(repository),
+        repository: repository,
+        historyEnabled: false,
+      );
+      addTearDown(viewModel.dispose);
+      final source = SimilarMediaSource(media: _source('/tmp/fatal.jpg'));
 
-    await viewModel.start(source, mode: SimilarMediaMode.visual);
+      await viewModel.start(source, mode: SimilarMediaMode.visual);
 
-    final modeState = viewModel.state.modeState(SimilarMediaMode.visual);
-    expect(modeState.phase, SimilarMediaModePhase.failed);
-    expect(modeState.progress.processed, 2);
-    expect(modeState.progress.total, 5);
-    expect(modeState.progress.isComplete, isFalse);
-    expect(modeState.progress.isCancelled, isFalse);
-    expect(modeState.matches, hasLength(1));
-    // One partial issue plus the fatal nativeFailure from the catch path.
-    expect(modeState.issues, hasLength(2));
-    expect(modeState.issues.last.kind, SimilarMediaIssueKind.nativeFailure);
-  });
+      final modeState = viewModel.state.modeState(SimilarMediaMode.visual);
+      expect(modeState.phase, SimilarMediaModePhase.failed);
+      expect(modeState.progress.processed, 2);
+      expect(modeState.progress.total, 5);
+      expect(modeState.progress.isComplete, isFalse);
+      expect(modeState.progress.isCancelled, isFalse);
+      expect(modeState.matches, hasLength(1));
+      // One partial issue plus the fatal nativeFailure from the catch path.
+      expect(modeState.issues, hasLength(2));
+      expect(modeState.issues.last.kind, SimilarMediaIssueKind.nativeFailure);
+    },
+  );
 
   test('dispose persists a busy partial run exactly once', () async {
     final repository = _DisposeCaptureRepository();
@@ -1316,10 +1319,9 @@ void main() {
       final historyFlag = StateProvider<bool>((ref) => true);
       final trigger = StateProvider<int>((ref) => 0);
       final viewModelProvider =
-          StateNotifierProvider<
-            SimilarMediaViewModel,
-            SimilarMediaViewState
-          >((ref) {
+          StateNotifierProvider<SimilarMediaViewModel, SimilarMediaViewState>((
+            ref,
+          ) {
             ref.watch(trigger);
             return SimilarMediaViewModel(
               profileId: 'profile-a',
@@ -1334,26 +1336,29 @@ void main() {
       final container = ProviderContainer();
       addTearDown(container.dispose);
       final zoneErrors = <Object>[];
-      await runZonedGuarded(() async {
-        final search = container
-            .read(viewModelProvider.notifier)
-            .start(
-              SimilarMediaSource(media: _source('/tmp/dispose-switch.jpg')),
-              mode: SimilarMediaMode.visual,
-            );
-        await repository.started('/tmp/dispose-switch.jpg');
-        // Profile-switch equivalent: a watched dependency changes, which
-        // disposes the busy notifier mid-search.
-        container.read(trigger.notifier).state++;
-        await Future<void>.delayed(Duration.zero);
-        await Future<void>.delayed(Duration.zero);
-        repository.release('/tmp/dispose-switch.jpg');
-        await search;
-        await Future<void>.delayed(Duration.zero);
-        await Future<void>.delayed(Duration.zero);
-      }, (Object error, StackTrace stack) {
-        zoneErrors.add(error);
-      });
+      await runZonedGuarded(
+        () async {
+          final search = container
+              .read(viewModelProvider.notifier)
+              .start(
+                SimilarMediaSource(media: _source('/tmp/dispose-switch.jpg')),
+                mode: SimilarMediaMode.visual,
+              );
+          await repository.started('/tmp/dispose-switch.jpg');
+          // Profile-switch equivalent: a watched dependency changes, which
+          // disposes the busy notifier mid-search.
+          container.read(trigger.notifier).state++;
+          await Future<void>.delayed(Duration.zero);
+          await Future<void>.delayed(Duration.zero);
+          repository.release('/tmp/dispose-switch.jpg');
+          await search;
+          await Future<void>.delayed(Duration.zero);
+          await Future<void>.delayed(Duration.zero);
+        },
+        (Object error, StackTrace stack) {
+          zoneErrors.add(error);
+        },
+      );
 
       expect(zoneErrors, isEmpty);
       expect(repository.saveCount, 1);
@@ -1393,10 +1398,7 @@ void main() {
       expect(fatal.isOperationIssue, isTrue);
       expect(fatal.kind, SimilarMediaIssueKind.nativeFailure);
       expect(fatal.message, contains('Similar-media search failed'));
-      expect(
-        modeState.issues.any((issue) => issue.isOperationIssue),
-        isTrue,
-      );
+      expect(modeState.issues.any((issue) => issue.isOperationIssue), isTrue);
       final summary = modeState.issues.last;
       expect(summary.mediaId, 'omitted-issues-summary');
       expect(
@@ -1458,9 +1460,7 @@ void main() {
         repository: repository,
       );
       addTearDown(viewModel.dispose);
-      final source = SimilarMediaSource(
-        media: _source('/tmp/incomplete.jpg'),
-      );
+      final source = SimilarMediaSource(media: _source('/tmp/incomplete.jpg'));
 
       await viewModel.start(source, mode: SimilarMediaMode.visual);
 
@@ -1486,9 +1486,7 @@ void main() {
       );
       addTearDown(viewModel.dispose);
       addTearDown(repository.releaseAll);
-      final source = SimilarMediaSource(
-        media: _source('/tmp/single-pass.jpg'),
-      );
+      final source = SimilarMediaSource(media: _source('/tmp/single-pass.jpg'));
 
       final search = viewModel.start(source, mode: SimilarMediaMode.visual);
       await repository.started.future;
@@ -1533,9 +1531,11 @@ void main() {
       // Equal content in a fresh list: the view model must reuse the first
       // deep comparison for both the matches and the stable-id decision, so
       // the counting list observes exactly one indexed traversal.
-      final counting = _AccessCountingMatchList(
-        <SimilarMediaMatch>[matchA, matchB, matchC],
-      );
+      final counting = _AccessCountingMatchList(<SimilarMediaMatch>[
+        matchA,
+        matchB,
+        matchC,
+      ]);
       repository.emit(
         SimilarMediaUpdate(
           progress: const SimilarMediaProgress(processed: 2, total: 3),
@@ -1647,7 +1647,9 @@ void main() {
       final changed = viewModel.state.modeState(SimilarMediaMode.visual);
       expect(identical(changed.issues, before.issues), isFalse);
       expect(
-        changed.issues.firstWhere((issue) => issue.mediaId == 'issue-0').message,
+        changed.issues
+            .firstWhere((issue) => issue.mediaId == 'issue-0')
+            .message,
         'Candidate 0 failed with new diagnostics.',
       );
       expect(changed.issues, hasLength(101));
@@ -1692,10 +1694,9 @@ void main() {
       mutableMatches.add(matchFor('mutable-2'));
       mutableIssues.clear();
       mutableIds.clear();
-      expect(
-        modeState.matches.map((match) => match.media.id),
-        <String>['mutable-1'],
-      );
+      expect(modeState.matches.map((match) => match.media.id), <String>[
+        'mutable-1',
+      ]);
       expect(modeState.issues, hasLength(1));
       expect(modeState.stableMatchIds, <String>['mutable-1']);
 
@@ -1735,24 +1736,19 @@ void main() {
           issues: const <SimilarMediaIssue>[],
         ),
       );
-      expect(
-        viewState.modes[SimilarMediaMode.visual]?.matches,
-        hasLength(1),
-      );
+      expect(viewState.modes[SimilarMediaMode.visual]?.matches, hasLength(1));
       expect(viewState.history, isEmpty);
       expect(
         () => viewState.modes[SimilarMediaMode.visual] = modeState,
         throwsUnsupportedError,
       );
 
-      final replacementModes =
-          <SimilarMediaMode, SimilarMediaModeState>{...viewState.modes};
+      final replacementModes = <SimilarMediaMode, SimilarMediaModeState>{
+        ...viewState.modes,
+      };
       final copiedView = viewState.copyWith(modes: replacementModes);
       replacementModes.remove(SimilarMediaMode.visual);
-      expect(
-        copiedView.modes[SimilarMediaMode.visual]?.matches,
-        hasLength(1),
-      );
+      expect(copiedView.modes[SimilarMediaMode.visual]?.matches, hasLength(1));
     },
   );
 }
@@ -2204,7 +2200,8 @@ class _WarningRepository extends _FakeRepository {
   String? get storageWarning => warning;
 }
 
-class _ManualUpdateRepository extends _FakeRepository {  final Map<int, Completer<void>> _startedRuns = <int, Completer<void>>{};
+class _ManualUpdateRepository extends _FakeRepository {
+  final Map<int, Completer<void>> _startedRuns = <int, Completer<void>>{};
   final Map<int, Completer<void>> _gates = <int, Completer<void>>{};
   final Map<int, void Function(SimilarMediaUpdate update)?> _updates =
       <int, void Function(SimilarMediaUpdate update)?>{};

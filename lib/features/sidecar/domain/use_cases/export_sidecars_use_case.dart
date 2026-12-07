@@ -125,13 +125,15 @@ class ExportSidecarsUseCase {
       if ((resolvedTags == null || resolvedTags.isEmpty) && !isFavorite) {
         continue;
       }
-      mediaByFolder.putIfAbsent(folder, () => <_RetainedMedia>[]).add(
-        _RetainedMedia(
-          media: media,
-          resolvedTags: resolvedTags ?? const <TagEntity>[],
-          isFavorite: isFavorite,
-        ),
-      );
+      mediaByFolder
+          .putIfAbsent(folder, () => <_RetainedMedia>[])
+          .add(
+            _RetainedMedia(
+              media: media,
+              resolvedTags: resolvedTags ?? const <TagEntity>[],
+              isFavorite: isFavorite,
+            ),
+          );
     }
 
     final rootByFolder = <String, DirectoryEntity>{
@@ -177,8 +179,8 @@ class ExportSidecarsUseCase {
       // the log with one warning per record.
       var folderDuplicates = 0;
 
-      for (final retained in mediaByFolder[folder] ??
-          const <_RetainedMedia>[]) {
+      for (final retained
+          in mediaByFolder[folder] ?? const <_RetainedMedia>[]) {
         final media = retained.media;
         if (!SidecarBackupRoot.isSafeFileName(media.name)) {
           unsafeNameFolders.add(folder);

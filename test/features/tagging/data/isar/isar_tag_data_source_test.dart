@@ -58,8 +58,11 @@ void main() {
       );
     }
 
-    MediaModel buildMedia(String id, String directoryId,
-        {List<String>? tagIds}) {
+    MediaModel buildMedia(
+      String id,
+      String directoryId, {
+      List<String>? tagIds,
+    }) {
       return MediaModel(
         id: id,
         path: '/media/$id',
@@ -123,22 +126,24 @@ void main() {
       expect(tags, equals(<TagModel>[tagB]));
     });
 
-    test('removeTag refuses a row whose tagId differs from the derived key',
-        () async {
-      final key = tagCollectionIdFromTagId('tag-1');
-      tagStore.seedAt(key, buildTag('other-tag').toCollection());
-      expect((await tagStore.getById(key))?.tagId, 'other-tag');
+    test(
+      'removeTag refuses a row whose tagId differs from the derived key',
+      () async {
+        final key = tagCollectionIdFromTagId('tag-1');
+        tagStore.seedAt(key, buildTag('other-tag').toCollection());
+        expect((await tagStore.getById(key))?.tagId, 'other-tag');
 
-      await dataSource.removeTag('tag-1');
+        await dataSource.removeTag('tag-1');
 
-      expect((await tagStore.getById(key))?.tagId, 'other-tag');
-      expect(
-        (await tagStore.getByProfileId('profile-1'))
-            .map((tag) => tag.tagId)
-            .toList(),
-        <String>['other-tag'],
-      );
-    });
+        expect((await tagStore.getById(key))?.tagId, 'other-tag');
+        expect(
+          (await tagStore.getByProfileId(
+            'profile-1',
+          )).map((tag) => tag.tagId).toList(),
+          <String>['other-tag'],
+        );
+      },
+    );
 
     test('getTagsForMedia resolves tag models in stored order', () async {
       final tagA = buildTag('tag-a');
@@ -200,10 +205,11 @@ void main() {
 
       // Dart code-unit order ('A' < 'b' < 'c'): a database sort must never
       // silently replace this.
-      expect(
-        tags.map((tag) => tag.name).toList(),
-        <String>['Apple', 'banana', 'cherry'],
-      );
+      expect(tags.map((tag) => tag.name).toList(), <String>[
+        'Apple',
+        'banana',
+        'cherry',
+      ]);
     });
 
     test('getTags returns only this profile tags', () async {
@@ -219,9 +225,7 @@ void main() {
 
     test('getTagsForMedia drops tags owned by another profile', () async {
       final own = buildTag('tag-own');
-      final foreign = buildTag('tag-foreign').copyWith(
-        profileId: 'profile-2',
-      );
+      final foreign = buildTag('tag-foreign').copyWith(profileId: 'profile-2');
       await seedTags(<TagModel>[own]);
       await tagStore.put(foreign.toCollection());
 
@@ -259,8 +263,7 @@ void main() {
       expect(tags, isEmpty);
     });
 
-    test('saveTags with an empty list clears only this profile tags',
-        () async {
+    test('saveTags with an empty list clears only this profile tags', () async {
       await dataSource.saveTags(<TagModel>[buildTag('tag-1')]);
       await tagStore.put(
         buildTag('tag-foreign').copyWith(profileId: 'profile-2').toCollection(),
@@ -270,9 +273,9 @@ void main() {
 
       expect(await dataSource.getTags(), isEmpty);
       expect(
-        (await tagStore.getByProfileId('profile-2'))
-            .map((tag) => tag.tagId)
-            .toList(),
+        (await tagStore.getByProfileId(
+          'profile-2',
+        )).map((tag) => tag.tagId).toList(),
         <String>['tag-foreign'],
       );
     });
@@ -287,9 +290,9 @@ void main() {
 
       expect(await dataSource.getTags(), isEmpty);
       expect(
-        (await tagStore.getByProfileId('profile-2'))
-            .map((tag) => tag.tagId)
-            .toList(),
+        (await tagStore.getByProfileId(
+          'profile-2',
+        )).map((tag) => tag.tagId).toList(),
         <String>['tag-foreign'],
       );
     });

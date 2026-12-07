@@ -1,9 +1,4 @@
-enum LogLevel {
-  debug,
-  info,
-  warning,
-  error,
-}
+enum LogLevel { debug, info, warning, error }
 
 abstract class LogOutput {
   void write(LogLevel level, String message, Map<String, dynamic>? context);
@@ -36,7 +31,8 @@ class LoggingService implements Logger {
   LoggingService._({
     List<LogOutput>? outputs,
     LogLevel minLevel = LogLevel.debug,
-  }) : _outputs = outputs ?? [ConsoleLogOutput()], _minLevel = minLevel;
+  }) : _outputs = outputs ?? [ConsoleLogOutput()],
+       _minLevel = minLevel;
 
   factory LoggingService({
     List<LogOutput>? outputs,

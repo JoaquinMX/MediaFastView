@@ -28,7 +28,8 @@ MediaEntity _media(String name, MediaType type) => MediaEntity(
 class _ControllableVideoPlatform extends VideoPlayerPlatform {
   final List<String> calls = <String>[];
   final List<DataSource> dataSources = <DataSource>[];
-  final Map<int, StreamController<VideoEvent>> streams = <int, StreamController<VideoEvent>>{};
+  final Map<int, StreamController<VideoEvent>> streams =
+      <int, StreamController<VideoEvent>>{};
   final Map<int, Duration> positions = <int, Duration>{};
   final Map<int, Duration> durations = <int, Duration>{};
   final Set<double> failingSpeeds = <double>{};
@@ -101,14 +102,11 @@ class _ControllableVideoPlatform extends VideoPlayerPlatform {
 
   void emitCompleted(int id) {
     positions[id] = durations[id] ?? Duration.zero;
-    streams[id]!.add(
-      VideoEvent(eventType: VideoEventType.completed),
-    );
+    streams[id]!.add(VideoEvent(eventType: VideoEventType.completed));
   }
 
   @override
-  Stream<VideoEvent> videoEventsFor(int playerId) =>
-      streams[playerId]!.stream;
+  Stream<VideoEvent> videoEventsFor(int playerId) => streams[playerId]!.stream;
 
   @override
   Future<void> dispose(int playerId) async {
@@ -209,8 +207,9 @@ void main() {
     VideoPlayerPlatform.instance = fake;
   });
 
-  testWidgets('initializes, publishes progress, and completes exactly once',
-      (tester) async {
+  testWidgets('initializes, publishes progress, and completes exactly once', (
+    tester,
+  ) async {
     final progress = <double>[];
     final positions = <Duration>[];
     final durations = <Duration>[];
@@ -250,7 +249,9 @@ void main() {
     expect(progress.last, equals(1.0));
   });
 
-  testWidgets('stale init never clobbers the active controller', (tester) async {
+  testWidgets('stale init never clobbers the active controller', (
+    tester,
+  ) async {
     fake.gateInit = true;
     final progress = <double>[];
     await _pumpPlayer(
@@ -291,8 +292,9 @@ void main() {
     expect(progress.last, equals(1.0));
   });
 
-  testWidgets('path change disposes the old controller and resets progress',
-      (tester) async {
+  testWidgets('path change disposes the old controller and resets progress', (
+    tester,
+  ) async {
     final progress = <double>[];
     final completed = <Duration>[];
     await _pumpPlayer(
@@ -327,7 +329,9 @@ void main() {
     expect(progress.where((p) => p == 1.0), isEmpty);
   });
 
-  testWidgets('seek-notifier replacement migrates the listener', (tester) async {
+  testWidgets('seek-notifier replacement migrates the listener', (
+    tester,
+  ) async {
     final first = ValueNotifier<Duration?>(null);
     final second = ValueNotifier<Duration?>(null);
     addTearDown(() {
@@ -352,10 +356,7 @@ void main() {
     // Stale notifier no longer drives seeks.
     first.value = const Duration(seconds: 1);
     await tester.pump();
-    expect(
-      fake.calls.where((c) => c == 'seekTo').length,
-      equals(seeksBefore),
-    );
+    expect(fake.calls.where((c) => c == 'seekTo').length, equals(seeksBefore));
 
     second.value = const Duration(seconds: 2);
     await tester.pump();
@@ -366,8 +367,9 @@ void main() {
     expect(fake.positions[fake.lastId], equals(const Duration(seconds: 2)));
   });
 
-  testWidgets('seek requested before init is consumed, not dropped',
-      (tester) async {
+  testWidgets('seek requested before init is consumed, not dropped', (
+    tester,
+  ) async {
     fake.gateInit = true;
     final notifier = ValueNotifier<Duration?>(null);
     addTearDown(notifier.dispose);
@@ -435,8 +437,9 @@ void main() {
     // callbacks) is the observable widget-level guarantee.
   });
 
-  testWidgets('playback-speed rejection falls back and still initializes',
-      (tester) async {
+  testWidgets('playback-speed rejection falls back and still initializes', (
+    tester,
+  ) async {
     fake.failingSpeeds.add(3.0);
     final rejections = <(double, double)>[];
     final progress = <double>[];
@@ -472,8 +475,9 @@ void main() {
     expect(rejections, equals([(3.0, 1.0), (3.0, 1.0)]));
   });
 
-  testWidgets('play failure with default speed rethrows and fails init',
-      (tester) async {
+  testWidgets('play failure with default speed rethrows and fails init', (
+    tester,
+  ) async {
     fake.failPlayTimes = 99;
     final progress = <double>[];
     final rejections = <(double, double)>[];
@@ -494,8 +498,9 @@ void main() {
     expect(progress, equals([0.0]));
   });
 
-  testWidgets('play failure with rejected speed falls back on retry',
-      (tester) async {
+  testWidgets('play failure with rejected speed falls back on retry', (
+    tester,
+  ) async {
     fake.failingSpeeds.add(3.0);
     fake.failPlayTimes = 1;
     final progress = <double>[];
@@ -516,8 +521,9 @@ void main() {
     expect(progress.first, equals(0.0));
   });
 
-  testWidgets('persistent play failure rethrows even with speed fallback',
-      (tester) async {
+  testWidgets('persistent play failure rethrows even with speed fallback', (
+    tester,
+  ) async {
     fake.failingSpeeds.add(3.0);
     fake.failPlayTimes = 99;
     final progress = <double>[];
@@ -540,8 +546,9 @@ void main() {
     expect(progress, equals([0.0]));
   });
 
-  testWidgets('audio renders the audio surface and reports progress',
-      (tester) async {
+  testWidgets('audio renders the audio surface and reports progress', (
+    tester,
+  ) async {
     final progress = <double>[];
     await _pumpPlayer(
       tester,
@@ -560,8 +567,9 @@ void main() {
   // now renders a static error affordance instead; these tests pin the icon,
   // the absence of the spinner, listener detachment, and clean disposal.
 
-  testWidgets('init failure renders a static error, never a spinner',
-      (tester) async {
+  testWidgets('init failure renders a static error, never a spinner', (
+    tester,
+  ) async {
     fake.failCreate = true;
     final progress = <double>[];
     final positions = <Duration>[];
@@ -578,10 +586,7 @@ void main() {
     }
 
     expect(find.byIcon(Icons.error_outline), findsOneWidget);
-    expect(
-      find.bySemanticsLabel('Video could not be loaded'),
-      findsOneWidget,
-    );
+    expect(find.bySemanticsLabel('Video could not be loaded'), findsOneWidget);
     expect(find.byType(CircularProgressIndicator), findsNothing);
     expect(find.byType(AspectRatio), findsNothing);
     expect(progress, isEmpty);
@@ -602,8 +607,9 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('play failure detaches the listener: no emissions after init',
-      (tester) async {
+  testWidgets('play failure detaches the listener: no emissions after init', (
+    tester,
+  ) async {
     fake.failPlayTimes = 99;
     final progress = <double>[];
     final positions = <Duration>[];
@@ -641,10 +647,4 @@ void main() {
     await tester.pump(const Duration(milliseconds: 100));
     expect(tester.takeException(), isNull);
   });
-
-
-
-
-
-
 }

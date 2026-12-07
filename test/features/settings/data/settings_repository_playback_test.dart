@@ -132,10 +132,7 @@ void main() {
           });
 
       await _waitFor(() => startedWrites.length == 3);
-      expect(
-        startedWrites.toSet(),
-        {_autoplayKey, _loopKey, _startMutedKey},
-      );
+      expect(startedWrites.toSet(), {_autoplayKey, _loopKey, _startMutedKey});
       expect(settled, isFalse);
 
       // Two acknowledgements are not enough: the save must wait for all three.
@@ -198,14 +195,10 @@ void main() {
     );
 
     // Every write was still attempted before the save settled.
-    expect(
-      startedWrites.toSet(),
-      {_autoplayKey, _loopKey, _startMutedKey},
-    );
+    expect(startedWrites.toSet(), {_autoplayKey, _loopKey, _startMutedKey});
   });
 
-  test('a thrown write failure propagates after every write settles',
-      () async {
+  test('a thrown write failure propagates after every write settles', () async {
     thrownErrors[_autoplayKey] = PlatformException(code: 'disk-gone');
     for (final key in [_loopKey, _startMutedKey]) {
       writeGates[key] = Completer<void>();

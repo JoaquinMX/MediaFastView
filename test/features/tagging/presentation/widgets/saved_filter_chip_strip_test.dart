@@ -80,8 +80,9 @@ void main() {
       expect(chips.last.selected, isFalse);
     });
 
-    testWidgets('tapping the applied filter again un-applies it',
-        (tester) async {
+    testWidgets('tapping the applied filter again un-applies it', (
+      tester,
+    ) async {
       await pumpStrip(tester, appliedFilterId: _trips.id);
 
       await tester.tap(find.text('Trips 2024'));

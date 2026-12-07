@@ -35,9 +35,9 @@ class BatchUpdateResult {
 
   @override
   int get hashCode => Object.hash(
-        const ListEquality<String>().hash(successfulIds),
-        const MapEquality<String, String>().hash(failureReasons),
-      );
+    const ListEquality<String>().hash(successfulIds),
+    const MapEquality<String, String>().hash(failureReasons),
+  );
 
   @override
   String toString() =>

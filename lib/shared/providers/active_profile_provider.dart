@@ -17,8 +17,8 @@ final activeProfileStoreProvider = Provider<ActiveProfileStore>(
 /// user would see an empty library rather than an error.
 final activeProfileIdProvider =
     NotifierProvider<ActiveProfileIdNotifier, String>(
-  ActiveProfileIdNotifier.new,
-);
+      ActiveProfileIdNotifier.new,
+    );
 
 class ActiveProfileIdNotifier extends Notifier<String> {
   ActiveProfileIdNotifier([this._seed]);

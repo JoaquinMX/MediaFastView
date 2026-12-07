@@ -508,7 +508,11 @@ class MediaViewModel extends StateNotifier<MediaState> {
       return List<MediaEntity>.unmodifiable(residentHits);
     }
     final resolved = <MediaEntity>[];
-    for (var i = 0; i < missing.length; i += PagedMediaRepository.maxResolvedIds) {
+    for (
+      var i = 0;
+      i < missing.length;
+      i += PagedMediaRepository.maxResolvedIds
+    ) {
       final end = (i + PagedMediaRepository.maxResolvedIds).clamp(
         0,
         missing.length,
@@ -581,9 +585,10 @@ class MediaViewModel extends StateNotifier<MediaState> {
   Future<void> selectAll() async {
     _lastSelectAllTruncated = false;
     if (_legacyMode) {
-      final ids = _applySearchFilters(_legacyCache, _searchQuery).map(
-        (media) => media.id,
-      );
+      final ids = _applySearchFilters(
+        _legacyCache,
+        _searchQuery,
+      ).map((media) => media.id);
       _applySelectionUpdate(Set<String>.from(ids));
       return;
     }
@@ -920,9 +925,7 @@ class MediaViewModel extends StateNotifier<MediaState> {
         }
       } else {
         try {
-          final first = await _getMediaUseCase.page(
-            _buildQuery(pageIndex: 0),
-          );
+          final first = await _getMediaUseCase.page(_buildQuery(pageIndex: 0));
           if (!mounted || myRequest != _requestGen || epoch != _queryEpoch) {
             return;
           }
@@ -1106,10 +1109,7 @@ class MediaViewModel extends StateNotifier<MediaState> {
         _lru.clear();
         _isTruncated = false;
         _legacyCache = _sortMedia(refreshed, _currentSortOption);
-        _totalCount = _applySearchFilters(
-          _legacyCache,
-          _searchQuery,
-        ).length;
+        _totalCount = _applySearchFilters(_legacyCache, _searchQuery).length;
         _generation++;
         if (_legacyCache.isEmpty ||
             _applySearchFilters(_legacyCache, _searchQuery).isEmpty &&
@@ -1998,10 +1998,7 @@ class MediaViewModel extends StateNotifier<MediaState> {
       }
 
       _legacyCache = _sortMedia(updated, _currentSortOption);
-      _totalCount = _applySearchFilters(
-        _legacyCache,
-        _searchQuery,
-      ).length;
+      _totalCount = _applySearchFilters(_legacyCache, _searchQuery).length;
       await _pruneSelectionForMutation(mutation);
       _emitStateFromLegacyCache();
       return;
@@ -2122,19 +2119,21 @@ class MediaViewModel extends StateNotifier<MediaState> {
 
     for (final pageIndex in _residentPages.keys.toList()) {
       final page = _residentPages[pageIndex]!;
-      final filtered = page.where((item) {
-        if (mutation.removed.any(
-          (removed) =>
-              removed.id == item.id || p.equals(removed.path, item.path),
-        )) {
-          return false;
-        }
-        return !mutation.removed.any(
-          (removed) =>
-              removed.type == MediaType.directory &&
-              p.isWithin(removed.path, item.path),
-        );
-      }).toList(growable: false);
+      final filtered = page
+          .where((item) {
+            if (mutation.removed.any(
+              (removed) =>
+                  removed.id == item.id || p.equals(removed.path, item.path),
+            )) {
+              return false;
+            }
+            return !mutation.removed.any(
+              (removed) =>
+                  removed.type == MediaType.directory &&
+                  p.isWithin(removed.path, item.path),
+            );
+          })
+          .toList(growable: false);
       if (filtered.length != page.length) {
         removedCount += page.length - filtered.length;
         _residentPages[pageIndex] = List<MediaEntity>.unmodifiable(filtered);
@@ -2163,10 +2162,7 @@ class MediaViewModel extends StateNotifier<MediaState> {
       final target = _residentPages.keys.isEmpty
           ? 0
           : (_residentPages.keys.toList()..sort()).first;
-      final merged = <MediaEntity>[
-        ...?_residentPages[target],
-        ...additions,
-      ];
+      final merged = <MediaEntity>[...?_residentPages[target], ...additions];
       final sorted = _sortMedia(merged, _currentSortOption);
       // Keep the page bounded; overflow waits for the next page load.
       final bounded = sorted.length <= gridPageSize
@@ -2179,10 +2175,7 @@ class MediaViewModel extends StateNotifier<MediaState> {
 
     _rebuildResidentById();
     if (removedCount > 0 || addedCount > 0) {
-      _totalCount = (_totalCount - removedCount + addedCount).clamp(
-        0,
-        1 << 31,
-      );
+      _totalCount = (_totalCount - removedCount + addedCount).clamp(0, 1 << 31);
     }
     return changed;
   }
@@ -2219,9 +2212,9 @@ class MediaViewModel extends StateNotifier<MediaState> {
       }
     }
     // Direct id hits cover evicted rows whose paths are unavailable locally.
-    final directHits = _selectedMediaIds.intersection(
-      {for (final item in mutation.removed) item.id},
-    );
+    final directHits = _selectedMediaIds.intersection({
+      for (final item in mutation.removed) item.id,
+    });
     removedIds.addAll(directHits);
     // Resolve the remaining evicted selections: anything that no longer
     // resolves (deleted) or that resolves under a removed directory subtree
@@ -2235,7 +2228,11 @@ class MediaViewModel extends StateNotifier<MediaState> {
         for (final removed in mutation.removed)
           if (removed.type == MediaType.directory) removed.path,
       ];
-      for (var i = 0; i < evicted.length; i += PagedMediaRepository.maxResolvedIds) {
+      for (
+        var i = 0;
+        i < evicted.length;
+        i += PagedMediaRepository.maxResolvedIds
+      ) {
         final end = (i + PagedMediaRepository.maxResolvedIds).clamp(
           0,
           evicted.length,
@@ -2264,8 +2261,7 @@ class MediaViewModel extends StateNotifier<MediaState> {
         if (removedDirs.isNotEmpty) {
           for (final entity in resolved) {
             for (final dir in removedDirs) {
-              if (p.equals(dir, entity.path) ||
-                  p.isWithin(dir, entity.path)) {
+              if (p.equals(dir, entity.path) || p.isWithin(dir, entity.path)) {
                 removedIds.add(entity.id);
               }
             }
@@ -2337,7 +2333,9 @@ class MediaViewModel extends StateNotifier<MediaState> {
     } on UnsupportedError {
       return;
     } catch (e) {
-      LoggingService.instance.error('_syncGenerationAfterLocalWrite failed: $e');
+      LoggingService.instance.error(
+        '_syncGenerationAfterLocalWrite failed: $e',
+      );
     }
   }
 
@@ -2368,8 +2366,7 @@ class MediaViewModel extends StateNotifier<MediaState> {
         return false;
       }
     }
-    if (_filterTagIds.isNotEmpty &&
-        !item.tagIds.any(_filterTagIds.contains)) {
+    if (_filterTagIds.isNotEmpty && !item.tagIds.any(_filterTagIds.contains)) {
       return false;
     }
     if (_showFavoritesOnly && !_favoriteMediaIds.contains(item.id)) {
@@ -2542,13 +2539,15 @@ class MediaViewModel extends StateNotifier<MediaState> {
     }
     for (final entry in _residentPages.entries) {
       var changed = false;
-      final updated = entry.value.map((media) {
-        if (targetIds.contains(media.id)) {
-          changed = true;
-          return media.copyWith(tagIds: tagIds);
-        }
-        return media;
-      }).toList(growable: false);
+      final updated = entry.value
+          .map((media) {
+            if (targetIds.contains(media.id)) {
+              changed = true;
+              return media.copyWith(tagIds: tagIds);
+            }
+            return media;
+          })
+          .toList(growable: false);
       if (changed) {
         _residentPages[entry.key] = List<MediaEntity>.unmodifiable(updated);
         for (final media in updated) {
@@ -2578,14 +2577,16 @@ class MediaViewModel extends StateNotifier<MediaState> {
 
     if (_legacyMode) {
       var changed = false;
-      _legacyCache = _legacyCache.map((media) {
-        final next = apply(media);
-        if (next == null) {
-          return media;
-        }
-        changed = true;
-        return next;
-      }).toList(growable: false);
+      _legacyCache = _legacyCache
+          .map((media) {
+            final next = apply(media);
+            if (next == null) {
+              return media;
+            }
+            changed = true;
+            return next;
+          })
+          .toList(growable: false);
       if (changed) {
         _legacyCache = _sortMedia(_legacyCache, _currentSortOption);
       }
@@ -2593,14 +2594,16 @@ class MediaViewModel extends StateNotifier<MediaState> {
     }
     for (final entry in _residentPages.entries) {
       var changed = false;
-      final updated = entry.value.map((media) {
-        final next = apply(media);
-        if (next == null) {
-          return media;
-        }
-        changed = true;
-        return next;
-      }).toList(growable: false);
+      final updated = entry.value
+          .map((media) {
+            final next = apply(media);
+            if (next == null) {
+              return media;
+            }
+            changed = true;
+            return next;
+          })
+          .toList(growable: false);
       if (changed) {
         _residentPages[entry.key] = List<MediaEntity>.unmodifiable(updated);
         for (final media in updated) {
@@ -3090,9 +3093,9 @@ final mediaSelectionModeProvider = Provider.autoDispose
 final selectedMediaCountProvider = Provider.autoDispose
     .family<int, MediaViewModelParams>((ref, params) {
       return ref.watch(
-        mediaViewModelProvider(params).select(
-          (state) => _extractMediaSelection(state).length,
-        ),
+        mediaViewModelProvider(
+          params,
+        ).select((state) => _extractMediaSelection(state).length),
       );
     });
 

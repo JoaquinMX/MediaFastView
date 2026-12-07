@@ -293,23 +293,21 @@ class _DirectoryFixture {
           GetProfilesUseCase(repository),
         ),
         setDirectoryProfilesUseCaseProvider.overrideWithValue(setProfiles),
-        trackedDirectoriesProvider.overrideWith(
-          (ref) async {
-            final rows = await directoryStore.getByProfileId(activeId);
-            return <DirectoryEntity>[
-              for (final row in rows)
-                DirectoryEntity(
-                  id: row.directoryId,
-                  path: row.path,
-                  name: row.name,
-                  thumbnailPath: row.thumbnailPath,
-                  tagIds: const <String>[],
-                  profileIds: List<String>.from(row.profileIds),
-                  lastModified: row.lastModified,
-                ),
-            ];
-          },
-        ),
+        trackedDirectoriesProvider.overrideWith((ref) async {
+          final rows = await directoryStore.getByProfileId(activeId);
+          return <DirectoryEntity>[
+            for (final row in rows)
+              DirectoryEntity(
+                id: row.directoryId,
+                path: row.path,
+                name: row.name,
+                thumbnailPath: row.thumbnailPath,
+                tagIds: const <String>[],
+                profileIds: List<String>.from(row.profileIds),
+                lastModified: row.lastModified,
+              ),
+          ];
+        }),
         ...extra,
       ],
     );
@@ -390,14 +388,17 @@ bool _saveEnabled(WidgetTester tester) {
 }
 
 bool _cancelEnabled(WidgetTester tester) {
-  return tester.widget<TextButton>(find.widgetWithText(TextButton, 'Cancel')).onPressed !=
+  return tester
+          .widget<TextButton>(find.widgetWithText(TextButton, 'Cancel'))
+          .onPressed !=
       null;
 }
 
 void main() {
   group('DirectoryProfileDialog', () {
-    testWidgets('renders membership and disables save on empty selection',
-        (tester) async {
+    testWidgets('renders membership and disables save on empty selection', (
+      tester,
+    ) async {
       final fixture = _DirectoryFixture();
       await fixture.seedProfiles([
         _profile('pa', 'Alpha'),
@@ -430,8 +431,7 @@ void main() {
       expect(await fixture.storedMembership(), <String>{'pa'});
     });
 
-    testWidgets(
-        'save persists the new membership, pops, and invalidates the '
+    testWidgets('save persists the new membership, pops, and invalidates the '
         'tracked list', (tester) async {
       final fixture = _DirectoryFixture();
       await fixture.seedProfiles([
@@ -482,8 +482,7 @@ void main() {
       expect(find.textContaining('pb'), findsOneWidget);
     });
 
-    testWidgets(
-        'disabled controls during a pending save prevent a second '
+    testWidgets('disabled controls during a pending save prevent a second '
         'invocation', (tester) async {
       final fixture = _DirectoryFixture();
       await fixture.seedProfiles([
@@ -553,8 +552,7 @@ void main() {
       expect(find.byType(DirectoryProfileDialog), findsNothing);
     });
 
-    testWidgets(
-        'cancel is disabled while saving; dismissing mid-save still '
+    testWidgets('cancel is disabled while saving; dismissing mid-save still '
         'refreshes the tracked list', (tester) async {
       final fixture = _DirectoryFixture();
       await fixture.seedProfiles([
@@ -617,174 +615,179 @@ void main() {
     });
 
     testWidgets(
-        'a late persistence failure after dismissal still logs instead of '
-        'throwing', (tester) async {
-      final fixture = _DirectoryFixture();
-      await fixture.seedProfiles([
-        _profile('pa', 'Alpha'),
-        _profile('pb', 'Beta'),
-      ]);
-      final entered = Completer<void>();
-      final gate = Completer<void>();
-      final failingStore = _GatedFailingDirectoryStore(entered, gate);
-      fixture.directoryStore = failingStore;
-      await fixture.seedDirectory(
-        path: '/library/dir1',
-        profileIds: <String>['pa'],
-      );
-      failingStore.failPut = true;
-      final container = fixture.container(activeId: 'pa');
-      addTearDown(container.dispose);
-      final logs = _CapturingLogOutput();
-      LoggingService.instance.addOutput(logs);
-      addTearDown(() => LoggingService.instance.removeOutput(logs));
+      'a late persistence failure after dismissal still logs instead of '
+      'throwing',
+      (tester) async {
+        final fixture = _DirectoryFixture();
+        await fixture.seedProfiles([
+          _profile('pa', 'Alpha'),
+          _profile('pb', 'Beta'),
+        ]);
+        final entered = Completer<void>();
+        final gate = Completer<void>();
+        final failingStore = _GatedFailingDirectoryStore(entered, gate);
+        fixture.directoryStore = failingStore;
+        await fixture.seedDirectory(
+          path: '/library/dir1',
+          profileIds: <String>['pa'],
+        );
+        failingStore.failPut = true;
+        final container = fixture.container(activeId: 'pa');
+        addTearDown(container.dispose);
+        final logs = _CapturingLogOutput();
+        LoggingService.instance.addOutput(logs);
+        addTearDown(() => LoggingService.instance.removeOutput(logs));
 
-      await tester.pumpWidget(
-        UncontrolledProviderScope(
-          container: container,
-          child: MaterialApp(
-            home: _DirectoryHost(directory: _directory(<String>['pa'])),
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              home: _DirectoryHost(directory: _directory(<String>['pa'])),
+            ),
           ),
-        ),
-      );
-      await tester.pumpAndSettle();
+        );
+        await tester.pumpAndSettle();
 
-      await tester.tap(find.text('open dialog'));
-      await tester.pumpAndSettle();
+        await tester.tap(find.text('open dialog'));
+        await tester.pumpAndSettle();
 
-      await tester.tap(find.text('Beta'));
-      await tester.pump();
+        await tester.tap(find.text('Beta'));
+        await tester.pump();
 
-      await tester.tap(find.widgetWithText(FilledButton, 'Save'));
-      await tester.pump();
-      await entered.future;
-      await tester.pump();
+        await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+        await tester.pump();
+        await entered.future;
+        await tester.pump();
 
-      // Dismiss before the gated write fails: no snackbar can show, but the
-      // failure must still be logged and must not throw.
-      Navigator.of(tester.element(find.byType(DirectoryProfileDialog))).pop();
-      await tester.pumpAndSettle();
+        // Dismiss before the gated write fails: no snackbar can show, but the
+        // failure must still be logged and must not throw.
+        Navigator.of(tester.element(find.byType(DirectoryProfileDialog))).pop();
+        await tester.pumpAndSettle();
 
-      gate.complete();
-      await tester.pumpAndSettle();
+        gate.complete();
+        await tester.pumpAndSettle();
 
-      expect(tester.takeException(), isNull);
-      expect(
-        logs.messages.any(
-          (message) => message.contains('simulated storage failure'),
-        ),
-        isTrue,
-      );
-      // Nothing persisted: the write failed below the real use case.
-      expect(await fixture.storedMembership(), <String>{'pa'});
-    });
-
-    testWidgets(
-        'a persistence failure below the use case shows a retry snackbar '
-        'and keeps the dialog open with save re-enabled', (tester) async {
-      final fixture = _DirectoryFixture();
-      await fixture.seedProfiles([
-        _profile('pa', 'Alpha'),
-        _profile('pb', 'Beta'),
-      ]);
-      final failingStore = _FailingPutDirectoryStore();
-      fixture.directoryStore = failingStore;
-      await fixture.seedDirectory(
-        path: '/library/dir1',
-        profileIds: <String>['pa'],
-      );
-      failingStore.failPut = true;
-      final container = fixture.container(activeId: 'pa');
-      addTearDown(container.dispose);
-      final logs = _CapturingLogOutput();
-      LoggingService.instance.addOutput(logs);
-      addTearDown(() => LoggingService.instance.removeOutput(logs));
-
-      await fixture.pumpDialog(tester, container, _directory(<String>['pa']));
-      await tester.pumpAndSettle();
-
-      // CHANGED membership: Beta joins, so the write path is exercised (the
-      // early-out cannot mask a broken write).
-      await tester.tap(find.text('Beta'));
-      await tester.pump();
-      expect(_checkboxValue(tester, 'Beta'), isTrue);
-
-      await tester.tap(find.widgetWithText(FilledButton, 'Save'));
-      await tester.pumpAndSettle();
-
-      // The storage failure below the real use case surfaces generically: the
-      // dialog stays open, saving resets so Save works again.
-      expect(tester.takeException(), isNull);
-      expect(
-        find.text('Could not save changes. Please try again.'),
-        findsOneWidget,
-      );
-      expect(find.text('simulated storage failure'), findsNothing);
-      expect(find.byType(DirectoryProfileDialog), findsOneWidget);
-      expect(_saveEnabled(tester), isTrue);
-      expect(_cancelEnabled(tester), isTrue);
-      expect(await fixture.storedMembership(), <String>{'pa'});
-      expect(
-        logs.messages.any(
-          (message) => message.contains('simulated storage failure'),
-        ),
-        isTrue,
-      );
-    });
+        expect(tester.takeException(), isNull);
+        expect(
+          logs.messages.any(
+            (message) => message.contains('simulated storage failure'),
+          ),
+          isTrue,
+        );
+        // Nothing persisted: the write failed below the real use case.
+        expect(await fixture.storedMembership(), <String>{'pa'});
+      },
+    );
 
     testWidgets(
-        'a missing-directory validation failure logs a redacted path and '
-        'keeps the full message in the snackbar', (tester) async {
-      final fixture = _DirectoryFixture();
-      await fixture.seedProfiles([
-        _profile('pa', 'Alpha'),
-        _profile('pb', 'Beta'),
-      ]);
-      // No directory row is seeded: the save below runs the real use case
-      // against the real (empty) store and fails its missing-row validation.
-      final container = fixture.container(activeId: 'pa');
-      addTearDown(container.dispose);
-      final logs = _CapturingLogOutput();
-      LoggingService.instance.addOutput(logs);
-      addTearDown(() => LoggingService.instance.removeOutput(logs));
+      'a persistence failure below the use case shows a retry snackbar '
+      'and keeps the dialog open with save re-enabled',
+      (tester) async {
+        final fixture = _DirectoryFixture();
+        await fixture.seedProfiles([
+          _profile('pa', 'Alpha'),
+          _profile('pb', 'Beta'),
+        ]);
+        final failingStore = _FailingPutDirectoryStore();
+        fixture.directoryStore = failingStore;
+        await fixture.seedDirectory(
+          path: '/library/dir1',
+          profileIds: <String>['pa'],
+        );
+        failingStore.failPut = true;
+        final container = fixture.container(activeId: 'pa');
+        addTearDown(container.dispose);
+        final logs = _CapturingLogOutput();
+        LoggingService.instance.addOutput(logs);
+        addTearDown(() => LoggingService.instance.removeOutput(logs));
 
-      // A non-empty selection keeps Save enabled; the failure comes from the
-      // missing row, not the empty-selection guard.
-      await fixture.pumpDialog(tester, container, _directory(<String>['pa']));
-      await tester.pumpAndSettle();
+        await fixture.pumpDialog(tester, container, _directory(<String>['pa']));
+        await tester.pumpAndSettle();
 
-      await tester.tap(find.widgetWithText(FilledButton, 'Save'));
-      await tester.pumpAndSettle();
+        // CHANGED membership: Beta joins, so the write path is exercised (the
+        // early-out cannot mask a broken write).
+        await tester.tap(find.text('Beta'));
+        await tester.pump();
+        expect(_checkboxValue(tester, 'Beta'), isTrue);
 
-      // The validation failure is reported in place: the dialog stays open
-      // with saving reset, so the user can retry.
-      expect(tester.takeException(), isNull);
-      expect(find.byType(DirectoryProfileDialog), findsOneWidget);
-      expect(_saveEnabled(tester), isTrue);
-      // The user-facing message keeps the full path ...
-      expect(
-        find.text('No directory in the library at /library/dir1'),
-        findsOneWidget,
-      );
-      // ... while the log carries only the basename, never the absolute path.
-      expect(
-        logs.messages.any(
-          (message) =>
-              message.contains('Directory profiles validation failed') &&
-              message.contains('dir1'),
-        ),
-        isTrue,
-      );
-      expect(
-        logs.messages.any(
-          (message) => message.contains('/library/dir1'),
-        ),
-        isFalse,
-      );
-    });
+        await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+        await tester.pumpAndSettle();
 
-    testWidgets('a duplicate-id row proceeds to the normalising write',
-        (tester) async {
+        // The storage failure below the real use case surfaces generically: the
+        // dialog stays open, saving resets so Save works again.
+        expect(tester.takeException(), isNull);
+        expect(
+          find.text('Could not save changes. Please try again.'),
+          findsOneWidget,
+        );
+        expect(find.text('simulated storage failure'), findsNothing);
+        expect(find.byType(DirectoryProfileDialog), findsOneWidget);
+        expect(_saveEnabled(tester), isTrue);
+        expect(_cancelEnabled(tester), isTrue);
+        expect(await fixture.storedMembership(), <String>{'pa'});
+        expect(
+          logs.messages.any(
+            (message) => message.contains('simulated storage failure'),
+          ),
+          isTrue,
+        );
+      },
+    );
+
+    testWidgets(
+      'a missing-directory validation failure logs a redacted path and '
+      'keeps the full message in the snackbar',
+      (tester) async {
+        final fixture = _DirectoryFixture();
+        await fixture.seedProfiles([
+          _profile('pa', 'Alpha'),
+          _profile('pb', 'Beta'),
+        ]);
+        // No directory row is seeded: the save below runs the real use case
+        // against the real (empty) store and fails its missing-row validation.
+        final container = fixture.container(activeId: 'pa');
+        addTearDown(container.dispose);
+        final logs = _CapturingLogOutput();
+        LoggingService.instance.addOutput(logs);
+        addTearDown(() => LoggingService.instance.removeOutput(logs));
+
+        // A non-empty selection keeps Save enabled; the failure comes from the
+        // missing row, not the empty-selection guard.
+        await fixture.pumpDialog(tester, container, _directory(<String>['pa']));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+        await tester.pumpAndSettle();
+
+        // The validation failure is reported in place: the dialog stays open
+        // with saving reset, so the user can retry.
+        expect(tester.takeException(), isNull);
+        expect(find.byType(DirectoryProfileDialog), findsOneWidget);
+        expect(_saveEnabled(tester), isTrue);
+        // The user-facing message keeps the full path ...
+        expect(
+          find.text('No directory in the library at /library/dir1'),
+          findsOneWidget,
+        );
+        // ... while the log carries only the basename, never the absolute path.
+        expect(
+          logs.messages.any(
+            (message) =>
+                message.contains('Directory profiles validation failed') &&
+                message.contains('dir1'),
+          ),
+          isTrue,
+        );
+        expect(
+          logs.messages.any((message) => message.contains('/library/dir1')),
+          isFalse,
+        );
+      },
+    );
+
+    testWidgets('a duplicate-id row proceeds to the normalising write', (
+      tester,
+    ) async {
       final fixture = _DirectoryFixture();
       await fixture.seedProfiles([
         _profile('pa', 'Alpha'),
@@ -812,70 +815,71 @@ void main() {
     });
 
     testWidgets(
-        'a store read failure redacts the absolute path from logs while the '
-        'retry snackbar stays user-visible', (tester) async {
-      final fixture = _DirectoryFixture();
-      await fixture.seedProfiles([
-        _profile('pa', 'Alpha'),
-        _profile('pb', 'Beta'),
-      ]);
-      // The read itself throws below the real use case: the data source wraps
-      // it as 'Failed to load directory at <absolute path>: ...'.
-      fixture.directoryStore = _FailingGetDirectoryStore();
-      final container = fixture.container(activeId: 'pa');
-      addTearDown(container.dispose);
-      final logs = _CapturingLogOutput();
-      LoggingService.instance.addOutput(logs);
-      addTearDown(() => LoggingService.instance.removeOutput(logs));
+      'a store read failure redacts the absolute path from logs while the '
+      'retry snackbar stays user-visible',
+      (tester) async {
+        final fixture = _DirectoryFixture();
+        await fixture.seedProfiles([
+          _profile('pa', 'Alpha'),
+          _profile('pb', 'Beta'),
+        ]);
+        // The read itself throws below the real use case: the data source wraps
+        // it as 'Failed to load directory at <absolute path>: ...'.
+        fixture.directoryStore = _FailingGetDirectoryStore();
+        final container = fixture.container(activeId: 'pa');
+        addTearDown(container.dispose);
+        final logs = _CapturingLogOutput();
+        LoggingService.instance.addOutput(logs);
+        addTearDown(() => LoggingService.instance.removeOutput(logs));
 
-      const absPath = '/Users/tester/My Photos/dir1';
-      final directory = DirectoryEntity(
-        id: 'dir1',
-        path: absPath,
-        name: 'dir1',
-        thumbnailPath: null,
-        tagIds: const <String>[],
-        profileIds: const <String>['pa'],
-        lastModified: DateTime(2024, 1, 1),
-      );
-      await fixture.pumpDialog(tester, container, directory);
-      await tester.pumpAndSettle();
+        const absPath = '/Users/tester/My Photos/dir1';
+        final directory = DirectoryEntity(
+          id: 'dir1',
+          path: absPath,
+          name: 'dir1',
+          thumbnailPath: null,
+          tagIds: const <String>[],
+          profileIds: const <String>['pa'],
+          lastModified: DateTime(2024, 1, 1),
+        );
+        await fixture.pumpDialog(tester, container, directory);
+        await tester.pumpAndSettle();
 
-      // CHANGED membership so the write path (and its leading read) runs.
-      await tester.tap(find.text('Beta'));
-      await tester.pump();
+        // CHANGED membership so the write path (and its leading read) runs.
+        await tester.tap(find.text('Beta'));
+        await tester.pump();
 
-      await tester.tap(find.widgetWithText(FilledButton, 'Save'));
-      await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+        await tester.pumpAndSettle();
 
-      // The persistence arm redacts like the validation arm: the absolute
-      // path never lands in device logs. (The persistence snackbar is
-      // intentionally generic — storage detail stays internal — so the
-      // user-visible half here is the retry snackbar itself; the full path in
-      // the snackbar is covered by the validation-failure tests.)
-      expect(tester.takeException(), isNull);
-      expect(
-        find.text('Could not save changes. Please try again.'),
-        findsOneWidget,
-      );
-      expect(find.byType(DirectoryProfileDialog), findsOneWidget);
-      expect(_saveEnabled(tester), isTrue);
-      expect(
-        logs.messages.any(
-          (message) =>
-              message.contains('Directory profiles save failed') &&
-              message.contains('dir1'),
-        ),
-        isTrue,
-      );
-      expect(
-        logs.messages.any((message) => message.contains(absPath)),
-        isFalse,
-      );
-    });
+        // The persistence arm redacts like the validation arm: the absolute
+        // path never lands in device logs. (The persistence snackbar is
+        // intentionally generic — storage detail stays internal — so the
+        // user-visible half here is the retry snackbar itself; the full path in
+        // the snackbar is covered by the validation-failure tests.)
+        expect(tester.takeException(), isNull);
+        expect(
+          find.text('Could not save changes. Please try again.'),
+          findsOneWidget,
+        );
+        expect(find.byType(DirectoryProfileDialog), findsOneWidget);
+        expect(_saveEnabled(tester), isTrue);
+        expect(
+          logs.messages.any(
+            (message) =>
+                message.contains('Directory profiles save failed') &&
+                message.contains('dir1'),
+          ),
+          isTrue,
+        );
+        expect(
+          logs.messages.any((message) => message.contains(absPath)),
+          isFalse,
+        );
+      },
+    );
 
-    testWidgets(
-        'a duplicates-bearing row with equal lengths still writes the '
+    testWidgets('a duplicates-bearing row with equal lengths still writes the '
         'normalised set', (tester) async {
       final fixture = _DirectoryFixture();
       await fixture.seedProfiles([
@@ -914,172 +918,174 @@ void main() {
     });
 
     testWidgets(
-        'a validation failure with a spaced path keeps the full path in the '
-        'snackbar but only the basename in logs', (tester) async {
-      final fixture = _DirectoryFixture();
-      await fixture.seedProfiles([
-        _profile('pa', 'Alpha'),
-        _profile('pb', 'Beta'),
-      ]);
-      // No directory row is seeded: the save runs the real use case against
-      // the real (empty) store and fails its missing-row validation.
-      final container = fixture.container(activeId: 'pa');
-      addTearDown(container.dispose);
-      final logs = _CapturingLogOutput();
-      LoggingService.instance.addOutput(logs);
-      addTearDown(() => LoggingService.instance.removeOutput(logs));
+      'a validation failure with a spaced path keeps the full path in the '
+      'snackbar but only the basename in logs',
+      (tester) async {
+        final fixture = _DirectoryFixture();
+        await fixture.seedProfiles([
+          _profile('pa', 'Alpha'),
+          _profile('pb', 'Beta'),
+        ]);
+        // No directory row is seeded: the save runs the real use case against
+        // the real (empty) store and fails its missing-row validation.
+        final container = fixture.container(activeId: 'pa');
+        addTearDown(container.dispose);
+        final logs = _CapturingLogOutput();
+        LoggingService.instance.addOutput(logs);
+        addTearDown(() => LoggingService.instance.removeOutput(logs));
 
-      const absPath = '/Users/me/My Photos/dir1';
-      final directory = DirectoryEntity(
-        id: 'dir1',
-        path: absPath,
-        name: 'dir1',
-        thumbnailPath: null,
-        tagIds: const <String>[],
-        profileIds: const <String>['pa'],
-        lastModified: DateTime(2024, 1, 1),
-      );
-      await fixture.pumpDialog(tester, container, directory);
-      await tester.pumpAndSettle();
+        const absPath = '/Users/me/My Photos/dir1';
+        final directory = DirectoryEntity(
+          id: 'dir1',
+          path: absPath,
+          name: 'dir1',
+          thumbnailPath: null,
+          tagIds: const <String>[],
+          profileIds: const <String>['pa'],
+          lastModified: DateTime(2024, 1, 1),
+        );
+        await fixture.pumpDialog(tester, container, directory);
+        await tester.pumpAndSettle();
 
-      await tester.tap(find.widgetWithText(FilledButton, 'Save'));
-      await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+        await tester.pumpAndSettle();
 
-      expect(tester.takeException(), isNull);
-      expect(find.byType(DirectoryProfileDialog), findsOneWidget);
-      // The user-facing message keeps the full spaced path ...
-      expect(
-        find.text('No directory in the library at $absPath'),
-        findsOneWidget,
-      );
-      // ... while the log carries only the basename.
-      expect(
-        logs.messages.any(
-          (message) =>
-              message.contains('Directory profiles validation failed') &&
-              message.contains('dir1'),
-        ),
-        isTrue,
-      );
-      expect(
-        logs.messages.any((message) => message.contains(absPath)),
-        isFalse,
-      );
-    });
-
-    testWidgets(
-        'a validation failure with a drive-letter path redacts the log but '
-        'not the snackbar', (tester) async {
-      final fixture = _DirectoryFixture();
-      await fixture.seedProfiles([
-        _profile('pa', 'Alpha'),
-        _profile('pb', 'Beta'),
-      ]);
-      final container = fixture.container(activeId: 'pa');
-      addTearDown(container.dispose);
-      final logs = _CapturingLogOutput();
-      LoggingService.instance.addOutput(logs);
-      addTearDown(() => LoggingService.instance.removeOutput(logs));
-
-      const absPath = r'C:\Users\me\Library\dir1';
-      final directory = DirectoryEntity(
-        id: 'dir1',
-        path: absPath,
-        name: 'dir1',
-        thumbnailPath: null,
-        tagIds: const <String>[],
-        profileIds: const <String>['pa'],
-        lastModified: DateTime(2024, 1, 1),
-      );
-      await fixture.pumpDialog(tester, container, directory);
-      await tester.pumpAndSettle();
-
-      await tester.tap(find.widgetWithText(FilledButton, 'Save'));
-      await tester.pumpAndSettle();
-
-      expect(tester.takeException(), isNull);
-      expect(
-        find.text('No directory in the library at $absPath'),
-        findsOneWidget,
-      );
-      expect(
-        logs.messages.any(
-          (message) =>
-              message.contains('Directory profiles validation failed') &&
-              message.contains('dir1'),
-        ),
-        isTrue,
-      );
-      expect(
-        logs.messages.any((message) => message.contains(absPath)),
-        isFalse,
-      );
-    });
-
-    testWidgets(
-        'a validation failure after dismissal still logs the redacted path',
-        (tester) async {
-      final fixture = _DirectoryFixture();
-      await fixture.seedProfiles([
-        _profile('pa', 'Alpha'),
-        _profile('pb', 'Beta'),
-      ]);
-      final entered = Completer<void>();
-      final gate = Completer<void>();
-      fixture.directoryStore = _GatedNullDirectoryStore(entered, gate);
-      // No directory row is seeded: the gated read reports the row missing.
-      _DirectoryHost.trackedBuilds = 0;
-      final container = fixture.container(activeId: 'pa');
-      addTearDown(container.dispose);
-      final logs = _CapturingLogOutput();
-      LoggingService.instance.addOutput(logs);
-      addTearDown(() => LoggingService.instance.removeOutput(logs));
-
-      await tester.pumpWidget(
-        UncontrolledProviderScope(
-          container: container,
-          child: MaterialApp(
-            home: _DirectoryHost(directory: _directory(<String>['pa'])),
+        expect(tester.takeException(), isNull);
+        expect(find.byType(DirectoryProfileDialog), findsOneWidget);
+        // The user-facing message keeps the full spaced path ...
+        expect(
+          find.text('No directory in the library at $absPath'),
+          findsOneWidget,
+        );
+        // ... while the log carries only the basename.
+        expect(
+          logs.messages.any(
+            (message) =>
+                message.contains('Directory profiles validation failed') &&
+                message.contains('dir1'),
           ),
-        ),
-      );
-      await tester.pumpAndSettle();
-
-      await tester.tap(find.text('open dialog'));
-      await tester.pumpAndSettle();
-
-      await tester.tap(find.widgetWithText(FilledButton, 'Save'));
-      await tester.pump();
-      await entered.future;
-      await tester.pump();
-
-      // Dismiss before the gated read fails: no snackbar can show, but the
-      // redacted validation failure must still be logged without throwing.
-      Navigator.of(tester.element(find.byType(DirectoryProfileDialog))).pop();
-      await tester.pumpAndSettle();
-
-      gate.complete();
-      await tester.pumpAndSettle();
-
-      expect(tester.takeException(), isNull);
-      expect(
-        logs.messages.any(
-          (message) =>
-              message.contains('Directory profiles validation failed') &&
-              message.contains('dir1'),
-        ),
-        isTrue,
-      );
-      expect(
-        logs.messages.any(
-          (message) => message.contains('/library/dir1'),
-        ),
-        isFalse,
-      );
-    });
+          isTrue,
+        );
+        expect(
+          logs.messages.any((message) => message.contains(absPath)),
+          isFalse,
+        );
+      },
+    );
 
     testWidgets(
-        'a non-AppError after a committed write logs at error, shows a '
+      'a validation failure with a drive-letter path redacts the log but '
+      'not the snackbar',
+      (tester) async {
+        final fixture = _DirectoryFixture();
+        await fixture.seedProfiles([
+          _profile('pa', 'Alpha'),
+          _profile('pb', 'Beta'),
+        ]);
+        final container = fixture.container(activeId: 'pa');
+        addTearDown(container.dispose);
+        final logs = _CapturingLogOutput();
+        LoggingService.instance.addOutput(logs);
+        addTearDown(() => LoggingService.instance.removeOutput(logs));
+
+        const absPath = r'C:\Users\me\Library\dir1';
+        final directory = DirectoryEntity(
+          id: 'dir1',
+          path: absPath,
+          name: 'dir1',
+          thumbnailPath: null,
+          tagIds: const <String>[],
+          profileIds: const <String>['pa'],
+          lastModified: DateTime(2024, 1, 1),
+        );
+        await fixture.pumpDialog(tester, container, directory);
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(
+          find.text('No directory in the library at $absPath'),
+          findsOneWidget,
+        );
+        expect(
+          logs.messages.any(
+            (message) =>
+                message.contains('Directory profiles validation failed') &&
+                message.contains('dir1'),
+          ),
+          isTrue,
+        );
+        expect(
+          logs.messages.any((message) => message.contains(absPath)),
+          isFalse,
+        );
+      },
+    );
+
+    testWidgets(
+      'a validation failure after dismissal still logs the redacted path',
+      (tester) async {
+        final fixture = _DirectoryFixture();
+        await fixture.seedProfiles([
+          _profile('pa', 'Alpha'),
+          _profile('pb', 'Beta'),
+        ]);
+        final entered = Completer<void>();
+        final gate = Completer<void>();
+        fixture.directoryStore = _GatedNullDirectoryStore(entered, gate);
+        // No directory row is seeded: the gated read reports the row missing.
+        _DirectoryHost.trackedBuilds = 0;
+        final container = fixture.container(activeId: 'pa');
+        addTearDown(container.dispose);
+        final logs = _CapturingLogOutput();
+        LoggingService.instance.addOutput(logs);
+        addTearDown(() => LoggingService.instance.removeOutput(logs));
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              home: _DirectoryHost(directory: _directory(<String>['pa'])),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('open dialog'));
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+        await tester.pump();
+        await entered.future;
+        await tester.pump();
+
+        // Dismiss before the gated read fails: no snackbar can show, but the
+        // redacted validation failure must still be logged without throwing.
+        Navigator.of(tester.element(find.byType(DirectoryProfileDialog))).pop();
+        await tester.pumpAndSettle();
+
+        gate.complete();
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(
+          logs.messages.any(
+            (message) =>
+                message.contains('Directory profiles validation failed') &&
+                message.contains('dir1'),
+          ),
+          isTrue,
+        );
+        expect(
+          logs.messages.any((message) => message.contains('/library/dir1')),
+          isFalse,
+        );
+      },
+    );
+
+    testWidgets('a non-AppError after a committed write logs at error, shows a '
         'retry snackbar, and still invalidates', (tester) async {
       final fixture = _DirectoryFixture();
       await fixture.seedProfiles([

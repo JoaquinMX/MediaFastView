@@ -28,6 +28,7 @@ class MediaCollection {
   Id get id {
     return mediaCollectionIdFromMediaId(mediaId);
   }
+
   set id(Id value) {}
 
   /// Stable media identifier used throughout the app.
@@ -63,7 +64,8 @@ class MediaCollection {
   String? bookmarkData;
 
   /// Link to the parent directory record.
-  final IsarLink<DirectoryCollection> directory = IsarLink<DirectoryCollection>();
+  final IsarLink<DirectoryCollection> directory =
+      IsarLink<DirectoryCollection>();
 }
 
 /// Generates a stable numeric identifier for a media record based on [mediaId].

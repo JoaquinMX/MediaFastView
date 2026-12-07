@@ -16,9 +16,9 @@ class GetTagUsageUseCase {
     required TagRepository tagRepository,
     required MediaRepository mediaRepository,
     required DirectoryRepository directoryRepository,
-  })  : _tagRepository = tagRepository,
-        _mediaRepository = mediaRepository,
-        _directoryRepository = directoryRepository;
+  }) : _tagRepository = tagRepository,
+       _mediaRepository = mediaRepository,
+       _directoryRepository = directoryRepository;
 
   final TagRepository _tagRepository;
   final MediaRepository _mediaRepository;

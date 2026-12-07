@@ -11,11 +11,7 @@ import '../../domain/tag_validation.dart';
 /// Pass [existing] to rename or update a filter in place; omit it to create a
 /// new one.
 class SaveFilterDialog extends ConsumerStatefulWidget {
-  const SaveFilterDialog({
-    super.key,
-    required this.definition,
-    this.existing,
-  });
+  const SaveFilterDialog({super.key, required this.definition, this.existing});
 
   final SavedFilterDefinition definition;
   final SavedFilterEntity? existing;
@@ -28,10 +24,8 @@ class SaveFilterDialog extends ConsumerStatefulWidget {
   }) {
     return showDialog<SavedFilterEntity>(
       context: context,
-      builder: (context) => SaveFilterDialog(
-        definition: definition,
-        existing: existing,
-      ),
+      builder: (context) =>
+          SaveFilterDialog(definition: definition, existing: existing),
     );
   }
 

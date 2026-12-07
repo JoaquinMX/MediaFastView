@@ -23,12 +23,8 @@ SavedFilterEntity _filter({
   );
 }
 
-TagEntity _tag(String id) => TagEntity(
-      id: id,
-      name: id,
-      color: 0xFF2196F3,
-      createdAt: DateTime(2024),
-    );
+TagEntity _tag(String id) =>
+    TagEntity(id: id, name: id, color: 0xFF2196F3, createdAt: DateTime(2024));
 
 void main() {
   late FakeTagRepository tags;
@@ -77,10 +73,9 @@ void main() {
 
       await useCase('tag-beach');
 
-      expect(
-        savedFilters.filters.single.definition.requiredTagIds,
-        {'tag-family'},
-      );
+      expect(savedFilters.filters.single.definition.requiredTagIds, {
+        'tag-family',
+      });
     });
   });
 }

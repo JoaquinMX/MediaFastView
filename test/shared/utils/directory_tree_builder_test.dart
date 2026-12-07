@@ -39,10 +39,7 @@ void main() {
   group('buildDirectoryTree', () {
     test('returns nothing when there are no roots', () {
       expect(
-        buildDirectoryTree(
-          roots: const [],
-          media: [_media('/Photos/a.jpg')],
-        ),
+        buildDirectoryTree(roots: const [], media: [_media('/Photos/a.jpg')]),
         isEmpty,
       );
     });
@@ -85,24 +82,26 @@ void main() {
       expect(trips.hasChildren, isFalse);
     });
 
-    test('materialises intermediate directories that hold no media of their own',
-        () {
-      final tree = buildDirectoryTree(
-        roots: [_root('/Photos', 'Photos')],
-        media: [_media('/Photos/2024/Trips/c.jpg')],
-      );
+    test(
+      'materialises intermediate directories that hold no media of their own',
+      () {
+        final tree = buildDirectoryTree(
+          roots: [_root('/Photos', 'Photos')],
+          media: [_media('/Photos/2024/Trips/c.jpg')],
+        );
 
-      final photos = tree.single;
-      expect(photos.directMediaCount, 0);
-      expect(photos.totalMediaCount, 1);
+        final photos = tree.single;
+        expect(photos.directMediaCount, 0);
+        expect(photos.totalMediaCount, 1);
 
-      // /Photos/2024 holds nothing directly but must still exist as a step on
-      // the way down to Trips.
-      final year = _child(photos, '2024');
-      expect(year.directMediaCount, 0);
-      expect(year.totalMediaCount, 1);
-      expect(_child(year, 'Trips').directMediaCount, 1);
-    });
+        // /Photos/2024 holds nothing directly but must still exist as a step on
+        // the way down to Trips.
+        final year = _child(photos, '2024');
+        expect(year.directMediaCount, 0);
+        expect(year.totalMediaCount, 1);
+        expect(_child(year, 'Trips').directMediaCount, 1);
+      },
+    );
 
     test('ignores media that lies outside every root', () {
       final tree = buildDirectoryTree(
@@ -124,10 +123,11 @@ void main() {
         ],
       );
 
-      expect(
-        tree.single.children.map((child) => child.name),
-        ['Apple', 'mango', 'zebra'],
-      );
+      expect(tree.single.children.map((child) => child.name), [
+        'Apple',
+        'mango',
+        'zebra',
+      ]);
     });
 
     test('normalizes paths before comparing them', () {
@@ -172,10 +172,7 @@ void main() {
       expect(
         collectDirectoryPaths(
           roots: [_root('/Photos', 'Photos')],
-          media: [
-            _media('/Photos/a.jpg'),
-            _media('/Photos/2024/Trips/b.jpg'),
-          ],
+          media: [_media('/Photos/a.jpg'), _media('/Photos/2024/Trips/b.jpg')],
         ),
         {'/Photos', '/Photos/2024', '/Photos/2024/Trips'},
       );
@@ -200,10 +197,7 @@ void main() {
     });
 
     test('matches a nested path', () {
-      expect(
-        findContainingRootPath('/Photos/2024/Trips', roots),
-        '/Photos',
-      );
+      expect(findContainingRootPath('/Photos/2024/Trips', roots), '/Photos');
     });
 
     test('returns null outside every root', () {

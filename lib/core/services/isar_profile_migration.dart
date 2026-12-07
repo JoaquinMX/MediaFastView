@@ -45,7 +45,8 @@ class IsarProfileMigrationReport {
   bool get didAnything => profileId != null;
 
   @override
-  String toString() => 'IsarProfileMigrationReport(profile: $profileId, '
+  String toString() =>
+      'IsarProfileMigrationReport(profile: $profileId, '
       'directories: $directoriesStamped, tags: $tagsStamped, '
       'favorites: $favoritesStamped, filters: $filtersStamped)';
 }
@@ -103,15 +104,19 @@ class IsarProfileMigration {
     final favoriteRows = await favorites.getAll();
     final filterRows = await filters.getAll();
 
-    final orphanedDirectories =
-        directoryRows.where((row) => row.profileIds.isEmpty).toList();
+    final orphanedDirectories = directoryRows
+        .where((row) => row.profileIds.isEmpty)
+        .toList();
     final orphanedTags = tagRows.where((row) => row.profileId.isEmpty).toList();
-    final orphanedFavorites =
-        favoriteRows.where((row) => row.profileId.isEmpty).toList();
-    final orphanedFilters =
-        filterRows.where((row) => row.profileId.isEmpty).toList();
+    final orphanedFavorites = favoriteRows
+        .where((row) => row.profileId.isEmpty)
+        .toList();
+    final orphanedFilters = filterRows
+        .where((row) => row.profileId.isEmpty)
+        .toList();
 
-    final hasOrphans = orphanedDirectories.isNotEmpty ||
+    final hasOrphans =
+        orphanedDirectories.isNotEmpty ||
         orphanedTags.isNotEmpty ||
         orphanedFavorites.isNotEmpty ||
         orphanedFilters.isNotEmpty;
@@ -135,7 +140,12 @@ class IsarProfileMigration {
     await _stampDirectories(directories, orphanedDirectories, profileId);
     await _stampTags(tags, orphanedTags, profileId);
     await _stampFilters(filters, orphanedFilters, profileId);
-    await _rekeyFavorites(favorites, favoriteRows, orphanedFavorites, profileId);
+    await _rekeyFavorites(
+      favorites,
+      favoriteRows,
+      orphanedFavorites,
+      profileId,
+    );
 
     final report = IsarProfileMigrationReport(
       profileId: profileId,

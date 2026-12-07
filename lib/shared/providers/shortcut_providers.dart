@@ -13,10 +13,7 @@ class ShortcutAction {
 }
 
 class ShortcutCategory {
-  const ShortcutCategory({
-    required this.title,
-    required this.actions,
-  });
+  const ShortcutCategory({required this.title, required this.actions});
 
   final String title;
   final List<ShortcutAction> actions;

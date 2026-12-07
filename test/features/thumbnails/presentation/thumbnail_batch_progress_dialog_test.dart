@@ -92,10 +92,7 @@ Future<_DialogHarness> _createHarness({
   final cache = ThumbnailDiskCache(
     directoryResolver: () async => temporaryDirectory,
   );
-  final coordinator = ThumbnailCoordinator(
-    generator: generator,
-    cache: cache,
-  );
+  final coordinator = ThumbnailCoordinator(generator: generator, cache: cache);
   final useCase = GenerateThumbnailsUseCase(
     mediaRepository: _DialogMediaRepositoryFake(media),
     directoryRepository: _DialogDirectoryRepositoryFake(),
@@ -207,10 +204,12 @@ void main() {
       );
       addTearDown(completedSubscription.close);
       var fullFires = 0;
-      final fullSubscription = harness.container
-          .listen<ThumbnailBatchProgress>(provider, (_, __) {
-            fullFires += 1;
-          });
+      final fullSubscription = harness.container.listen<ThumbnailBatchProgress>(
+        provider,
+        (_, __) {
+          fullFires += 1;
+        },
+      );
       addTearDown(fullSubscription.close);
 
       await harness.container
@@ -244,20 +243,16 @@ void main() {
       expect(find.text('Generating Thumbnails'), findsOneWidget);
       expect(find.text('0 of 2 processed'), findsOneWidget);
       expect(find.byType(LinearProgressIndicator), findsOneWidget);
-      expect(find.text('0 generated · 0 already cached · 0 failed'),
-          findsOneWidget);
       expect(
-        tester.widget<PopScope>(find.byType(PopScope)).canPop,
-        isFalse,
+        find.text('0 generated · 0 already cached · 0 failed'),
+        findsOneWidget,
       );
+      expect(tester.widget<PopScope>(find.byType(PopScope)).canPop, isFalse);
 
       await tester.tap(find.text('Cancel'));
       await tester.pump();
       expect(find.text('Cancelling…'), findsWidgets);
-      expect(
-        tester.widget<PopScope>(find.byType(PopScope)).canPop,
-        isFalse,
-      );
+      expect(tester.widget<PopScope>(find.byType(PopScope)).canPop, isFalse);
       final cancellingButton = tester.widget<TextButton>(
         find.widgetWithText(TextButton, 'Cancelling…'),
       );
@@ -281,72 +276,67 @@ void main() {
 
       expect(find.text('Generation Cancelled'), findsOneWidget);
       expect(find.text('Close'), findsOneWidget);
-      expect(
-        tester.widget<PopScope>(find.byType(PopScope)).canPop,
-        isTrue,
-      );
+      expect(tester.widget<PopScope>(find.byType(PopScope)).canPop, isTrue);
     },
   );
 
-  testWidgets(
-    'progress ticks update counts without changing the title',
-    (tester) async {
-      final controller = _DialogTestController(
-        const ThumbnailBatchProgress(
-          status: ThumbnailBatchStatus.running,
-          total: 2,
-          completed: 0,
-          generated: 0,
-          cacheHits: 0,
-          failed: 0,
-          currentName: 'first.jpg',
-        ),
-      );
-      final container = _stubContainer(controller);
-      addTearDown(container.dispose);
-      await _pumpStubDialog(tester, container);
-      expect(find.text('0 of 2 processed'), findsOneWidget);
+  testWidgets('progress ticks update counts without changing the title', (
+    tester,
+  ) async {
+    final controller = _DialogTestController(
+      const ThumbnailBatchProgress(
+        status: ThumbnailBatchStatus.running,
+        total: 2,
+        completed: 0,
+        generated: 0,
+        cacheHits: 0,
+        failed: 0,
+        currentName: 'first.jpg',
+      ),
+    );
+    final container = _stubContainer(controller);
+    addTearDown(container.dispose);
+    await _pumpStubDialog(tester, container);
+    expect(find.text('0 of 2 processed'), findsOneWidget);
 
-      // A per-item tick changes only the focused count slices; the dialog
-      // shell title stays on the running copy.
-      controller.show(
-        const ThumbnailBatchProgress(
-          status: ThumbnailBatchStatus.running,
-          total: 2,
-          completed: 1,
-          generated: 1,
-          cacheHits: 0,
-          failed: 0,
-          currentName: 'second.jpg',
-        ),
-      );
-      await tester.pump();
+    // A per-item tick changes only the focused count slices; the dialog
+    // shell title stays on the running copy.
+    controller.show(
+      const ThumbnailBatchProgress(
+        status: ThumbnailBatchStatus.running,
+        total: 2,
+        completed: 1,
+        generated: 1,
+        cacheHits: 0,
+        failed: 0,
+        currentName: 'second.jpg',
+      ),
+    );
+    await tester.pump();
 
-      expect(find.text('Generating Thumbnails'), findsOneWidget);
-      expect(find.text('1 of 2 processed'), findsOneWidget);
+    expect(find.text('Generating Thumbnails'), findsOneWidget);
+    expect(find.text('1 of 2 processed'), findsOneWidget);
 
-      controller.show(
-        const ThumbnailBatchProgress(
-          status: ThumbnailBatchStatus.completed,
-          total: 2,
-          completed: 2,
-          generated: 2,
-          cacheHits: 0,
-          failed: 0,
-        ),
-      );
-      await tester.pump();
+    controller.show(
+      const ThumbnailBatchProgress(
+        status: ThumbnailBatchStatus.completed,
+        total: 2,
+        completed: 2,
+        generated: 2,
+        cacheHits: 0,
+        failed: 0,
+      ),
+    );
+    await tester.pump();
 
-      expect(find.text('Thumbnails Ready'), findsOneWidget);
-      expect(find.text('2 of 2 processed'), findsOneWidget);
-      expect(find.text('2 generated · 0 already cached · 0 failed'),
-          findsOneWidget);
-      expect(
-        tester.widget<PopScope>(find.byType(PopScope)).canPop,
-        isTrue,
-      );
-    },
-  );
+    expect(find.text('Thumbnails Ready'), findsOneWidget);
+    expect(find.text('2 of 2 processed'), findsOneWidget);
+    expect(
+      find.text('2 generated · 0 already cached · 0 failed'),
+      findsOneWidget,
+    );
+    expect(tester.widget<PopScope>(find.byType(PopScope)).canPop, isTrue);
+  });
 
   testWidgets('completed dialog shows summary and allows dismissal', (
     tester,
@@ -389,13 +379,12 @@ void main() {
 
     expect(find.text('Thumbnails Ready'), findsOneWidget);
     expect(find.text('2 of 2 processed'), findsOneWidget);
-    expect(find.text('1 generated · 1 already cached · 0 failed'),
-        findsOneWidget);
-    expect(find.byType(LinearProgressIndicator), findsNothing);
     expect(
-      tester.widget<PopScope>(find.byType(PopScope)).canPop,
-      isTrue,
+      find.text('1 generated · 1 already cached · 0 failed'),
+      findsOneWidget,
     );
+    expect(find.byType(LinearProgressIndicator), findsNothing);
+    expect(tester.widget<PopScope>(find.byType(PopScope)).canPop, isTrue);
     expect(find.text('Close'), findsOneWidget);
 
     await tester.tap(find.text('Close'));

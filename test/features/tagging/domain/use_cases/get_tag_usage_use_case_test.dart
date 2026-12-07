@@ -21,32 +21,28 @@ void main() {
   late MockDirectoryRepository directoryRepository;
   late GetTagUsageUseCase useCase;
 
-  TagEntity tag(String id) => TagEntity(
-        id: id,
-        name: id,
-        color: 0xFF2196F3,
-        createdAt: DateTime(2024),
-      );
+  TagEntity tag(String id) =>
+      TagEntity(id: id, name: id, color: 0xFF2196F3, createdAt: DateTime(2024));
 
   MediaEntity media(String id, List<String> tagIds) => MediaEntity(
-        id: id,
-        path: '/Photos/$id.jpg',
-        name: '$id.jpg',
-        type: MediaType.image,
-        size: 1,
-        lastModified: DateTime(2024),
-        tagIds: tagIds,
-        directoryId: 'dir',
-      );
+    id: id,
+    path: '/Photos/$id.jpg',
+    name: '$id.jpg',
+    type: MediaType.image,
+    size: 1,
+    lastModified: DateTime(2024),
+    tagIds: tagIds,
+    directoryId: 'dir',
+  );
 
   DirectoryEntity directory(String id, List<String> tagIds) => DirectoryEntity(
-        id: id,
-        path: '/Photos/$id',
-        name: id,
-        thumbnailPath: null,
-        tagIds: tagIds,
-        lastModified: DateTime(2024),
-      );
+    id: id,
+    path: '/Photos/$id',
+    name: id,
+    thumbnailPath: null,
+    tagIds: tagIds,
+    lastModified: DateTime(2024),
+  );
 
   void seed({
     List<TagEntity> tags = const [],
@@ -55,8 +51,9 @@ void main() {
   }) {
     when(tagRepository.getTags()).thenAnswer((_) async => tags);
     when(mediaRepository.getAllMedia()).thenAnswer((_) async => mediaItems);
-    when(directoryRepository.getDirectories())
-        .thenAnswer((_) async => directories);
+    when(
+      directoryRepository.getDirectories(),
+    ).thenAnswer((_) async => directories);
   }
 
   setUp(() {
@@ -80,7 +77,9 @@ void main() {
           media('m1', ['beach']),
           media('m2', ['beach']),
         ],
-        directories: [directory('d1', ['beach'])],
+        directories: [
+          directory('d1', ['beach']),
+        ],
       );
 
       final usage = await useCase();
@@ -91,9 +90,12 @@ void main() {
     });
 
     test('reports an unused tag as zero rather than omitting it', () async {
-      seed(tags: [tag('beach'), tag('unused')], mediaItems: [
-        media('m1', ['beach']),
-      ]);
+      seed(
+        tags: [tag('beach'), tag('unused')],
+        mediaItems: [
+          media('m1', ['beach']),
+        ],
+      );
 
       final usage = await useCase();
 
@@ -109,7 +111,9 @@ void main() {
           media('m1', ['a', 'b']),
           media('m2', ['b']),
         ],
-        directories: [directory('d1', ['c'])],
+        directories: [
+          directory('d1', ['c']),
+        ],
       );
 
       final usage = await useCase();
@@ -140,7 +144,11 @@ void main() {
     });
 
     test('is empty when there are no tags', () async {
-      seed(mediaItems: [media('m1', ['orphan'])]);
+      seed(
+        mediaItems: [
+          media('m1', ['orphan']),
+        ],
+      );
 
       expect(await useCase(), isEmpty);
     });
@@ -151,12 +159,13 @@ void main() {
       final tagsCompleter = Completer<List<TagEntity>>();
       final mediaCompleter = Completer<List<MediaEntity>>();
       final directoriesCompleter = Completer<List<DirectoryEntity>>();
-      when(tagRepository.getTags())
-          .thenAnswer((_) => tagsCompleter.future);
-      when(mediaRepository.getAllMedia())
-          .thenAnswer((_) => mediaCompleter.future);
-      when(directoryRepository.getDirectories())
-          .thenAnswer((_) => directoriesCompleter.future);
+      when(tagRepository.getTags()).thenAnswer((_) => tagsCompleter.future);
+      when(
+        mediaRepository.getAllMedia(),
+      ).thenAnswer((_) => mediaCompleter.future);
+      when(
+        directoryRepository.getDirectories(),
+      ).thenAnswer((_) => directoriesCompleter.future);
 
       final future = useCase();
 
@@ -164,7 +173,9 @@ void main() {
       verify(mediaRepository.getAllMedia()).called(1);
       verify(directoryRepository.getDirectories()).called(1);
 
-      directoriesCompleter.complete([directory('d1', ['beach'])]);
+      directoriesCompleter.complete([
+        directory('d1', ['beach']),
+      ]);
       mediaCompleter.complete([
         media('m1', ['beach']),
         media('m2', ['beach', 'orphan']),
@@ -184,12 +195,13 @@ void main() {
       final tagsCompleter = Completer<List<TagEntity>>();
       final mediaCompleter = Completer<List<MediaEntity>>();
       final directoriesCompleter = Completer<List<DirectoryEntity>>();
-      when(tagRepository.getTags())
-          .thenAnswer((_) => tagsCompleter.future);
-      when(mediaRepository.getAllMedia())
-          .thenAnswer((_) => mediaCompleter.future);
-      when(directoryRepository.getDirectories())
-          .thenAnswer((_) => directoriesCompleter.future);
+      when(tagRepository.getTags()).thenAnswer((_) => tagsCompleter.future);
+      when(
+        mediaRepository.getAllMedia(),
+      ).thenAnswer((_) => mediaCompleter.future);
+      when(
+        directoryRepository.getDirectories(),
+      ).thenAnswer((_) => directoriesCompleter.future);
 
       final future = useCase();
 
@@ -198,8 +210,12 @@ void main() {
       verify(directoryRepository.getDirectories()).called(1);
 
       // Every started read is observed: the losers still complete normally.
-      mediaCompleter.complete([media('m1', ['beach'])]);
-      directoriesCompleter.complete([directory('d1', ['beach'])]);
+      mediaCompleter.complete([
+        media('m1', ['beach']),
+      ]);
+      directoriesCompleter.complete([
+        directory('d1', ['beach']),
+      ]);
       tagsCompleter.completeError(Exception('tags unavailable'));
 
       await expectLater(future, throwsA(isA<Exception>()));

@@ -28,8 +28,9 @@ class AppConfig {
   static const Duration defaultCacheExpiration = Duration(days: 1);
   static const Duration defaultSlideshowMinDuration = Duration(seconds: 2);
   static const Duration defaultSlideshowMaxDuration = Duration(seconds: 15);
-  static const Duration defaultSlideshowControlsHideDelay =
-      Duration(seconds: 5);
+  static const Duration defaultSlideshowControlsHideDelay = Duration(
+    seconds: 5,
+  );
 
   // File size formatting constants
   static const int kbBytes = 1024;
@@ -73,7 +74,8 @@ class AppConfig {
 
   /// Get the animation duration.
   static Duration get animationDuration {
-    final ms = _prefs?.getInt(_animationDurationKey) ??
+    final ms =
+        _prefs?.getInt(_animationDurationKey) ??
         defaultAnimationDuration.inMilliseconds;
     return Duration(milliseconds: ms);
   }
@@ -85,7 +87,8 @@ class AppConfig {
 
   /// Get the monitoring interval.
   static Duration get monitoringInterval {
-    final ms = _prefs?.getInt(_monitoringIntervalKey) ??
+    final ms =
+        _prefs?.getInt(_monitoringIntervalKey) ??
         defaultMonitoringInterval.inMilliseconds;
     return Duration(milliseconds: ms);
   }
@@ -115,7 +118,8 @@ class AppConfig {
 
   /// Get the cache expiration duration.
   static Duration get cacheExpiration {
-    final ms = _prefs?.getInt(_cacheExpirationKey) ??
+    final ms =
+        _prefs?.getInt(_cacheExpirationKey) ??
         defaultCacheExpiration.inMilliseconds;
     return Duration(milliseconds: ms);
   }
@@ -127,7 +131,8 @@ class AppConfig {
 
   /// Get the minimum slideshow duration.
   static Duration get slideshowMinDuration {
-    final ms = _prefs?.getInt(_slideshowMinDurationKey) ??
+    final ms =
+        _prefs?.getInt(_slideshowMinDurationKey) ??
         defaultSlideshowMinDuration.inMilliseconds;
     return Duration(milliseconds: ms);
   }
@@ -139,7 +144,8 @@ class AppConfig {
 
   /// Get the maximum slideshow duration.
   static Duration get slideshowMaxDuration {
-    final ms = _prefs?.getInt(_slideshowMaxDurationKey) ??
+    final ms =
+        _prefs?.getInt(_slideshowMaxDurationKey) ??
         defaultSlideshowMaxDuration.inMilliseconds;
     return Duration(milliseconds: ms);
   }
@@ -151,7 +157,8 @@ class AppConfig {
 
   /// Get the slideshow controls auto-hide delay.
   static Duration get slideshowControlsHideDelay {
-    final ms = _prefs?.getInt(_slideshowControlsHideDelayKey) ??
+    final ms =
+        _prefs?.getInt(_slideshowControlsHideDelayKey) ??
         defaultSlideshowControlsHideDelay.inMilliseconds;
     return Duration(milliseconds: ms);
   }

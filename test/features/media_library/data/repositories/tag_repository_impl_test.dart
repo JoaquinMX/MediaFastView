@@ -30,13 +30,10 @@ void main() {
 
       final result = await repository.getTags();
 
-      expect(
-        result,
-        [
-          TagEntity(id: '1', name: 'One', color: 0xFF000000, createdAt: now),
-          TagEntity(id: '2', name: 'Two', color: 0xFFFFFFFF, createdAt: now),
-        ],
-      );
+      expect(result, [
+        TagEntity(id: '1', name: 'One', color: 0xFF000000, createdAt: now),
+        TagEntity(id: '2', name: 'Two', color: 0xFFFFFFFF, createdAt: now),
+      ]);
       verify(tagDataSource.getTags()).called(1);
       verifyNoMoreInteractions(tagDataSource);
     });
@@ -53,7 +50,10 @@ void main() {
 
       final tag = await repository.getTagById('1');
 
-      expect(tag, TagEntity(id: '1', name: 'One', color: 0xFF000000, createdAt: now));
+      expect(
+        tag,
+        TagEntity(id: '1', name: 'One', color: 0xFF000000, createdAt: now),
+      );
     });
 
     test('returns null when no matching tag exists', () async {
@@ -68,7 +68,12 @@ void main() {
   group('write operations', () {
     test('createTag delegates to addTag', () async {
       final now = DateTime.now();
-      final entity = TagEntity(id: '1', name: 'One', color: 0xFF000000, createdAt: now);
+      final entity = TagEntity(
+        id: '1',
+        name: 'One',
+        color: 0xFF000000,
+        createdAt: now,
+      );
       final expectedModel = TagModel(
         id: '1',
         name: 'One',
@@ -85,7 +90,12 @@ void main() {
 
     test('updateTag delegates to updateTag on data source', () async {
       final now = DateTime.now();
-      final entity = TagEntity(id: '1', name: 'One', color: 0xFF000000, createdAt: now);
+      final entity = TagEntity(
+        id: '1',
+        name: 'One',
+        color: 0xFF000000,
+        createdAt: now,
+      );
       final expectedModel = TagModel(
         id: '1',
         name: 'One',

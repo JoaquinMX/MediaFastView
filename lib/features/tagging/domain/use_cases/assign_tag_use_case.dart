@@ -30,12 +30,10 @@ class AssignTagUseCase {
       return;
     }
 
-    final sanitizedTagIds =
-        List<String>.unmodifiable(LinkedHashSet<String>.from(tagIds));
-    await directoryRepository.updateDirectoryTags(
-      directoryId,
-      sanitizedTagIds,
+    final sanitizedTagIds = List<String>.unmodifiable(
+      LinkedHashSet<String>.from(tagIds),
     );
+    await directoryRepository.updateDirectoryTags(directoryId, sanitizedTagIds);
   }
 
   /// Replaces the tags assigned to multiple directories.
@@ -47,8 +45,9 @@ class AssignTagUseCase {
       return BatchUpdateResult.empty;
     }
 
-    final sanitizedTagIds =
-        List<String>.unmodifiable(LinkedHashSet<String>.from(tagIds));
+    final sanitizedTagIds = List<String>.unmodifiable(
+      LinkedHashSet<String>.from(tagIds),
+    );
     final sanitizedDirectoryIds = LinkedHashSet<String>.from(
       directoryIds.where((id) => id.isNotEmpty),
     );
@@ -112,8 +111,9 @@ class AssignTagUseCase {
       return BatchUpdateResult.empty;
     }
 
-    final sanitizedTagIds =
-        List<String>.unmodifiable(LinkedHashSet<String>.from(tagIds));
+    final sanitizedTagIds = List<String>.unmodifiable(
+      LinkedHashSet<String>.from(tagIds),
+    );
     final sanitizedMediaIds = LinkedHashSet<String>.from(
       mediaIds.where((id) => id.isNotEmpty),
     );

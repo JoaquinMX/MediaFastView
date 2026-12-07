@@ -8,7 +8,6 @@ import 'package:media_fast_view/features/favorites/domain/use_cases/get_favorite
 import 'get_favorites_use_case_test.mocks.dart';
 
 @GenerateMocks([FavoritesRepository])
-
 void main() {
   late MockFavoritesRepository repository;
   late GetFavoritesUseCase useCase;
@@ -20,8 +19,9 @@ void main() {
 
   group('GetFavoritesUseCase', () {
     test('returns ids from repository', () async {
-      when(repository.getFavoriteMediaIds())
-          .thenAnswer((_) async => ['one', 'two']);
+      when(
+        repository.getFavoriteMediaIds(),
+      ).thenAnswer((_) async => ['one', 'two']);
 
       final result = await useCase.execute();
 

@@ -68,8 +68,7 @@ class _CountingSavedFilterStore implements SavedFilterCollectionStore {
       _inner.deleteByProfileId(profileId);
 
   @override
-  Future<T> writeTxn<T>(Future<T> Function() action) =>
-      _inner.writeTxn(action);
+  Future<T> writeTxn<T>(Future<T> Function() action) => _inner.writeTxn(action);
 }
 
 SavedFilterEntity _entity(
@@ -132,25 +131,27 @@ void main() {
     }
   });
 
-  test('getFilterById loads the stored filter through one primary-key read',
-      () async {
-    await repository.saveFilter(
-      _entity('filter-1', required: {'tag-a'}, excluded: {'tag-b'}),
-    );
-    store.getByIdCalls = 0;
-    store.getByProfileIdCalls = 0;
+  test(
+    'getFilterById loads the stored filter through one primary-key read',
+    () async {
+      await repository.saveFilter(
+        _entity('filter-1', required: {'tag-a'}, excluded: {'tag-b'}),
+      );
+      store.getByIdCalls = 0;
+      store.getByProfileIdCalls = 0;
 
-    final found = await repository.getFilterById('filter-1');
+      final found = await repository.getFilterById('filter-1');
 
-    expect(found, isNotNull);
-    expect(found!.id, 'filter-1');
-    expect(found.name, 'Filter filter-1');
-    expect(found.definition.requiredTagIds, {'tag-a'});
-    expect(found.definition.excludedTagIds, {'tag-b'});
-    expect(found.definition.directoryPaths, {'/Photos'});
-    expect(store.getByIdCalls, 1);
-    expect(store.getByProfileIdCalls, 0);
-  });
+      expect(found, isNotNull);
+      expect(found!.id, 'filter-1');
+      expect(found.name, 'Filter filter-1');
+      expect(found.definition.requiredTagIds, {'tag-a'});
+      expect(found.definition.excludedTagIds, {'tag-b'});
+      expect(found.definition.directoryPaths, {'/Photos'});
+      expect(store.getByIdCalls, 1);
+      expect(store.getByProfileIdCalls, 0);
+    },
+  );
 
   test('getFilterById returns null for a missing id', () async {
     await repository.saveFilter(_entity('filter-1'));
@@ -183,33 +184,39 @@ void main() {
     expect(await repository.getFilterById('filter-foreign'), isNull);
   });
 
-  test('rewriteTagId rewrites all three reference sets with target dedup',
-      () async {
-    await repository.saveFilter(
-      _entity(
-        'filter-1',
-        required: {'tag-source'},
-        optional: {'tag-source', 'tag-target', 'tag-keep'},
-        excluded: {'tag-source'},
-      ),
-    );
+  test(
+    'rewriteTagId rewrites all three reference sets with target dedup',
+    () async {
+      await repository.saveFilter(
+        _entity(
+          'filter-1',
+          required: {'tag-source'},
+          optional: {'tag-source', 'tag-target', 'tag-keep'},
+          excluded: {'tag-source'},
+        ),
+      );
 
-    await repository.rewriteTagId(
-      sourceTagId: 'tag-source',
-      targetTagId: 'tag-target',
-    );
+      await repository.rewriteTagId(
+        sourceTagId: 'tag-source',
+        targetTagId: 'tag-target',
+      );
 
-    final updated = await repository.getFilterById('filter-1');
-    expect(updated, isNotNull);
-    expect(updated!.definition.requiredTagIds, {'tag-target'});
-    // The filter already named the target in `optional`: it must appear once.
-    expect(updated.definition.optionalTagIds, {'tag-target', 'tag-keep'});
-    expect(updated.definition.excludedTagIds, {'tag-target'});
-  });
+      final updated = await repository.getFilterById('filter-1');
+      expect(updated, isNotNull);
+      expect(updated!.definition.requiredTagIds, {'tag-target'});
+      // The filter already named the target in `optional`: it must appear once.
+      expect(updated.definition.optionalTagIds, {'tag-target', 'tag-keep'});
+      expect(updated.definition.excludedTagIds, {'tag-target'});
+    },
+  );
 
   test('rewriteTagId skips untouched filters and writes one batch', () async {
     await repository.saveFilter(
-      _entity('changed', required: {'tag-source'}, createdAt: DateTime.utc(2024)),
+      _entity(
+        'changed',
+        required: {'tag-source'},
+        createdAt: DateTime.utc(2024),
+      ),
     );
     await repository.saveFilter(
       _entity(
@@ -219,10 +226,12 @@ void main() {
         createdAt: DateTime.utc(2023),
       ),
     );
-    final beforeChanged = (await repository.getFilters())
-        .firstWhere((filter) => filter.id == 'changed');
-    final beforeUntouched = (await repository.getFilters())
-        .firstWhere((filter) => filter.id == 'untouched');
+    final beforeChanged = (await repository.getFilters()).firstWhere(
+      (filter) => filter.id == 'changed',
+    );
+    final beforeUntouched = (await repository.getFilters()).firstWhere(
+      (filter) => filter.id == 'untouched',
+    );
     store.putAllCalls = 0;
     store.putCalls = 0;
 
@@ -255,50 +264,53 @@ void main() {
     expect(store.putCalls, 0);
   });
 
-  test('rewriteTagId writes nothing when no filter references the tag',
-      () async {
-    await repository.saveFilter(_entity('filter-1', required: {'tag-other'}));
-    store.putAllCalls = 0;
-    store.putCalls = 0;
+  test(
+    'rewriteTagId writes nothing when no filter references the tag',
+    () async {
+      await repository.saveFilter(_entity('filter-1', required: {'tag-other'}));
+      store.putAllCalls = 0;
+      store.putCalls = 0;
 
-    await repository.rewriteTagId(
-      sourceTagId: 'tag-source',
-      targetTagId: 'tag-target',
-    );
+      await repository.rewriteTagId(
+        sourceTagId: 'tag-source',
+        targetTagId: 'tag-target',
+      );
 
-    expect(store.putAllCalls, 0);
-    expect(store.putCalls, 0);
-    expect(
-      (await repository.getFilterById('filter-1'))!
-          .definition.requiredTagIds,
-      {'tag-other'},
-    );
-  });
+      expect(store.putAllCalls, 0);
+      expect(store.putCalls, 0);
+      expect(
+        (await repository.getFilterById('filter-1'))!.definition.requiredTagIds,
+        {'tag-other'},
+      );
+    },
+  );
 
-  test('removeTagId strips the tag from every set but keeps the filters',
-      () async {
-    await repository.saveFilter(
-      _entity(
-        'filter-1',
-        required: {'tag-gone', 'tag-keep'},
-        optional: {'tag-gone'},
-        excluded: {'tag-gone'},
-      ),
-    );
-    await repository.saveFilter(_entity('other', required: {'tag-keep'}));
-    store.putAllCalls = 0;
-    store.putCalls = 0;
+  test(
+    'removeTagId strips the tag from every set but keeps the filters',
+    () async {
+      await repository.saveFilter(
+        _entity(
+          'filter-1',
+          required: {'tag-gone', 'tag-keep'},
+          optional: {'tag-gone'},
+          excluded: {'tag-gone'},
+        ),
+      );
+      await repository.saveFilter(_entity('other', required: {'tag-keep'}));
+      store.putAllCalls = 0;
+      store.putCalls = 0;
 
-    await repository.removeTagId('tag-gone');
+      await repository.removeTagId('tag-gone');
 
-    final updated = await repository.getFilterById('filter-1');
-    expect(updated, isNotNull);
-    expect(updated!.definition.requiredTagIds, {'tag-keep'});
-    expect(updated.definition.optionalTagIds, isEmpty);
-    expect(updated.definition.excludedTagIds, isEmpty);
-    // Emptied filters are kept, not deleted.
-    expect(await repository.getFilterById('other'), isNotNull);
-    expect(store.putAllCalls, 1);
-    expect(store.putCalls, 0);
-  });
+      final updated = await repository.getFilterById('filter-1');
+      expect(updated, isNotNull);
+      expect(updated!.definition.requiredTagIds, {'tag-keep'});
+      expect(updated.definition.optionalTagIds, isEmpty);
+      expect(updated.definition.excludedTagIds, isEmpty);
+      // Emptied filters are kept, not deleted.
+      expect(await repository.getFilterById('other'), isNotNull);
+      expect(store.putAllCalls, 1);
+      expect(store.putCalls, 0);
+    },
+  );
 }

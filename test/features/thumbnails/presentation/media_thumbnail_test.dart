@@ -128,10 +128,7 @@ void main() {
         longestFiniteLogicalEdge(const BoxConstraints(maxWidth: 120)),
         120,
       );
-      expect(
-        longestFiniteLogicalEdge(const BoxConstraints(maxHeight: 80)),
-        80,
-      );
+      expect(longestFiniteLogicalEdge(const BoxConstraints(maxHeight: 80)), 80);
     });
 
     test('falls back to 512 logical pixels when nothing is finite', () {
@@ -375,11 +372,9 @@ void main() {
                   height: 80,
                   child: MediaThumbnail(
                     media: _video(),
-                    placeholderBuilder: (_) => const ColoredBox(
-                      color: Colors.grey,
-                    ),
-                    errorBuilder: (_) =>
-                        const ColoredBox(color: Colors.red),
+                    placeholderBuilder: (_) =>
+                        const ColoredBox(color: Colors.grey),
+                    errorBuilder: (_) => const ColoredBox(color: Colors.red),
                   ),
                 );
               },

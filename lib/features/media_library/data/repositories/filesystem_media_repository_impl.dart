@@ -75,7 +75,9 @@ class FilesystemMediaRepositoryImpl
         path: directory.path,
         error: error.message,
       );
-      final cachedMedia = await _mediaDataSource.getMediaForDirectory(directoryId);
+      final cachedMedia = await _mediaDataSource.getMediaForDirectory(
+        directoryId,
+      );
       return cachedMedia.map(_modelToEntity).toList();
     } on PermissionError catch (error) {
       _permissionService.logPermissionEvent(
@@ -83,7 +85,9 @@ class FilesystemMediaRepositoryImpl
         path: directory.path,
         error: error.message,
       );
-      final cachedMedia = await _mediaDataSource.getMediaForDirectory(directoryId);
+      final cachedMedia = await _mediaDataSource.getMediaForDirectory(
+        directoryId,
+      );
       return cachedMedia.map(_modelToEntity).toList();
     }
   }
@@ -206,12 +210,12 @@ class FilesystemMediaRepositoryImpl
     final countsByDirectory = <String, DirectoryMediaCounts>{};
     await for (final batch in _mediaDataSource.streamMediaBatches()) {
       for (final item in batch) {
-        final previous = countsByDirectory[item.directoryId] ??
-            const DirectoryMediaCounts();
+        final previous =
+            countsByDirectory[item.directoryId] ?? const DirectoryMediaCounts();
         countsByDirectory[item.directoryId] = DirectoryMediaCounts(
           totalMediaCount: previous.totalMediaCount + 1,
-          taggedMediaCount: previous.taggedMediaCount +
-              (item.tagIds.isNotEmpty ? 1 : 0),
+          taggedMediaCount:
+              previous.taggedMediaCount + (item.tagIds.isNotEmpty ? 1 : 0),
         );
       }
     }
@@ -306,9 +310,7 @@ class FilesystemMediaRepositoryImpl
       );
 
       // Filter to only include media with matching IDs
-      result.addAll(
-        directoryMedia.where((media) => idSet.contains(media.id)),
-      );
+      result.addAll(directoryMedia.where((media) => idSet.contains(media.id)));
     }
 
     return result;
@@ -641,8 +643,7 @@ class FilesystemMediaRepositoryImpl
         final stack = <String>[root.path];
         while (stack.isNotEmpty) {
           final current = stack.removeLast();
-          if (folders.length >
-              FilesystemMediaDataSource.maxEnumeratedFolders) {
+          if (folders.length > FilesystemMediaDataSource.maxEnumeratedFolders) {
             LoggingService.instance.warning(
               '[MediaCache] Stopped enumerating "${root.path}" early: '
               'folder bound reached',
@@ -651,9 +652,9 @@ class FilesystemMediaRepositoryImpl
           }
           late final List<FileSystemEntity> children;
           try {
-            children = await Directory(current)
-                .list(recursive: false, followLinks: false)
-                .toList();
+            children = await Directory(
+              current,
+            ).list(recursive: false, followLinks: false).toList();
           } on FileSystemException catch (error) {
             LoggingService.instance.warning(
               '[MediaCache] Stopped enumerating "$current" early: '

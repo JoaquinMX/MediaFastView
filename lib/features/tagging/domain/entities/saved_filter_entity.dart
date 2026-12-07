@@ -42,8 +42,11 @@ class SavedFilterDefinition {
       excludedTagIds.isEmpty &&
       directoryPaths.isEmpty;
 
-  Iterable<String> get allTagIds =>
-      [...requiredTagIds, ...optionalTagIds, ...excludedTagIds];
+  Iterable<String> get allTagIds => [
+    ...requiredTagIds,
+    ...optionalTagIds,
+    ...excludedTagIds,
+  ];
 
   SavedFilterDefinition copyWith({
     Set<String>? requiredTagIds,
@@ -77,13 +80,13 @@ class SavedFilterDefinition {
 
   @override
   int get hashCode => Object.hash(
-        filterMode,
-        mediaTypeFilter,
-        Object.hashAllUnordered(requiredTagIds),
-        Object.hashAllUnordered(optionalTagIds),
-        Object.hashAllUnordered(excludedTagIds),
-        Object.hashAllUnordered(directoryPaths),
-      );
+    filterMode,
+    mediaTypeFilter,
+    Object.hashAllUnordered(requiredTagIds),
+    Object.hashAllUnordered(optionalTagIds),
+    Object.hashAllUnordered(excludedTagIds),
+    Object.hashAllUnordered(directoryPaths),
+  );
 
   @override
   String toString() =>

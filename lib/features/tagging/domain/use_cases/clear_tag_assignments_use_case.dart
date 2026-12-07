@@ -19,9 +19,9 @@ class ClearTagAssignmentsException implements Exception {
 
   /// Every failed item ID across both batches.
   List<String> get failedIds => <String>[
-        ...directoryFailures.keys,
-        ...mediaFailures.keys,
-      ];
+    ...directoryFailures.keys,
+    ...mediaFailures.keys,
+  ];
 
   @override
   String toString() {
@@ -75,8 +75,9 @@ class ClearTagAssignmentsUseCase {
     }
     BatchUpdateResult? directoryResult;
     if (directoryPayload.isNotEmpty) {
-      directoryResult =
-          await directoryRepository.updateDirectoryTagsBatch(directoryPayload);
+      directoryResult = await directoryRepository.updateDirectoryTagsBatch(
+        directoryPayload,
+      );
     }
 
     BatchUpdateResult? mediaResult;
@@ -89,8 +90,7 @@ class ClearTagAssignmentsUseCase {
       }
 
       if (mediaPayload.isNotEmpty) {
-        mediaResult =
-            await mediaRepository.updateMediaTagsBatch(mediaPayload);
+        mediaResult = await mediaRepository.updateMediaTagsBatch(mediaPayload);
       }
     }
 

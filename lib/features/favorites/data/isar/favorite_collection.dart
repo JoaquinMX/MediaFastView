@@ -26,8 +26,7 @@ Id favoriteCollectionId(
   String profileId,
   String itemId,
   FavoriteItemType type,
-) =>
-    isarIdFromKey(favoriteKey(profileId, itemId, type));
+) => isarIdFromKey(favoriteKey(profileId, itemId, type));
 
 /// Isar collection representing a favorite item stored by the user.
 @collection

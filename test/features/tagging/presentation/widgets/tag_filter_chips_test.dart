@@ -58,10 +58,7 @@ class _FilterHarnessState extends State<_FilterHarness> {
 bool _chipSelected(WidgetTester tester, String label) {
   return tester
       .widget<TagChip>(
-        find.ancestor(
-          of: find.text(label),
-          matching: find.byType(TagChip),
-        ),
+        find.ancestor(of: find.text(label), matching: find.byType(TagChip)),
       )
       .selected;
 }
@@ -84,11 +81,10 @@ void main() {
     ),
   ];
 
-  testWidgets('TagFilterChips wires overflow and selection through the strip',
-      (tester) async {
-    await tester.pumpWidget(
-      _FilterHarness(tags: tags, maxChipsToShow: 1),
-    );
+  testWidgets('TagFilterChips wires overflow and selection through the strip', (
+    tester,
+  ) async {
+    await tester.pumpWidget(_FilterHarness(tags: tags, maxChipsToShow: 1));
     await tester.pumpAndSettle();
 
     // Two tags with one shown inline: TagFilterChips must pass the cap
@@ -120,8 +116,7 @@ void main() {
     expect(_chipSelected(tester, 'Tag One'), isTrue);
   });
 
-  testWidgets('TagFilterChips handles loading state',
-      (tester) async {
+  testWidgets('TagFilterChips handles loading state', (tester) async {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
@@ -145,8 +140,9 @@ void main() {
     expect(find.byType(SelectableTagChipStrip), findsNothing);
   });
 
-  testWidgets('TagFilterChips selects and deselects with ordered callbacks',
-      (tester) async {
+  testWidgets('TagFilterChips selects and deselects with ordered callbacks', (
+    tester,
+  ) async {
     await tester.pumpWidget(_FilterHarness(tags: tags));
     await tester.pumpAndSettle();
 

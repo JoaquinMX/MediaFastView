@@ -59,12 +59,15 @@ void main() {
         }
       });
 
-      test('getDocumentsDirectory returns null when platform not supported', () async {
-        if (!Platform.isMacOS && !Platform.isIOS) {
-          final docsDir = await platformService.getDocumentsDirectory();
-          expect(docsDir, isNull);
-        }
-      });
+      test(
+        'getDocumentsDirectory returns null when platform not supported',
+        () async {
+          if (!Platform.isMacOS && !Platform.isIOS) {
+            final docsDir = await platformService.getDocumentsDirectory();
+            expect(docsDir, isNull);
+          }
+        },
+      );
 
       test('getTemporaryDirectory returns valid non-empty path', () async {
         final tempDir = await platformService.getTemporaryDirectory();
@@ -114,7 +117,12 @@ void main() {
       });
 
       test('joinPaths joins four parts correctly', () {
-        final result = platformService.joinPaths('part1', 'part2', 'part3', 'part4');
+        final result = platformService.joinPaths(
+          'part1',
+          'part2',
+          'part3',
+          'part4',
+        );
         expect(
           result,
           'part1${Platform.pathSeparator}part2${Platform.pathSeparator}part3${Platform.pathSeparator}part4',
@@ -122,7 +130,12 @@ void main() {
       });
 
       test('joinPaths skips null optional parts', () {
-        final result = platformService.joinPaths('part1', 'part2', null, 'part4');
+        final result = platformService.joinPaths(
+          'part1',
+          'part2',
+          null,
+          'part4',
+        );
         expect(
           result,
           'part1${Platform.pathSeparator}part2${Platform.pathSeparator}part4',

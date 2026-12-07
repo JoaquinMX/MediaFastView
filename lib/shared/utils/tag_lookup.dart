@@ -51,9 +51,7 @@ class TagLookup {
     try {
       final tags = await _tagRepository.getTags();
       _cachedTags = List<TagEntity>.unmodifiable(tags);
-      _tagsById = {
-        for (final tag in _cachedTags!) tag.id: tag,
-      };
+      _tagsById = {for (final tag in _cachedTags!) tag.id: tag};
     } catch (error, stackTrace) {
       LoggingService.instance.error('Failed to load tag cache: $error');
       LoggingService.instance.debug('Tag cache load stack trace: $stackTrace');
@@ -61,4 +59,3 @@ class TagLookup {
     }
   }
 }
-

@@ -78,7 +78,11 @@ _StripHarnessState _harnessOf(WidgetTester tester) =>
     tester.state<_StripHarnessState>(find.byType(_StripHarness));
 
 void main() {
-  final tags = [_tag('t1', 'Tag One'), _tag('t2', 'Tag Two'), _tag('t3', 'Tag Three')];
+  final tags = [
+    _tag('t1', 'Tag One'),
+    _tag('t2', 'Tag Two'),
+    _tag('t3', 'Tag Three'),
+  ];
 
   Future<void> pumpHarness(
     WidgetTester tester, {

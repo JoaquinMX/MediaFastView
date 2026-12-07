@@ -160,8 +160,7 @@ class _RecordingFileOperationsRepository implements FileOperationsRepository {
   }
 
   @override
-  dynamic noSuchMethod(Invocation invocation) =>
-      super.noSuchMethod(invocation);
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 /// The reconciler is exercised in its own suite; here it only has to exist, so
@@ -202,7 +201,7 @@ IsarMediaDataSource _inMemoryMediaDataSource() {
 
 class _FakeDirectoryRepository implements DirectoryRepository {
   _FakeDirectoryRepository(this._byId, {List<DirectoryEntity>? all})
-      : _all = all ?? _byId.values.toList();
+    : _all = all ?? _byId.values.toList();
 
   final Map<String, DirectoryEntity> _byId;
   final List<DirectoryEntity> _all;
@@ -214,8 +213,7 @@ class _FakeDirectoryRepository implements DirectoryRepository {
   Future<List<DirectoryEntity>> getDirectories() async => _all;
 
   @override
-  dynamic noSuchMethod(Invocation invocation) =>
-      super.noSuchMethod(invocation);
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 class _FakeFavoritesRepository implements FavoritesRepository {
@@ -231,8 +229,7 @@ class _FakeFavoritesRepository implements FavoritesRepository {
   Future<bool> isFavorite(
     String itemId, {
     FavoriteItemType type = FavoriteItemType.media,
-  }) async =>
-      favoriteIds?.contains(itemId) ?? favorite;
+  }) async => favoriteIds?.contains(itemId) ?? favorite;
 
   @override
   Future<void> removeFavorite(String itemId) async {
@@ -240,8 +237,7 @@ class _FakeFavoritesRepository implements FavoritesRepository {
   }
 
   @override
-  dynamic noSuchMethod(Invocation invocation) =>
-      super.noSuchMethod(invocation);
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 /// Delegates persistence to an inner source but streams one page of a
@@ -259,8 +255,7 @@ class _PartialStreamMediaSource extends IsarMediaDataSource {
   Future<List<MediaModel>> getMedia() => _inner.getMedia();
 
   @override
-  Future<void> upsertMedia(List<MediaModel> media) =>
-      _inner.upsertMedia(media);
+  Future<void> upsertMedia(List<MediaModel> media) => _inner.upsertMedia(media);
 
   @override
   Future<List<MediaModel>> getMediaUnderPath(String directoryPath) =>
@@ -406,7 +401,6 @@ void main() {
     ]);
   }
 
-
   test('does not delete when deleteFromSource is disabled', () async {
     final viewModel = buildViewModel();
 
@@ -421,20 +415,17 @@ void main() {
   // itself is gated, never the Isar-purge or favorites-cleanup assertions.
 
   group('purging the cached row', () {
-    test(
-      'a deleted file stops being cached',
-      () async {
-        final media = _media();
-        await seed([media]);
+    test('a deleted file stops being cached', () async {
+      final media = _media();
+      await seed([media]);
 
-        await buildViewModel().deleteMedia(media, deleteFromSource: true);
+      await buildViewModel().deleteMedia(media, deleteFromSource: true);
 
-        // Nothing rescans the directory any more, so the row would otherwise
-        // linger: still counted in the folder badges, still matched by tag
-        // filters, still listed on the tags screen.
-        expect(await mediaDataSource.getMedia(), isEmpty);
-      },
-    );
+      // Nothing rescans the directory any more, so the row would otherwise
+      // linger: still counted in the folder badges, still matched by tag
+      // filters, still listed on the tags screen.
+      expect(await mediaDataSource.getMedia(), isEmpty);
+    });
 
     test(
       'deleting a directory also stops caching everything under it',
@@ -460,36 +451,30 @@ void main() {
       },
     );
 
-    test(
-      'a delete that failed leaves the row alone',
-      () async {
-        final media = _media();
-        await seed([media]);
-        repo.failures[media.path] = 'permission denied';
+    test('a delete that failed leaves the row alone', () async {
+      final media = _media();
+      await seed([media]);
+      repo.failures[media.path] = 'permission denied';
 
-        await buildViewModel().deleteMedia(media, deleteFromSource: true);
+      await buildViewModel().deleteMedia(media, deleteFromSource: true);
 
-        expect(await mediaDataSource.getMedia(), hasLength(1));
-      },
-    );
+      expect(await mediaDataSource.getMedia(), hasLength(1));
+    });
 
-    test(
-      'a batch delete stops caching every item that made it',
-      () async {
-        final gone = _file('gone.jpg');
-        final stays = _file('stays.jpg');
-        await seed([gone, stays]);
-        repo.failures[stays.path] = 'permission denied';
+    test('a batch delete stops caching every item that made it', () async {
+      final gone = _file('gone.jpg');
+      final stays = _file('stays.jpg');
+      await seed([gone, stays]);
+      repo.failures[stays.path] = 'permission denied';
 
-        await buildViewModel().deleteMediaBatch(
-          [gone, stays],
-          deleteFromSource: true,
-        );
+      await buildViewModel().deleteMediaBatch([
+        gone,
+        stays,
+      ], deleteFromSource: true);
 
-        final remaining = await mediaDataSource.getMedia();
-        expect(remaining.map((m) => m.id), ['stays.jpg']);
-      },
-    );
+      final remaining = await mediaDataSource.getMedia();
+      expect(remaining.map((m) => m.id), ['stays.jpg']);
+    });
   });
 
   test(
@@ -533,19 +518,16 @@ void main() {
     },
   );
 
-  test(
-    'skips favorite cleanup when the item is not favorited',
-    () async {
-      favoritesRepo.favorite = false;
-      final viewModel = buildViewModel();
+  test('skips favorite cleanup when the item is not favorited', () async {
+    favoritesRepo.favorite = false;
+    final viewModel = buildViewModel();
 
-      await viewModel.deleteMedia(_media(), deleteFromSource: true);
+    await viewModel.deleteMedia(_media(), deleteFromSource: true);
 
-      expect(repo.deleteFileCalls, 1);
-      expect(favoritesRepo.removedIds, isEmpty);
-      expect(viewModel.debugState, isA<FileOperationsSuccess>());
-    },
-  );
+    expect(repo.deleteFileCalls, 1);
+    expect(favoritesRepo.removedIds, isEmpty);
+    expect(viewModel.debugState, isA<FileOperationsSuccess>());
+  });
 
   test(
     'falls back to the enclosing tracked root bookmark for a subdirectory',
@@ -588,21 +570,23 @@ void main() {
   );
 
   group('deleteMediaBatch', () {
-    test('deletes nothing and reports every id when disabled in settings',
-        () async {
-      final viewModel = buildViewModel();
-      final items = [_file('a.jpg'), _file('b.jpg')];
+    test(
+      'deletes nothing and reports every id when disabled in settings',
+      () async {
+        final viewModel = buildViewModel();
+        final items = [_file('a.jpg'), _file('b.jpg')];
 
-      final result = await viewModel.deleteMediaBatch(
-        items,
-        deleteFromSource: false,
-      );
+        final result = await viewModel.deleteMediaBatch(
+          items,
+          deleteFromSource: false,
+        );
 
-      expect(repo.deletedPaths, isEmpty);
-      expect(result.hasSuccesses, isFalse);
-      expect(result.failureReasons.keys, {'a.jpg', 'b.jpg'});
-      expect(viewModel.debugState, isA<FileOperationsError>());
-    });
+        expect(repo.deletedPaths, isEmpty);
+        expect(result.hasSuccesses, isFalse);
+        expect(result.failureReasons.keys, {'a.jpg', 'b.jpg'});
+        expect(viewModel.debugState, isA<FileOperationsError>());
+      },
+    );
 
     test(
       'moves every selected item to Trash with the enclosing bookmark',
@@ -678,56 +662,50 @@ void main() {
       },
     );
 
-    test(
-      'records a mid-batch failure and still deletes the rest',
-      () async {
-        repo.failures['/library/b.jpg'] = 'permission denied';
-        final viewModel = buildViewModel();
-        final items = [_file('a.jpg'), _file('b.jpg'), _file('c.jpg')];
+    test('records a mid-batch failure and still deletes the rest', () async {
+      repo.failures['/library/b.jpg'] = 'permission denied';
+      final viewModel = buildViewModel();
+      final items = [_file('a.jpg'), _file('b.jpg'), _file('c.jpg')];
 
-        final result = await viewModel.deleteMediaBatch(
-          items,
-          deleteFromSource: true,
-        );
+      final result = await viewModel.deleteMediaBatch(
+        items,
+        deleteFromSource: true,
+      );
 
-        expect(repo.deletedPaths, ['/library/a.jpg', '/library/c.jpg']);
-        expect(result.successfulIds, ['a.jpg', 'c.jpg']);
-        expect(result.failureReasons.keys, ['b.jpg']);
-        expect(result.failureReasons['b.jpg'], contains('permission denied'));
-        expect(favoritesRepo.removedIds, isNot(contains('b.jpg')));
-        expect(viewModel.debugState, isA<FileOperationsSuccess>());
-        expect(
-          (viewModel.debugState as FileOperationsSuccess).message,
-          'Moved 2 items to Trash, 1 failed',
-        );
-      },
-    );
+      expect(repo.deletedPaths, ['/library/a.jpg', '/library/c.jpg']);
+      expect(result.successfulIds, ['a.jpg', 'c.jpg']);
+      expect(result.failureReasons.keys, ['b.jpg']);
+      expect(result.failureReasons['b.jpg'], contains('permission denied'));
+      expect(favoritesRepo.removedIds, isNot(contains('b.jpg')));
+      expect(viewModel.debugState, isA<FileOperationsSuccess>());
+      expect(
+        (viewModel.debugState as FileOperationsSuccess).message,
+        'Moved 2 items to Trash, 1 failed',
+      );
+    });
 
-    test(
-      'nested items fail when the folder that covers them fails',
-      () async {
-        repo.failures['/library/vacation'] = 'permission denied';
-        final viewModel = buildViewModel();
-        final items = [
-          _directoryMedia('vacation', '/library/vacation'),
-          _file('nested.jpg', path: '/library/vacation/nested.jpg'),
-        ];
+    test('nested items fail when the folder that covers them fails', () async {
+      repo.failures['/library/vacation'] = 'permission denied';
+      final viewModel = buildViewModel();
+      final items = [
+        _directoryMedia('vacation', '/library/vacation'),
+        _file('nested.jpg', path: '/library/vacation/nested.jpg'),
+      ];
 
-        final result = await viewModel.deleteMediaBatch(
-          items,
-          deleteFromSource: true,
-        );
+      final result = await viewModel.deleteMediaBatch(
+        items,
+        deleteFromSource: true,
+      );
 
-        expect(repo.deletedPaths, isEmpty);
-        expect(result.hasSuccesses, isFalse);
-        expect(result.failureReasons.keys, containsAll(<String>[
-          'vacation',
-          'nested.jpg',
-        ]));
-        expect(favoritesRepo.removedIds, isEmpty);
-        expect(viewModel.debugState, isA<FileOperationsError>());
-      },
-    );
+      expect(repo.deletedPaths, isEmpty);
+      expect(result.hasSuccesses, isFalse);
+      expect(
+        result.failureReasons.keys,
+        containsAll(<String>['vacation', 'nested.jpg']),
+      );
+      expect(favoritesRepo.removedIds, isEmpty);
+      expect(viewModel.debugState, isA<FileOperationsError>());
+    });
   });
 
   group('transferMedia', () {
@@ -758,22 +736,19 @@ void main() {
       },
     );
 
-    test(
-      'prefers the bookmark handed in by the destination picker',
-      () async {
-        final viewModel = buildViewModel();
+    test('prefers the bookmark handed in by the destination picker', () async {
+      final viewModel = buildViewModel();
 
-        await viewModel.transferMedia(
-          _file('image.jpg'),
-          destinationDirectoryPath: '/elsewhere',
-          destinationBookmarkData: 'picked-bookmark',
-          mode: TransferMode.copy,
-        );
+      await viewModel.transferMedia(
+        _file('image.jpg'),
+        destinationDirectoryPath: '/elsewhere',
+        destinationBookmarkData: 'picked-bookmark',
+        mode: TransferMode.copy,
+      );
 
-        expect(repo.transfers.single.destinationBookmark, 'picked-bookmark');
-        expect(repo.transfers.single.mode, TransferMode.copy);
-      },
-    );
+      expect(repo.transfers.single.destinationBookmark, 'picked-bookmark');
+      expect(repo.transfers.single.mode, TransferMode.copy);
+    });
 
     test(
       'refuses a destination no bookmark covers, without touching the disk',
@@ -819,25 +794,22 @@ void main() {
       },
     );
 
-    test(
-      'retrying after a conflict asks for the keep-both rename',
-      () async {
-        repo.conflictOnNextTransfer = '/library/trips/image.jpg';
-        final viewModel = buildViewModel();
+    test('retrying after a conflict asks for the keep-both rename', () async {
+      repo.conflictOnNextTransfer = '/library/trips/image.jpg';
+      final viewModel = buildViewModel();
 
-        await viewModel.transferMedia(
-          _file('image.jpg'),
-          destinationDirectoryPath: '/library/trips',
-          destinationBookmarkData: 'bookmark',
-          mode: TransferMode.move,
-          conflictStrategy: ConflictStrategy.keepBoth,
-        );
+      await viewModel.transferMedia(
+        _file('image.jpg'),
+        destinationDirectoryPath: '/library/trips',
+        destinationBookmarkData: 'bookmark',
+        mode: TransferMode.move,
+        conflictStrategy: ConflictStrategy.keepBoth,
+      );
 
-        // keepBoth never conflicts: the native side renames instead of failing.
-        expect(repo.transfers.single.strategy, ConflictStrategy.keepBoth);
-        expect(viewModel.debugState, isA<FileOperationsTransferSuccess>());
-      },
-    );
+      // keepBoth never conflicts: the native side renames instead of failing.
+      expect(repo.transfers.single.strategy, ConflictStrategy.keepBoth);
+      expect(viewModel.debugState, isA<FileOperationsTransferSuccess>());
+    });
 
     test('is rejected off macOS, without touching the disk', () async {
       final viewModel = buildViewModel(isMacOS: false);
@@ -865,96 +837,83 @@ void main() {
   });
 
   group('chunked delete cleanup (P5)', () {
-    test(
-      'purges hundreds of descendants in bounded chunks',
-      () async {
-        final viewModel = buildViewModel();
-        final folder = _directoryMedia('vacation', '/library/vacation');
-        final children = <MediaEntity>[
-          for (var i = 0; i < 300; i++)
-            _file('nested_$i.jpg', path: '/library/vacation/nested_$i.jpg'),
-        ];
-        final bystander = _file('keep.jpg', path: '/library/keep.jpg');
-        await seed([folder, ...children, bystander]);
-        favoritesRepo.favoriteIds = {'vacation'};
-        final generationBefore = mediaDataSource.generation;
+    test('purges hundreds of descendants in bounded chunks', () async {
+      final viewModel = buildViewModel();
+      final folder = _directoryMedia('vacation', '/library/vacation');
+      final children = <MediaEntity>[
+        for (var i = 0; i < 300; i++)
+          _file('nested_$i.jpg', path: '/library/vacation/nested_$i.jpg'),
+      ];
+      final bystander = _file('keep.jpg', path: '/library/keep.jpg');
+      await seed([folder, ...children, bystander]);
+      favoritesRepo.favoriteIds = {'vacation'};
+      final generationBefore = mediaDataSource.generation;
 
-        await viewModel.deleteMedia(folder, deleteFromSource: true);
+      await viewModel.deleteMedia(folder, deleteFromSource: true);
 
-        final remaining = await mediaDataSource.getMedia();
-        expect(
-          remaining.map((m) => m.id),
-          ['keep.jpg'],
-          reason: 'every descendant row is purged, nothing else',
-        );
-        // Trash channel call order: exactly one directory delete for the
-        // folder root — the 300 descendants ride along with their parent and
-        // are never trashed individually.
-        expect(repo.deleteDirCalls, 1);
-        expect(repo.deleteFileCalls, 0);
-        expect(repo.deletedPaths, <String>['/library/vacation']);
-        // The cache mutation is published through the generation marker.
-        expect(mediaDataSource.generation, greaterThan(generationBefore));
-        // A single directory delete cleans its own favorite; covered children
-        // are cleaned through the batch path (see below).
-        expect(favoritesRepo.removedIds, ['vacation']);
-        expect(viewModel.state, isA<FileOperationsSuccess>());
-      },
-    );
+      final remaining = await mediaDataSource.getMedia();
+      expect(remaining.map((m) => m.id), [
+        'keep.jpg',
+      ], reason: 'every descendant row is purged, nothing else');
+      // Trash channel call order: exactly one directory delete for the
+      // folder root — the 300 descendants ride along with their parent and
+      // are never trashed individually.
+      expect(repo.deleteDirCalls, 1);
+      expect(repo.deleteFileCalls, 0);
+      expect(repo.deletedPaths, <String>['/library/vacation']);
+      // The cache mutation is published through the generation marker.
+      expect(mediaDataSource.generation, greaterThan(generationBefore));
+      // A single directory delete cleans its own favorite; covered children
+      // are cleaned through the batch path (see below).
+      expect(favoritesRepo.removedIds, ['vacation']);
+      expect(viewModel.state, isA<FileOperationsSuccess>());
+    });
 
-    test(
-      'a failed folder delete leaves every descendant cached',
-      () async {
-        final folder = _directoryMedia('vacation', '/library/vacation');
-        final child = _file('nested.jpg', path: '/library/vacation/nested.jpg');
-        await seed([folder, child]);
-        favoritesRepo.favoriteIds = {'vacation', 'nested.jpg'};
-        repo.failures['/library/vacation'] = 'permission denied';
+    test('a failed folder delete leaves every descendant cached', () async {
+      final folder = _directoryMedia('vacation', '/library/vacation');
+      final child = _file('nested.jpg', path: '/library/vacation/nested.jpg');
+      await seed([folder, child]);
+      favoritesRepo.favoriteIds = {'vacation', 'nested.jpg'};
+      repo.failures['/library/vacation'] = 'permission denied';
 
-        final result = await buildViewModel().deleteMediaBatch(
-          [folder, child],
-          deleteFromSource: true,
-        );
+      final result = await buildViewModel().deleteMediaBatch([
+        folder,
+        child,
+      ], deleteFromSource: true);
 
-        // The parent covers the child, and the parent failed: both fail and
-        // neither is cleaned up.
-        expect(result.hasSuccesses, isFalse);
-        expect(
-          result.failureReasons.keys,
-          containsAll(['vacation', 'nested.jpg']),
-        );
-        final remaining = await mediaDataSource.getMedia();
-        expect(remaining, hasLength(2));
-        expect(favoritesRepo.removedIds, isEmpty);
-      },
-    );
+      // The parent covers the child, and the parent failed: both fail and
+      // neither is cleaned up.
+      expect(result.hasSuccesses, isFalse);
+      expect(
+        result.failureReasons.keys,
+        containsAll(['vacation', 'nested.jpg']),
+      );
+      final remaining = await mediaDataSource.getMedia();
+      expect(remaining, hasLength(2));
+      expect(favoritesRepo.removedIds, isEmpty);
+    });
 
-    test(
-      'a batch cleans only what was actually trashed',
-      () async {
-        final folder = _directoryMedia('gone', '/library/gone');
-        final nested = _file('inner.jpg', path: '/library/gone/inner.jpg');
-        final stays = _file('stays.jpg', path: '/library/stays.jpg');
-        await seed([folder, nested, stays]);
-        favoritesRepo.favoriteIds = {'gone', 'inner.jpg', 'stays.jpg'};
-        repo.failures['/library/stays.jpg'] = 'permission denied';
+    test('a batch cleans only what was actually trashed', () async {
+      final folder = _directoryMedia('gone', '/library/gone');
+      final nested = _file('inner.jpg', path: '/library/gone/inner.jpg');
+      final stays = _file('stays.jpg', path: '/library/stays.jpg');
+      await seed([folder, nested, stays]);
+      favoritesRepo.favoriteIds = {'gone', 'inner.jpg', 'stays.jpg'};
+      repo.failures['/library/stays.jpg'] = 'permission denied';
 
-        final result = await buildViewModel().deleteMediaBatch(
-          [folder, nested, stays],
-          deleteFromSource: true,
-        );
+      final result = await buildViewModel().deleteMediaBatch([
+        folder,
+        nested,
+        stays,
+      ], deleteFromSource: true);
 
-        expect(
-          result.successfulIds,
-          containsAll(['gone', 'inner.jpg']),
-        );
-        expect(result.failureReasons.keys, ['stays.jpg']);
-        final remaining = await mediaDataSource.getMedia();
-        expect(remaining.map((m) => m.id), ['stays.jpg']);
-        expect(favoritesRepo.removedIds, containsAll(['gone', 'inner.jpg']));
-        expect(favoritesRepo.removedIds, isNot(contains('stays.jpg')));
-      },
-    );
+      expect(result.successfulIds, containsAll(['gone', 'inner.jpg']));
+      expect(result.failureReasons.keys, ['stays.jpg']);
+      final remaining = await mediaDataSource.getMedia();
+      expect(remaining.map((m) => m.id), ['stays.jpg']);
+      expect(favoritesRepo.removedIds, containsAll(['gone', 'inner.jpg']));
+      expect(favoritesRepo.removedIds, isNot(contains('stays.jpg')));
+    });
 
     test(
       'a failing stream falls back chunked without re-queueing flushed ids',

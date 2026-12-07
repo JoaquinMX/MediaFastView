@@ -25,8 +25,8 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
     Directory? rootDirectory,
     Future<Directory> Function()? directoryResolver,
     this.maximumEntries = 32,
-    @visibleForTesting Future<String> Function(Map<String, dynamic>)?
-    encodeForTest,
+    @visibleForTesting
+    Future<String> Function(Map<String, dynamic>)? encodeForTest,
   }) : assert(maximumEntries > 0),
        _rootDirectory = rootDirectory,
        _directoryResolver = directoryResolver ?? getApplicationSupportDirectory,
@@ -170,11 +170,7 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
     return clearProfile(profileId);
   }
 
-  Future<Object?> _read(
-    String profileId,
-    String path,
-    int? timestampMs,
-  ) async {
+  Future<Object?> _read(String profileId, String path, int? timestampMs) async {
     if (_deletedProfiles.contains(profileId)) {
       return null;
     }
@@ -345,10 +341,7 @@ class SimilarMediaCacheStore implements MediaAnalysisCache {
 
   int get _volatileFailureLimit => maximumEntries * 4;
 
-  void _rememberVolatileFailure(
-    String key,
-    SimilarMediaCachedFailure failure,
-  ) {
+  void _rememberVolatileFailure(String key, SimilarMediaCachedFailure failure) {
     _volatileFailures.remove(key);
     _volatileFailures[key] = failure;
     _enforceVolatileFailureBound();
@@ -600,21 +593,22 @@ SimilarMediaCachedFailure _cloneFailure(SimilarMediaCachedFailure value) {
   );
 }
 
-Map<String, dynamic> _descriptionToJson(SimilarMediaCachedDescription value) => {
-  'version': 1,
-  'kind': 'description',
-  'path': p.normalize(p.absolute(value.path)),
-  'fingerprint': value.fingerprint,
-  'recipe': value.recipe,
-  'timestampMs': value.timestampMs,
-  'durationMs': value.descriptor.durationMs,
-  'visualDescriptors': value.descriptor.visualDescriptors
-      .map(base64Encode)
-      .toList(),
-  'frameTimestampsMs': value.descriptor.frameTimestampsMs,
-  'frameSubjects': value.descriptor.frameSubjects,
-  'subjects': value.descriptor.subjects,
-};
+Map<String, dynamic> _descriptionToJson(SimilarMediaCachedDescription value) =>
+    {
+      'version': 1,
+      'kind': 'description',
+      'path': p.normalize(p.absolute(value.path)),
+      'fingerprint': value.fingerprint,
+      'recipe': value.recipe,
+      'timestampMs': value.timestampMs,
+      'durationMs': value.descriptor.durationMs,
+      'visualDescriptors': value.descriptor.visualDescriptors
+          .map(base64Encode)
+          .toList(),
+      'frameTimestampsMs': value.descriptor.frameTimestampsMs,
+      'frameSubjects': value.descriptor.frameSubjects,
+      'subjects': value.descriptor.subjects,
+    };
 
 SimilarMediaCachedDescription? _descriptionFromJson(Map<String, dynamic> row) {
   try {

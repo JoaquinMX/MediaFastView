@@ -267,67 +267,57 @@ void main() {
     },
   );
 
-  test(
-    'reads directories first, then overlaps the snapshot reads',
-    () async {
-      final root = _root('/lib');
-      final tagged = _media('m1', '/lib/a', 'IMG1.jpg', tagIds: ['t-family']);
-      final directories = _LocalDirectoryRepository(const [])
-        ..gate = Completer<List<DirectoryEntity>>();
-      final media = _LocalMediaRepository(const [])
-        ..gate = Completer<List<MediaEntity>>();
-      final favorites = _LocalFavoritesRepository(const [])
-        ..gate = Completer<List<FavoriteEntity>>();
-      final tags = _LocalTagRepository(const [])
-        ..gate = Completer<List<TagEntity>>();
+  test('reads directories first, then overlaps the snapshot reads', () async {
+    final root = _root('/lib');
+    final tagged = _media('m1', '/lib/a', 'IMG1.jpg', tagIds: ['t-family']);
+    final directories = _LocalDirectoryRepository(const [])
+      ..gate = Completer<List<DirectoryEntity>>();
+    final media = _LocalMediaRepository(const [])
+      ..gate = Completer<List<MediaEntity>>();
+    final favorites = _LocalFavoritesRepository(const [])
+      ..gate = Completer<List<FavoriteEntity>>();
+    final tags = _LocalTagRepository(const [])
+      ..gate = Completer<List<TagEntity>>();
 
-      final pending = makeUseCase(
-        media: media,
-        directories: directories,
-        favorites: favorites,
-        tags: tags,
-      )();
+    final pending = makeUseCase(
+      media: media,
+      directories: directories,
+      favorites: favorites,
+      tags: tags,
+    )();
 
-      await _waitFor(() => directories.started);
-      expect(directories.started, isTrue);
-      // getDirectories gates the rest: it must finish before the snapshot
-      // phase is even entered (migration runs there).
-      expect(media.started, isFalse);
-      expect(favorites.started, isFalse);
-      expect(tags.started, isFalse);
+    await _waitFor(() => directories.started);
+    expect(directories.started, isTrue);
+    // getDirectories gates the rest: it must finish before the snapshot
+    // phase is even entered (migration runs there).
+    expect(media.started, isFalse);
+    expect(favorites.started, isFalse);
+    expect(tags.started, isFalse);
 
-      directories.complete([root]);
-      await _waitFor(
-        () => media.started && favorites.started && tags.started,
-      );
-      // All three snapshot reads are in flight while none has completed:
-      // a single concurrent phase, not three serial waits.
-      expect(media.started, isTrue);
-      expect(favorites.started, isTrue);
-      expect(tags.started, isTrue);
+    directories.complete([root]);
+    await _waitFor(() => media.started && favorites.started && tags.started);
+    // All three snapshot reads are in flight while none has completed:
+    // a single concurrent phase, not three serial waits.
+    expect(media.started, isTrue);
+    expect(favorites.started, isTrue);
+    expect(tags.started, isTrue);
 
-      media.complete([tagged]);
-      favorites.complete(const []);
-      tags.complete([family]);
-      final preparation = await pending;
+    media.complete([tagged]);
+    favorites.complete(const []);
+    tags.complete([family]);
+    final preparation = await pending;
 
-      expect(
-        preparation
-            .backup
-            .roots
-            .single
-            .manifestsByRelativeFolder['a']!
-            .files,
-        contains('IMG1.jpg'),
-      );
-      expect(preparation.result.filesCovered, 1);
-      expect(preparation.result.failures, isEmpty);
-      expect(directories.calls, 1);
-      expect(media.calls, 1);
-      expect(favorites.calls, 1);
-      expect(tags.calls, 1);
-    },
-  );
+    expect(
+      preparation.backup.roots.single.manifestsByRelativeFolder['a']!.files,
+      contains('IMG1.jpg'),
+    );
+    expect(preparation.result.filesCovered, 1);
+    expect(preparation.result.failures, isEmpty);
+    expect(directories.calls, 1);
+    expect(media.calls, 1);
+    expect(favorites.calls, 1);
+    expect(tags.calls, 1);
+  });
 
   test('makes no snapshot reads when there are no tracked roots', () async {
     final media = _LocalMediaRepository([
@@ -343,9 +333,7 @@ void main() {
       directories: directories,
       favorites: favorites,
       tags: tags,
-    )(
-      onProgress: (done, total) => progress.add([done, total]),
-    );
+    )(onProgress: (done, total) => progress.add([done, total]));
 
     expect(preparation.backup.isEmpty, isTrue);
     expect(preparation.result.manifestsSaved, 0);
@@ -440,12 +428,7 @@ void main() {
     final lib = _root('/lib', id: 'r-lib', name: 'lib');
     final photos = _root('/lib/photos', id: 'r-photos', name: 'photos');
     final media = _LocalMediaRepository([
-      _media(
-        'm1',
-        '/lib/photos2/trip',
-        'IMG.jpg',
-        tagIds: ['t-family'],
-      ),
+      _media('m1', '/lib/photos2/trip', 'IMG.jpg', tagIds: ['t-family']),
     ]);
     final directories = _LocalDirectoryRepository([lib, photos]);
     final favorites = _LocalFavoritesRepository(const []);
@@ -514,12 +497,7 @@ void main() {
       );
       final sub = _root('/lib/root/sub', id: 'r-sub', name: 'sub');
       final media = _LocalMediaRepository([
-        _media(
-          'm1',
-          '/lib/root/sub/deep',
-          'IMG.jpg',
-          tagIds: ['t-family'],
-        ),
+        _media('m1', '/lib/root/sub/deep', 'IMG.jpg', tagIds: ['t-family']),
       ]);
       final directories = _LocalDirectoryRepository([inflated, sub]);
       final favorites = _LocalFavoritesRepository(const []);
@@ -642,52 +620,45 @@ void main() {
     },
   );
 
-  test(
-    'advances progress for folders producing empty manifests',
-    () async {
-      final directories = _LocalDirectoryRepository([_root('/lib')]);
-      final media = _LocalMediaRepository([
-        _media('m-empty', '/lib/empty', 'IMG1.jpg'),
-        _media('m-full', '/lib/full', 'IMG2.jpg', tagIds: ['t-family']),
-      ]);
-      final favorites = _LocalFavoritesRepository(const []);
-      final tags = _LocalTagRepository([family]);
-      final progress = <List<int>>[];
+  test('advances progress for folders producing empty manifests', () async {
+    final directories = _LocalDirectoryRepository([_root('/lib')]);
+    final media = _LocalMediaRepository([
+      _media('m-empty', '/lib/empty', 'IMG1.jpg'),
+      _media('m-full', '/lib/full', 'IMG2.jpg', tagIds: ['t-family']),
+    ]);
+    final favorites = _LocalFavoritesRepository(const []);
+    final tags = _LocalTagRepository([family]);
+    final progress = <List<int>>[];
 
-      final preparation = await makeUseCase(
-        media: media,
-        directories: directories,
-        favorites: favorites,
-        tags: tags,
-      )(
-        onProgress: (done, total) => progress.add([done, total]),
-      );
+    final preparation = await makeUseCase(
+      media: media,
+      directories: directories,
+      favorites: favorites,
+      tags: tags,
+    )(onProgress: (done, total) => progress.add([done, total]));
 
-      // Both folders are candidates in sorted order; the empty one still
-      // advances progress without contributing a manifest.
-      expect(progress, <List<int>>[
-        [1, 2],
-        [2, 2],
-      ]);
-      expect(
-        preparation.backup.roots.single.manifestsByRelativeFolder.keys,
-        <String>['full'],
-      );
-      expect(preparation.result.manifestsSaved, 1);
-      expect(preparation.result.filesCovered, 1);
-      expect(preparation.result.failures, isEmpty);
-      expect(directories.calls, 1);
-      expect(media.calls, 1);
-      expect(favorites.calls, 1);
-      expect(tags.calls, 1);
-    },
-  );
+    // Both folders are candidates in sorted order; the empty one still
+    // advances progress without contributing a manifest.
+    expect(progress, <List<int>>[
+      [1, 2],
+      [2, 2],
+    ]);
+    expect(
+      preparation.backup.roots.single.manifestsByRelativeFolder.keys,
+      <String>['full'],
+    );
+    expect(preparation.result.manifestsSaved, 1);
+    expect(preparation.result.filesCovered, 1);
+    expect(preparation.result.failures, isEmpty);
+    expect(directories.calls, 1);
+    expect(media.calls, 1);
+    expect(favorites.calls, 1);
+    expect(tags.calls, 1);
+  });
 
   test('creates an empty backup when there are no tags or favorites', () async {
     final directories = _LocalDirectoryRepository([_root('/lib')]);
-    final media = _LocalMediaRepository([
-      _media('m1', '/lib/a', 'IMG1.jpg'),
-    ]);
+    final media = _LocalMediaRepository([_media('m1', '/lib/a', 'IMG1.jpg')]);
     final favorites = _LocalFavoritesRepository(const []);
     final tags = _LocalTagRepository(const []);
     final progress = <List<int>>[];
@@ -697,9 +668,7 @@ void main() {
       directories: directories,
       favorites: favorites,
       tags: tags,
-    )(
-      onProgress: (done, total) => progress.add([done, total]),
-    );
+    )(onProgress: (done, total) => progress.add([done, total]));
 
     expect(preparation.backup.isEmpty, isTrue);
     expect(preparation.result.manifestsSaved, 0);
@@ -732,23 +701,11 @@ void main() {
       }
       for (var i = 0; i < 5; i++) {
         all.add(
-          _media(
-            'm-keep-$i',
-            '/lib/keep',
-            'KEEP$i.jpg',
-            tagIds: ['t-family'],
-          ),
+          _media('m-keep-$i', '/lib/keep', 'KEEP$i.jpg', tagIds: ['t-family']),
         );
       }
       all.add(_media('m-fav', '/lib/keep', 'FAV.jpg'));
-      all.add(
-        _media(
-          'm-dir',
-          '/lib',
-          'sub',
-          type: MediaType.directory,
-        ),
-      );
+      all.add(_media('m-dir', '/lib', 'sub', type: MediaType.directory));
       final directories = _LocalDirectoryRepository([_root('/lib')]);
       final media = _LocalMediaRepository(all);
       final favorites = _LocalFavoritesRepository([_mediaFavorite('m-fav')]);
@@ -763,9 +720,7 @@ void main() {
           .toList();
       final relevant = nonDirectory
           .where(
-            (entry) =>
-                entry.tagIds.contains('t-family') ||
-                entry.id == 'm-fav',
+            (entry) => entry.tagIds.contains('t-family') || entry.id == 'm-fav',
           )
           .toList();
       expect(nonDirectory.length, 2006);
@@ -777,19 +732,14 @@ void main() {
         directories: directories,
         favorites: favorites,
         tags: tags,
-      )(
-        onProgress: (done, total) => progress.add([done, total]),
-      );
+      )(onProgress: (done, total) => progress.add([done, total]));
 
       expect(
         preparation.backup.roots.single.manifestsByRelativeFolder.keys,
         <String>['keep'],
       );
-      final keep = preparation
-          .backup
-          .roots
-          .single
-          .manifestsByRelativeFolder['keep']!;
+      final keep =
+          preparation.backup.roots.single.manifestsByRelativeFolder['keep']!;
       expect(keep.files, hasLength(6));
       expect(keep.files['FAV.jpg']!.favorite, isTrue);
       expect(preparation.result.rootsSaved, 1);
@@ -808,83 +758,32 @@ void main() {
     },
   );
 
-  test('skips unsafe file names and reports their folder as a failure',
-      () async {
-    // Hardening: the decoder fails the whole backup when any embedded file
-    // name is unsafe, so export must skip those entries and report their
-    // folder instead of producing an archive the importer rejects in full.
-    MediaEntity evil(String id, String name) {
-      return MediaEntity(
-        id: id,
-        path: '/lib/a/evil.jpg',
-        name: name,
-        type: MediaType.image,
-        size: 100,
-        lastModified: DateTime.fromMillisecondsSinceEpoch(1000),
-        tagIds: const <String>['t-family'],
-        directoryId: 'dir-/lib/a',
-      );
-    }
-
-    final directories = _LocalDirectoryRepository([_root('/lib')]);
-    final media = _LocalMediaRepository([
-      _media('m-good', '/lib/a', 'GOOD.jpg', tagIds: ['t-family']),
-      evil('m-evil', '../evil'),
-      evil('m-slash', 'a/b'),
-    ]);
-    final favorites = _LocalFavoritesRepository(const []);
-    final tags = _LocalTagRepository([family]);
-
-    final preparation = await makeUseCase(
-      media: media,
-      directories: directories,
-      favorites: favorites,
-      tags: tags,
-    )();
-
-    final manifests =
-        preparation.backup.roots.single.manifestsByRelativeFolder;
-    expect(manifests['a']!.files.keys, <String>['GOOD.jpg']);
-    expect(manifests['a']!.files, isNot(contains('../evil')));
-    expect(manifests['a']!.files, isNot(contains('a/b')));
-    // The skipped folder is reported with the existing path-typed shape.
-    expect(preparation.result.failures, <String>['/lib/a']);
-    // The rest of the backup survives a decoder round-trip: without the
-    // skip, the decoder would reject the whole archive (null).
-    final decoded = SidecarBackup.fromJson(
-      Map<String, dynamic>.from(preparation.backup.toJson()),
-    );
-    expect(decoded, isNotNull);
-    expect(
-      decoded!.roots.single.manifestsByRelativeFolder['a']!.files.keys,
-      <String>['GOOD.jpg'],
-    );
-    expect(preparation.result.filesCovered, 1);
-    expect(preparation.result.manifestsSaved, 1);
-    expect(directories.calls, 1);
-    expect(media.calls, 1);
-    expect(favorites.calls, 1);
-    expect(tags.calls, 1);
-  });
-
   test(
-    'later duplicate basenames win for files and favorite counts',
+    'skips unsafe file names and reports their folder as a failure',
     () async {
+      // Hardening: the decoder fails the whole backup when any embedded file
+      // name is unsafe, so export must skip those entries and report their
+      // folder instead of producing an archive the importer rejects in full.
+      MediaEntity evil(String id, String name) {
+        return MediaEntity(
+          id: id,
+          path: '/lib/a/evil.jpg',
+          name: name,
+          type: MediaType.image,
+          size: 100,
+          lastModified: DateTime.fromMillisecondsSinceEpoch(1000),
+          tagIds: const <String>['t-family'],
+          directoryId: 'dir-/lib/a',
+        );
+      }
+
       final directories = _LocalDirectoryRepository([_root('/lib')]);
       final media = _LocalMediaRepository([
-        _media('m1', '/lib/dup', 'IMG.jpg', tagIds: ['t-family']),
-        _media('m2', '/lib/dup', 'IMG.jpg'),
-        _media('m3', '/lib/dup2', 'PIC.jpg', tagIds: ['t-family']),
-        _media('m4', '/lib/dup2', 'PIC.jpg', tagIds: ['t-family']),
-        _media('m5', '/lib/keep', 'KEEP.jpg', tagIds: ['t-family']),
-        // Irrelevant later duplicates are filtered during grouping, so they
-        // must not overwrite the retained entry.
-        _media('m6', '/lib/keep', 'KEEP.jpg'),
+        _media('m-good', '/lib/a', 'GOOD.jpg', tagIds: ['t-family']),
+        evil('m-evil', '../evil'),
+        evil('m-slash', 'a/b'),
       ]);
-      final favorites = _LocalFavoritesRepository([
-        _mediaFavorite('m2'),
-        _mediaFavorite('m3'),
-      ]);
+      final favorites = _LocalFavoritesRepository(const []);
       final tags = _LocalTagRepository([family]);
 
       final preparation = await makeUseCase(
@@ -896,39 +795,88 @@ void main() {
 
       final manifests =
           preparation.backup.roots.single.manifestsByRelativeFolder;
-      // m2 (favorited, untagged) overwrites m1: no tags survive, but the
-      // accumulated Family vocabulary entry stays.
-      expect(manifests['dup']!.files.keys, <String>['IMG.jpg']);
-      expect(manifests['dup']!.files['IMG.jpg']!.tags, isEmpty);
-      expect(manifests['dup']!.files['IMG.jpg']!.favorite, isTrue);
-      expect(manifests['dup']!.tags.keys, <String>['Family']);
-      // m4 (unfavorited) overwrites the favorited m3: the favorite is gone.
-      expect(manifests['dup2']!.files['PIC.jpg']!.tags, <String>['Family']);
-      expect(manifests['dup2']!.files['PIC.jpg']!.favorite, isFalse);
-      // The filtered m6 never overwrites the retained m5.
-      expect(manifests['keep']!.files['KEEP.jpg']!.tags, <String>['Family']);
-      expect(manifests['keep']!.files['KEEP.jpg']!.favorite, isFalse);
-      // Counts track the final maps, not per-media records (which would
-      // report 2 favorites here instead of 1). The two same-folder
-      // basename overwrites are counted instead of silent.
-      expect(preparation.result.rootsSaved, 1);
-      expect(preparation.result.manifestsSaved, 3);
-      expect(preparation.result.filesCovered, 3);
-      expect(preparation.result.favoritesCovered, 1);
-      expect(preparation.result.duplicateBasenames, 2);
-      expect(preparation.result.failures, isEmpty);
-      expect(
-        preparation.result.describe(),
-        'Saved one backup with 3 folder records covering 3 files '
-        'and 1 favorite. 2 duplicate file names overwritten by a '
-        'later entry.',
+      expect(manifests['a']!.files.keys, <String>['GOOD.jpg']);
+      expect(manifests['a']!.files, isNot(contains('../evil')));
+      expect(manifests['a']!.files, isNot(contains('a/b')));
+      // The skipped folder is reported with the existing path-typed shape.
+      expect(preparation.result.failures, <String>['/lib/a']);
+      // The rest of the backup survives a decoder round-trip: without the
+      // skip, the decoder would reject the whole archive (null).
+      final decoded = SidecarBackup.fromJson(
+        Map<String, dynamic>.from(preparation.backup.toJson()),
       );
+      expect(decoded, isNotNull);
+      expect(
+        decoded!.roots.single.manifestsByRelativeFolder['a']!.files.keys,
+        <String>['GOOD.jpg'],
+      );
+      expect(preparation.result.filesCovered, 1);
+      expect(preparation.result.manifestsSaved, 1);
       expect(directories.calls, 1);
       expect(media.calls, 1);
       expect(favorites.calls, 1);
       expect(tags.calls, 1);
     },
   );
+
+  test('later duplicate basenames win for files and favorite counts', () async {
+    final directories = _LocalDirectoryRepository([_root('/lib')]);
+    final media = _LocalMediaRepository([
+      _media('m1', '/lib/dup', 'IMG.jpg', tagIds: ['t-family']),
+      _media('m2', '/lib/dup', 'IMG.jpg'),
+      _media('m3', '/lib/dup2', 'PIC.jpg', tagIds: ['t-family']),
+      _media('m4', '/lib/dup2', 'PIC.jpg', tagIds: ['t-family']),
+      _media('m5', '/lib/keep', 'KEEP.jpg', tagIds: ['t-family']),
+      // Irrelevant later duplicates are filtered during grouping, so they
+      // must not overwrite the retained entry.
+      _media('m6', '/lib/keep', 'KEEP.jpg'),
+    ]);
+    final favorites = _LocalFavoritesRepository([
+      _mediaFavorite('m2'),
+      _mediaFavorite('m3'),
+    ]);
+    final tags = _LocalTagRepository([family]);
+
+    final preparation = await makeUseCase(
+      media: media,
+      directories: directories,
+      favorites: favorites,
+      tags: tags,
+    )();
+
+    final manifests = preparation.backup.roots.single.manifestsByRelativeFolder;
+    // m2 (favorited, untagged) overwrites m1: no tags survive, but the
+    // accumulated Family vocabulary entry stays.
+    expect(manifests['dup']!.files.keys, <String>['IMG.jpg']);
+    expect(manifests['dup']!.files['IMG.jpg']!.tags, isEmpty);
+    expect(manifests['dup']!.files['IMG.jpg']!.favorite, isTrue);
+    expect(manifests['dup']!.tags.keys, <String>['Family']);
+    // m4 (unfavorited) overwrites the favorited m3: the favorite is gone.
+    expect(manifests['dup2']!.files['PIC.jpg']!.tags, <String>['Family']);
+    expect(manifests['dup2']!.files['PIC.jpg']!.favorite, isFalse);
+    // The filtered m6 never overwrites the retained m5.
+    expect(manifests['keep']!.files['KEEP.jpg']!.tags, <String>['Family']);
+    expect(manifests['keep']!.files['KEEP.jpg']!.favorite, isFalse);
+    // Counts track the final maps, not per-media records (which would
+    // report 2 favorites here instead of 1). The two same-folder
+    // basename overwrites are counted instead of silent.
+    expect(preparation.result.rootsSaved, 1);
+    expect(preparation.result.manifestsSaved, 3);
+    expect(preparation.result.filesCovered, 3);
+    expect(preparation.result.favoritesCovered, 1);
+    expect(preparation.result.duplicateBasenames, 2);
+    expect(preparation.result.failures, isEmpty);
+    expect(
+      preparation.result.describe(),
+      'Saved one backup with 3 folder records covering 3 files '
+      'and 1 favorite. 2 duplicate file names overwritten by a '
+      'later entry.',
+    );
+    expect(directories.calls, 1);
+    expect(media.calls, 1);
+    expect(favorites.calls, 1);
+    expect(tags.calls, 1);
+  });
 
   test(
     'duplicate normalized root paths still emit one decodable root',
@@ -977,12 +925,7 @@ void main() {
     final directories = _LocalDirectoryRepository([_root('/lib')]);
     final media = _LocalMediaRepository([
       _media('m-ghost', '/lib/ghost', 'GHOST.jpg', tagIds: ['t-ghost']),
-      _media(
-        'm-mix',
-        '/lib/mix',
-        'MIX.jpg',
-        tagIds: ['t-ghost', 't-family'],
-      ),
+      _media('m-mix', '/lib/mix', 'MIX.jpg', tagIds: ['t-ghost', 't-family']),
     ]);
     final favorites = _LocalFavoritesRepository(const []);
     final tags = _LocalTagRepository([family]);
@@ -993,9 +936,7 @@ void main() {
       directories: directories,
       favorites: favorites,
       tags: tags,
-    )(
-      onProgress: (done, total) => progress.add([done, total]),
-    );
+    )(onProgress: (done, total) => progress.add([done, total]));
 
     // The ghost-only folder stays a candidate (progress) but yields no
     // manifest; the mixed file resolves only its known tag.
@@ -1003,8 +944,7 @@ void main() {
       [1, 2],
       [2, 2],
     ]);
-    final manifests =
-        preparation.backup.roots.single.manifestsByRelativeFolder;
+    final manifests = preparation.backup.roots.single.manifestsByRelativeFolder;
     expect(manifests.keys, <String>['mix']);
     expect(manifests['mix']!.files['MIX.jpg']!.tags, <String>['Family']);
     expect(manifests['mix']!.tags.keys, <String>['Family']);
@@ -1142,43 +1082,43 @@ void main() {
     },
   );
 
-  test('describes empty and fully failed exports from actual results',
-      () async {
-    final tags = _LocalTagRepository([family]);
+  test(
+    'describes empty and fully failed exports from actual results',
+    () async {
+      final tags = _LocalTagRepository([family]);
 
-    final emptyPreparation = await makeUseCase(
-      media: _LocalMediaRepository([
-        _media('m1', '/lib/a', 'IMG1.jpg'),
-      ]),
-      directories: _LocalDirectoryRepository([_root('/lib')]),
-      favorites: _LocalFavoritesRepository(const []),
-      tags: _LocalTagRepository(const []),
-    )();
-    expect(emptyPreparation.backup.isEmpty, isTrue);
-    expect(emptyPreparation.result.manifestsSaved, 0);
-    expect(emptyPreparation.result.failures, isEmpty);
-    expect(
-      emptyPreparation.result.describe(),
-      'No tagged or favorited items to save.',
-    );
+      final emptyPreparation = await makeUseCase(
+        media: _LocalMediaRepository([_media('m1', '/lib/a', 'IMG1.jpg')]),
+        directories: _LocalDirectoryRepository([_root('/lib')]),
+        favorites: _LocalFavoritesRepository(const []),
+        tags: _LocalTagRepository(const []),
+      )();
+      expect(emptyPreparation.backup.isEmpty, isTrue);
+      expect(emptyPreparation.result.manifestsSaved, 0);
+      expect(emptyPreparation.result.failures, isEmpty);
+      expect(
+        emptyPreparation.result.describe(),
+        'No tagged or favorited items to save.',
+      );
 
-    final failedPreparation = await makeUseCase(
-      media: _LocalMediaRepository([
-        _media('m1', '/other/x', 'IMG.jpg', tagIds: ['t-family']),
-      ]),
-      directories: _LocalDirectoryRepository([_root('/lib')]),
-      favorites: _LocalFavoritesRepository(const []),
-      tags: tags,
-    )();
-    expect(failedPreparation.backup.isEmpty, isTrue);
-    expect(failedPreparation.result.manifestsSaved, 0);
-    expect(failedPreparation.result.failures, <String>['/other/x']);
-    expect(
-      failedPreparation.result.describe(),
-      'No backup was saved. 1 folder was partially or fully skipped '
-      '(no covering library root, or unsafe file names).',
-    );
-  });
+      final failedPreparation = await makeUseCase(
+        media: _LocalMediaRepository([
+          _media('m1', '/other/x', 'IMG.jpg', tagIds: ['t-family']),
+        ]),
+        directories: _LocalDirectoryRepository([_root('/lib')]),
+        favorites: _LocalFavoritesRepository(const []),
+        tags: tags,
+      )();
+      expect(failedPreparation.backup.isEmpty, isTrue);
+      expect(failedPreparation.result.manifestsSaved, 0);
+      expect(failedPreparation.result.failures, <String>['/other/x']);
+      expect(
+        failedPreparation.result.describe(),
+        'No backup was saved. 1 folder was partially or fully skipped '
+        '(no covering library root, or unsafe file names).',
+      );
+    },
+  );
 
   test(
     'propagates favorites failures with identity after draining started reads',
@@ -1200,9 +1140,7 @@ void main() {
         tags: tags,
       )();
 
-      await _waitFor(
-        () => media.started && favorites.started && tags.started,
-      );
+      await _waitFor(() => media.started && favorites.started && tags.started);
       expect(media.started, isTrue);
       expect(favorites.started, isTrue);
       expect(tags.started, isTrue);
@@ -1242,9 +1180,7 @@ void main() {
         tags: tags,
       )();
 
-      await _waitFor(
-        () => media.started && favorites.started && tags.started,
-      );
+      await _waitFor(() => media.started && favorites.started && tags.started);
       expect(media.started, isTrue);
       expect(favorites.started, isTrue);
       expect(tags.started, isTrue);

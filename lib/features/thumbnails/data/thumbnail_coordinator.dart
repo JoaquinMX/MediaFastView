@@ -80,8 +80,7 @@ class ThumbnailCoordinator {
   // job, so a scroll burst cancelling n queued tiles still costs O(n^2)
   // in the worst case.
   final ListQueue<_ThumbnailJob> _visibleQueue = ListQueue<_ThumbnailJob>();
-  final ListQueue<_ThumbnailJob> _backgroundQueue =
-      ListQueue<_ThumbnailJob>();
+  final ListQueue<_ThumbnailJob> _backgroundQueue = ListQueue<_ThumbnailJob>();
   final Map<String, _ThumbnailJob> _jobs = <String, _ThumbnailJob>{};
   final Map<String, Future<File?>> _inflightDiskReads =
       <String, Future<File?>>{};
@@ -185,10 +184,7 @@ class ThumbnailCoordinator {
           if (identical(_inflightDiskReads[lookupKey], lookup)) {
             _inflightDiskReads.remove(lookupKey);
           }
-          throw TimeoutException(
-            'Thumbnail disk lookup timed out',
-            bound,
-          );
+          throw TimeoutException('Thumbnail disk lookup timed out', bound);
         },
       );
     }
@@ -197,15 +193,18 @@ class ThumbnailCoordinator {
     // surface as an unhandled error here; every awaiting caller still
     // observes the original result through [lookup].
     unawaited(
-      lookup.then((_) {
-        if (identical(_inflightDiskReads[lookupKey], lookup)) {
-          _inflightDiskReads.remove(lookupKey);
-        }
-      }, onError: (_) {
-        if (identical(_inflightDiskReads[lookupKey], lookup)) {
-          _inflightDiskReads.remove(lookupKey);
-        }
-      }),
+      lookup.then(
+        (_) {
+          if (identical(_inflightDiskReads[lookupKey], lookup)) {
+            _inflightDiskReads.remove(lookupKey);
+          }
+        },
+        onError: (_) {
+          if (identical(_inflightDiskReads[lookupKey], lookup)) {
+            _inflightDiskReads.remove(lookupKey);
+          }
+        },
+      ),
     );
     return lookup;
   }
@@ -459,6 +458,7 @@ class _ThumbnailJob {
   final String key;
   final String requestId;
   ThumbnailRequest request;
+
   /// Content hash computed once at load time; reused by the disk read
   /// and the write so neither re-hashes the request. Only valid because
   /// bookmarkData (the one field _enqueue may swap post-hoc) is not part

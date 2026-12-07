@@ -7,12 +7,12 @@ enum MediaType { image, video, text, directory, audio }
 
 extension MediaTypeX on MediaType {
   String get label => switch (this) {
-        MediaType.image => 'Images',
-        MediaType.video => 'Videos',
-        MediaType.text => 'Text',
-        MediaType.directory => 'Directories',
-        MediaType.audio => 'Audio',
-      };
+    MediaType.image => 'Images',
+    MediaType.video => 'Videos',
+    MediaType.text => 'Text',
+    MediaType.directory => 'Directories',
+    MediaType.audio => 'Audio',
+  };
 
   /// Whether this media kind has a playback timeline (driven by a player with
   /// play/pause/seek/loop/speed). Used to gate playback state and controls so

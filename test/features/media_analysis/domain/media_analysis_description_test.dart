@@ -39,14 +39,17 @@ void main() {
 
   test('empty defaults reuse shared immutable values', () {
     MediaAnalysisDescription build() => MediaAnalysisDescription(
-          recipe: 'recipe-1',
-          visualDescriptors: const <Uint8List>[],
-          subjects: const <String, double>{},
-        );
+      recipe: 'recipe-1',
+      visualDescriptors: const <Uint8List>[],
+      subjects: const <String, double>{},
+    );
 
     final first = build();
     final second = build();
-    expect(identical(first.visualDescriptors, second.visualDescriptors), isTrue);
+    expect(
+      identical(first.visualDescriptors, second.visualDescriptors),
+      isTrue,
+    );
     expect(identical(first.subjects, second.subjects), isTrue);
     expect(
       identical(first.frameTimestampsMs, second.frameTimestampsMs),
@@ -69,25 +72,27 @@ void main() {
     expect(description.visualDescriptors.single, <int>[1, 2, 3]);
   });
 
-  test('mutating the outer descriptor list after construction has no effect',
-      () {
-    final inputs = <Uint8List>[
-      Uint8List.fromList(<int>[1]),
-      Uint8List.fromList(<int>[2]),
-    ];
-    final description = MediaAnalysisDescription(
-      recipe: 'recipe-1',
-      visualDescriptors: inputs,
-      subjects: const <String, double>{},
-    );
+  test(
+    'mutating the outer descriptor list after construction has no effect',
+    () {
+      final inputs = <Uint8List>[
+        Uint8List.fromList(<int>[1]),
+        Uint8List.fromList(<int>[2]),
+      ];
+      final description = MediaAnalysisDescription(
+        recipe: 'recipe-1',
+        visualDescriptors: inputs,
+        subjects: const <String, double>{},
+      );
 
-    inputs.removeLast();
-    inputs.add(Uint8List.fromList(<int>[9, 9, 9]));
+      inputs.removeLast();
+      inputs.add(Uint8List.fromList(<int>[9, 9, 9]));
 
-    expect(description.visualDescriptors, hasLength(2));
-    expect(description.visualDescriptors[0], <int>[1]);
-    expect(description.visualDescriptors[1], <int>[2]);
-  });
+      expect(description.visualDescriptors, hasLength(2));
+      expect(description.visualDescriptors[0], <int>[1]);
+      expect(description.visualDescriptors[1], <int>[2]);
+    },
+  );
 
   test('mutating the input subjects map after construction has no effect', () {
     final inputs = <String, double>{'cat': 0.9};

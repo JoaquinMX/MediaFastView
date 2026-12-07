@@ -347,10 +347,9 @@ class IsarMediaDataSource {
       final matches = <MediaModel>[];
       var truncated = false;
       await for (final chunk in _candidateChunks(query)) {
-        final visible =
-            chunk
-                .where((row) => _isUnderRoots(row.path, roots))
-                .toList(growable: false);
+        final visible = chunk
+            .where((row) => _isUnderRoots(row.path, roots))
+            .toList(growable: false);
         if (visible.isEmpty) {
           continue;
         }
@@ -538,8 +537,7 @@ class IsarMediaDataSource {
               break;
             }
             offset += rows.length;
-            final fresh =
-                rows.where((row) => seen.add(row.mediaId)).toList();
+            final fresh = rows.where((row) => seen.add(row.mediaId)).toList();
             if (fresh.isNotEmpty) {
               yield fresh;
             }
@@ -551,11 +549,10 @@ class IsarMediaDataSource {
           final rows = await store.getByDirectoryId(directoryId);
           for (var index = 0; index < rows.length; index += chunkSize) {
             final end = (index + chunkSize).clamp(0, rows.length);
-            final fresh =
-                rows
-                    .sublist(index, end)
-                    .where((row) => seen.add(row.mediaId))
-                    .toList();
+            final fresh = rows
+                .sublist(index, end)
+                .where((row) => seen.add(row.mediaId))
+                .toList();
             if (fresh.isNotEmpty) {
               yield fresh;
             }
@@ -830,9 +827,7 @@ class IsarMediaDataSource {
       final collections = await _mapModels(mergedModels);
       if (collections.length <= writeBatchSize) {
         final existing = await _mediaStore.getByDirectoryId(directoryId);
-        final staleIds = <Id>[
-          for (final row in existing) row.id,
-        ];
+        final staleIds = <Id>[for (final row in existing) row.id];
         await _mediaStore.writeTxn(() async {
           if (staleIds.isNotEmpty) {
             await _mediaStore.deleteByIds(staleIds);
@@ -1022,13 +1017,12 @@ class IsarMediaDataSource {
         persistedUnion.addAll(row.tagIds);
       }
       final foreign = await _foreignTagIds(persistedUnion);
-      final occupantByPath = await _occupantsByLowerPath(
-        <String>[for (final entry in entries) entry.newMedia.path],
-        rowsById,
-      );
-      final directories = await _getDirectoriesByIds(
-        <String>{for (final entry in entries) entry.newMedia.directoryId},
-      );
+      final occupantByPath = await _occupantsByLowerPath(<String>[
+        for (final entry in entries) entry.newMedia.path,
+      ], rowsById);
+      final directories = await _getDirectoriesByIds(<String>{
+        for (final entry in entries) entry.newMedia.directoryId,
+      });
 
       final collections = <MediaCollection>[];
       final staleIds = <Id>[];
@@ -1266,9 +1260,9 @@ class IsarMediaDataSource {
     // Bulk, operation-local caches: one media fetch for every incoming id,
     // one tag-ownership union for every persisted id, one directory fetch
     // per distinct id — then join everything in input order.
-    final rowsById = await _getRowsByMediaIds(
-      <String>[for (final model in media) model.id],
-    );
+    final rowsById = await _getRowsByMediaIds(<String>[
+      for (final model in media) model.id,
+    ]);
     final persistedUnion = <String>{};
     for (final model in media) {
       final existing = rowsById[model.id];
@@ -1277,9 +1271,9 @@ class IsarMediaDataSource {
       }
     }
     final foreign = await _foreignTagIds(persistedUnion);
-    final directories = await _getDirectoriesByIds(
-      <String>{for (final model in media) model.directoryId},
-    );
+    final directories = await _getDirectoriesByIds(<String>{
+      for (final model in media) model.directoryId,
+    });
 
     final collections = <MediaCollection>[];
     for (final model in media) {
@@ -1347,9 +1341,7 @@ class IsarMediaDataSource {
   ) async {
     final result = <String, DirectoryCollection?>{};
     for (final directoryId in directoryIds) {
-      result[directoryId] = await _directoryStore.getByDirectoryId(
-        directoryId,
-      );
+      result[directoryId] = await _directoryStore.getByDirectoryId(directoryId);
     }
     return result;
   }

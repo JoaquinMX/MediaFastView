@@ -46,8 +46,9 @@ void main() {
 
   group('forDirectoryId', () {
     test('delegates to repository', () async {
-      when(mediaRepository.getMediaForDirectory(any))
-          .thenAnswer((_) async => const <MediaEntity>[]);
+      when(
+        mediaRepository.getMediaForDirectory(any),
+      ).thenAnswer((_) async => const <MediaEntity>[]);
 
       await useCase.forDirectoryId(directoryId);
 
@@ -57,8 +58,9 @@ void main() {
 
   group('entireLibrary', () {
     test('delegates to filterMediaByTags with empty tags', () async {
-      when(mediaRepository.filterMediaByTags(any))
-          .thenAnswer((_) async => const <MediaEntity>[]);
+      when(
+        mediaRepository.filterMediaByTags(any),
+      ).thenAnswer((_) async => const <MediaEntity>[]);
 
       await useCase.entireLibrary();
 
@@ -68,8 +70,7 @@ void main() {
 
   group('byId', () {
     test('delegates to repository', () async {
-      when(mediaRepository.getMediaById(any))
-          .thenAnswer((_) async => null);
+      when(mediaRepository.getMediaById(any)).thenAnswer((_) async => null);
 
       await useCase.byId('media-id');
 

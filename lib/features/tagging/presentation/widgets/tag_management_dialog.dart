@@ -44,8 +44,7 @@ class TagManagementDialog extends ConsumerWidget {
               return fetched?.tagIds ?? <String>[];
             }
           : null,
-      initialSelectedTagIds:
-          media == null ? const <String>[] : media!.tagIds,
+      initialSelectedTagIds: media == null ? const <String>[] : media!.tagIds,
       onTagToggle: media == null
           ? null
           : (TagEntity tag, bool isSelected) async {
@@ -138,11 +137,7 @@ class TagManagementDialog extends ConsumerWidget {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(
-            Icons.tag,
-            size: 48,
-            color: theme.colorScheme.outline,
-          ),
+          Icon(Icons.tag, size: 48, color: theme.colorScheme.outline),
           const SizedBox(height: 16),
           Text('No tags yet', style: theme.textTheme.titleMedium),
           const SizedBox(height: 8),

@@ -11,10 +11,7 @@ import 'delete_media_action.dart';
 /// confirmation, gating, and feedback live in [confirmAndDeleteMedia] so every
 /// delete surface behaves identically.
 class FileOperationButton extends StatelessWidget {
-  const FileOperationButton({
-    super.key,
-    required this.media,
-  });
+  const FileOperationButton({super.key, required this.media});
 
   final MediaEntity media;
 

@@ -488,8 +488,7 @@ class FileOperationsViewModel extends StateNotifier<FileOperationsState> {
       final pending = <String>[media.id];
       Future<void> flush() async {
         while (pending.isNotEmpty) {
-          final end =
-              pending.length >= PagedMediaRepository.maxResolvedIds
+          final end = pending.length >= PagedMediaRepository.maxResolvedIds
               ? PagedMediaRepository.maxResolvedIds
               : pending.length;
           final chunk = pending.sublist(0, end);

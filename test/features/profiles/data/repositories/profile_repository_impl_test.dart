@@ -74,12 +74,12 @@ void main() {
     database = IsarDatabase(
       schemas: const <CollectionSchema<dynamic>>[],
       directoryResolver: () async => Directory.systemTemp,
-      openIsar: (
-        List<CollectionSchema<dynamic>> schemas, {
-        required String directory,
-        String name = Isar.defaultName,
-      }) async =>
-          _StubIsar(),
+      openIsar:
+          (
+            List<CollectionSchema<dynamic>> schemas, {
+            required String directory,
+            String name = Isar.defaultName,
+          }) async => _StubIsar(),
     );
     repository = ProfileRepositoryImpl(
       IsarProfileDataSource(database, storeBuilder: (_) => store),
@@ -128,25 +128,27 @@ void main() {
     expect(await repository.getProfiles(), isEmpty);
   });
 
-  test('saveProfile persists every entity field through the data source',
-      () async {
-    final createdAt = DateTime(2024, 7, 8, 9, 10, 11);
-    await repository.saveProfile(
-      ProfileEntity(
-        id: 'p-a',
-        name: 'Work',
-        sortOrder: 4,
-        createdAt: createdAt,
-      ),
-    );
+  test(
+    'saveProfile persists every entity field through the data source',
+    () async {
+      final createdAt = DateTime(2024, 7, 8, 9, 10, 11);
+      await repository.saveProfile(
+        ProfileEntity(
+          id: 'p-a',
+          name: 'Work',
+          sortOrder: 4,
+          createdAt: createdAt,
+        ),
+      );
 
-    final rows = await store.getAll();
-    expect(rows, hasLength(1));
-    expect(rows.single.profileId, 'p-a');
-    expect(rows.single.name, 'Work');
-    expect(rows.single.sortOrder, 4);
-    expect(rows.single.createdAt, createdAt);
-  });
+      final rows = await store.getAll();
+      expect(rows, hasLength(1));
+      expect(rows.single.profileId, 'p-a');
+      expect(rows.single.name, 'Work');
+      expect(rows.single.sortOrder, 4);
+      expect(rows.single.createdAt, createdAt);
+    },
+  );
 
   test('saveProfile round-trips back through getProfiles unchanged', () async {
     final createdAt = DateTime(2024, 3, 4, 5, 6, 7);
@@ -221,22 +223,24 @@ void main() {
     expect(entities.single.createdAt, DateTime(2024, 1, 1));
   });
 
-  test('removeProfile of an unknown id leaves existing rows untouched',
-      () async {
-    await repository.saveProfile(
-      ProfileEntity(
-        id: 'p-only',
-        name: 'Only',
-        sortOrder: 0,
-        createdAt: DateTime(2024, 1, 1),
-      ),
-    );
+  test(
+    'removeProfile of an unknown id leaves existing rows untouched',
+    () async {
+      await repository.saveProfile(
+        ProfileEntity(
+          id: 'p-only',
+          name: 'Only',
+          sortOrder: 0,
+          createdAt: DateTime(2024, 1, 1),
+        ),
+      );
 
-    await repository.removeProfile('p-missing');
+      await repository.removeProfile('p-missing');
 
-    final entities = await repository.getProfiles();
-    expect(entities, hasLength(1));
-    expect(entities.single.id, 'p-only');
-    expect(entities.single.name, 'Only');
-  });
+      final entities = await repository.getProfiles();
+      expect(entities, hasLength(1));
+      expect(entities.single.id, 'p-only');
+      expect(entities.single.name, 'Only');
+    },
+  );
 }

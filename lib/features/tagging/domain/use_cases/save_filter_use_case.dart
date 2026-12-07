@@ -40,11 +40,7 @@ class SaveFilterUseCase {
     final filters = await _repository.getFilters();
 
     // Excluding the filter being updated is what lets it keep its own name.
-    if (isSavedFilterNameTaken(
-      trimmedName,
-      filters,
-      excludingId: existingId,
-    )) {
+    if (isSavedFilterNameTaken(trimmedName, filters, excludingId: existingId)) {
       throw const TagValidationException(
         'A filter with this name already exists',
       );

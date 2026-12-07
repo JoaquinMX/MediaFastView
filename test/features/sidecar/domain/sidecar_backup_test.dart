@@ -129,15 +129,26 @@ void main() {
 
     // NUL can never appear in a real path; both spots refuse it even
     // though backslash (a legal macOS filename character) stays accepted.
-    expect(serializer.decodeBackup(backupWith('a\x00b', 'ok.jpg')), isNull,
-        reason: 'NUL folder key');
-    expect(serializer.decodeBackup(backupWith('.', 'a\x00b.jpg')), isNull,
-        reason: 'NUL file name');
+    expect(
+      serializer.decodeBackup(backupWith('a\x00b', 'ok.jpg')),
+      isNull,
+      reason: 'NUL folder key',
+    );
+    expect(
+      serializer.decodeBackup(backupWith('.', 'a\x00b.jpg')),
+      isNull,
+      reason: 'NUL file name',
+    );
   });
 
   group('backup tolerant scalars and strict version', () {
     test('malformed generatedAt falls back to epoch without throwing', () {
-      for (final bad in <dynamic>[123, true, 'not-a-date', <String>['x']]) {
+      for (final bad in <dynamic>[
+        123,
+        true,
+        'not-a-date',
+        <String>['x'],
+      ]) {
         final raw = jsonEncode(<String, dynamic>{
           'schema': kSidecarBackupSchema,
           'version': kSidecarBackupVersion,
@@ -171,8 +182,11 @@ void main() {
           'generatedAt': DateTime.utc(2026).toIso8601String(),
           'roots': <dynamic>[],
         });
-        expect(serializer.decodeBackup(raw), isNull,
-            reason: 'version=$version');
+        expect(
+          serializer.decodeBackup(raw),
+          isNull,
+          reason: 'version=$version',
+        );
       }
       // Exact current version is accepted.
       final ok = jsonEncode(<String, dynamic>{
@@ -329,8 +343,7 @@ void main() {
       );
     });
 
-    test('normalization aliases for folder keys are rejected, not coerced',
-        () {
+    test('normalization aliases for folder keys are rejected, not coerced', () {
       // 'a/./b' normalizes to 'a/b' but must be rejected outright.
       final decoded = serializer.decodeBackup(backupWithFolder('a/./b'));
       expect(decoded, isNull);
@@ -399,8 +412,11 @@ void main() {
         './a',
         'a/b/..',
       ]) {
-        expect(serializer.decodeBackup(backupWithFolder(folder)), isNull,
-            reason: 'folder=$folder');
+        expect(
+          serializer.decodeBackup(backupWithFolder(folder)),
+          isNull,
+          reason: 'folder=$folder',
+        );
       }
     });
 
@@ -413,8 +429,9 @@ void main() {
       final decoded = serializer.decodeBackup(backupWithFile('back\\s.jpg'));
       expect(decoded, isNotNull);
       expect(
-        decoded!.roots.single.manifestsByRelativeFolder['.']!.files
-            .containsKey('back\\s.jpg'),
+        decoded!.roots.single.manifestsByRelativeFolder['.']!.files.containsKey(
+          'back\\s.jpg',
+        ),
         isTrue,
       );
       final foldered = serializer.decodeBackup(backupWithFolder('a\\b'));
@@ -448,8 +465,11 @@ void main() {
         <String>['/a/b/c/..', '/a/b'],
         <String>['/x', '/x/'],
       ]) {
-        expect(serializer.decodeBackup(backupWithRoots(pair)), isNull,
-            reason: 'pair=$pair');
+        expect(
+          serializer.decodeBackup(backupWithRoots(pair)),
+          isNull,
+          reason: 'pair=$pair',
+        );
       }
       // Three distinct roots still decode.
       final ok = serializer.decodeBackup(
@@ -468,8 +488,11 @@ void main() {
         'a?b?c',
         reason: 'U+2028/U+2029 break log lines on some sinks',
       );
-      expect(sanitizeForLog('back\\s.jpg'), 'back\\s.jpg',
-          reason: 'backslash is legal on macOS and stays untouched');
+      expect(
+        sanitizeForLog('back\\s.jpg'),
+        'back\\s.jpg',
+        reason: 'backslash is legal on macOS and stays untouched',
+      );
     });
 
     test('runtime-generic root map decodes without copying', () {
@@ -490,8 +513,11 @@ void main() {
       }
 
       for (final bad in <dynamic>[<dynamic>[], 'x', 42, null]) {
-        expect(serializer.decodeBackup(badManifests(bad)), isNull,
-            reason: 'manifests=$bad');
+        expect(
+          serializer.decodeBackup(badManifests(bad)),
+          isNull,
+          reason: 'manifests=$bad',
+        );
       }
       // Runtime-generic maps (dynamic type arguments, string content) are
       // passed DIRECTLY to fromJson — no JSON string round-trip, which
@@ -521,9 +547,7 @@ void main() {
           };
 
       final fromTyped = SidecarBackup.fromJson(
-        backupWithManifests(<String, dynamic>{
-          '.': manifestFields(),
-        }),
+        backupWithManifests(<String, dynamic>{'.': manifestFields()}),
       )!;
       final fromGeneric = SidecarBackup.fromJson(
         backupWithManifests(<dynamic, dynamic>{
@@ -538,12 +562,17 @@ void main() {
       expect(converted, isA<Map<String, dynamic>>());
       expect(converted, <String, dynamic>{'k': 'v'});
       final typed = <String, dynamic>{'k': 'v'};
-      expect(identical(asStringKeyedMap(typed), typed), isTrue,
-          reason: 'typed maps pass through by reference');
+      expect(
+        identical(asStringKeyedMap(typed), typed),
+        isTrue,
+        reason: 'typed maps pass through by reference',
+      );
       final genericInput = <dynamic, dynamic>{'k': 'v'};
-      expect(identical(asStringKeyedMap(genericInput), genericInput),
-          isFalse,
-          reason: 'generic maps are converted, not aliased');
+      expect(
+        identical(asStringKeyedMap(genericInput), genericInput),
+        isFalse,
+        reason: 'generic maps are converted, not aliased',
+      );
     });
 
     test('fromJson never mutates the caller-held input map', () {
@@ -565,13 +594,10 @@ void main() {
       final input = <String, dynamic>{
         'originalPath': '/library',
         'name': 'library',
-        'manifests': <String, dynamic>{
-          '.': manifestFields(),
-        },
+        'manifests': <String, dynamic>{'.': manifestFields()},
       };
       // Deep snapshot via a JSON round-trip (decoders never see strings).
-      final snapshot =
-          jsonDecode(jsonEncode(input)) as Map<String, dynamic>;
+      final snapshot = jsonDecode(jsonEncode(input)) as Map<String, dynamic>;
       final root = SidecarBackupRoot.fromJson(input);
       expect(root, isNotNull);
       expect(root!.manifestsByRelativeFolder['.']!.tags['T']!.color, 9);

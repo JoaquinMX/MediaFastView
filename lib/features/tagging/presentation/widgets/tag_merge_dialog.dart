@@ -67,10 +67,8 @@ class _TagMergeDialogState extends ConsumerState<TagMergeDialog> {
                       ListTile(
                         key: ValueKey<String>('merge_target_${tag.id}'),
                         selected: target?.id == tag.id,
-                        selectedTileColor:
-                            theme.colorScheme.primaryContainer.withValues(
-                          alpha: 0.4,
-                        ),
+                        selectedTileColor: theme.colorScheme.primaryContainer
+                            .withValues(alpha: 0.4),
                         onTap: _isMerging
                             ? null
                             : () => setState(() => _target = tag),
@@ -81,7 +79,10 @@ class _TagMergeDialogState extends ConsumerState<TagMergeDialog> {
                         title: Text(tag.name),
                         subtitle: _usageLabel(theme, usage?[tag.id]),
                         trailing: target?.id == tag.id
-                            ? Icon(Icons.check, color: theme.colorScheme.primary)
+                            ? Icon(
+                                Icons.check,
+                                color: theme.colorScheme.primary,
+                              )
                             : null,
                       ),
                   ],

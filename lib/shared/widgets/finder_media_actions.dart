@@ -32,7 +32,7 @@ Future<void> revealMediaInFinder(
       .getDirectories();
   final bookmarkData =
       resolveBookmarkForPath(p.dirname(media.path), directories) ??
-          media.bookmarkData;
+      media.bookmarkData;
 
   try {
     await BookmarkService.instance.revealInFinder(

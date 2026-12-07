@@ -90,10 +90,7 @@ void main() {
         // posting-list dedup builds its own map; an in-place sort here
         // would corrupt the caller's row order and fail the snapshot gate.
         final probe = List<int>.of(first);
-        final repeated = members(
-          clusterHashIndexes(probe, threshold),
-          probe,
-        );
+        final repeated = members(clusterHashIndexes(probe, threshold), probe);
         expect(
           probe,
           first,

@@ -16,7 +16,8 @@ class ThumbnailBatchProgressDialog extends ConsumerWidget {
     );
 
     return PopScope(
-      canPop: status != ThumbnailBatchStatus.running &&
+      canPop:
+          status != ThumbnailBatchStatus.running &&
           status != ThumbnailBatchStatus.cancelling,
       child: AlertDialog(
         title: Text(_title(status)),
@@ -128,11 +129,7 @@ class _SummaryLabel extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final summary = ref.watch(
       thumbnailBatchControllerProvider.select(
-        (progress) => (
-          progress.generated,
-          progress.cacheHits,
-          progress.failed,
-        ),
+        (progress) => (progress.generated, progress.cacheHits, progress.failed),
       ),
     );
     return Text(
@@ -178,7 +175,8 @@ class _BatchDialogAction extends ConsumerWidget {
     final status = ref.watch(
       thumbnailBatchControllerProvider.select((progress) => progress.status),
     );
-    final isActive = status == ThumbnailBatchStatus.running ||
+    final isActive =
+        status == ThumbnailBatchStatus.running ||
         status == ThumbnailBatchStatus.cancelling;
     if (!isActive) {
       return TextButton(

@@ -251,63 +251,62 @@ class _DirectoryGridItemState extends State<DirectoryGridItem>
                           IconButtonTheme(
                             data: IconButtonThemeData(
                               style: IconButton.styleFrom(
-                                tapTargetSize:
-                                    MaterialTapTargetSize.shrinkWrap,
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                               ),
                             ),
                             child: Row(
                               children: [
-                              IconButton(
-                                icon: Icon(Icons.tag, size: iconSize),
-                                onPressed: () =>
-                                    _showTagAssignmentDialog(context),
-                                color: Theme.of(context).colorScheme.primary,
-                                padding: EdgeInsets.zero,
-                                constraints: BoxConstraints.tight(
-                                  Size(iconSize, iconSize),
+                                IconButton(
+                                  icon: Icon(Icons.tag, size: iconSize),
+                                  onPressed: () =>
+                                      _showTagAssignmentDialog(context),
+                                  color: Theme.of(context).colorScheme.primary,
+                                  padding: EdgeInsets.zero,
+                                  constraints: BoxConstraints.tight(
+                                    Size(iconSize, iconSize),
+                                  ),
+                                  tooltip: 'Assign tags',
                                 ),
-                                tooltip: 'Assign tags',
-                              ),
-                              IconButton(
-                                icon: Icon(
-                                  Icons.people_outline,
-                                  size: iconSize,
+                                IconButton(
+                                  icon: Icon(
+                                    Icons.people_outline,
+                                    size: iconSize,
+                                  ),
+                                  onPressed: () => DirectoryProfileDialog.show(
+                                    context,
+                                    widget.directory,
+                                  ),
+                                  color: Theme.of(context).colorScheme.primary,
+                                  padding: EdgeInsets.zero,
+                                  constraints: BoxConstraints.tight(
+                                    Size(iconSize, iconSize),
+                                  ),
+                                  tooltip: 'Profiles',
                                 ),
-                                onPressed: () => DirectoryProfileDialog.show(
-                                  context,
-                                  widget.directory,
+                                IconButton(
+                                  icon: Icon(
+                                    Icons.image_outlined,
+                                    size: iconSize,
+                                  ),
+                                  onPressed: _showCoverPicker,
+                                  color: Theme.of(context).colorScheme.primary,
+                                  tooltip: 'Choose directory cover',
+                                  padding: EdgeInsets.zero,
+                                  constraints: BoxConstraints.tight(
+                                    Size(iconSize, iconSize),
+                                  ),
                                 ),
-                                color: Theme.of(context).colorScheme.primary,
-                                padding: EdgeInsets.zero,
-                                constraints: BoxConstraints.tight(
-                                  Size(iconSize, iconSize),
+                                const Spacer(),
+                                IconButton(
+                                  icon: Icon(Icons.delete, size: iconSize),
+                                  onPressed: widget.onDelete,
+                                  color: Theme.of(context).colorScheme.error,
+                                  padding: EdgeInsets.zero,
+                                  constraints: BoxConstraints.tight(
+                                    Size(iconSize, iconSize),
+                                  ),
                                 ),
-                                tooltip: 'Profiles',
-                              ),
-                              IconButton(
-                                icon: Icon(
-                                  Icons.image_outlined,
-                                  size: iconSize,
-                                ),
-                                onPressed: _showCoverPicker,
-                                color: Theme.of(context).colorScheme.primary,
-                                tooltip: 'Choose directory cover',
-                                padding: EdgeInsets.zero,
-                                constraints: BoxConstraints.tight(
-                                  Size(iconSize, iconSize),
-                                ),
-                              ),
-                              const Spacer(),
-                              IconButton(
-                                icon: Icon(Icons.delete, size: iconSize),
-                                onPressed: widget.onDelete,
-                                color: Theme.of(context).colorScheme.error,
-                                padding: EdgeInsets.zero,
-                                constraints: BoxConstraints.tight(
-                                  Size(iconSize, iconSize),
-                                ),
-                              ),
-                            ],
+                              ],
                             ),
                           ),
                         ],

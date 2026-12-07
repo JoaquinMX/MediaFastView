@@ -36,23 +36,26 @@ void main() {
       expect(collection.id, isNot(0));
     });
 
-    test('roundtrip MediaModel → Collection → MediaModel preserves all data', () {
-      final original = MediaModel(
-        id: 'media-1',
-        path: '/Users/example/Documents/photo.png',
-        name: 'photo.png',
-        type: MediaType.image,
-        size: 2048,
-        lastModified: DateTime.parse('2024-03-01T08:00:00.000Z'),
-        tagIds: const <String>['holiday'],
-        directoryId: 'dir-1',
-        bookmarkData: 'bookmark',
-      );
+    test(
+      'roundtrip MediaModel → Collection → MediaModel preserves all data',
+      () {
+        final original = MediaModel(
+          id: 'media-1',
+          path: '/Users/example/Documents/photo.png',
+          name: 'photo.png',
+          type: MediaType.image,
+          size: 2048,
+          lastModified: DateTime.parse('2024-03-01T08:00:00.000Z'),
+          tagIds: const <String>['holiday'],
+          directoryId: 'dir-1',
+          bookmarkData: 'bookmark',
+        );
 
-      final roundTrip = original.toCollection().toModel();
+        final roundTrip = original.toCollection().toModel();
 
-      expect(roundTrip, equals(original));
-    });
+        expect(roundTrip, equals(original));
+      },
+    );
 
     test('toCollection initializes directory link as unattached', () {
       final collection = MediaModel(

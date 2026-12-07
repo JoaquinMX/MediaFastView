@@ -972,15 +972,19 @@ class SlideshowViewModel extends StateNotifier<SlideshowState> {
       return;
     }
     final mergedProgress = progress ?? _pendingProgress ?? current.progress;
-    final mergedPosition = position ?? _pendingPosition ?? current.currentPosition;
-    final mergedDuration = duration ?? _pendingDuration ?? current.totalDuration;
+    final mergedPosition =
+        position ?? _pendingPosition ?? current.currentPosition;
+    final mergedDuration =
+        duration ?? _pendingDuration ?? current.totalDuration;
     if (mergedProgress == current.progress &&
         mergedPosition == current.currentPosition &&
         mergedDuration == current.totalDuration) {
       _discardVideoPending();
       return;
     }
-    _pendingProgress = mergedProgress == current.progress ? null : mergedProgress;
+    _pendingProgress = mergedProgress == current.progress
+        ? null
+        : mergedProgress;
     _pendingPosition = mergedPosition == current.currentPosition
         ? null
         : mergedPosition;
@@ -1132,17 +1136,18 @@ extension SlideshowStateSelectors on SlideshowState {
       :final imageDisplayDuration,
       :final playbackSpeed,
       :final structureRevision,
-    ) => (
-      currentIndex,
-      isPlaying,
-      isLooping,
-      isVideoLooping,
-      isMuted,
-      isShuffleEnabled,
-      imageDisplayDuration,
-      playbackSpeed,
-      structureRevision,
-    ),
+    ) =>
+      (
+        currentIndex,
+        isPlaying,
+        isLooping,
+        isVideoLooping,
+        isMuted,
+        isShuffleEnabled,
+        imageDisplayDuration,
+        playbackSpeed,
+        structureRevision,
+      ),
     SlideshowPaused(
       :final currentIndex,
       :final isLooping,
@@ -1152,17 +1157,18 @@ extension SlideshowStateSelectors on SlideshowState {
       :final imageDisplayDuration,
       :final playbackSpeed,
       :final structureRevision,
-    ) => (
-      currentIndex,
-      false,
-      isLooping,
-      isVideoLooping,
-      isMuted,
-      isShuffleEnabled,
-      imageDisplayDuration,
-      playbackSpeed,
-      structureRevision,
-    ),
+    ) =>
+      (
+        currentIndex,
+        false,
+        isLooping,
+        isVideoLooping,
+        isMuted,
+        isShuffleEnabled,
+        imageDisplayDuration,
+        playbackSpeed,
+        structureRevision,
+      ),
     SlideshowIdle() => 'idle',
     SlideshowFinished() => 'finished',
   };
@@ -1173,11 +1179,8 @@ extension SlideshowStateSelectors on SlideshowState {
       :final progress,
       :final currentPosition,
       :final totalDuration,
-    ) => (
-      progress,
-      currentPosition,
-      totalDuration,
-    ),
+    ) =>
+      (progress, currentPosition, totalDuration),
     SlideshowPaused(:final progress) => (
       progress,
       Duration.zero,

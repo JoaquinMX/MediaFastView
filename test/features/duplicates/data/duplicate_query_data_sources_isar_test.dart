@@ -76,49 +76,43 @@ void main() {
     );
   });
 
-  test(
-    'history reads only the requested profile newest first',
-    () async {
-      final directory = await Directory.systemTemp.createTemp(
-        'duplicate-history-scoped-',
-      );
-      final database = await _openDatabase(directory, 'scoped_history_read');
-      addTearDown(() async {
-        await database.close();
-        await directory.delete(recursive: true);
-      });
-      final history = IsarImageLookupHistoryDataSource(database);
+  test('history reads only the requested profile newest first', () async {
+    final directory = await Directory.systemTemp.createTemp(
+      'duplicate-history-scoped-',
+    );
+    final database = await _openDatabase(directory, 'scoped_history_read');
+    addTearDown(() async {
+      await database.close();
+      await directory.delete(recursive: true);
+    });
+    final history = IsarImageLookupHistoryDataSource(database);
 
-      await history.put(_historyRow('a-1', 'profile-a', 1));
-      await history.put(_historyRow('a-2', 'profile-a', 2));
-      await history.put(_historyRow('a-3', 'profile-a', 3));
-      await history.put(_historyRow('b-1', 'profile-b', 9));
+    await history.put(_historyRow('a-1', 'profile-a', 1));
+    await history.put(_historyRow('a-2', 'profile-a', 2));
+    await history.put(_historyRow('a-3', 'profile-a', 3));
+    await history.put(_historyRow('b-1', 'profile-b', 9));
 
-      final rows = await history.getForProfile('profile-a');
+    final rows = await history.getForProfile('profile-a');
 
+    expect(rows.map((row) => row.sessionId).toList(), <String>[
+      'a-3',
+      'a-2',
+      'a-1',
+    ]);
+    expect(rows.map((row) => row.profileId).toSet(), <String>{'profile-a'});
+    for (var i = 0; i + 1 < rows.length; i++) {
       expect(
-        rows.map((row) => row.sessionId).toList(),
-        <String>['a-3', 'a-2', 'a-1'],
+        rows[i].createdAt.isAfter(rows[i + 1].createdAt),
+        isTrue,
+        reason: 'rows must be newest-first',
       );
-      expect(
-        rows.map((row) => row.profileId).toSet(),
-        <String>{'profile-a'},
-      );
-      for (var i = 0; i + 1 < rows.length; i++) {
-        expect(
-          rows[i].createdAt.isAfter(rows[i + 1].createdAt),
-          isTrue,
-          reason: 'rows must be newest-first',
-        );
-      }
-      // The persisted rows really are there: full-table count pins the write.
-      final stored = await database.instance
-          .collection<ImageLookupHistoryCollection>()
-          .count();
-      expect(stored, 4);
-    },
-    timeout: const Timeout(Duration(minutes: 5)),
-  );
+    }
+    // The persisted rows really are there: full-table count pins the write.
+    final stored = await database.instance
+        .collection<ImageLookupHistoryCollection>()
+        .count();
+    expect(stored, 4);
+  }, timeout: const Timeout(Duration(minutes: 5)));
 
   test(
     'clearing one profile preserves other profiles and global history access',
@@ -143,22 +137,21 @@ void main() {
       }
 
       await seed();
-      await IsarImageLookupHistoryDataSource(database).clearProfile('profile-a');
+      await IsarImageLookupHistoryDataSource(
+        database,
+      ).clearProfile('profile-a');
 
       final history = IsarImageLookupHistoryDataSource(database);
       expect(await history.getForProfile('profile-a'), isEmpty);
       expect(
-        (await history.getForProfile('profile-b'))
-            .map((row) => row.sessionId)
-            .toList(),
+        (await history.getForProfile(
+          'profile-b',
+        )).map((row) => row.sessionId).toList(),
         <String>['b-1'],
       );
-      final globalRows =
-          await (history as ImageLookupHistoryAllRowsDataSource).getAll();
-      expect(
-        globalRows.map((row) => row.sessionId).toList(),
-        <String>['b-1'],
-      );
+      final globalRows = await (history as ImageLookupHistoryAllRowsDataSource)
+          .getAll();
+      expect(globalRows.map((row) => row.sessionId).toList(), <String>['b-1']);
 
       // Reopen the same files: the scoped delete must have survived, and the
       // untouched profile must still be intact.
@@ -168,15 +161,15 @@ void main() {
       final reopened = IsarImageLookupHistoryDataSource(database);
       expect(await reopened.getForProfile('profile-a'), isEmpty);
       expect(
-        (await reopened.getForProfile('profile-b'))
-            .map((row) => row.sessionId)
-            .toList(),
+        (await reopened.getForProfile(
+          'profile-b',
+        )).map((row) => row.sessionId).toList(),
         <String>['b-1'],
       );
       expect(
-        (reopened as ImageLookupHistoryAllRowsDataSource)
-            .getAll()
-            .then((rows) => rows.map((row) => row.sessionId).toList()),
+        (reopened as ImageLookupHistoryAllRowsDataSource).getAll().then(
+          (rows) => rows.map((row) => row.sessionId).toList(),
+        ),
         completion(<String>['b-1']),
       );
     },
@@ -205,16 +198,19 @@ void main() {
 
       final lookup = dismissals as DismissedGroupLookupDataSource;
       expect(
-        await lookup.getMatchingSignatures(
-          const <String>['sig-alpha', 'sig-missing', 'sig-gamma'],
-        ),
+        await lookup.getMatchingSignatures(const <String>[
+          'sig-alpha',
+          'sig-missing',
+          'sig-gamma',
+        ]),
         <String>{'sig-alpha', 'sig-gamma'},
       );
       // The existing full-read interface is unchanged and still sees all rows.
-      expect(
-        await dismissals.getSignatures(),
-        <String>{'sig-alpha', 'sig-beta', 'sig-gamma'},
-      );
+      expect(await dismissals.getSignatures(), <String>{
+        'sig-alpha',
+        'sig-beta',
+        'sig-gamma',
+      });
       // Persisted across reopen.
       await database.close();
       final reopenedDatabase = await _openDatabase(
@@ -224,41 +220,33 @@ void main() {
       openDatabases.add(reopenedDatabase);
       final reopened = IsarDismissedGroupDataSource(reopenedDatabase);
       expect(
-        await (reopened as DismissedGroupLookupDataSource).getMatchingSignatures(
-          const <String>['sig-beta', 'sig-missing'],
-        ),
+        await (reopened as DismissedGroupLookupDataSource)
+            .getMatchingSignatures(const <String>['sig-beta', 'sig-missing']),
         <String>{'sig-beta'},
       );
     },
     timeout: const Timeout(Duration(minutes: 5)),
   );
 
-  test(
-    'empty scoped dismissal lookup returns empty',
-    () async {
-      final directory = await Directory.systemTemp.createTemp(
-        'duplicate-dismissed-empty-',
-      );
-      final database = await _openDatabase(directory, 'scoped_dismissals_empty');
-      addTearDown(() async {
-        await database.close();
-        await directory.delete(recursive: true);
-      });
-      final dismissals = IsarDismissedGroupDataSource(database);
-      await dismissals.add('sig-present');
+  test('empty scoped dismissal lookup returns empty', () async {
+    final directory = await Directory.systemTemp.createTemp(
+      'duplicate-dismissed-empty-',
+    );
+    final database = await _openDatabase(directory, 'scoped_dismissals_empty');
+    addTearDown(() async {
+      await database.close();
+      await directory.delete(recursive: true);
+    });
+    final dismissals = IsarDismissedGroupDataSource(database);
+    await dismissals.add('sig-present');
 
-      final lookup = dismissals as DismissedGroupLookupDataSource;
-      expect(
-        await lookup.getMatchingSignatures(const <String>[]),
-        isEmpty,
-      );
-      expect(
-        await lookup.getMatchingSignatures(const <String>['sig-absent']),
-        isEmpty,
-      );
-    },
-    timeout: const Timeout(Duration(minutes: 5)),
-  );
+    final lookup = dismissals as DismissedGroupLookupDataSource;
+    expect(await lookup.getMatchingSignatures(const <String>[]), isEmpty);
+    expect(
+      await lookup.getMatchingSignatures(const <String>['sig-absent']),
+      isEmpty,
+    );
+  }, timeout: const Timeout(Duration(minutes: 5)));
 
   test(
     'malformed payloads and missing references do not break scoped reads',
@@ -266,7 +254,10 @@ void main() {
       final directory = await Directory.systemTemp.createTemp(
         'duplicate-history-malformed-',
       );
-      final database = await _openDatabase(directory, 'scoped_history_malformed');
+      final database = await _openDatabase(
+        directory,
+        'scoped_history_malformed',
+      );
       addTearDown(() async {
         await database.close();
         await directory.delete(recursive: true);
@@ -308,19 +299,16 @@ void main() {
       );
 
       final rows = await history.getForProfile('profile-a');
-      expect(
-        rows.map((row) => row.sessionId).toList(),
-        <String>['bad-1', 'good-1'],
-      );
+      expect(rows.map((row) => row.sessionId).toList(), <String>[
+        'bad-1',
+        'good-1',
+      ]);
       expect(rows.first.payloadJson, 'not-json{{{');
+      expect(rows.last.payloadJson, contains('vanished.jpg'));
       expect(
-        rows.last.payloadJson,
-        contains('vanished.jpg'),
-      );
-      expect(
-        (await history.getForProfile('profile-b'))
-            .map((row) => row.sessionId)
-            .toList(),
+        (await history.getForProfile(
+          'profile-b',
+        )).map((row) => row.sessionId).toList(),
         <String>['bad-other'],
       );
 
@@ -333,36 +321,32 @@ void main() {
     timeout: const Timeout(Duration(minutes: 5)),
   );
 
-  test(
-    'zero-row scoped reads are empty and clearing is a no-op',
-    () async {
-      final directory = await Directory.systemTemp.createTemp(
-        'duplicate-history-zero-',
-      );
-      final database = await _openDatabase(directory, 'scoped_history_zero');
-      addTearDown(() async {
-        await database.close();
-        await directory.delete(recursive: true);
-      });
-      final history = IsarImageLookupHistoryDataSource(database);
+  test('zero-row scoped reads are empty and clearing is a no-op', () async {
+    final directory = await Directory.systemTemp.createTemp(
+      'duplicate-history-zero-',
+    );
+    final database = await _openDatabase(directory, 'scoped_history_zero');
+    addTearDown(() async {
+      await database.close();
+      await directory.delete(recursive: true);
+    });
+    final history = IsarImageLookupHistoryDataSource(database);
 
-      // The zero-group scan path: nothing stored, so every scoped read is
-      // empty and clearing an unknown profile must not throw.
-      expect(await history.getForProfile('nobody'), isEmpty);
-      expect(
-        await (history as ImageLookupHistoryAllRowsDataSource).getAll(),
-        isEmpty,
-      );
-      await history.clearProfile('nobody');
-      expect(await history.getForProfile('nobody'), isEmpty);
+    // The zero-group scan path: nothing stored, so every scoped read is
+    // empty and clearing an unknown profile must not throw.
+    expect(await history.getForProfile('nobody'), isEmpty);
+    expect(
+      await (history as ImageLookupHistoryAllRowsDataSource).getAll(),
+      isEmpty,
+    );
+    await history.clearProfile('nobody');
+    expect(await history.getForProfile('nobody'), isEmpty);
 
-      final dismissals = IsarDismissedGroupDataSource(database);
-      expect(
-        await (dismissals as DismissedGroupLookupDataSource)
-            .getMatchingSignatures(const <String>['sig-absent']),
-        isEmpty,
-      );
-    },
-    timeout: const Timeout(Duration(minutes: 5)),
-  );
+    final dismissals = IsarDismissedGroupDataSource(database);
+    expect(
+      await (dismissals as DismissedGroupLookupDataSource)
+          .getMatchingSignatures(const <String>['sig-absent']),
+      isEmpty,
+    );
+  }, timeout: const Timeout(Duration(minutes: 5)));
 }

@@ -21,6 +21,7 @@ import 'package:media_fast_view/features/sidecar/data/sidecar_backup_file_servic
 String? get _unlessMacOS => Platform.isMacOS
     ? null
     : 'Sidecar backup picker paths require macOS (iOS is untestable here).';
+
 class _ScriptedFilePicker extends FilePicker {
   String? saveFileResult;
   FilePickerResult? pickFilesResult;
@@ -92,8 +93,9 @@ void main() {
   });
 
   group('macOS saveBackup', () {
-    testWidgets('canceled save returns false and writes nothing',
-        (tester) async {
+    testWidgets('canceled save returns false and writes nothing', (
+      tester,
+    ) async {
       final dir = (await tester.runAsync(
         () => Directory.systemTemp.createTemp('codec_save_cancel'),
       ))!;
@@ -120,18 +122,19 @@ void main() {
       }
     });
 
-    testWidgets('canceled save performs zero UTF-8 encoding work',
-        (tester) async {
+    testWidgets('canceled save performs zero UTF-8 encoding work', (
+      tester,
+    ) async {
       // A counting encoder makes deferral observable without timing: the
       // old eager implementation encoded before picker selection, so it
       // would record one call even on cancellation and fail this test.
       var encodeCalls = 0;
-      final counting = FilePickerSidecarBackupFileService.withEncoder(
-        (contents) {
-          encodeCalls++;
-          return utf8.encode(contents);
-        },
-      );
+      final counting = FilePickerSidecarBackupFileService.withEncoder((
+        contents,
+      ) {
+        encodeCalls++;
+        return utf8.encode(contents);
+      });
       picker.saveFileResult = null;
 
       final saved = await tester.runAsync(
@@ -143,13 +146,18 @@ void main() {
 
       expect(saved, isFalse);
       expect(picker.saveFileCalls, 1);
-      expect(encodeCalls, 0,
-          reason: 'encoding is deferred until after a destination '
-              'is selected');
+      expect(
+        encodeCalls,
+        0,
+        reason:
+            'encoding is deferred until after a destination '
+            'is selected',
+      );
     });
 
-    testWidgets('selected save writes exact Unicode UTF-8 bytes',
-        (tester) async {
+    testWidgets('selected save writes exact Unicode UTF-8 bytes', (
+      tester,
+    ) async {
       final dir = (await tester.runAsync(
         () => Directory.systemTemp.createTemp('codec_save_unicode'),
       ))!;
@@ -160,12 +168,12 @@ void main() {
         picker.saveFileResult = dest;
         // The success path encodes exactly once, after selection.
         var encodeCalls = 0;
-        final counting = FilePickerSidecarBackupFileService.withEncoder(
-          (payload) {
-            encodeCalls++;
-            return utf8.encode(payload);
-          },
-        );
+        final counting = FilePickerSidecarBackupFileService.withEncoder((
+          payload,
+        ) {
+          encodeCalls++;
+          return utf8.encode(payload);
+        });
 
         final saved = await tester.runAsync(
           () => counting.saveBackup(contents, suggestedName: 'backup.json'),
@@ -177,11 +185,9 @@ void main() {
         // Encoding happens after selection, into the file — never via the
         // picker on macOS.
         expect(picker.lastSaveFileBytes, isNull);
-        final raw =
-            (await tester.runAsync(() => File(dest).readAsBytes()))!;
+        final raw = (await tester.runAsync(() => File(dest).readAsBytes()))!;
         expect(raw, utf8.encode(contents));
-        final text =
-            (await tester.runAsync(() => File(dest).readAsString()))!;
+        final text = (await tester.runAsync(() => File(dest).readAsString()))!;
         expect(text, contents);
       } finally {
         await tester.runAsync(() => dir.delete(recursive: true));
@@ -190,8 +196,9 @@ void main() {
   }, skip: _unlessMacOS);
 
   group('pickBackup', () {
-    testWidgets('picker cancellation (null result) returns null',
-        (tester) async {
+    testWidgets('picker cancellation (null result) returns null', (
+      tester,
+    ) async {
       picker.pickFilesResult = null;
 
       final contents = await tester.runAsync(() => service.pickBackup());
@@ -207,8 +214,9 @@ void main() {
       expect(contents, isNull);
     });
 
-    testWidgets('selected bytes decode to exact Unicode contents',
-        (tester) async {
+    testWidgets('selected bytes decode to exact Unicode contents', (
+      tester,
+    ) async {
       const expected = 'Familia 🎄 日本語 café ✓\n{"nested":true}';
       picker.pickFilesResult = FilePickerResult(<PlatformFile>[
         PlatformFile(
@@ -223,8 +231,9 @@ void main() {
       expect(contents, expected);
     });
 
-    testWidgets('in-memory bytes take precedence over the file path',
-        (tester) async {
+    testWidgets('in-memory bytes take precedence over the file path', (
+      tester,
+    ) async {
       final dir = (await tester.runAsync(
         () => Directory.systemTemp.createTemp('codec_pick_precedence'),
       ))!;
@@ -245,16 +254,16 @@ void main() {
 
         expect(contents, fromBytes);
         // The path file is untouched: bytes won without any read fallback.
-        final decoyText =
-            (await tester.runAsync(() => decoy.readAsString()))!;
+        final decoyText = (await tester.runAsync(() => decoy.readAsString()))!;
         expect(decoyText, '{"from":"path"}');
       } finally {
         await tester.runAsync(() => dir.delete(recursive: true));
       }
     });
 
-    testWidgets('path fallback reads the actual file when bytes are absent',
-        (tester) async {
+    testWidgets('path fallback reads the actual file when bytes are absent', (
+      tester,
+    ) async {
       final dir = (await tester.runAsync(
         () => Directory.systemTemp.createTemp('codec_pick_fallback'),
       ))!;
@@ -263,7 +272,11 @@ void main() {
         final file = File('${dir.path}/backup.json');
         await tester.runAsync(() => file.writeAsString(expected));
         picker.pickFilesResult = FilePickerResult(<PlatformFile>[
-          PlatformFile(name: 'backup.json', size: expected.length, path: file.path),
+          PlatformFile(
+            name: 'backup.json',
+            size: expected.length,
+            path: file.path,
+          ),
         ]);
 
         final contents = await tester.runAsync(() => service.pickBackup());
@@ -289,8 +302,7 @@ void main() {
       await expectLater(service.pickBackup(), throwsFormatException);
     });
 
-    testWidgets('missing bytes and path throw FormatException',
-        (tester) async {
+    testWidgets('missing bytes and path throw FormatException', (tester) async {
       picker.pickFilesResult = FilePickerResult(<PlatformFile>[
         PlatformFile(name: 'backup.json', size: 0),
       ]);

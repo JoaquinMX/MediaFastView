@@ -57,17 +57,16 @@ class _GraphFakeFavoritesRepository implements FavoritesRepository {
   Future<bool> isFavorite(
     String itemId, {
     FavoriteItemType type = FavoriteItemType.media,
-  }) async =>
-      values[itemId]?.itemType == type;
+  }) async => values[itemId]?.itemType == type;
 
   @override
   Future<void> addFavorite(String mediaId) => addFavorites(<FavoriteEntity>[
-        FavoriteEntity(
-          itemId: mediaId,
-          itemType: FavoriteItemType.media,
-          addedAt: DateTime(2025),
-        ),
-      ]);
+    FavoriteEntity(
+      itemId: mediaId,
+      itemType: FavoriteItemType.media,
+      addedAt: DateTime(2025),
+    ),
+  ]);
 
   @override
   Future<void> addFavorites(List<FavoriteEntity> favorites) async {
@@ -105,8 +104,7 @@ class _GraphFakeMediaRepository implements MediaRepository {
   Future<List<MediaEntity>> getMediaForDirectoryPath(
     String directoryPath, {
     String? bookmarkData,
-  }) =>
-      throw UnimplementedError();
+  }) => throw UnimplementedError();
   @override
   Future<List<MediaEntity>> getMediaForDirectory(String directoryId) =>
       throw UnimplementedError();
@@ -118,8 +116,7 @@ class _GraphFakeMediaRepository implements MediaRepository {
     List<String> tagIds,
     String directoryPath, {
     String? bookmarkData,
-  }) =>
-      throw UnimplementedError();
+  }) => throw UnimplementedError();
   @override
   Future<List<MediaEntity>> filterMediaByTags(List<String> tagIds) =>
       throw UnimplementedError();
@@ -129,8 +126,7 @@ class _GraphFakeMediaRepository implements MediaRepository {
   @override
   Future<BatchUpdateResult> updateMediaTagsBatch(
     Map<String, List<String>> mediaTags,
-  ) =>
-      throw UnimplementedError();
+  ) => throw UnimplementedError();
   @override
   Future<void> removeMediaForDirectory(String directoryId) =>
       throw UnimplementedError();
@@ -160,11 +156,13 @@ class _GraphMockTagsViewModel extends Mock implements TagsViewModel {
   }
 
   @override
-  TagsState get state => super.noSuchMethod(
-        Invocation.getter(#state),
-        returnValue: const TagsLoading(),
-        returnValueForMissingStub: const TagsLoading(),
-      ) as TagsState;
+  TagsState get state =>
+      super.noSuchMethod(
+            Invocation.getter(#state),
+            returnValue: const TagsLoading(),
+            returnValueForMissingStub: const TagsLoading(),
+          )
+          as TagsState;
 }
 
 void main() {
@@ -230,10 +228,7 @@ void main() {
                 (ref) => FavoritesRepositoryNotifier(favoritesRepo),
               ),
               favoriteMediaUseCaseProvider.overrideWithValue(
-                FavoriteMediaUseCase(
-                  mediaRepo,
-                  GetMediaUseCase(mediaRepo),
-                ),
+                FavoriteMediaUseCase(mediaRepo, GetMediaUseCase(mediaRepo)),
               ),
               loadMediaForViewingUseCaseProvider.overrideWithValue(
                 MockLoadMediaForViewingUseCase(),

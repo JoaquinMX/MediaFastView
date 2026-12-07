@@ -50,10 +50,7 @@ void main() {
     await repository.saveProfile(profileNamed('p1', 'Work'));
     final duplicate = CreateProfileUseCase(repository);
 
-    expect(
-      () => duplicate('work'),
-      throwsA(isA<ProfileValidationException>()),
-    );
+    expect(() => duplicate('work'), throwsA(isA<ProfileValidationException>()));
     expect(
       () => duplicate('  WORK  '),
       throwsA(isA<ProfileValidationException>()),
@@ -70,7 +67,10 @@ void main() {
   });
 
   test('rejects names shorter than the minimum length', () async {
-    expect(() => createProfile('a'), throwsA(isA<ProfileValidationException>()));
+    expect(
+      () => createProfile('a'),
+      throwsA(isA<ProfileValidationException>()),
+    );
     expect(
       () => createProfile('  a  '),
       throwsA(isA<ProfileValidationException>()),

@@ -154,35 +154,36 @@ void main() {
       expect(directories, equals(<DirectoryModel>[updated]));
     });
 
-    test('updateDirectoryTagsBatch updates only matching directories', () async {
-      final first = buildDirectory(id: 'dir-1', name: 'First');
-      final second = buildDirectory(id: 'dir-2', name: 'Second');
-      await dataSource.saveDirectories(<DirectoryModel>[first, second]);
+    test(
+      'updateDirectoryTagsBatch updates only matching directories',
+      () async {
+        final first = buildDirectory(id: 'dir-1', name: 'First');
+        final second = buildDirectory(id: 'dir-2', name: 'Second');
+        await dataSource.saveDirectories(<DirectoryModel>[first, second]);
 
-      final result = await dataSource.updateDirectoryTagsBatch(
-        <String, List<String>>{
-          'dir-1': <String>['a', 'b'],
-          'missing': const <String>['c'],
-        },
-      );
+        final result = await dataSource.updateDirectoryTagsBatch(
+          <String, List<String>>{
+            'dir-1': <String>['a', 'b'],
+            'missing': const <String>['c'],
+          },
+        );
 
-      final directories = await dataSource.getDirectories();
-      final updated = directories.firstWhere((dir) => dir.id == 'dir-1');
-      final untouched = directories.firstWhere((dir) => dir.id == 'dir-2');
+        final directories = await dataSource.getDirectories();
+        final updated = directories.firstWhere((dir) => dir.id == 'dir-1');
+        final untouched = directories.firstWhere((dir) => dir.id == 'dir-2');
 
-      expect(updated.tagIds, equals(<String>['a', 'b']));
-      expect(untouched.tagIds, equals(second.tagIds));
-      expect(result.successfulIds, equals(<String>['dir-1']));
-      expect(result.failureReasons.keys, contains('missing'));
-    });
+        expect(updated.tagIds, equals(<String>['a', 'b']));
+        expect(untouched.tagIds, equals(second.tagIds));
+        expect(result.successfulIds, equals(<String>['dir-1']));
+        expect(result.failureReasons.keys, contains('missing'));
+      },
+    );
 
     test('clearDirectories removes all entries', () async {
-      await dataSource.saveDirectories(
-        <DirectoryModel>[
-          buildDirectory(id: 'dir-1'),
-          buildDirectory(id: 'dir-2'),
-        ],
-      );
+      await dataSource.saveDirectories(<DirectoryModel>[
+        buildDirectory(id: 'dir-1'),
+        buildDirectory(id: 'dir-2'),
+      ]);
 
       await dataSource.clearDirectories();
 
@@ -218,52 +219,59 @@ void main() {
           ).copyWith(tagIds: <String>['a', foreignTag]).toCollection(),
         );
 
-        await dataSource.updateDirectoryTagsBatch(
-          <String, List<String>>{'shared': <String>['b']},
-        );
+        await dataSource.updateDirectoryTagsBatch(<String, List<String>>{
+          'shared': <String>['b'],
+        });
 
         final persisted = await store.getByDirectoryId('shared');
         expect(persisted!.tagIds, containsAll(<String>[foreignTag, 'b']));
         expect(persisted.tagIds, isNot(contains('a')));
       });
 
-      test('clearing this profile\'s tags leaves the other profile\'s', () async {
-        await store.put(
-          buildDirectory(
-            id: 'shared',
-            profileIds: const <String>[_profile, _otherProfile],
-          ).copyWith(tagIds: <String>['a', foreignTag]).toCollection(),
-        );
+      test(
+        'clearing this profile\'s tags leaves the other profile\'s',
+        () async {
+          await store.put(
+            buildDirectory(
+              id: 'shared',
+              profileIds: const <String>[_profile, _otherProfile],
+            ).copyWith(tagIds: <String>['a', foreignTag]).toCollection(),
+          );
 
-        await dataSource.updateDirectoryTagsBatch(
-          <String, List<String>>{'shared': const <String>[]},
-        );
+          await dataSource.updateDirectoryTagsBatch(<String, List<String>>{
+            'shared': const <String>[],
+          });
 
-        final persisted = await store.getByDirectoryId('shared');
-        expect(persisted!.tagIds, equals(<String>[foreignTag]));
-      });
+          final persisted = await store.getByDirectoryId('shared');
+          expect(persisted!.tagIds, equals(<String>[foreignTag]));
+        },
+      );
 
-      test('clearDirectories keeps a directory another profile still owns',
-          () async {
-        await store.put(
-          buildDirectory(
-            id: 'shared',
-            profileIds: const <String>[_profile, _otherProfile],
-          ).toCollection(),
-        );
-        await store.put(
-          buildDirectory(id: 'mine', profileIds: const <String>[_profile])
-              .toCollection(),
-        );
+      test(
+        'clearDirectories keeps a directory another profile still owns',
+        () async {
+          await store.put(
+            buildDirectory(
+              id: 'shared',
+              profileIds: const <String>[_profile, _otherProfile],
+            ).toCollection(),
+          );
+          await store.put(
+            buildDirectory(
+              id: 'mine',
+              profileIds: const <String>[_profile],
+            ).toCollection(),
+          );
 
-        await dataSource.clearDirectories();
+          await dataSource.clearDirectories();
 
-        final survivor = await store.getByDirectoryId('shared');
-        expect(survivor, isNotNull);
-        expect(survivor!.profileIds, equals(<String>[_otherProfile]));
-        expect(survivor.bookmarkData, equals('bookmark-shared'));
-        expect(await store.getByDirectoryId('mine'), isNull);
-      });
+          final survivor = await store.getByDirectoryId('shared');
+          expect(survivor, isNotNull);
+          expect(survivor!.profileIds, equals(<String>[_otherProfile]));
+          expect(survivor.bookmarkData, equals('bookmark-shared'));
+          expect(await store.getByDirectoryId('mine'), isNull);
+        },
+      );
     });
   });
 }

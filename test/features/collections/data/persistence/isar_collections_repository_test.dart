@@ -785,157 +785,152 @@ void main() {
     skip: canRun ? false : 'Requires the bundled macOS Isar core.',
   );
 
-  test(
-    'People summary scans bounded per-photo proposal pages',
-    () async {
-      final Directory directory = await Directory.systemTemp.createTemp(
-        'collections-people-summary-bounded-',
-      );
-      final IsarDatabase database = await _openDatabase(directory);
-      addTearDown(() async {
-        await database.close();
-        await directory.delete(recursive: true);
-      });
-      final IsarCollectionsRepository repository = IsarCollectionsRepository(
-        database,
-      );
-      final CollectionEntity person = await repository.createCollection(
-        profileId: 'profile-a',
-        name: 'Alex',
-        kind: CollectionKind.person,
-      );
-      final CollectionAssetRef firstAsset = await repository.ensureAsset(
-        profileId: 'profile-a',
-        asset: _asset(
-          mediaId: 'many-face-photo',
-          path: '/library/many-face-photo.jpg',
-          revision: 'current-r1',
+  test('People summary scans bounded per-photo proposal pages', () async {
+    final Directory directory = await Directory.systemTemp.createTemp(
+      'collections-people-summary-bounded-',
+    );
+    final IsarDatabase database = await _openDatabase(directory);
+    addTearDown(() async {
+      await database.close();
+      await directory.delete(recursive: true);
+    });
+    final IsarCollectionsRepository repository = IsarCollectionsRepository(
+      database,
+    );
+    final CollectionEntity person = await repository.createCollection(
+      profileId: 'profile-a',
+      name: 'Alex',
+      kind: CollectionKind.person,
+    );
+    final CollectionAssetRef firstAsset = await repository.ensureAsset(
+      profileId: 'profile-a',
+      asset: _asset(
+        mediaId: 'many-face-photo',
+        path: '/library/many-face-photo.jpg',
+        revision: 'current-r1',
+      ),
+    );
+    final CollectionAssetRef secondAsset = await repository.ensureAsset(
+      profileId: 'profile-a',
+      asset: _asset(
+        mediaId: 'next-photo',
+        path: '/library/next-photo.jpg',
+        revision: 'current-r2',
+      ),
+    );
+    final List<FaceAnchor> firstAnchors = await repository.reconcileFaceAnchors(
+      profileId: 'profile-a',
+      assetId: firstAsset.assetId,
+      mediaId: firstAsset.mediaId,
+      path: firstAsset.path,
+      revision: firstAsset.revision,
+      modelVersion: 'model-1',
+      detectedAnchors: <FaceAnchor>[
+        _face(
+          id: 'late-valid-anchor',
+          assetId: firstAsset.assetId,
+          mediaId: firstAsset.mediaId,
+          path: firstAsset.path,
+          revision: firstAsset.revision,
+          left: 0.1,
+          top: 0.1,
         ),
-      );
-      final CollectionAssetRef secondAsset = await repository.ensureAsset(
-        profileId: 'profile-a',
-        asset: _asset(
-          mediaId: 'next-photo',
-          path: '/library/next-photo.jpg',
-          revision: 'current-r2',
-        ),
-      );
-      final List<FaceAnchor> firstAnchors = await repository
-          .reconcileFaceAnchors(
-            profileId: 'profile-a',
-            assetId: firstAsset.assetId,
-            mediaId: firstAsset.mediaId,
-            path: firstAsset.path,
-            revision: firstAsset.revision,
-            modelVersion: 'model-1',
-            detectedAnchors: <FaceAnchor>[
-              _face(
-                id: 'late-valid-anchor',
-                assetId: firstAsset.assetId,
-                mediaId: firstAsset.mediaId,
-                path: firstAsset.path,
-                revision: firstAsset.revision,
-                left: 0.1,
-                top: 0.1,
-              ),
-            ],
-          );
-      final List<FaceAnchor> secondAnchors = await repository
-          .reconcileFaceAnchors(
-            profileId: 'profile-a',
-            assetId: secondAsset.assetId,
-            mediaId: secondAsset.mediaId,
-            path: secondAsset.path,
-            revision: secondAsset.revision,
-            modelVersion: 'model-1',
-            detectedAnchors: <FaceAnchor>[
-              _face(
-                id: 'next-photo-anchor',
-                assetId: secondAsset.assetId,
-                mediaId: secondAsset.mediaId,
-                path: secondAsset.path,
-                revision: secondAsset.revision,
-                left: 0.2,
-                top: 0.2,
-              ),
-            ],
-          );
-
-      await database.instance.writeTxn(() async {
-        await database.instance.collection<CollectionProjectionRecord>().putAll(
-          <CollectionProjectionRecord>[
-            for (var index = 0; index < 260; index += 1)
-              CollectionProjectionRecord(
-                projectionId:
-                    'proposal-stale-${index.toString().padLeft(3, '0')}',
-                profileId: 'profile-a',
-                kind: CollectionProjectionKind.personSuggestion,
-                key: 'stale-$index',
-                recipe: 'people-v1',
-                payload: '{}',
-                assetId: firstAsset.assetId,
-                revision: 'old-revision',
-                collectionId: person.id,
-                updatedAt: DateTime.utc(2026, 1, 4),
-              ),
-            CollectionProjectionRecord(
-              projectionId: 'proposal-stale-z-malformed',
-              profileId: 'profile-a',
-              kind: CollectionProjectionKind.personSuggestion,
-              key: 'malformed',
-              recipe: 'people-v1',
-              payload: '{malformed json',
-              assetId: firstAsset.assetId,
-              revision: firstAsset.revision,
-              collectionId: person.id,
-              updatedAt: DateTime.utc(2026, 1, 4),
-            ),
-            CollectionProjectionRecord(
-              projectionId: 'proposal-valid-first',
-              profileId: 'profile-a',
-              kind: CollectionProjectionKind.personSuggestion,
-              key: 'valid-first',
-              recipe: 'people-v1',
-              payload: jsonEncode(<String, Object?>{
-                'kind': 'namedPersonMatch',
-                'anchorId': firstAnchors.single.id,
-                'assetId': firstAsset.assetId,
-                'revision': firstAsset.revision,
-              }),
-              assetId: firstAsset.assetId,
-              revision: firstAsset.revision,
-              collectionId: person.id,
-              updatedAt: DateTime.utc(2026, 1, 4),
-            ),
-            CollectionProjectionRecord(
-              projectionId: 'proposal-valid-second',
-              profileId: 'profile-a',
-              kind: CollectionProjectionKind.personSuggestion,
-              key: 'valid-second',
-              recipe: 'people-v1',
-              payload: jsonEncode(<String, Object?>{
-                'kind': 'namedPersonMatch',
-                'anchorId': secondAnchors.single.id,
-                'assetId': secondAsset.assetId,
-                'revision': secondAsset.revision,
-              }),
+      ],
+    );
+    final List<FaceAnchor> secondAnchors = await repository
+        .reconcileFaceAnchors(
+          profileId: 'profile-a',
+          assetId: secondAsset.assetId,
+          mediaId: secondAsset.mediaId,
+          path: secondAsset.path,
+          revision: secondAsset.revision,
+          modelVersion: 'model-1',
+          detectedAnchors: <FaceAnchor>[
+            _face(
+              id: 'next-photo-anchor',
               assetId: secondAsset.assetId,
+              mediaId: secondAsset.mediaId,
+              path: secondAsset.path,
               revision: secondAsset.revision,
-              collectionId: person.id,
-              updatedAt: DateTime.utc(2026, 1, 4),
+              left: 0.2,
+              top: 0.2,
             ),
           ],
         );
-      });
 
-      final CollectionSummary summary = (await repository.pageCollections(
-        profileId: 'profile-a',
-        kind: CollectionKind.person,
-      )).collections.single;
-      expect(summary.pendingCount, 2);
-    },
-    skip: canRun ? false : 'Requires the bundled macOS Isar core.',
-  );
+    await database.instance.writeTxn(() async {
+      await database.instance.collection<CollectionProjectionRecord>().putAll(
+        <CollectionProjectionRecord>[
+          for (var index = 0; index < 260; index += 1)
+            CollectionProjectionRecord(
+              projectionId:
+                  'proposal-stale-${index.toString().padLeft(3, '0')}',
+              profileId: 'profile-a',
+              kind: CollectionProjectionKind.personSuggestion,
+              key: 'stale-$index',
+              recipe: 'people-v1',
+              payload: '{}',
+              assetId: firstAsset.assetId,
+              revision: 'old-revision',
+              collectionId: person.id,
+              updatedAt: DateTime.utc(2026, 1, 4),
+            ),
+          CollectionProjectionRecord(
+            projectionId: 'proposal-stale-z-malformed',
+            profileId: 'profile-a',
+            kind: CollectionProjectionKind.personSuggestion,
+            key: 'malformed',
+            recipe: 'people-v1',
+            payload: '{malformed json',
+            assetId: firstAsset.assetId,
+            revision: firstAsset.revision,
+            collectionId: person.id,
+            updatedAt: DateTime.utc(2026, 1, 4),
+          ),
+          CollectionProjectionRecord(
+            projectionId: 'proposal-valid-first',
+            profileId: 'profile-a',
+            kind: CollectionProjectionKind.personSuggestion,
+            key: 'valid-first',
+            recipe: 'people-v1',
+            payload: jsonEncode(<String, Object?>{
+              'kind': 'namedPersonMatch',
+              'anchorId': firstAnchors.single.id,
+              'assetId': firstAsset.assetId,
+              'revision': firstAsset.revision,
+            }),
+            assetId: firstAsset.assetId,
+            revision: firstAsset.revision,
+            collectionId: person.id,
+            updatedAt: DateTime.utc(2026, 1, 4),
+          ),
+          CollectionProjectionRecord(
+            projectionId: 'proposal-valid-second',
+            profileId: 'profile-a',
+            kind: CollectionProjectionKind.personSuggestion,
+            key: 'valid-second',
+            recipe: 'people-v1',
+            payload: jsonEncode(<String, Object?>{
+              'kind': 'namedPersonMatch',
+              'anchorId': secondAnchors.single.id,
+              'assetId': secondAsset.assetId,
+              'revision': secondAsset.revision,
+            }),
+            assetId: secondAsset.assetId,
+            revision: secondAsset.revision,
+            collectionId: person.id,
+            updatedAt: DateTime.utc(2026, 1, 4),
+          ),
+        ],
+      );
+    });
+
+    final CollectionSummary summary = (await repository.pageCollections(
+      profileId: 'profile-a',
+      kind: CollectionKind.person,
+    )).collections.single;
+    expect(summary.pendingCount, 2);
+  }, skip: canRun ? false : 'Requires the bundled macOS Isar core.');
 
   test(
     'filtered people summaries and assignments stay inside selected folders',
@@ -1151,56 +1146,51 @@ void main() {
     skip: canRun ? false : 'Requires the bundled macOS Isar core.',
   );
 
-  test(
-    'filtered empty People pages advance their raw keyset cursor',
-    () async {
-      final Directory directory = await Directory.systemTemp.createTemp(
-        'collections-filtered-empty-people-pages-',
+  test('filtered empty People pages advance their raw keyset cursor', () async {
+    final Directory directory = await Directory.systemTemp.createTemp(
+      'collections-filtered-empty-people-pages-',
+    );
+    final IsarDatabase database = await _openDatabase(directory);
+    addTearDown(() async {
+      await database.close();
+      await directory.delete(recursive: true);
+    });
+    final IsarCollectionsRepository repository = IsarCollectionsRepository(
+      database,
+    );
+    await database.instance.writeTxn(() async {
+      await database.instance.collection<CollectionRecord>().putAll(
+        <CollectionRecord>[
+          for (var index = 0; index < 257; index++)
+            CollectionRecord(
+              collectionId: 'hidden-person-${index.toString().padLeft(3, '0')}',
+              profileId: 'profile-a',
+              kind: CollectionKind.person,
+              name: 'Hidden person $index',
+              createdAt: DateTime.utc(2026),
+              updatedAt: DateTime.utc(2026),
+            ),
+        ],
       );
-      final IsarDatabase database = await _openDatabase(directory);
-      addTearDown(() async {
-        await database.close();
-        await directory.delete(recursive: true);
-      });
-      final IsarCollectionsRepository repository = IsarCollectionsRepository(
-        database,
-      );
-      await database.instance.writeTxn(() async {
-        await database.instance
-            .collection<CollectionRecord>()
-            .putAll(<CollectionRecord>[
-              for (var index = 0; index < 257; index++)
-                CollectionRecord(
-                  collectionId:
-                      'hidden-person-${index.toString().padLeft(3, '0')}',
-                  profileId: 'profile-a',
-                  kind: CollectionKind.person,
-                  name: 'Hidden person $index',
-                  createdAt: DateTime.utc(2026),
-                  updatedAt: DateTime.utc(2026),
-                ),
-            ]);
-      });
+    });
 
-      final firstPage = await repository.pagePeopleCollections(
-        profileId: 'profile-a',
-        directoryPaths: const <String>['/library/selected'],
-      );
-      expect(firstPage.collections, isEmpty);
-      expect(firstPage.hasMore, isTrue);
-      expect(firstPage.nextCursor, isNotNull);
+    final firstPage = await repository.pagePeopleCollections(
+      profileId: 'profile-a',
+      directoryPaths: const <String>['/library/selected'],
+    );
+    expect(firstPage.collections, isEmpty);
+    expect(firstPage.hasMore, isTrue);
+    expect(firstPage.nextCursor, isNotNull);
 
-      final secondPage = await repository.pagePeopleCollections(
-        profileId: 'profile-a',
-        afterCollectionId: firstPage.nextCursor,
-        directoryPaths: const <String>['/library/selected'],
-      );
-      expect(secondPage.collections, isEmpty);
-      expect(secondPage.hasMore, isFalse);
-      expect(secondPage.nextCursor, isNull);
-    },
-    skip: canRun ? false : 'Requires the bundled macOS Isar core.',
-  );
+    final secondPage = await repository.pagePeopleCollections(
+      profileId: 'profile-a',
+      afterCollectionId: firstPage.nextCursor,
+      directoryPaths: const <String>['/library/selected'],
+    );
+    expect(secondPage.collections, isEmpty);
+    expect(secondPage.hasMore, isFalse);
+    expect(secondPage.nextCursor, isNull);
+  }, skip: canRun ? false : 'Requires the bundled macOS Isar core.');
 
   test(
     'same media id at a different path receives an independent asset identity',

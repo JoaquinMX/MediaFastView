@@ -97,17 +97,18 @@ List<DirectoryTreeNode> buildDirectoryTree({
     childPathsByParent.putIfAbsent(p.dirname(path), () => <String>[]).add(path);
   }
 
-  final tree = rootPaths
-      .map(
-        (rootPath) => _buildNode(
-          rootPath,
-          rootNameByPath[rootPath]!,
-          childPathsByParent,
-          directCounts,
-        ),
-      )
-      .toList()
-    ..sort(_byName);
+  final tree =
+      rootPaths
+          .map(
+            (rootPath) => _buildNode(
+              rootPath,
+              rootNameByPath[rootPath]!,
+              childPathsByParent,
+              directCounts,
+            ),
+          )
+          .toList()
+        ..sort(_byName);
   return tree;
 }
 

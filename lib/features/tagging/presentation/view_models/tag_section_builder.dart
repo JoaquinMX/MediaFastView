@@ -20,20 +20,20 @@ List<DirectoryEntity> extractTopLevelDirectories(
   }
   final normalized = List<DirectoryEntity>.generate(
     directories.length,
-    (index) => directories[index].copyWith(
-      path: p.normalize(directories[index].path),
-    ),
+    (index) =>
+        directories[index].copyWith(path: p.normalize(directories[index].path)),
     growable: false,
   );
-  final byShortestFirst = List<int>.generate(normalized.length, (index) => index)
-    ..sort((a, b) {
-      final byLength =
-          normalized[a].path.length.compareTo(normalized[b].path.length);
-      if (byLength != 0) {
-        return byLength;
-      }
-      return a.compareTo(b);
-    });
+  final byShortestFirst =
+      List<int>.generate(normalized.length, (index) => index)..sort((a, b) {
+        final byLength = normalized[a].path.length.compareTo(
+          normalized[b].path.length,
+        );
+        if (byLength != 0) {
+          return byLength;
+        }
+        return a.compareTo(b);
+      });
 
   final topByPath = <String, DirectoryEntity>{};
   for (final index in byShortestFirst) {
@@ -85,9 +85,7 @@ class TagSectionGrouping {
   /// Roots must already be in display order; their buckets assemble in it.
   TagSectionGrouping({required List<DirectoryEntity> rootsInDisplayOrder})
     : _rootsInDisplayOrder = rootsInDisplayOrder,
-      _rootIds = <String>{
-        for (final root in rootsInDisplayOrder) root.id,
-      };
+      _rootIds = <String>{for (final root in rootsInDisplayOrder) root.id};
 
   final List<DirectoryEntity> _rootsInDisplayOrder;
   final Set<String> _rootIds;
@@ -132,8 +130,7 @@ class TagSectionGrouping {
 
   void _addAssignment(String tagId, String mediaId, String? rootId) {
     if (rootId != null && _rootIds.contains(rootId)) {
-      final byRoot =
-          _mediaIdsByTagAndRoot[tagId] ??= <String, List<String>>{};
+      final byRoot = _mediaIdsByTagAndRoot[tagId] ??= <String, List<String>>{};
       (byRoot[rootId] ??= <String>[]).add(mediaId);
     } else {
       (_standaloneMediaIdsByTag[tagId] ??= <String>[]).add(mediaId);
@@ -231,9 +228,9 @@ class TagOrderCache {
   List<String> orderFor(List<TagSection> sections) {
     if (!identical(sections, _sections) || _order == null) {
       _sections = sections;
-      _order = List<String>.unmodifiable(
-        <String>[for (final section in sections) section.id],
-      );
+      _order = List<String>.unmodifiable(<String>[
+        for (final section in sections) section.id,
+      ]);
     }
     return _order!;
   }

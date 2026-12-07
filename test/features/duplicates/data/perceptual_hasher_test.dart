@@ -16,8 +16,7 @@ void main() {
 
   group('PerceptualHasher engine fixtures', () {
     test('jpeg fixture keeps its baseline hash and dimensions', () async {
-      const path =
-          'test/features/collections/data/people/largest_selfie.jpg';
+      const path = 'test/features/collections/data/people/largest_selfie.jpg';
       final bytes = await File(path).readAsBytes();
       expect(bytes.length, greaterThan(1000000));
 

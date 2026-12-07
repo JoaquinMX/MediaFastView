@@ -2825,16 +2825,13 @@ class DuplicateRepositoryImpl
       (hashesByType[typeName] ??= <int>[]).add(snapshot.hashes[i]);
       (positionsByType[typeName] ??= <int>[]).add(i);
     }
-    final index = _CandidateLookupIndex(
-      candidates,
-      <String, _TypeLookupIndex>{
-        for (final typeName in hashesByType.keys)
-          typeName: _TypeLookupIndex(
-            HammingHashIndex(hashesByType[typeName]!),
-            List<int>.unmodifiable(positionsByType[typeName]!),
-          ),
-      },
-    );
+    final index = _CandidateLookupIndex(candidates, <String, _TypeLookupIndex>{
+      for (final typeName in hashesByType.keys)
+        typeName: _TypeLookupIndex(
+          HammingHashIndex(hashesByType[typeName]!),
+          List<int>.unmodifiable(positionsByType[typeName]!),
+        ),
+    });
     _lookupIndexCache = _LookupIndexEntry(snapshot, index);
     return index;
   }
@@ -4832,10 +4829,9 @@ class DuplicateRepositoryImpl
     final indexes = await Isolate.run(
       () => clusterHashIndexes(snapshot.hashes, threshold),
     );
-    _groupClusterCache = _GroupClusterCache(
-      snapshot,
-      <int, List<List<int>>>{threshold: indexes},
-    );
+    _groupClusterCache = _GroupClusterCache(snapshot, <int, List<List<int>>>{
+      threshold: indexes,
+    });
     return [
       for (final group in indexes)
         [for (final index in group) candidates[index]],
@@ -5283,10 +5279,7 @@ final class _CandidateLookupIndex {
     return _CandidateLookupIndex(candidates, _byType);
   }
 
-  List<ImageLookupMatch> matchesFor(
-    ImageLookupQuery query,
-    int threshold,
-  ) {
+  List<ImageLookupMatch> matchesFor(ImageLookupQuery query, int threshold) {
     final typeIndex = _byType[query.source.mediaType.name];
     if (typeIndex == null) {
       return const <ImageLookupMatch>[];
@@ -5310,9 +5303,7 @@ final class _CandidateLookupIndex {
       if (byDistance != 0) {
         return byDistance;
       }
-      return first.candidate.media.path.compareTo(
-        second.candidate.media.path,
-      );
+      return first.candidate.media.path.compareTo(second.candidate.media.path);
     });
     return List<ImageLookupMatch>.unmodifiable(matches);
   }

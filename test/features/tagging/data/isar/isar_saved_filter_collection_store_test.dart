@@ -70,14 +70,8 @@ void main() {
 
     final rows = await store.getByProfileId('profile-a');
 
-    expect(
-      rows.map((row) => row.filterId).toSet(),
-      {'filter-a1', 'filter-a2'},
-    );
-    expect(
-      rows.map((row) => row.profileId).toSet(),
-      {'profile-a'},
-    );
+    expect(rows.map((row) => row.filterId).toSet(), {'filter-a1', 'filter-a2'});
+    expect(rows.map((row) => row.profileId).toSet(), {'profile-a'});
   });
 
   test('getByProfileId returns empty when the profile owns nothing', () async {
@@ -116,15 +110,14 @@ void main() {
 
     expect(await store.getByProfileId('profile-a'), isEmpty);
     expect(
-      (await store.getByProfileId('profile-b'))
-          .map((row) => row.filterId)
-          .toList(),
+      (await store.getByProfileId(
+        'profile-b',
+      )).map((row) => row.filterId).toList(),
       ['filter-b1'],
     );
-    expect(
-      (await store.getAll()).map((row) => row.filterId).toList(),
-      ['filter-b1'],
-    );
+    expect((await store.getAll()).map((row) => row.filterId).toList(), [
+      'filter-b1',
+    ]);
   });
 
   test('deleteById removes exactly one row', () async {
@@ -139,10 +132,9 @@ void main() {
       await store.deleteById(savedFilterCollectionId('filter-1'));
     });
 
-    expect(
-      (await store.getAll()).map((row) => row.filterId).toList(),
-      ['filter-2'],
-    );
+    expect((await store.getAll()).map((row) => row.filterId).toList(), [
+      'filter-2',
+    ]);
   });
 
   test('put replaces the row stored under the same filter id', () async {

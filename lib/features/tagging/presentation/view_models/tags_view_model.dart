@@ -440,8 +440,9 @@ class TagsViewModel extends StateNotifier<TagsState> {
 
       await _directoryRepository.refreshChangedLibraryRoots();
 
-      final allDirectories =
-          await _filterByTagsUseCase.filterDirectories(const []);
+      final allDirectories = await _filterByTagsUseCase.filterDirectories(
+        const [],
+      );
       _libraryDirectories = extractTopLevelDirectories(allDirectories);
       _rootIdByNormalizedPath = <String, String>{
         for (final directory in _libraryDirectories)
@@ -666,9 +667,7 @@ class TagsViewModel extends StateNotifier<TagsState> {
   Set<String> _sectionIdsOf(List<TagSection> sections) {
     if (!identical(sections, _lastSyncedSections)) {
       _lastSyncedSections = sections;
-      _lastSyncedIds = <String>{
-        for (final section in sections) section.id,
-      };
+      _lastSyncedIds = <String>{for (final section in sections) section.id};
     }
     return _lastSyncedIds!;
   }
@@ -806,9 +805,7 @@ class TagsViewModel extends StateNotifier<TagsState> {
     _selectedDirectoryPaths = <String>{};
     final currentState = state;
     if (currentState is TagsLoaded && mounted) {
-      state = currentState.copyWith(
-        selectedDirectoryPaths: const <String>{},
-      );
+      state = currentState.copyWith(selectedDirectoryPaths: const <String>{});
     }
   }
 
@@ -905,16 +902,20 @@ class TagsViewModel extends StateNotifier<TagsState> {
     final required = keepTags(definition.requiredTagIds);
     final optional = keepTags(definition.optionalTagIds);
     final excluded = keepTags(definition.excludedTagIds);
-    final directories =
-        definition.directoryPaths.intersection(_knownDirectoryPaths);
+    final directories = definition.directoryPaths.intersection(
+      _knownDirectoryPaths,
+    );
 
     // Distinct ids that vanished. Counting per bucket would double-count a tag
     // the filter names in two of them, and comparing a de-duplicated total
     // against the sum of the bucket sizes would go negative.
-    final droppedTags =
-        definition.allTagIds.toSet().difference(knownTagIds).length;
-    final droppedDirectories =
-        definition.directoryPaths.difference(_knownDirectoryPaths).length;
+    final droppedTags = definition.allTagIds
+        .toSet()
+        .difference(knownTagIds)
+        .length;
+    final droppedDirectories = definition.directoryPaths
+        .difference(_knownDirectoryPaths)
+        .length;
 
     _selectedTagIds = required;
     _optionalTagIds = optional;
@@ -1111,10 +1112,7 @@ class TagsViewModel extends StateNotifier<TagsState> {
   }
 
   String? _findTopDirectoryIdForPath(String path) {
-    final rootPath = findContainingRootPath(
-      path,
-      _rootIdByNormalizedPath.keys,
-    );
+    final rootPath = findContainingRootPath(path, _rootIdByNormalizedPath.keys);
     return rootPath == null ? null : _rootIdByNormalizedPath[rootPath];
   }
 

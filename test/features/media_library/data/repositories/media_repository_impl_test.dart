@@ -132,13 +132,8 @@ void main() {
       final forDirectory = await repository.getMediaForDirectory('dir-1');
       expect(forDirectory, hasLength(3));
 
-      final filtered = await repository.filterMediaByTags(const <String>[
-        't1',
-      ]);
-      expect(
-        <String>[for (final item in filtered) item.id],
-        <String>['r-a'],
-      );
+      final filtered = await repository.filterMediaByTags(const <String>['t1']);
+      expect(<String>[for (final item in filtered) item.id], <String>['r-a']);
     });
 
     test('paged queries return exact pages with totals', () async {
@@ -166,13 +161,12 @@ void main() {
     });
 
     test('resolves ids in a bounded call', () async {
-      final resolved = await repository.resolveMediaByIds(
-        const <String>['r-a', 'r-x', 'missing'],
-      );
-      expect(
-        <String>[for (final item in resolved) item.id],
-        <String>['r-a'],
-      );
+      final resolved = await repository.resolveMediaByIds(const <String>[
+        'r-a',
+        'r-x',
+        'missing',
+      ]);
+      expect(<String>[for (final item in resolved) item.id], <String>['r-a']);
       expect(
         () => repository.resolveMediaByIds(
           List<String>.generate(

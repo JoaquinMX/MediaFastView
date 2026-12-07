@@ -57,7 +57,9 @@ ThumbnailRequest _request({
   );
 }
 
-Future<ProviderContainer> _createContainer(_RecordingGenerator generator) async {
+Future<ProviderContainer> _createContainer(
+  _RecordingGenerator generator,
+) async {
   final cacheDir = await Directory.systemTemp.createTemp(
     'thumbnail-providers-test',
   );
@@ -107,7 +109,10 @@ void main() {
       0,
     );
 
-    final result = await _loadThumbnail(container, _request(diskCacheEnabled: true));
+    final result = await _loadThumbnail(
+      container,
+      _request(diskCacheEnabled: true),
+    );
 
     expect(result.isCacheHit, isFalse);
     expect(result.payload, isA<FileThumbnailPayload>());
@@ -155,7 +160,10 @@ void main() {
     final generator = _RecordingGenerator(Uint8List.fromList(<int>[1, 2, 3]));
     final container = await _createContainer(generator);
 
-    final result = await _loadThumbnail(container, _request(diskCacheEnabled: false));
+    final result = await _loadThumbnail(
+      container,
+      _request(diskCacheEnabled: false),
+    );
 
     expect(result.isCacheHit, isFalse);
     expect(result.payload, isA<MemoryThumbnailPayload>());

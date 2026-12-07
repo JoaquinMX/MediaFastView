@@ -163,5 +163,4 @@ class IsarKeyMigration {
     final anyStale = resolved.any((row) => row == null);
     return anyStale ? rows : const [];
   }
-
 }

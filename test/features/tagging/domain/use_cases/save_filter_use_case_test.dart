@@ -69,10 +69,9 @@ void main() {
           reason: 'updatedAt should move forward',
         );
         expect(repository.filters, hasLength(1));
-        expect(
-          repository.filters.single.definition.requiredTagIds,
-          {'tag-family'},
-        );
+        expect(repository.filters.single.definition.requiredTagIds, {
+          'tag-family',
+        });
       });
 
       test('a filter may keep its own name', () async {

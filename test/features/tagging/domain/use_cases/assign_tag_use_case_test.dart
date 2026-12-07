@@ -12,7 +12,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'assign_tag_use_case_test.mocks.dart';
 
 @GenerateMocks([DirectoryRepository, MediaRepository])
-
 void main() {
   late MockDirectoryRepository directoryRepository;
   late MockMediaRepository mediaRepository;
@@ -39,27 +38,36 @@ void main() {
         lastModified: DateTime(2024, 1, 1),
       );
 
-      when(directoryRepository.getDirectoryById(directoryId))
-          .thenAnswer((_) async => directory);
-      when(directoryRepository.updateDirectoryTags(any, any))
-          .thenAnswer((_) async {});
+      when(
+        directoryRepository.getDirectoryById(directoryId),
+      ).thenAnswer((_) async => directory);
+      when(
+        directoryRepository.updateDirectoryTags(any, any),
+      ).thenAnswer((_) async {});
 
-      await useCase.setTagsForDirectory(
-        directoryId,
-        ['tag-a', 'tag-a', 'tag-b'],
-      );
+      await useCase.setTagsForDirectory(directoryId, [
+        'tag-a',
+        'tag-a',
+        'tag-b',
+      ]);
 
       verify(directoryRepository.getDirectoryById(directoryId)).called(1);
-      final captured = verify(
-        directoryRepository.updateDirectoryTags(directoryId, captureAny),
-      ).captured.single as List<String>;
+      final captured =
+          verify(
+                directoryRepository.updateDirectoryTags(
+                  directoryId,
+                  captureAny,
+                ),
+              ).captured.single
+              as List<String>;
 
       expect(captured, equals(['tag-a', 'tag-b']));
     });
 
     test('does nothing when directory is missing', () async {
-      when(directoryRepository.getDirectoryById(any))
-          .thenAnswer((_) async => null);
+      when(
+        directoryRepository.getDirectoryById(any),
+      ).thenAnswer((_) async => null);
 
       await useCase.setTagsForDirectory('unknown', ['tag-a']);
 
@@ -70,17 +78,20 @@ void main() {
 
   group('setTagsForDirectories', () {
     test('deduplicates ids and tags before forwarding to repository', () async {
-      when(directoryRepository.updateDirectoryTagsBatch(any))
-          .thenAnswer((_) async => BatchUpdateResult.empty);
+      when(
+        directoryRepository.updateDirectoryTagsBatch(any),
+      ).thenAnswer((_) async => BatchUpdateResult.empty);
 
       await useCase.setTagsForDirectories(
         ['dir-1', '', 'dir-1', 'dir-2'],
         ['tag-a', 'tag-a', 'tag-b'],
       );
 
-      final captured = verify(
-        directoryRepository.updateDirectoryTagsBatch(captureAny),
-      ).captured.single as Map<String, List<String>>;
+      final captured =
+          verify(
+                directoryRepository.updateDirectoryTagsBatch(captureAny),
+              ).captured.single
+              as Map<String, List<String>>;
 
       expect(
         captured,
@@ -97,8 +108,9 @@ void main() {
         failureReasons: {'dir-missing': 'Directory not found'},
       );
 
-      when(directoryRepository.updateDirectoryTagsBatch(any))
-          .thenAnswer((_) async => batchResult);
+      when(
+        directoryRepository.updateDirectoryTagsBatch(any),
+      ).thenAnswer((_) async => batchResult);
 
       final result = await useCase.setTagsForDirectories(
         ['dir-1', 'dir-missing'],
@@ -121,17 +133,20 @@ void main() {
 
   group('setTagsForMedia', () {
     test('deduplicates ids and tags before forwarding to repository', () async {
-      when(mediaRepository.updateMediaTagsBatch(any))
-          .thenAnswer((_) async => BatchUpdateResult.empty);
+      when(
+        mediaRepository.updateMediaTagsBatch(any),
+      ).thenAnswer((_) async => BatchUpdateResult.empty);
 
       await useCase.setTagsForMedia(
         ['media-1', '', 'media-2', 'media-2'],
         ['tag-a', 'tag-b', 'tag-a'],
       );
 
-      final captured = verify(
-        mediaRepository.updateMediaTagsBatch(captureAny),
-      ).captured.single as Map<String, List<String>>;
+      final captured =
+          verify(
+                mediaRepository.updateMediaTagsBatch(captureAny),
+              ).captured.single
+              as Map<String, List<String>>;
 
       expect(
         captured,
@@ -148,8 +163,9 @@ void main() {
         failureReasons: {'media-missing': 'Media not found'},
       );
 
-      when(mediaRepository.updateMediaTagsBatch(any))
-          .thenAnswer((_) async => batchResult);
+      when(
+        mediaRepository.updateMediaTagsBatch(any),
+      ).thenAnswer((_) async => batchResult);
 
       final result = await useCase.setTagsForMedia(
         ['media-1', 'media-missing'],
@@ -160,10 +176,9 @@ void main() {
     });
 
     test('returns empty result when ids are empty', () async {
-      final result = await useCase.setTagsForMedia(
-        const <String>[],
-        const ['tag-a'],
-      );
+      final result = await useCase.setTagsForMedia(const <String>[], const [
+        'tag-a',
+      ]);
 
       expect(result, equals(BatchUpdateResult.empty));
       verifyNever(mediaRepository.updateMediaTagsBatch(any));
@@ -191,7 +206,9 @@ void main() {
         bookmarkData: null,
       );
 
-      when(mediaRepository.getMediaById(media.id)).thenAnswer((_) async => media);
+      when(
+        mediaRepository.getMediaById(media.id),
+      ).thenAnswer((_) async => media);
       when(mediaRepository.updateMediaTags(any, any)).thenAnswer((_) async {});
 
       await useCase.assignTagToMedia(media.id, tag);
@@ -212,7 +229,9 @@ void main() {
         bookmarkData: null,
       );
 
-      when(mediaRepository.getMediaById(media.id)).thenAnswer((_) async => media);
+      when(
+        mediaRepository.getMediaById(media.id),
+      ).thenAnswer((_) async => media);
 
       await useCase.assignTagToMedia(media.id, tag);
 
@@ -242,7 +261,9 @@ void main() {
         bookmarkData: null,
       );
 
-      when(mediaRepository.getMediaById(media.id)).thenAnswer((_) async => media);
+      when(
+        mediaRepository.getMediaById(media.id),
+      ).thenAnswer((_) async => media);
       when(mediaRepository.updateMediaTags(any, any)).thenAnswer((_) async {});
 
       await useCase.toggleTagOnMedia(media.id, tag);
@@ -263,13 +284,16 @@ void main() {
         bookmarkData: null,
       );
 
-      when(mediaRepository.getMediaById(media.id)).thenAnswer((_) async => media);
+      when(
+        mediaRepository.getMediaById(media.id),
+      ).thenAnswer((_) async => media);
       when(mediaRepository.updateMediaTags(any, any)).thenAnswer((_) async {});
 
       await useCase.toggleTagOnMedia(media.id, tag);
 
-      verify(mediaRepository.updateMediaTags(media.id, ['tag-2', 'tag-1']))
-          .called(1);
+      verify(
+        mediaRepository.updateMediaTags(media.id, ['tag-2', 'tag-1']),
+      ).called(1);
     });
   });
 }

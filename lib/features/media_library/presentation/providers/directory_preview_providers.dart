@@ -263,9 +263,7 @@ final directoryPreviewCatalogProvider = FutureProvider.autoDispose
       // stop until restart.
       try {
         if (buildToken.isCancelled) {
-          return const DirectoryPreviewCatalog(
-            previews: <DirectoryPreview>[],
-          );
+          return const DirectoryPreviewCatalog(previews: <DirectoryPreview>[]);
         }
         return await _buildCatalog(
           ref,

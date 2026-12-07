@@ -26,11 +26,14 @@ void main() {
       expect(isarIdFromKey('beach'), isarIdFromKey('beach'));
     });
 
-    test('is always positive, so it can never be the autoIncrement sentinel', () {
-      for (final key in _realisticKeys(2000)) {
-        expect(isarIdFromKey(key), isNonNegative);
-      }
-    });
+    test(
+      'is always positive, so it can never be the autoIncrement sentinel',
+      () {
+        for (final key in _realisticKeys(2000)) {
+          expect(isarIdFromKey(key), isNonNegative);
+        }
+      },
+    );
 
     test('separates keys that differ by a single character', () {
       expect(isarIdFromKey('beach'), isNot(isarIdFromKey('Beach')));

@@ -64,56 +64,67 @@ void main() {
         when(
           isarDirectoryDataSource.getDirectoryByPathUnscoped(directoryPath),
         ).thenAnswer((_) async => existing);
-        when(localDirectoryDataSource.validateDirectory(any))
-            .thenAnswer((_) async => true);
-        when(bookmarkService.createBookmark(any))
-            .thenThrow(UnsupportedError('not supported on platform'));
+        when(
+          localDirectoryDataSource.validateDirectory(any),
+        ).thenAnswer((_) async => true);
+        when(
+          bookmarkService.createBookmark(any),
+        ).thenThrow(UnsupportedError('not supported on platform'));
         when(permissionService.validateBookmark(any)).thenAnswer(
           (_) async => const BookmarkValidationResult(isValid: true),
         );
-        when(isarDirectoryDataSource.updateDirectory(any))
-            .thenAnswer((_) async {});
-        when(isarDirectoryDataSource.addDirectory(any)).thenAnswer((_) async {});
-        when(isarMediaDataSource.migrateDirectoryId(any, any))
-            .thenAnswer((_) async {});
+        when(
+          isarDirectoryDataSource.updateDirectory(any),
+        ).thenAnswer((_) async {});
+        when(
+          isarDirectoryDataSource.addDirectory(any),
+        ).thenAnswer((_) async {});
+        when(
+          isarMediaDataSource.migrateDirectoryId(any, any),
+        ).thenAnswer((_) async {});
       }
 
       DirectoryEntity incoming() => DirectoryEntity(
+        id: directoryId,
+        path: directoryPath,
+        name: 'Test',
+        thumbnailPath: null,
+        tagIds: const [],
+        lastModified: DateTime(2024, 1, 1),
+      );
+
+      test(
+        'preserves existing tag assignments when updating a known directory',
+        () async {
+          final existingModel = DirectoryModel(
             id: directoryId,
             path: directoryPath,
             name: 'Test',
             thumbnailPath: null,
-            tagIds: const [],
+            tagIds: const ['tag-a'],
+            profileIds: const ['profile-1'],
             lastModified: DateTime(2024, 1, 1),
+            bookmarkData: 'existing-bookmark',
           );
+          stubAdd(existingModel);
 
-      test('preserves existing tag assignments when updating a known directory',
-          () async {
-        final existingModel = DirectoryModel(
-          id: directoryId,
-          path: directoryPath,
-          name: 'Test',
-          thumbnailPath: null,
-          tagIds: const ['tag-a'],
-          profileIds: const ['profile-1'],
-          lastModified: DateTime(2024, 1, 1),
-          bookmarkData: 'existing-bookmark',
-        );
-        stubAdd(existingModel);
+          await repository.addDirectory(incoming());
 
-        await repository.addDirectory(incoming());
+          final capturedModel =
+              verify(
+                    isarDirectoryDataSource.updateDirectory(captureAny),
+                  ).captured.single
+                  as DirectoryModel;
 
-        final capturedModel =
-            verify(isarDirectoryDataSource.updateDirectory(captureAny))
-                .captured
-                .single as DirectoryModel;
+          expect(capturedModel.tagIds, equals(existingModel.tagIds));
+          expect(
+            capturedModel.bookmarkData,
+            equals(existingModel.bookmarkData),
+          );
+        },
+      );
 
-        expect(capturedModel.tagIds, equals(existingModel.tagIds));
-        expect(capturedModel.bookmarkData, equals(existingModel.bookmarkData));
-      });
-
-      test('joins the active profile to a directory another profile owns',
-          () async {
+      test('joins the active profile to a directory another profile owns', () async {
         // The regression that motivated the unscoped path lookup. The row belongs
         // to profile-2, so a profile-scoped `getDirectories()` cannot see it —
         // and the insert branch would have replaced it through the unique index
@@ -135,9 +146,10 @@ void main() {
 
         verifyNever(isarDirectoryDataSource.addDirectory(any));
         final capturedModel =
-            verify(isarDirectoryDataSource.updateDirectory(captureAny))
-                .captured
-                .single as DirectoryModel;
+            verify(
+                  isarDirectoryDataSource.updateDirectory(captureAny),
+                ).captured.single
+                as DirectoryModel;
 
         expect(
           capturedModel.profileIds,
@@ -154,39 +166,42 @@ void main() {
         await repository.addDirectory(incoming());
 
         final capturedModel =
-            verify(isarDirectoryDataSource.addDirectory(captureAny))
-                .captured
-                .single as DirectoryModel;
+            verify(
+                  isarDirectoryDataSource.addDirectory(captureAny),
+                ).captured.single
+                as DirectoryModel;
 
         expect(capturedModel.profileIds, equals(<String>['profile-1']));
       });
     });
 
     group('getDirectoryById', () {
-      test('returns entity when data source finds a matching directory',
-          () async {
-        const path = '/test/path';
-        final stableId = generateDirectoryId(path);
-        final model = DirectoryModel(
-          id: stableId,
-          path: path,
-          name: 'Test',
-          thumbnailPath: null,
-          tagIds: const ['tag-1'],
-          lastModified: DateTime(2024, 1, 1),
-          bookmarkData: null,
-        );
+      test(
+        'returns entity when data source finds a matching directory',
+        () async {
+          const path = '/test/path';
+          final stableId = generateDirectoryId(path);
+          final model = DirectoryModel(
+            id: stableId,
+            path: path,
+            name: 'Test',
+            thumbnailPath: null,
+            tagIds: const ['tag-1'],
+            lastModified: DateTime(2024, 1, 1),
+            bookmarkData: null,
+          );
 
-        when(isarDirectoryDataSource.getDirectoryById(stableId)).thenAnswer(
-          (_) async => model,
-        );
+          when(
+            isarDirectoryDataSource.getDirectoryById(stableId),
+          ).thenAnswer((_) async => model);
 
-        final entity = await repository.getDirectoryById(stableId);
+          final entity = await repository.getDirectoryById(stableId);
 
-        expect(entity, isNotNull);
-        expect(entity!.id, stableId);
-        expect(entity.tagIds, ['tag-1']);
-      });
+          expect(entity, isNotNull);
+          expect(entity!.id, stableId);
+          expect(entity.tagIds, ['tag-1']);
+        },
+      );
 
       test('migrates legacy identifiers when direct lookup misses', () async {
         final legacyModel = DirectoryModel(
@@ -200,18 +215,21 @@ void main() {
         );
         final stableId = generateDirectoryId(legacyModel.path);
 
-        when(isarDirectoryDataSource.getDirectoryById(stableId)).thenAnswer(
-          (_) async => null,
-        );
-        when(isarDirectoryDataSource.getDirectories()).thenAnswer(
-          (_) async => [legacyModel],
-        );
-        when(isarMediaDataSource.migrateDirectoryId(any, any))
-            .thenAnswer((_) async {});
-        when(isarDirectoryDataSource.removeDirectory(any))
-            .thenAnswer((_) async {});
-        when(isarDirectoryDataSource.addDirectory(any))
-            .thenAnswer((_) async {});
+        when(
+          isarDirectoryDataSource.getDirectoryById(stableId),
+        ).thenAnswer((_) async => null);
+        when(
+          isarDirectoryDataSource.getDirectories(),
+        ).thenAnswer((_) async => [legacyModel]);
+        when(
+          isarMediaDataSource.migrateDirectoryId(any, any),
+        ).thenAnswer((_) async {});
+        when(
+          isarDirectoryDataSource.removeDirectory(any),
+        ).thenAnswer((_) async {});
+        when(
+          isarDirectoryDataSource.addDirectory(any),
+        ).thenAnswer((_) async {});
 
         final entity = await repository.getDirectoryById(stableId);
 
@@ -219,44 +237,50 @@ void main() {
         expect(entity!.id, stableId);
         expect(entity.tagIds, ['tag-legacy']);
         verify(isarDirectoryDataSource.getDirectories()).called(1);
-        verify(isarMediaDataSource.migrateDirectoryId('legacy-id', stableId))
-            .called(1);
+        verify(
+          isarMediaDataSource.migrateDirectoryId('legacy-id', stableId),
+        ).called(1);
         verify(isarDirectoryDataSource.removeDirectory('legacy-id')).called(1);
         verify(isarDirectoryDataSource.addDirectory(any)).called(1);
       });
     });
 
     group('updateDirectoryMetadata', () {
-      test('preserves existing bookmark when new value is not provided',
-          () async {
-        const directoryId = 'dir-1';
-        final existingModel = DirectoryModel(
-          id: directoryId,
-          path: '/test/path',
-          name: 'Original',
-          thumbnailPath: null,
-          tagIds: const ['tag-1'],
-          lastModified: DateTime(2024, 1, 1),
-          bookmarkData: 'existing-bookmark',
-        );
+      test(
+        'preserves existing bookmark when new value is not provided',
+        () async {
+          const directoryId = 'dir-1';
+          final existingModel = DirectoryModel(
+            id: directoryId,
+            path: '/test/path',
+            name: 'Original',
+            thumbnailPath: null,
+            tagIds: const ['tag-1'],
+            lastModified: DateTime(2024, 1, 1),
+            bookmarkData: 'existing-bookmark',
+          );
 
-        when(isarDirectoryDataSource.getDirectoryById(directoryId)).thenAnswer(
-          (_) async => existingModel,
-        );
-        when(isarDirectoryDataSource.updateDirectory(any))
-            .thenAnswer((_) async {});
+          when(
+            isarDirectoryDataSource.getDirectoryById(directoryId),
+          ).thenAnswer((_) async => existingModel);
+          when(
+            isarDirectoryDataSource.updateDirectory(any),
+          ).thenAnswer((_) async {});
 
-        await repository.updateDirectoryMetadata(
-          directoryId,
-          name: 'Renamed directory',
-        );
+          await repository.updateDirectoryMetadata(
+            directoryId,
+            name: 'Renamed directory',
+          );
 
-        final captured = verify(isarDirectoryDataSource.updateDirectory(
-          captureAny,
-        )).captured.single as DirectoryModel;
+          final captured =
+              verify(
+                    isarDirectoryDataSource.updateDirectory(captureAny),
+                  ).captured.single
+                  as DirectoryModel;
 
-        expect(captured.bookmarkData, equals(existingModel.bookmarkData));
-      });
+          expect(captured.bookmarkData, equals(existingModel.bookmarkData));
+        },
+      );
     });
 
     group('refreshChangedLibraryRoots', () {
@@ -268,8 +292,9 @@ void main() {
           lastKnownMediaFileCount: 8,
         );
 
-        when(isarDirectoryDataSource.getDirectories())
-            .thenAnswer((_) async => [model]);
+        when(
+          isarDirectoryDataSource.getDirectories(),
+        ).thenAnswer((_) async => [model]);
         when(localDirectoryDataSource.fingerprintDirectoryTree(any)).thenAnswer(
           (_) async => DirectoryTreeFingerprint(
             lastKnownTreeModified: DateTime(2024, 1, 2),
@@ -280,7 +305,9 @@ void main() {
 
         await repository.refreshChangedLibraryRoots();
 
-        verify(localDirectoryDataSource.fingerprintDirectoryTree(any)).called(1);
+        verify(
+          localDirectoryDataSource.fingerprintDirectoryTree(any),
+        ).called(1);
         verifyNever(
           filesystemMediaDataSource.scanMediaForDirectory(
             any,
@@ -300,11 +327,15 @@ void main() {
           lastKnownMediaFileCount: 1,
         );
         final rescannedMedia = [
-          _mediaModel(path: '/library/changed/nested/new.jpg', directoryId: model.id),
+          _mediaModel(
+            path: '/library/changed/nested/new.jpg',
+            directoryId: model.id,
+          ),
         ];
 
-        when(isarDirectoryDataSource.getDirectories())
-            .thenAnswer((_) async => [model]);
+        when(
+          isarDirectoryDataSource.getDirectories(),
+        ).thenAnswer((_) async => [model]);
         when(localDirectoryDataSource.fingerprintDirectoryTree(any)).thenAnswer(
           (_) async => DirectoryTreeFingerprint(
             lastKnownTreeModified: DateTime(2024, 1, 3),
@@ -319,13 +350,16 @@ void main() {
             bookmarkData: anyNamed('bookmarkData'),
           ),
         ).thenAnswer((_) async => rescannedMedia);
-        when(isarMediaDataSource.getMediaForDirectory(model.id))
-            .thenAnswer((_) async => <MediaModel>[]);
-        when(isarMediaDataSource.removeMediaForDirectory(model.id))
-            .thenAnswer((_) async {});
+        when(
+          isarMediaDataSource.getMediaForDirectory(model.id),
+        ).thenAnswer((_) async => <MediaModel>[]);
+        when(
+          isarMediaDataSource.removeMediaForDirectory(model.id),
+        ).thenAnswer((_) async {});
         when(isarMediaDataSource.addMedia(any)).thenAnswer((_) async {});
-        when(isarDirectoryDataSource.updateDirectory(any))
-            .thenAnswer((_) async {});
+        when(
+          isarDirectoryDataSource.updateDirectory(any),
+        ).thenAnswer((_) async {});
 
         await repository.refreshChangedLibraryRoots();
 
@@ -340,9 +374,10 @@ void main() {
         verify(isarMediaDataSource.addMedia(rescannedMedia)).called(1);
 
         final updatedModel =
-            verify(isarDirectoryDataSource.updateDirectory(captureAny))
-                .captured
-                .single as DirectoryModel;
+            verify(
+                  isarDirectoryDataSource.updateDirectory(captureAny),
+                ).captured.single
+                as DirectoryModel;
         expect(updatedModel.lastKnownTreeModified, DateTime(2024, 1, 3));
         expect(updatedModel.lastKnownChildDirectoryCount, 2);
         expect(updatedModel.lastKnownMediaFileCount, 2);
@@ -358,14 +393,18 @@ void main() {
         );
         final persistedMedia = [
           _mediaModel(path: '/library/deleted/keep.jpg', directoryId: model.id),
-          _mediaModel(path: '/library/deleted/remove.jpg', directoryId: model.id),
+          _mediaModel(
+            path: '/library/deleted/remove.jpg',
+            directoryId: model.id,
+          ),
         ];
         final rescannedMedia = [
           _mediaModel(path: '/library/deleted/keep.jpg', directoryId: model.id),
         ];
 
-        when(isarDirectoryDataSource.getDirectories())
-            .thenAnswer((_) async => [model]);
+        when(
+          isarDirectoryDataSource.getDirectories(),
+        ).thenAnswer((_) async => [model]);
         when(localDirectoryDataSource.fingerprintDirectoryTree(any)).thenAnswer(
           (_) async => DirectoryTreeFingerprint(
             lastKnownTreeModified: DateTime(2024, 1, 4),
@@ -380,40 +419,46 @@ void main() {
             bookmarkData: anyNamed('bookmarkData'),
           ),
         ).thenAnswer((_) async => rescannedMedia);
-        when(isarMediaDataSource.getMediaForDirectory(model.id))
-            .thenAnswer((_) async => persistedMedia);
-        when(isarMediaDataSource.removeMediaForDirectory(model.id))
-            .thenAnswer((_) async {});
+        when(
+          isarMediaDataSource.getMediaForDirectory(model.id),
+        ).thenAnswer((_) async => persistedMedia);
+        when(
+          isarMediaDataSource.removeMediaForDirectory(model.id),
+        ).thenAnswer((_) async {});
         when(isarMediaDataSource.addMedia(any)).thenAnswer((_) async {});
-        when(isarDirectoryDataSource.updateDirectory(any))
-            .thenAnswer((_) async {});
+        when(
+          isarDirectoryDataSource.updateDirectory(any),
+        ).thenAnswer((_) async {});
 
         await repository.refreshChangedLibraryRoots();
 
         verify(isarMediaDataSource.removeMediaForDirectory(model.id)).called(1);
-        final addedMedia = verify(isarMediaDataSource.addMedia(captureAny))
-            .captured
-            .single as List<MediaModel>;
+        final addedMedia =
+            verify(isarMediaDataSource.addMedia(captureAny)).captured.single
+                as List<MediaModel>;
         expect(addedMedia, hasLength(1));
         expect(addedMedia.single.path, '/library/deleted/keep.jpg');
       });
 
-      test('continues refreshing other roots after one access failure',
-          () async {
-        final failedModel = _directoryModel(path: '/library/failing');
-        final refreshedModel = _directoryModel(
-          path: '/library/ok',
-          lastKnownTreeModified: DateTime(2024, 1, 1),
-          lastKnownChildDirectoryCount: 0,
-          lastKnownMediaFileCount: 0,
-        );
+      test(
+        'continues refreshing other roots after one access failure',
+        () async {
+          final failedModel = _directoryModel(path: '/library/failing');
+          final refreshedModel = _directoryModel(
+            path: '/library/ok',
+            lastKnownTreeModified: DateTime(2024, 1, 1),
+            lastKnownChildDirectoryCount: 0,
+            lastKnownMediaFileCount: 0,
+          );
 
-        when(isarDirectoryDataSource.getDirectories()).thenAnswer(
-          (_) async => [failedModel, refreshedModel],
-        );
-        when(localDirectoryDataSource.fingerprintDirectoryTree(any)).thenAnswer(
-          (invocation) async {
-            final directory = invocation.positionalArguments.single as DirectoryEntity;
+          when(
+            isarDirectoryDataSource.getDirectories(),
+          ).thenAnswer((_) async => [failedModel, refreshedModel]);
+          when(
+            localDirectoryDataSource.fingerprintDirectoryTree(any),
+          ).thenAnswer((invocation) async {
+            final directory =
+                invocation.positionalArguments.single as DirectoryEntity;
             if (directory.id == failedModel.id) {
               throw const DirectoryAccessDeniedError('no access');
             }
@@ -422,42 +467,50 @@ void main() {
               lastKnownChildDirectoryCount: 1,
               lastKnownMediaFileCount: 1,
             );
-          },
-        );
-        when(
-          filesystemMediaDataSource.scanMediaForDirectory(
-            refreshedModel.path,
-            refreshedModel.id,
-            bookmarkData: refreshedModel.bookmarkData,
-          ),
-        ).thenAnswer(
-          (_) async => [_mediaModel(path: '/library/ok/file.jpg', directoryId: refreshedModel.id)],
-        );
-        when(isarMediaDataSource.getMediaForDirectory(refreshedModel.id))
-            .thenAnswer((_) async => <MediaModel>[]);
-        when(isarMediaDataSource.removeMediaForDirectory(refreshedModel.id))
-            .thenAnswer((_) async {});
-        when(isarMediaDataSource.addMedia(any)).thenAnswer((_) async {});
-        when(isarDirectoryDataSource.updateDirectory(any))
-            .thenAnswer((_) async {});
+          });
+          when(
+            filesystemMediaDataSource.scanMediaForDirectory(
+              refreshedModel.path,
+              refreshedModel.id,
+              bookmarkData: refreshedModel.bookmarkData,
+            ),
+          ).thenAnswer(
+            (_) async => [
+              _mediaModel(
+                path: '/library/ok/file.jpg',
+                directoryId: refreshedModel.id,
+              ),
+            ],
+          );
+          when(
+            isarMediaDataSource.getMediaForDirectory(refreshedModel.id),
+          ).thenAnswer((_) async => <MediaModel>[]);
+          when(
+            isarMediaDataSource.removeMediaForDirectory(refreshedModel.id),
+          ).thenAnswer((_) async {});
+          when(isarMediaDataSource.addMedia(any)).thenAnswer((_) async {});
+          when(
+            isarDirectoryDataSource.updateDirectory(any),
+          ).thenAnswer((_) async {});
 
-        await repository.refreshChangedLibraryRoots();
+          await repository.refreshChangedLibraryRoots();
 
-        verify(
-          filesystemMediaDataSource.scanMediaForDirectory(
-            refreshedModel.path,
-            refreshedModel.id,
-            bookmarkData: refreshedModel.bookmarkData,
-          ),
-        ).called(1);
-        verifyNever(
-          filesystemMediaDataSource.scanMediaForDirectory(
-            failedModel.path,
-            failedModel.id,
-            bookmarkData: failedModel.bookmarkData,
-          ),
-        );
-      });
+          verify(
+            filesystemMediaDataSource.scanMediaForDirectory(
+              refreshedModel.path,
+              refreshedModel.id,
+              bookmarkData: refreshedModel.bookmarkData,
+            ),
+          ).called(1);
+          verifyNever(
+            filesystemMediaDataSource.scanMediaForDirectory(
+              failedModel.path,
+              failedModel.id,
+              bookmarkData: failedModel.bookmarkData,
+            ),
+          );
+        },
+      );
     });
   });
 }

@@ -13,7 +13,11 @@ import '../tag_view_model_fakes.dart';
 const int _blue = 0xFF2196F3;
 const int _pink = 0xFFE91E63;
 
-TagEntity _tag({String id = 'tag-beach', String name = 'Beach', int color = _blue}) {
+TagEntity _tag({
+  String id = 'tag-beach',
+  String name = 'Beach',
+  int color = _blue,
+}) {
   return TagEntity(
     id: id,
     name: name,
@@ -38,8 +42,11 @@ void main() {
   late FakeTagViewModel viewModel;
   late _SpyCacheRefresher refresher;
 
-  Future<void> pumpDialog(WidgetTester tester, TagEntity tag,
-      {List<TagEntity>? allTags}) async {
+  Future<void> pumpDialog(
+    WidgetTester tester,
+    TagEntity tag, {
+    List<TagEntity>? allTags,
+  }) async {
     viewModel = FakeTagViewModel(TagLoaded(allTags ?? [tag]));
 
     await tester.pumpWidget(
@@ -61,8 +68,9 @@ void main() {
     // validation. Build it now so `refresher` is this test's spy rather than a
     // leftover from the previous one — otherwise "did not refresh" assertions
     // would read a stale instance and pass for the wrong reason.
-    ProviderScope.containerOf(tester.element(find.byType(TagEditDialog)))
-        .read(tagCacheRefresherProvider);
+    ProviderScope.containerOf(
+      tester.element(find.byType(TagEditDialog)),
+    ).read(tagCacheRefresherProvider);
   }
 
   Future<void> save(WidgetTester tester) async {
@@ -76,7 +84,10 @@ void main() {
 
       expect(find.text('Edit Tag'), findsOneWidget);
       expect(
-        tester.widget<TextFormField>(find.byType(TextFormField)).controller!.text,
+        tester
+            .widget<TextFormField>(find.byType(TextFormField))
+            .controller!
+            .text,
         'Beach',
       );
     });
@@ -94,17 +105,21 @@ void main() {
       expect(viewModel.updatedTags.single.color, _blue);
     });
 
-    testWidgets('saves a colour-only change, leaving the name alone',
-        (tester) async {
+    testWidgets('saves a colour-only change, leaving the name alone', (
+      tester,
+    ) async {
       // The self-collision case: the name has not changed, so the duplicate
       // check must not trip over the tag's own row.
       await pumpDialog(tester, _tag());
 
-      await tester.tap(find.byWidgetPredicate(
-        (widget) =>
-            widget is AnimatedContainer &&
-            (widget.decoration as BoxDecoration?)?.color == const Color(_pink),
-      ));
+      await tester.tap(
+        find.byWidgetPredicate(
+          (widget) =>
+              widget is AnimatedContainer &&
+              (widget.decoration as BoxDecoration?)?.color ==
+                  const Color(_pink),
+        ),
+      );
       await tester.pumpAndSettle();
       await save(tester);
 
@@ -161,7 +176,9 @@ void main() {
       );
     });
 
-    testWidgets('does not close or refresh when the save fails', (tester) async {
+    testWidgets('does not close or refresh when the save fails', (
+      tester,
+    ) async {
       await pumpDialog(tester, _tag());
       viewModel.updateFailure = const TagValidationException('nope');
 

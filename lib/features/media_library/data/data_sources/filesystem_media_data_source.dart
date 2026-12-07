@@ -709,11 +709,15 @@ class FilesystemMediaDataSource {
     if (mediaPersistence != null && allMedia.isNotEmpty) {
       final scannedIds = <String>[for (final m in allMedia) m.id];
       final persistedById = <String, MediaModel>{};
-      for (var index = 0;
-          index < scannedIds.length;
-          index += PagedMediaRepository.maxResolvedIds) {
-        final end = (index + PagedMediaRepository.maxResolvedIds)
-            .clamp(0, scannedIds.length);
+      for (
+        var index = 0;
+        index < scannedIds.length;
+        index += PagedMediaRepository.maxResolvedIds
+      ) {
+        final end = (index + PagedMediaRepository.maxResolvedIds).clamp(
+          0,
+          scannedIds.length,
+        );
         final chunk = scannedIds.sublist(index, end);
         final resolved = await mediaPersistence.resolveMediaByIds(chunk);
         for (final m in resolved) {

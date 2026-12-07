@@ -294,48 +294,45 @@ void main() {
     filterStore = InMemorySavedFilterCollectionStore();
   });
 
-  test(
-    'removing two memberships clears their tags while the survivor keeps '
-    'tags, media, bookmark and scan metadata',
-    () async {
-      await seedTag('tag-a', 'profile-a');
-      await seedTag('tag-b', 'profile-b');
-      await seedTag('tag-c', 'profile-c');
-      await seedDirectory(
-        id: 'dir1',
-        path: '/library/dir1',
-        profileIds: <String>['profile-a', 'profile-b', 'profile-c'],
-        tagIds: <String>['tag-a', 'tag-b', 'tag-c'],
-      );
-      await seedMedia(
-        'media-1',
-        'dir1',
-        tagIds: <String>['tag-a', 'tag-b', 'tag-c'],
-      );
+  test('removing two memberships clears their tags while the survivor keeps '
+      'tags, media, bookmark and scan metadata', () async {
+    await seedTag('tag-a', 'profile-a');
+    await seedTag('tag-b', 'profile-b');
+    await seedTag('tag-c', 'profile-c');
+    await seedDirectory(
+      id: 'dir1',
+      path: '/library/dir1',
+      profileIds: <String>['profile-a', 'profile-b', 'profile-c'],
+      tagIds: <String>['tag-a', 'tag-b', 'tag-c'],
+    );
+    await seedMedia(
+      'media-1',
+      'dir1',
+      tagIds: <String>['tag-a', 'tag-b', 'tag-c'],
+    );
 
-      await SetDirectoryProfilesUseCase(
-        sourcesFor,
-      )('/library/dir1', <String>{'profile-c'});
+    await SetDirectoryProfilesUseCase(sourcesFor)('/library/dir1', <String>{
+      'profile-c',
+    });
 
-      final persisted = await directoryStore.getByDirectoryId('dir1');
-      expect(persisted, isNotNull);
-      expect(persisted!.profileIds, equals(<String>['profile-c']));
-      expect(
-        persisted.tagIds,
-        equals(<String>['tag-c']),
-        reason: 'both removed profiles lose their tag assignments',
-      );
-      expect(persisted.bookmarkData, 'bookmark-dir1');
-      expect(persisted.lastScanAt, DateTime(2024, 2, 1));
-      final media = await mediaStore.getByMediaId('media-1');
-      expect(media, isNotNull);
-      expect(
-        media!.tagIds,
-        equals(<String>['tag-c']),
-        reason: 'the scan cache survives; only the removed tags are stripped',
-      );
-    },
-  );
+    final persisted = await directoryStore.getByDirectoryId('dir1');
+    expect(persisted, isNotNull);
+    expect(persisted!.profileIds, equals(<String>['profile-c']));
+    expect(
+      persisted.tagIds,
+      equals(<String>['tag-c']),
+      reason: 'both removed profiles lose their tag assignments',
+    );
+    expect(persisted.bookmarkData, 'bookmark-dir1');
+    expect(persisted.lastScanAt, DateTime(2024, 2, 1));
+    final media = await mediaStore.getByMediaId('media-1');
+    expect(media, isNotNull);
+    expect(
+      media!.tagIds,
+      equals(<String>['tag-c']),
+      reason: 'the scan cache survives; only the removed tags are stripped',
+    );
+  });
 
   test('rejects an empty profile set', () async {
     await seedDirectory(
@@ -345,62 +342,59 @@ void main() {
     );
 
     expect(
-      () => SetDirectoryProfilesUseCase(sourcesFor)(
-        '/library/dir1',
-        <String>{},
-      ),
+      () =>
+          SetDirectoryProfilesUseCase(sourcesFor)('/library/dir1', <String>{}),
       throwsA(isA<ProfileValidationException>()),
     );
   });
 
   test('rejects a directory that is not in the library', () async {
     expect(
-      () => SetDirectoryProfilesUseCase(
-        sourcesFor,
-      )('/library/missing', <String>{'profile-a'}),
+      () => SetDirectoryProfilesUseCase(sourcesFor)(
+        '/library/missing',
+        <String>{'profile-a'},
+      ),
       throwsA(isA<ProfileValidationException>()),
     );
   });
 
-  test(
-    'caller-set mutation during the gated lookup still persists the '
-    'original submission',
-    () async {
-      await seedTag('tag-c', 'profile-c');
-      await seedMedia('media-1', 'dir1');
+  test('caller-set mutation during the gated lookup still persists the '
+      'original submission', () async {
+    await seedTag('tag-c', 'profile-c');
+    await seedMedia('media-1', 'dir1');
 
-      final entered = Completer<void>();
-      final gate = Completer<void>();
-      final gatedStore = _GatedDirectoryStore(entered, gate);
-      directoryStore = gatedStore;
-      await seedDirectory(
-        id: 'dir1',
-        path: '/library/dir1',
-        profileIds: <String>['profile-a', 'profile-b', 'profile-c'],
-        tagIds: <String>['tag-c'],
-      );
+    final entered = Completer<void>();
+    final gate = Completer<void>();
+    final gatedStore = _GatedDirectoryStore(entered, gate);
+    directoryStore = gatedStore;
+    await seedDirectory(
+      id: 'dir1',
+      path: '/library/dir1',
+      profileIds: <String>['profile-a', 'profile-b', 'profile-c'],
+      tagIds: <String>['tag-c'],
+    );
 
-      final submitted = <String>{'profile-c'};
-      final pending = SetDirectoryProfilesUseCase(
-        sourcesFor,
-      )('/library/dir1', submitted);
-      await entered.future;
-      // The caller mutates its set while the lookup is in flight. The
-      // defensive copy taken before the first await must win.
-      submitted
-        ..clear()
-        ..addAll(<String>['profile-a', 'profile-b']);
-      gate.complete();
-      await pending;
+    final submitted = <String>{'profile-c'};
+    final pending = SetDirectoryProfilesUseCase(sourcesFor)(
+      '/library/dir1',
+      submitted,
+    );
+    await entered.future;
+    // The caller mutates its set while the lookup is in flight. The
+    // defensive copy taken before the first await must win.
+    submitted
+      ..clear()
+      ..addAll(<String>['profile-a', 'profile-b']);
+    gate.complete();
+    await pending;
 
-      final persisted = await gatedStore.getByDirectoryId('dir1');
-      expect(
-        persisted!.profileIds,
-        equals(<String>['profile-c']),
-        reason: 'the original submission survives caller mutation',
-      );
-    },
-  );
+    final persisted = await gatedStore.getByDirectoryId('dir1');
+    expect(
+      persisted!.profileIds,
+      equals(<String>['profile-c']),
+      reason: 'the original submission survives caller mutation',
+    );
+  });
 
   test(
     'onScopeChanged fires after persist even when ancillary cleanup throws',
@@ -413,11 +407,7 @@ void main() {
         profileIds: <String>['profile-a', 'profile-b'],
         tagIds: <String>['tag-a', 'tag-b'],
       );
-      await seedMedia(
-        'media-1',
-        'dir1',
-        tagIds: <String>['tag-a', 'tag-b'],
-      );
+      await seedMedia('media-1', 'dir1', tagIds: <String>['tag-a', 'tag-b']);
 
       final notified = <Set<String>>[];
       ProfileScopedSources failingSources(String profileId) {
@@ -458,256 +448,242 @@ void main() {
     },
   );
 
-  test(
-    'runs per-removed-profile tag cleanup strictly in sequence',
-    () async {
-      await seedTag('tag-a', 'profile-a');
-      await seedTag('tag-b', 'profile-b');
-      await seedTag('tag-c', 'profile-c');
-      await seedDirectory(
-        id: 'dir1',
-        path: '/library/dir1',
-        profileIds: <String>['profile-a', 'profile-b', 'profile-c'],
-        tagIds: <String>['tag-a', 'tag-b', 'tag-c'],
+  test('runs per-removed-profile tag cleanup strictly in sequence', () async {
+    await seedTag('tag-a', 'profile-a');
+    await seedTag('tag-b', 'profile-b');
+    await seedTag('tag-c', 'profile-c');
+    await seedDirectory(
+      id: 'dir1',
+      path: '/library/dir1',
+      profileIds: <String>['profile-a', 'profile-b', 'profile-c'],
+      tagIds: <String>['tag-a', 'tag-b', 'tag-c'],
+    );
+    await seedMedia(
+      'media-1',
+      'dir1',
+      tagIds: <String>['tag-a', 'tag-b', 'tag-c'],
+    );
+
+    final events = <String>[];
+    final barrier = _CleanupBarrier();
+    ProfileScopedSources recordingSources(String profileId) {
+      final intact = sourcesFor(profileId);
+      return ProfileScopedSources(
+        directories: _RecordingDirectoryTagSource(
+          database,
+          profileId: profileId,
+          directoryStoreBuilder: (_) => directoryStore,
+          tagStoreBuilder: (_) => tagStore,
+          events: events,
+        ),
+        media: _SequentialMediaTagSource(
+          database,
+          profileId: profileId,
+          mediaStoreBuilder: (_) => mediaStore,
+          directoryStoreBuilder: (_) => directoryStore,
+          tagStoreBuilder: (_) => tagStore,
+          events: events,
+          barrier: barrier,
+        ),
+        tags: intact.tags,
+        favorites: intact.favorites,
+        filters: intact.filters,
       );
-      await seedMedia(
-        'media-1',
-        'dir1',
-        tagIds: <String>['tag-a', 'tag-b', 'tag-c'],
+    }
+
+    final pending = SetDirectoryProfilesUseCase(recordingSources)(
+      '/library/dir1',
+      <String>{'profile-c'},
+    );
+
+    await barrier.entered.future;
+    // Let any incorrectly concurrent work start: with a sequential
+    // `for` + await, nothing for the second profile may have begun while
+    // the first profile's media write is still gated.
+    for (var i = 0; i < 10; i++) {
+      await Future<void>.delayed(Duration.zero);
+    }
+    final dirTags = events
+        .where((event) => event.startsWith('dir-tags:'))
+        .toList();
+    expect(
+      dirTags,
+      hasLength(1),
+      reason:
+          'profile N+1 must not start before profile N media-tags completes',
+    );
+    final firstProfile = dirTags.single.substring('dir-tags:'.length);
+    expect(events, contains('media-tags:$firstProfile:start'));
+    expect(events, isNot(contains('media-tags:$firstProfile:end')));
+
+    barrier.gate.complete();
+    await pending;
+
+    final dirOrder = events
+        .where((event) => event.startsWith('dir-tags:'))
+        .map((event) => event.substring('dir-tags:'.length))
+        .toList(growable: false);
+    expect(dirOrder, hasLength(2));
+    final secondProfile = dirOrder.firstWhere((id) => id != firstProfile);
+    expect(
+      events,
+      equals(<String>[
+        'dir-tags:$firstProfile',
+        'media-tags:$firstProfile:start',
+        'media-tags:$firstProfile:end',
+        'dir-tags:$secondProfile',
+        'media-tags:$secondProfile:start',
+        'media-tags:$secondProfile:end',
+      ]),
+      reason:
+          'each profile cleans directory tags then media tags, and the '
+          'next profile starts only after the previous media write finishes',
+    );
+    final cleaned = await directoryStore.getByDirectoryId('dir1');
+    expect(cleaned, isNotNull);
+    expect(cleaned!.tagIds, equals(<String>['tag-c']));
+    final media = await mediaStore.getByMediaId('media-1');
+    expect(media, isNotNull);
+    expect(media!.tagIds, equals(<String>['tag-c']));
+  });
+
+  test('identical membership in a different insertion order performs zero '
+      'writes, notifications, and cleanup', () async {
+    await seedTag('tag-a', 'profile-a');
+    await seedTag('tag-b', 'profile-b');
+    await seedDirectory(
+      id: 'dir1',
+      path: '/library/dir1',
+      profileIds: <String>['profile-a', 'profile-b'],
+      tagIds: <String>['tag-a', 'tag-b'],
+    );
+    await seedMedia('media-1', 'dir1', tagIds: <String>['tag-a', 'tag-b']);
+
+    final counters = _WriteCounters();
+    ProfileScopedSources countingSources(String profileId) {
+      final intact = sourcesFor(profileId);
+      return ProfileScopedSources(
+        directories: _CountingDirectoryDataSource(
+          database,
+          profileId: profileId,
+          directoryStoreBuilder: (_) => directoryStore,
+          tagStoreBuilder: (_) => tagStore,
+          counters: counters,
+        ),
+        media: _CountingMediaDataSource(
+          database,
+          profileId: profileId,
+          mediaStoreBuilder: (_) => mediaStore,
+          directoryStoreBuilder: (_) => directoryStore,
+          tagStoreBuilder: (_) => tagStore,
+          counters: counters,
+        ),
+        tags: intact.tags,
+        favorites: intact.favorites,
+        filters: intact.filters,
       );
+    }
 
-      final events = <String>[];
-      final barrier = _CleanupBarrier();
-      ProfileScopedSources recordingSources(String profileId) {
-        final intact = sourcesFor(profileId);
-        return ProfileScopedSources(
-          directories: _RecordingDirectoryTagSource(
-            database,
-            profileId: profileId,
-            directoryStoreBuilder: (_) => directoryStore,
-            tagStoreBuilder: (_) => tagStore,
-            events: events,
-          ),
-          media: _SequentialMediaTagSource(
-            database,
-            profileId: profileId,
-            mediaStoreBuilder: (_) => mediaStore,
-            directoryStoreBuilder: (_) => directoryStore,
-            tagStoreBuilder: (_) => tagStore,
-            events: events,
-            barrier: barrier,
-          ),
-          tags: intact.tags,
-          favorites: intact.favorites,
-          filters: intact.filters,
-        );
-      }
+    // Seeding writes straight to the stores, bypassing the counting
+    // wrappers; reset anyway so the assertions below measure only the
+    // use-case invocation.
+    counters.reset();
 
-      final pending = SetDirectoryProfilesUseCase(
-        recordingSources,
-      )('/library/dir1', <String>{'profile-c'});
+    final notified = <Set<String>>[];
+    await SetDirectoryProfilesUseCase(
+      countingSources,
+      onScopeChanged: notified.add,
+    )('/library/dir1', <String>{'profile-b', 'profile-a'});
 
-      await barrier.entered.future;
-      // Let any incorrectly concurrent work start: with a sequential
-      // `for` + await, nothing for the second profile may have begun while
-      // the first profile's media write is still gated.
-      for (var i = 0; i < 10; i++) {
-        await Future<void>.delayed(Duration.zero);
-      }
-      final dirTags =
-          events.where((event) => event.startsWith('dir-tags:')).toList();
-      expect(
-        dirTags,
-        hasLength(1),
-        reason:
-            'profile N+1 must not start before profile N media-tags completes',
+    expect(counters.updateDirectoryCalls, isZero);
+    expect(notified, isEmpty);
+    expect(counters.directoryTagsBatchCalls, isZero);
+    expect(counters.mediaTagsBatchCalls, isZero);
+
+    final persisted = await directoryStore.getByDirectoryId('dir1');
+    expect(persisted, isNotNull);
+    expect(
+      persisted!.profileIds.toSet(),
+      equals(<String>{'profile-a', 'profile-b'}),
+    );
+    expect(persisted.tagIds.toSet(), equals(<String>{'tag-a', 'tag-b'}));
+    expect(persisted.bookmarkData, 'bookmark-dir1');
+    expect(persisted.lastScanAt, DateTime(2024, 2, 1));
+    final media = await mediaStore.getByMediaId('media-1');
+    expect(media, isNotNull);
+    expect(media!.tagIds.toSet(), equals(<String>{'tag-a', 'tag-b'}));
+  });
+
+  test('same-cardinality membership replacement still persists, notifies, '
+      'and cleans removed-profile tags', () async {
+    await seedTag('tag-a', 'profile-a');
+    await seedTag('tag-b', 'profile-b');
+    await seedTag('tag-c', 'profile-c');
+    await seedDirectory(
+      id: 'dir1',
+      path: '/library/dir1',
+      profileIds: <String>['profile-a', 'profile-b'],
+      tagIds: <String>['tag-a', 'tag-b'],
+    );
+    await seedMedia('media-1', 'dir1', tagIds: <String>['tag-a', 'tag-b']);
+
+    final counters = _WriteCounters();
+    ProfileScopedSources countingSources(String profileId) {
+      final intact = sourcesFor(profileId);
+      return ProfileScopedSources(
+        directories: _CountingDirectoryDataSource(
+          database,
+          profileId: profileId,
+          directoryStoreBuilder: (_) => directoryStore,
+          tagStoreBuilder: (_) => tagStore,
+          counters: counters,
+        ),
+        media: _CountingMediaDataSource(
+          database,
+          profileId: profileId,
+          mediaStoreBuilder: (_) => mediaStore,
+          directoryStoreBuilder: (_) => directoryStore,
+          tagStoreBuilder: (_) => tagStore,
+          counters: counters,
+        ),
+        tags: intact.tags,
+        favorites: intact.favorites,
+        filters: intact.filters,
       );
-      final firstProfile = dirTags.single.substring('dir-tags:'.length);
-      expect(events, contains('media-tags:$firstProfile:start'));
-      expect(events, isNot(contains('media-tags:$firstProfile:end')));
+    }
 
-      barrier.gate.complete();
-      await pending;
+    counters.reset();
 
-      final dirOrder =
-          events
-              .where((event) => event.startsWith('dir-tags:'))
-              .map((event) => event.substring('dir-tags:'.length))
-              .toList(growable: false);
-      expect(dirOrder, hasLength(2));
-      final secondProfile = dirOrder.firstWhere((id) => id != firstProfile);
-      expect(
-        events,
-        equals(<String>[
-          'dir-tags:$firstProfile',
-          'media-tags:$firstProfile:start',
-          'media-tags:$firstProfile:end',
-          'dir-tags:$secondProfile',
-          'media-tags:$secondProfile:start',
-          'media-tags:$secondProfile:end',
-        ]),
-        reason:
-            'each profile cleans directory tags then media tags, and the '
-            'next profile starts only after the previous media write finishes',
-      );
-      final cleaned = await directoryStore.getByDirectoryId('dir1');
-      expect(cleaned, isNotNull);
-      expect(cleaned!.tagIds, equals(<String>['tag-c']));
-      final media = await mediaStore.getByMediaId('media-1');
-      expect(media, isNotNull);
-      expect(media!.tagIds, equals(<String>['tag-c']));
-    },
-  );
+    final notified = <Set<String>>[];
+    await SetDirectoryProfilesUseCase(
+      countingSources,
+      onScopeChanged: notified.add,
+    )('/library/dir1', <String>{'profile-b', 'profile-c'});
 
-  test(
-    'identical membership in a different insertion order performs zero '
-    'writes, notifications, and cleanup',
-    () async {
-      await seedTag('tag-a', 'profile-a');
-      await seedTag('tag-b', 'profile-b');
-      await seedDirectory(
-        id: 'dir1',
-        path: '/library/dir1',
-        profileIds: <String>['profile-a', 'profile-b'],
-        tagIds: <String>['tag-a', 'tag-b'],
-      );
-      await seedMedia(
-        'media-1',
-        'dir1',
-        tagIds: <String>['tag-a', 'tag-b'],
-      );
+    expect(counters.updateDirectoryCalls, 1);
+    expect(notified, hasLength(1));
+    expect(
+      notified.single,
+      equals(<String>{'profile-a', 'profile-b', 'profile-c'}),
+    );
+    expect(counters.directoryTagsBatchCalls, greaterThanOrEqualTo(1));
+    expect(counters.mediaTagsBatchCalls, greaterThanOrEqualTo(1));
 
-      final counters = _WriteCounters();
-      ProfileScopedSources countingSources(String profileId) {
-        final intact = sourcesFor(profileId);
-        return ProfileScopedSources(
-          directories: _CountingDirectoryDataSource(
-            database,
-            profileId: profileId,
-            directoryStoreBuilder: (_) => directoryStore,
-            tagStoreBuilder: (_) => tagStore,
-            counters: counters,
-          ),
-          media: _CountingMediaDataSource(
-            database,
-            profileId: profileId,
-            mediaStoreBuilder: (_) => mediaStore,
-            directoryStoreBuilder: (_) => directoryStore,
-            tagStoreBuilder: (_) => tagStore,
-            counters: counters,
-          ),
-          tags: intact.tags,
-          favorites: intact.favorites,
-          filters: intact.filters,
-        );
-      }
-      // Seeding writes straight to the stores, bypassing the counting
-      // wrappers; reset anyway so the assertions below measure only the
-      // use-case invocation.
-      counters.reset();
-
-      final notified = <Set<String>>[];
-      await SetDirectoryProfilesUseCase(
-        countingSources,
-        onScopeChanged: notified.add,
-      )('/library/dir1', <String>{'profile-b', 'profile-a'});
-
-      expect(counters.updateDirectoryCalls, isZero);
-      expect(notified, isEmpty);
-      expect(counters.directoryTagsBatchCalls, isZero);
-      expect(counters.mediaTagsBatchCalls, isZero);
-
-      final persisted = await directoryStore.getByDirectoryId('dir1');
-      expect(persisted, isNotNull);
-      expect(
-        persisted!.profileIds.toSet(),
-        equals(<String>{'profile-a', 'profile-b'}),
-      );
-      expect(persisted.tagIds.toSet(), equals(<String>{'tag-a', 'tag-b'}));
-      expect(persisted.bookmarkData, 'bookmark-dir1');
-      expect(persisted.lastScanAt, DateTime(2024, 2, 1));
-      final media = await mediaStore.getByMediaId('media-1');
-      expect(media, isNotNull);
-      expect(media!.tagIds.toSet(), equals(<String>{'tag-a', 'tag-b'}));
-    },
-  );
-
-  test(
-    'same-cardinality membership replacement still persists, notifies, '
-    'and cleans removed-profile tags',
-    () async {
-      await seedTag('tag-a', 'profile-a');
-      await seedTag('tag-b', 'profile-b');
-      await seedTag('tag-c', 'profile-c');
-      await seedDirectory(
-        id: 'dir1',
-        path: '/library/dir1',
-        profileIds: <String>['profile-a', 'profile-b'],
-        tagIds: <String>['tag-a', 'tag-b'],
-      );
-      await seedMedia(
-        'media-1',
-        'dir1',
-        tagIds: <String>['tag-a', 'tag-b'],
-      );
-
-      final counters = _WriteCounters();
-      ProfileScopedSources countingSources(String profileId) {
-        final intact = sourcesFor(profileId);
-        return ProfileScopedSources(
-          directories: _CountingDirectoryDataSource(
-            database,
-            profileId: profileId,
-            directoryStoreBuilder: (_) => directoryStore,
-            tagStoreBuilder: (_) => tagStore,
-            counters: counters,
-          ),
-          media: _CountingMediaDataSource(
-            database,
-            profileId: profileId,
-            mediaStoreBuilder: (_) => mediaStore,
-            directoryStoreBuilder: (_) => directoryStore,
-            tagStoreBuilder: (_) => tagStore,
-            counters: counters,
-          ),
-          tags: intact.tags,
-          favorites: intact.favorites,
-          filters: intact.filters,
-        );
-      }
-      counters.reset();
-
-      final notified = <Set<String>>[];
-      await SetDirectoryProfilesUseCase(
-        countingSources,
-        onScopeChanged: notified.add,
-      )('/library/dir1', <String>{'profile-b', 'profile-c'});
-
-      expect(counters.updateDirectoryCalls, 1);
-      expect(notified, hasLength(1));
-      expect(
-        notified.single,
-        equals(<String>{'profile-a', 'profile-b', 'profile-c'}),
-      );
-      expect(counters.directoryTagsBatchCalls, greaterThanOrEqualTo(1));
-      expect(counters.mediaTagsBatchCalls, greaterThanOrEqualTo(1));
-
-      final persisted = await directoryStore.getByDirectoryId('dir1');
-      expect(persisted, isNotNull);
-      expect(
-        persisted!.profileIds.toSet(),
-        equals(<String>{'profile-b', 'profile-c'}),
-      );
-      expect(
-        persisted.tagIds,
-        equals(<String>['tag-b']),
-        reason: 'profile-a loses its tag assignments; survivor keeps its own',
-      );
-      expect(persisted.bookmarkData, 'bookmark-dir1');
-      expect(persisted.lastScanAt, DateTime(2024, 2, 1));
-      final media = await mediaStore.getByMediaId('media-1');
-      expect(media, isNotNull);
-      expect(media!.tagIds, equals(<String>['tag-b']));
-    },
-  );
+    final persisted = await directoryStore.getByDirectoryId('dir1');
+    expect(persisted, isNotNull);
+    expect(
+      persisted!.profileIds.toSet(),
+      equals(<String>{'profile-b', 'profile-c'}),
+    );
+    expect(
+      persisted.tagIds,
+      equals(<String>['tag-b']),
+      reason: 'profile-a loses its tag assignments; survivor keeps its own',
+    );
+    expect(persisted.bookmarkData, 'bookmark-dir1');
+    expect(persisted.lastScanAt, DateTime(2024, 2, 1));
+    final media = await mediaStore.getByMediaId('media-1');
+    expect(media, isNotNull);
+    expect(media!.tagIds, equals(<String>['tag-b']));
+  });
 }

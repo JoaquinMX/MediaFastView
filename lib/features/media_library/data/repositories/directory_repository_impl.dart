@@ -70,11 +70,16 @@ class DirectoryRepositoryImpl implements DirectoryRepository {
   }
 
   @override
-  Future<void> addDirectory(DirectoryEntity directory, {bool silent = false}) async {
+  Future<void> addDirectory(
+    DirectoryEntity directory, {
+    bool silent = false,
+  }) async {
     LoggingService.instance.debug(
       'Validating directory access for: ${directory.path}',
     );
-    final isValid = await _localDirectoryDataSource.validateDirectory(directory);
+    final isValid = await _localDirectoryDataSource.validateDirectory(
+      directory,
+    );
     if (!isValid) {
       LoggingService.instance.error(
         'Directory validation failed for: ${directory.path}',
@@ -93,8 +98,9 @@ class DirectoryRepositoryImpl implements DirectoryRepository {
     // become a membership union instead.
     final existingModel = await _isarDirectoryDataSource
         .getDirectoryByPathUnscoped(directory.path);
-    final existing =
-        existingModel == null ? null : _modelToEntity(existingModel);
+    final existing = existingModel == null
+        ? null
+        : _modelToEntity(existingModel);
 
     String? bookmarkData;
     if (Platform.isMacOS) {
@@ -124,7 +130,8 @@ class DirectoryRepositoryImpl implements DirectoryRepository {
                   'Recovered access for directory: '
                   '${recoveryResult.directoryPath}',
                 );
-                final renewedBookmark = recoveryResult.bookmarkData ??
+                final renewedBookmark =
+                    recoveryResult.bookmarkData ??
                     await _bookmarkService.createBookmark(
                       recoveryResult.directoryPath,
                     );
@@ -204,10 +211,12 @@ class DirectoryRepositoryImpl implements DirectoryRepository {
       lastScanAt: directory.lastScanAt ?? existing?.lastScanAt,
       lastKnownTreeModified:
           directory.lastKnownTreeModified ?? existing?.lastKnownTreeModified,
-      lastKnownChildDirectoryCount: directory.lastKnownChildDirectoryCount ??
+      lastKnownChildDirectoryCount:
+          directory.lastKnownChildDirectoryCount ??
           existing?.lastKnownChildDirectoryCount,
       lastKnownMediaFileCount:
-          directory.lastKnownMediaFileCount ?? existing?.lastKnownMediaFileCount,
+          directory.lastKnownMediaFileCount ??
+          existing?.lastKnownMediaFileCount,
     );
 
     final model = _entityToModel(directoryToPersist);
@@ -320,7 +329,9 @@ class DirectoryRepositoryImpl implements DirectoryRepository {
         path: path,
         name: updatedName,
       );
-    } else if (name != null && name.isNotEmpty && name != normalizedModel.name) {
+    } else if (name != null &&
+        name.isNotEmpty &&
+        name != normalizedModel.name) {
       updatedModel = updatedModel.copyWith(name: name);
     }
 
@@ -329,7 +340,10 @@ class DirectoryRepositoryImpl implements DirectoryRepository {
     }
 
     if (targetId != normalizedModel.id) {
-      await _isarMediaDataSource.migrateDirectoryId(normalizedModel.id, targetId);
+      await _isarMediaDataSource.migrateDirectoryId(
+        normalizedModel.id,
+        targetId,
+      );
       await _isarDirectoryDataSource.removeDirectory(normalizedModel.id);
       await _isarDirectoryDataSource.addDirectory(updatedModel);
     } else {
@@ -424,15 +438,17 @@ class DirectoryRepositoryImpl implements DirectoryRepository {
       for (final media in existingMedia) media.id: media,
     };
 
-    final mergedMedia = rescannedMedia.map((media) {
-      final existing = existingMediaById[media.id];
-      if (existing == null || existing.tagIds.isEmpty) {
-        return media;
-      }
+    final mergedMedia = rescannedMedia
+        .map((media) {
+          final existing = existingMediaById[media.id];
+          if (existing == null || existing.tagIds.isEmpty) {
+            return media;
+          }
 
-      final mergedTagIds = <String>{...existing.tagIds, ...media.tagIds};
-      return media.copyWith(tagIds: mergedTagIds.toList(growable: false));
-    }).toList(growable: false);
+          final mergedTagIds = <String>{...existing.tagIds, ...media.tagIds};
+          return media.copyWith(tagIds: mergedTagIds.toList(growable: false));
+        })
+        .toList(growable: false);
 
     await _isarMediaDataSource.removeMediaForDirectory(directoryId);
     if (mergedMedia.isEmpty) {

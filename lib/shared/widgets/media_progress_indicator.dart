@@ -1,21 +1,23 @@
 import 'package:flutter/material.dart';
 
 /// Builder for a custom counter presentation.
-typedef MediaCounterBuilder = Widget Function(
-  BuildContext context,
-  int currentIndex,
-  int totalItems,
-  TextStyle? counterTextStyle,
-);
+typedef MediaCounterBuilder =
+    Widget Function(
+      BuildContext context,
+      int currentIndex,
+      int totalItems,
+      TextStyle? counterTextStyle,
+    );
 
 /// Builder for a custom progress presentation.
-typedef MediaProgressBarBuilder = Widget Function(
-  BuildContext context,
-  double progress,
-  Color progressColor,
-  Color backgroundColor,
-  double height,
-);
+typedef MediaProgressBarBuilder =
+    Widget Function(
+      BuildContext context,
+      double progress,
+      Color progressColor,
+      Color backgroundColor,
+      double height,
+    );
 
 /// Shared widget that combines a textual counter with a progress visual.
 class MediaProgressIndicator extends StatelessWidget {
@@ -53,17 +55,19 @@ class MediaProgressIndicator extends StatelessWidget {
     final children = <Widget>[];
 
     if (showCounter) {
-      children.add(counterBuilder?.call(
-            context,
-            currentIndex,
-            totalItems,
-            counterTextStyle,
-          ) ??
-          _DefaultCounter(
-            currentIndex: currentIndex,
-            totalItems: totalItems,
-            style: counterTextStyle,
-          ));
+      children.add(
+        counterBuilder?.call(
+              context,
+              currentIndex,
+              totalItems,
+              counterTextStyle,
+            ) ??
+            _DefaultCounter(
+              currentIndex: currentIndex,
+              totalItems: totalItems,
+              style: counterTextStyle,
+            ),
+      );
     }
 
     if (showCounter && showProgressBar) {
@@ -71,24 +75,27 @@ class MediaProgressIndicator extends StatelessWidget {
     }
 
     if (showProgressBar) {
-      final progressValue = progress ??
-          (totalItems > 0 ? (currentIndex + 1) / totalItems : 0.0);
-      children.add(SizedBox(
-        height: height,
-        width: double.infinity,
-        child: progressBuilder?.call(
-              context,
-              progressValue.clamp(0.0, 1.0),
-              progressColor,
-              backgroundColor,
-              height,
-            ) ??
-            _DefaultProgressBar(
-              progress: progressValue,
-              progressColor: progressColor,
-              backgroundColor: backgroundColor,
-            ),
-      ));
+      final progressValue =
+          progress ?? (totalItems > 0 ? (currentIndex + 1) / totalItems : 0.0);
+      children.add(
+        SizedBox(
+          height: height,
+          width: double.infinity,
+          child:
+              progressBuilder?.call(
+                context,
+                progressValue.clamp(0.0, 1.0),
+                progressColor,
+                backgroundColor,
+                height,
+              ) ??
+              _DefaultProgressBar(
+                progress: progressValue,
+                progressColor: progressColor,
+                backgroundColor: backgroundColor,
+              ),
+        ),
+      );
     }
 
     return Column(
@@ -114,7 +121,8 @@ class _DefaultCounter extends StatelessWidget {
   Widget build(BuildContext context) {
     return Text(
       '${currentIndex + 1} / $totalItems',
-      style: style ??
+      style:
+          style ??
           const TextStyle(
             color: Colors.white,
             fontSize: 14,

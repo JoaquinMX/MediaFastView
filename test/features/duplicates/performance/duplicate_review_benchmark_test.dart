@@ -311,9 +311,7 @@ void main() {
       lessThanOrEqualTo(DuplicateGroupCard.maxVisibleThumbnails),
     );
     expect(
-      find.text(
-        '+${memberCount - DuplicateGroupCard.maxVisibleThumbnails}',
-      ),
+      find.text('+${memberCount - DuplicateGroupCard.maxVisibleThumbnails}'),
       findsOneWidget,
     );
 

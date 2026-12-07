@@ -29,10 +29,7 @@ Future<void> ensureIsarCoreInitialized() async {
     );
   }
   await Isar.initializeIsarCore(
-    libraries: <Abi, String>{
-      Abi.macosArm64: path,
-      Abi.macosX64: path,
-    },
+    libraries: <Abi, String>{Abi.macosArm64: path, Abi.macosX64: path},
   );
 }
 
@@ -56,9 +53,7 @@ Future<String?> resolveIsarCorePath() async {
       continue;
     }
     final rootUri = Uri.parse(package['rootUri'] as String);
-    final packageDir = Directory.fromUri(
-      configFile.uri.resolveUri(rootUri),
-    );
+    final packageDir = Directory.fromUri(configFile.uri.resolveUri(rootUri));
     final candidate = File('${packageDir.path}/macos/libisar.dylib');
     if (await candidate.exists()) {
       return candidate.absolute.path;

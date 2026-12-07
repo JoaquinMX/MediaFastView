@@ -136,7 +136,9 @@ void main() {
           'asString': <String, dynamic>{'color': 'red'},
           'asBool': <String, dynamic>{'color': true},
           'asNull': <String, dynamic>{'color': null},
-          'asList': <String, dynamic>{'color': <dynamic>[1]},
+          'asList': <String, dynamic>{
+            'color': <dynamic>[1],
+          },
           'missing': <String, dynamic>{},
         };
       final manifest = SidecarManifest.fromJson(json)!;
@@ -187,11 +189,7 @@ void main() {
         final json = baseManifestJson()
           ..['folderTags'] = bad
           ..['files'] = <String, dynamic>{
-            'a.jpg': <String, dynamic>{
-              'size': 1,
-              'mtimeMs': 2,
-              'tags': bad,
-            },
+            'a.jpg': <String, dynamic>{'size': 1, 'mtimeMs': 2, 'tags': bad},
           };
         final manifest = SidecarManifest.fromJson(json)!;
         expect(manifest.folderTags, isEmpty, reason: 'folderTags=$bad');
@@ -274,18 +272,22 @@ void main() {
       });
 
       final direct = SidecarManifest.fromJson(json)!;
-      expect(
-        direct.files.keys.toSet(),
-        <String>{'../evil.jpg', '/abs.jpg', '', 'ok.jpg'},
-      );
+      expect(direct.files.keys.toSet(), <String>{
+        '../evil.jpg',
+        '/abs.jpg',
+        '',
+        'ok.jpg',
+      });
       expect(direct.files['../evil.jpg']!.size, 1);
 
       // Same permissiveness through the tolerant top-level decoder.
       final decoded = serializer.decode(jsonEncode(json))!;
-      expect(
-        decoded.files.keys.toSet(),
-        <String>{'../evil.jpg', '/abs.jpg', '', 'ok.jpg'},
-      );
+      expect(decoded.files.keys.toSet(), <String>{
+        '../evil.jpg',
+        '/abs.jpg',
+        '',
+        'ok.jpg',
+      });
       expect(decoded.files['/abs.jpg']!.mtimeMs, 4);
     });
 
@@ -300,33 +302,32 @@ void main() {
       final manifest = serializer.decode(raw)!;
 
       expect(manifest.tags.keys.toList(), <String>['zeta', 'alpha', 'mike']);
-      expect(
-        manifest.files.keys.toList(),
-        <String>['z.jpg', 'a.jpg', 'm.jpg'],
-      );
+      expect(manifest.files.keys.toList(), <String>['z.jpg', 'a.jpg', 'm.jpg']);
     });
 
     test('runtime-generic nested maps parse like typed ones', () {
-      final typed = manifestWithFiles(<String, dynamic>{
-        'a.jpg': <String, dynamic>{
-          'size': 4,
-          'mtimeMs': 5,
-          'tags': <dynamic>['T'],
-        },
-      })
-        ..['tags'] = <String, dynamic>{
-          'T': <String, dynamic>{'color': 6},
-        };
-      final generic = manifestWithFiles(<String, dynamic>{
-        'a.jpg': <dynamic, dynamic>{
-          'size': 4,
-          'mtimeMs': 5,
-          'tags': <dynamic>['T'],
-        },
-      })
-        ..['tags'] = <String, dynamic>{
-          'T': <dynamic, dynamic>{'color': 6},
-        };
+      final typed =
+          manifestWithFiles(<String, dynamic>{
+              'a.jpg': <String, dynamic>{
+                'size': 4,
+                'mtimeMs': 5,
+                'tags': <dynamic>['T'],
+              },
+            })
+            ..['tags'] = <String, dynamic>{
+              'T': <String, dynamic>{'color': 6},
+            };
+      final generic =
+          manifestWithFiles(<String, dynamic>{
+              'a.jpg': <dynamic, dynamic>{
+                'size': 4,
+                'mtimeMs': 5,
+                'tags': <dynamic>['T'],
+              },
+            })
+            ..['tags'] = <String, dynamic>{
+              'T': <dynamic, dynamic>{'color': 6},
+            };
 
       final fromTyped = SidecarManifest.fromJson(typed)!;
       final fromGeneric = SidecarManifest.fromJson(generic)!;

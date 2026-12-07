@@ -50,8 +50,7 @@ class _NullDirectoryRepository implements DirectoryRepository {
 
 class _EmptyFavoritesRepository implements FavoritesRepository {
   @override
-  Future<List<FavoriteEntity>> getFavorites() async =>
-      const <FavoriteEntity>[];
+  Future<List<FavoriteEntity>> getFavorites() async => const <FavoriteEntity>[];
 
   @override
   Future<bool> isFavorite(
@@ -281,8 +280,9 @@ void main() {
 
       expect(result.media.path, storedAlbum);
       expect(result.media.directoryId, generateDirectoryId(storedRoot));
-      final MediaModel? movedChild = (await mediaStore.getByMediaId(childId))
-          ?.toModel();
+      final MediaModel? movedChild = (await mediaStore.getByMediaId(
+        childId,
+      ))?.toModel();
       expect(movedChild?.path, '$storedAlbum/$childName');
       expect(movedChild?.tagIds, <String>['tag-a']);
       expect(resolvedDirectories, contains(pickerAlias));

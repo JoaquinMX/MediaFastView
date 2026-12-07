@@ -51,17 +51,16 @@ void main() {
             return refresher = _SpyCacheRefresher(ref);
           }),
         ],
-        child: const MaterialApp(
-          home: Scaffold(body: TagCreationDialog()),
-        ),
+        child: const MaterialApp(home: Scaffold(body: TagCreationDialog())),
       ),
     );
     await tester.pumpAndSettle();
 
     // Build the lazy provider now, so `refresher` is this test's spy rather than
     // a leftover from the previous one.
-    ProviderScope.containerOf(tester.element(find.byType(TagCreationDialog)))
-        .read(tagCacheRefresherProvider);
+    ProviderScope.containerOf(
+      tester.element(find.byType(TagCreationDialog)),
+    ).read(tagCacheRefresherProvider);
   }
 
   Future<void> create(WidgetTester tester, String name) async {
@@ -89,8 +88,9 @@ void main() {
       expect(refresher.didRefresh, isTrue);
     });
 
-    testWidgets('rejects a duplicate name and persists nothing',
-        (tester) async {
+    testWidgets('rejects a duplicate name and persists nothing', (
+      tester,
+    ) async {
       await pumpDialog(tester, existing: [_beach]);
 
       await create(tester, 'Beach');

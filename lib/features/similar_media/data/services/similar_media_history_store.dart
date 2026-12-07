@@ -81,8 +81,7 @@ class SimilarMediaHistoryStore {
         return;
       }
       await _loadProfile(profileId);
-      if (_lastModes[profileId] == mode &&
-          _persistedModes[profileId] == mode) {
+      if (_lastModes[profileId] == mode && _persistedModes[profileId] == mode) {
         // Already persisted: skip the redundant disk write. A failed
         // persistence leaves _persistedModes stale, so the retry below still
         // flushes instead of being suppressed. The file may also have been
@@ -256,8 +255,9 @@ class SimilarMediaHistoryStore {
     // An unrecognised token coerces in memory but is never treated as
     // persisted, so the next saveLastMode(visual) rewrites/normalizes the
     // record instead of skipping on the coerced value.
-    _persistedModes[profileId] =
-        unknownLastModeToken ? null : _lastModes[profileId];
+    _persistedModes[profileId] = unknownLastModeToken
+        ? null
+        : _lastModes[profileId];
   }
 
   Future<void> _flush(
@@ -268,14 +268,11 @@ class SimilarMediaHistoryStore {
       final file = await _fileFor(profileId);
       await file.parent.create(recursive: true);
       final temp = File('${file.path}.tmp');
-      final encoded = await _encodeHistoryJson(
-        <String, dynamic>{
-          'version': 1,
-          'lastMode': _lastModes[profileId]?.name,
-          'snapshots': values.map(_toJson).toList(growable: false),
-        },
-        _historyPayloadBytes(values),
-      );
+      final encoded = await _encodeHistoryJson(<String, dynamic>{
+        'version': 1,
+        'lastMode': _lastModes[profileId]?.name,
+        'snapshots': values.map(_toJson).toList(growable: false),
+      }, _historyPayloadBytes(values));
       await temp.writeAsString(encoded, flush: true);
       await temp.rename(file.path);
       // The path and mode are confirmed by the successful atomic rename

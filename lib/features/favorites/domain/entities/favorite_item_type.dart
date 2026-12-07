@@ -1,5 +1,2 @@
 /// Describes the type of item stored as a favorite.
-enum FavoriteItemType {
-  media,
-  directory,
-}
+enum FavoriteItemType { media, directory }
