@@ -95,7 +95,13 @@ void main() {
 
     test('wraps asynchronous tag lookup failure when loading media', () async {
       await _seedDirectories(<DirectoryModel>[_buildDirectory('dir-1')]);
-      await mediaStore.put(_buildMedia(id: 'media-1', directoryId: 'dir-1', tagIds: <String>['tag-1']).toCollection());
+      await mediaStore.put(
+        _buildMedia(
+          id: 'media-1',
+          directoryId: 'dir-1',
+          tagIds: <String>['tag-1'],
+        ).toCollection(),
+      );
       final source = IsarMediaDataSource(
         database,
         profileId: _profile,

@@ -74,19 +74,22 @@ void main() {
       );
     }
 
-    test('wraps asynchronous tag lookup failure when loading directories', () async {
-      await store.put(buildDirectory(id: 'dir-1').toCollection());
-      final source = IsarDirectoryDataSource(
-        database,
-        profileId: _profile,
-        directoryStoreBuilder: (_) => store,
-        tagStoreBuilder: (_) => _FailingTagStore(),
-      );
-      await expectLater(
-        source.getDirectories(),
-        throwsA(isA<PersistenceError>()),
-      );
-    });
+    test(
+      'wraps asynchronous tag lookup failure when loading directories',
+      () async {
+        await store.put(buildDirectory(id: 'dir-1').toCollection());
+        final source = IsarDirectoryDataSource(
+          database,
+          profileId: _profile,
+          directoryStoreBuilder: (_) => store,
+          tagStoreBuilder: (_) => _FailingTagStore(),
+        );
+        await expectLater(
+          source.getDirectories(),
+          throwsA(isA<PersistenceError>()),
+        );
+      },
+    );
 
     test('returns empty list when no directories persisted', () async {
       final directories = await dataSource.getDirectories();
