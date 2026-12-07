@@ -47,10 +47,7 @@ void main() {
   test('prunes nothing when every path was verified present', () {
     final media = <MediaEntity>[_media('/a.jpg'), _media('/b.jpg')];
 
-    expect(
-      missingMediaIds(media, <String>{'/a.jpg', '/b.jpg'}),
-      isEmpty,
-    );
+    expect(missingMediaIds(media, <String>{'/a.jpg', '/b.jpg'}), isEmpty);
   });
 
   test('an empty verified set means everything is missing', () {

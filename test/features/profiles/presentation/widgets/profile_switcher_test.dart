@@ -136,32 +136,32 @@ Future<void> _dismissMenu(WidgetTester tester) async {
 
 void main() {
   group('ProfileSwitcher', () {
-    testWidgets('shows the fallback title while loading, then the active name',
-        (tester) async {
-      final fixture = _SwitcherFixture();
-      await fixture.seed([
-        _profile('pa', 'Alpha'),
-        _profile('pb', 'Beta'),
-      ]);
-      final container = fixture.container(activeId: 'pa');
-      addTearDown(container.dispose);
+    testWidgets(
+      'shows the fallback title while loading, then the active name',
+      (tester) async {
+        final fixture = _SwitcherFixture();
+        await fixture.seed([_profile('pa', 'Alpha'), _profile('pb', 'Beta')]);
+        final container = fixture.container(activeId: 'pa');
+        addTearDown(container.dispose);
 
-      await fixture.pump(
-        tester,
-        container,
-        const ProfileSwitcher(fallbackTitle: 'Library'),
-      );
+        await fixture.pump(
+          tester,
+          container,
+          const ProfileSwitcher(fallbackTitle: 'Library'),
+        );
 
-      // First frame, before the real future resolves.
-      expect(find.text('Library'), findsOneWidget);
+        // First frame, before the real future resolves.
+        expect(find.text('Library'), findsOneWidget);
 
-      await tester.pumpAndSettle();
-      expect(find.text('Alpha'), findsOneWidget);
-      expect(find.text('Library'), findsNothing);
-    });
+        await tester.pumpAndSettle();
+        expect(find.text('Alpha'), findsOneWidget);
+        expect(find.text('Library'), findsNothing);
+      },
+    );
 
-    testWidgets('falls back to the fallback title on load error',
-        (tester) async {
+    testWidgets('falls back to the fallback title on load error', (
+      tester,
+    ) async {
       final fixture = _SwitcherFixture();
       final container = fixture.container(
         activeId: 'pa',
@@ -185,49 +185,46 @@ void main() {
       expect(find.text('Library'), findsOneWidget);
     });
 
-    testWidgets('same-id rename updates the closed state without new identity',
-        (tester) async {
+    testWidgets(
+      'same-id rename updates the closed state without new identity',
+      (tester) async {
+        final fixture = _SwitcherFixture();
+        await fixture.seed([_profile('pa', 'Alpha'), _profile('pb', 'Beta')]);
+        final container = fixture.container(activeId: 'pa');
+        addTearDown(container.dispose);
+
+        await fixture.pump(
+          tester,
+          container,
+          const ProfileSwitcher(fallbackTitle: 'Library'),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Alpha'), findsOneWidget);
+
+        // Rename through the real use case, then refresh like the dialog does.
+        await container.read(renameProfileUseCaseProvider)('pa', 'Alpha2');
+        container.invalidate(profilesProvider);
+        await tester.pumpAndSettle();
+
+        // The closed button must not go stale: ProfileEntity.== compares ids
+        // only, which is why the widget selects the rendered name string.
+        expect(find.text('Alpha2'), findsOneWidget);
+        expect(find.text('Alpha'), findsNothing);
+
+        final stored = await fixture.profileStore.getAll();
+        expect(stored, hasLength(2));
+        expect(
+          stored.firstWhere((row) => row.profileId == 'pa').name,
+          'Alpha2',
+        );
+      },
+    );
+
+    testWidgets('menu opens with fresh names, order and checkmarks', (
+      tester,
+    ) async {
       final fixture = _SwitcherFixture();
-      await fixture.seed([
-        _profile('pa', 'Alpha'),
-        _profile('pb', 'Beta'),
-      ]);
-      final container = fixture.container(activeId: 'pa');
-      addTearDown(container.dispose);
-
-      await fixture.pump(
-        tester,
-        container,
-        const ProfileSwitcher(fallbackTitle: 'Library'),
-      );
-      await tester.pumpAndSettle();
-      expect(find.text('Alpha'), findsOneWidget);
-
-      // Rename through the real use case, then refresh like the dialog does.
-      await container.read(renameProfileUseCaseProvider)('pa', 'Alpha2');
-      container.invalidate(profilesProvider);
-      await tester.pumpAndSettle();
-
-      // The closed button must not go stale: ProfileEntity.== compares ids
-      // only, which is why the widget selects the rendered name string.
-      expect(find.text('Alpha2'), findsOneWidget);
-      expect(find.text('Alpha'), findsNothing);
-
-      final stored = await fixture.profileStore.getAll();
-      expect(stored, hasLength(2));
-      expect(
-        stored.firstWhere((row) => row.profileId == 'pa').name,
-        'Alpha2',
-      );
-    });
-
-    testWidgets('menu opens with fresh names, order and checkmarks',
-        (tester) async {
-      final fixture = _SwitcherFixture();
-      await fixture.seed([
-        _profile('pa', 'Alpha'),
-        _profile('pb', 'Beta'),
-      ]);
+      await fixture.seed([_profile('pa', 'Alpha'), _profile('pb', 'Beta')]);
       final container = fixture.container(activeId: 'pa');
       addTearDown(container.dispose);
 
@@ -262,14 +259,10 @@ void main() {
       expect(_checkedMenuName(tester), 'Beta');
     });
 
-    testWidgets(
-        'closed state stays stable across list-only churn and follows '
+    testWidgets('closed state stays stable across list-only churn and follows '
         'the active name', (tester) async {
       final fixture = _SwitcherFixture();
-      await fixture.seed([
-        _profile('pa', 'Alpha'),
-        _profile('pb', 'Beta'),
-      ]);
+      await fixture.seed([_profile('pa', 'Alpha'), _profile('pb', 'Beta')]);
       final container = fixture.container(activeId: 'pa');
       addTearDown(container.dispose);
 
@@ -295,10 +288,7 @@ void main() {
       expect(find.text('Alpha'), findsOneWidget);
 
       await _openMenu(tester);
-      expect(
-        _menuProfileNames(tester),
-        <String>['Alpha', 'Beta2', 'Gamma'],
-      );
+      expect(_menuProfileNames(tester), <String>['Alpha', 'Beta2', 'Gamma']);
       expect(_checkedMenuName(tester), 'Alpha');
       await _dismissMenu(tester);
 
@@ -311,15 +301,11 @@ void main() {
       expect(find.text('Alpha'), findsOneWidget);
 
       await _openMenu(tester);
-      expect(
-        _menuProfileNames(tester),
-        <String>['Beta2', 'Alpha', 'Gamma'],
-      );
+      expect(_menuProfileNames(tester), <String>['Beta2', 'Alpha', 'Gamma']);
       await _dismissMenu(tester);
     });
 
-    testWidgets(
-        'load error keeps the fallback text and exposes an unavailable '
+    testWidgets('load error keeps the fallback text and exposes an unavailable '
         'affordance', (tester) async {
       final fixture = _SwitcherFixture();
       final container = fixture.container(
@@ -352,23 +338,17 @@ void main() {
         find.byWidgetPredicate(
           (widget) =>
               widget is Semantics &&
-              (widget.properties.label ?? '').contains(
-                'profiles unavailable',
-              ),
+              (widget.properties.label ?? '').contains('profiles unavailable'),
           description: 'unavailable semantics',
         ),
         findsOneWidget,
       );
     });
 
-    testWidgets(
-        'missing active profile keeps the fallback text and exposes an '
+    testWidgets('missing active profile keeps the fallback text and exposes an '
         'unavailable affordance', (tester) async {
       final fixture = _SwitcherFixture();
-      await fixture.seed([
-        _profile('pa', 'Alpha'),
-        _profile('pb', 'Beta'),
-      ]);
+      await fixture.seed([_profile('pa', 'Alpha'), _profile('pb', 'Beta')]);
       final container = fixture.container(activeId: 'px');
       addTearDown(container.dispose);
 
@@ -390,22 +370,18 @@ void main() {
         find.byWidgetPredicate(
           (widget) =>
               widget is Semantics &&
-              (widget.properties.label ?? '').contains(
-                'profiles unavailable',
-              ),
+              (widget.properties.label ?? '').contains('profiles unavailable'),
           description: 'unavailable semantics',
         ),
         findsOneWidget,
       );
     });
 
-    testWidgets('loading keeps the bare fallback with no menu yet',
-        (tester) async {
+    testWidgets('loading keeps the bare fallback with no menu yet', (
+      tester,
+    ) async {
       final fixture = _SwitcherFixture();
-      await fixture.seed([
-        _profile('pa', 'Alpha'),
-        _profile('pb', 'Beta'),
-      ]);
+      await fixture.seed([_profile('pa', 'Alpha'), _profile('pb', 'Beta')]);
       final container = fixture.container(activeId: 'pa');
       addTearDown(container.dispose);
 

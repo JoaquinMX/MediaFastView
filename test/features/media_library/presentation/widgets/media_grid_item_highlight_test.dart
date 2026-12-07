@@ -67,16 +67,18 @@ void main() {
       expect(side, BorderSide.none);
     });
 
-    testWidgets('a selected item is bordered in the primary colour',
-        (tester) async {
+    testWidgets('a selected item is bordered in the primary colour', (
+      tester,
+    ) async {
       final side = await pumpItem(tester, isSelected: true);
 
       expect(side.color, theme.colorScheme.primary);
       expect(side.width, UiSizing.borderWidth);
     });
 
-    testWidgets('a revealed item is called out in a different colour',
-        (tester) async {
+    testWidgets('a revealed item is called out in a different colour', (
+      tester,
+    ) async {
       // Must not read as a selection: the user did not select this, they were
       // brought here to find it.
       final side = await pumpItem(tester, isHighlighted: true);
@@ -86,8 +88,9 @@ void main() {
       expect(side.width, greaterThan(UiSizing.borderWidth));
     });
 
-    testWidgets('the highlight wins over selection while it lasts',
-        (tester) async {
+    testWidgets('the highlight wins over selection while it lasts', (
+      tester,
+    ) async {
       final side = await pumpItem(
         tester,
         isSelected: true,

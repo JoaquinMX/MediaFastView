@@ -339,37 +339,33 @@ void main() {
     skip: canRun ? false : 'Requires the bundled macOS Isar core.',
   );
 
-  test(
-    'repeated media IDs collapse into a single bounded bulk read',
-    () async {
-      final fixture = await _Fixture.open(count: 3);
-      addTearDown(fixture.close);
-      // Ten projections sharing three media rows.
-      for (var index = 3; index < 10; index++) {
-        await fixture.addProjection(index: index, mediaIndex: index % 3);
-      }
-      final catalog = _CountingCatalog(fixture.catalog);
-      final engine = fixture.engine(catalog);
+  test('repeated media IDs collapse into a single bounded bulk read', () async {
+    final fixture = await _Fixture.open(count: 3);
+    addTearDown(fixture.close);
+    // Ten projections sharing three media rows.
+    for (var index = 3; index < 10; index++) {
+      await fixture.addProjection(index: index, mediaIndex: index % 3);
+    }
+    final catalog = _CountingCatalog(fixture.catalog);
+    final engine = fixture.engine(catalog);
 
-      final result = await engine.reconcilePage(
-        profileId: 'profile-a',
-        rootDirectoryIds: const <String>[],
-      );
+    final result = await engine.reconcilePage(
+      profileId: 'profile-a',
+      rootDirectoryIds: const <String>[],
+    );
 
-      expect(result.processed, 10);
-      expect(result.failed, 0);
-      expect(catalog.resolveCalls, 1);
-      expect(catalog.distinctIdCounts.single, 3);
-      final tally = await fixture.evidenceIndex.countLabel(
-        profileId: 'profile-a',
-        recipe: _recipe,
-        rootScopeKey: 'all',
-        visionLabel: 'tree',
-      );
-      expect(tally.strongFiles, 10);
-    },
-    skip: canRun ? false : 'Requires the bundled macOS Isar core.',
-  );
+    expect(result.processed, 10);
+    expect(result.failed, 0);
+    expect(catalog.resolveCalls, 1);
+    expect(catalog.distinctIdCounts.single, 3);
+    final tally = await fixture.evidenceIndex.countLabel(
+      profileId: 'profile-a',
+      recipe: _recipe,
+      rootScopeKey: 'all',
+      visionLabel: 'tree',
+    );
+    expect(tally.strongFiles, 10);
+  }, skip: canRun ? false : 'Requires the bundled macOS Isar core.');
 
   test(
     'stale revisions prune evidence without persisting replacements',

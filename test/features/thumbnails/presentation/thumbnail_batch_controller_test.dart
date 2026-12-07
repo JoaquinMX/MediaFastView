@@ -76,7 +76,6 @@ ProviderContainer _createContainer({
   );
 }
 
-
 MediaEntity _batchMedia(String path, MediaType type) {
   return MediaEntity(
     id: path,
@@ -353,10 +352,7 @@ void main() {
     final notifier = container.read(thumbnailBatchControllerProvider.notifier);
 
     await notifier.start();
-    expect(
-      container.read(thumbnailBatchControllerProvider).total,
-      1,
-    );
+    expect(container.read(thumbnailBatchControllerProvider).total, 1);
 
     mediaRepository.media = <MediaEntity>[
       _batchMedia('/Photos/first.jpg', MediaType.image),
@@ -461,18 +457,14 @@ void main() {
     addTearDown(coordinator.dispose);
     var previewBuilds = 0;
     final container = await _createRealContainer(
-      media: <MediaEntity>[
-        _batchMedia('/Photos/first.jpg', MediaType.image),
-      ],
+      media: <MediaEntity>[_batchMedia('/Photos/first.jpg', MediaType.image)],
       generator: generator,
       temporaryDirectory: temporaryDirectory,
       cache: cache,
       coordinator: coordinator,
       onPreviewBuild: () => previewBuilds += 1,
     );
-    final notifier = container.read(
-      thumbnailBatchControllerProvider.notifier,
-    );
+    final notifier = container.read(thumbnailBatchControllerProvider.notifier);
 
     final future = notifier.start();
     await _waitFor(() => generator.requests.isNotEmpty);

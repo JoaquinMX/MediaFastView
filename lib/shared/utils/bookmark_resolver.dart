@@ -13,10 +13,7 @@ import '../../features/media_library/domain/entities/directory_entity.dart';
 /// Deepest rather than first: when a user has added both `/Photos` and
 /// `/Photos/2024`, the more specific bookmark is the one that reliably covers
 /// the path. Returns `null` when no tracked root covers [path].
-String? resolveBookmarkForPath(
-  String path,
-  List<DirectoryEntity> directories,
-) {
+String? resolveBookmarkForPath(String path, List<DirectoryEntity> directories) {
   DirectoryEntity? enclosing;
 
   for (final directory in directories) {

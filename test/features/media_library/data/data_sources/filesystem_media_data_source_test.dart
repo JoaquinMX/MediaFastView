@@ -289,9 +289,8 @@ void main() {
           ),
         );
 
-        final sortedNames = <String>[
-          for (final item in scanned) item.name,
-        ]..sort();
+        final sortedNames = <String>[for (final item in scanned) item.name]
+          ..sort();
         final keepNames = sortedNames.sublist(0, 10);
         final mixedName = sortedNames[10];
         final foreignOnlyName = sortedNames[11];
@@ -359,18 +358,13 @@ void main() {
         ];
         // Real outcomes: exact rows in scan order, not just counts.
         expect(filtered, hasLength(12));
-        expect(
-          <String>[for (final item in filtered) item.id],
-          expectedFilteredIds,
-        );
-        expect(
-          <String>{for (final item in filtered) item.name},
-          containsAll(<String>[...keepNames, mixedName, mismatchedName]),
-        );
-        expect(
-          filtered.any((item) => item.name == foreignOnlyName),
-          isFalse,
-        );
+        expect(<String>[
+          for (final item in filtered) item.id,
+        ], expectedFilteredIds);
+        expect(<String>{
+          for (final item in filtered) item.name,
+        }, containsAll(<String>[...keepNames, mixedName, mismatchedName]));
+        expect(filtered.any((item) => item.name == foreignOnlyName), isFalse);
         expect(
           filtered.any((item) => item.name.startsWith('unrelated-')),
           isFalse,

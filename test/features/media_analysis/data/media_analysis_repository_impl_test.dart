@@ -1061,213 +1061,221 @@ void main() {
     },
   );
 
-  test('source change during inference fails preparation without caching', () async {
-    final root = await Directory.systemTemp.createTemp(
-      'media-analysis-source-during-',
-    );
-    addTearDown(() => root.delete(recursive: true));
-    final file = File('${root.path}/image.jpg');
-    await file.writeAsBytes(<int>[1, 2, 3]);
-    final native = _FakeNativeBridge()..holdDescription = true;
-    final cache = _CountingCache(SimilarMediaCacheStore(rootDirectory: root));
-    final repository = _repository(root, native, cache: cache);
+  test(
+    'source change during inference fails preparation without caching',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'media-analysis-source-during-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final file = File('${root.path}/image.jpg');
+      await file.writeAsBytes(<int>[1, 2, 3]);
+      final native = _FakeNativeBridge()..holdDescription = true;
+      final cache = _CountingCache(SimilarMediaCacheStore(rootDirectory: root));
+      final repository = _repository(root, native, cache: cache);
 
-    final future = repository.prepare(_request(file.path));
-    await native.started.future.timeout(const Duration(seconds: 15));
-    await file.writeAsBytes(<int>[9, 9, 9, 9]);
-    native.completeDescription();
+      final future = repository.prepare(_request(file.path));
+      await native.started.future.timeout(const Duration(seconds: 15));
+      await file.writeAsBytes(<int>[9, 9, 9, 9]);
+      native.completeDescription();
 
-    await expectLater(
-      future,
-      throwsA(isA<MediaAnalysisFileUnavailableException>()),
-    );
-    expect(native.describeCount, 1);
-    expect(cache.descriptionWrites, 0);
-    expect(cache.failureWrites, 0);
+      await expectLater(
+        future,
+        throwsA(isA<MediaAnalysisFileUnavailableException>()),
+      );
+      expect(native.describeCount, 1);
+      expect(cache.descriptionWrites, 0);
+      expect(cache.failureWrites, 0);
 
-    // Neither a description nor a failure record is cached for the
-    // unavailable-source path (production rethrows before any cache write):
-    // restoring the file and preparing again is a fresh Vision call, not a
-    // cache hit, and the follow-up still consults the failure store.
-    await file.writeAsBytes(<int>[1, 2, 3]);
-    final followUp = await repository.prepare(_request(file.path));
-    expect(followUp.wasCached, isFalse);
-    expect(native.describeCount, 2);
-    expect(cache.failureReads, 2);
-  });
+      // Neither a description nor a failure record is cached for the
+      // unavailable-source path (production rethrows before any cache write):
+      // restoring the file and preparing again is a fresh Vision call, not a
+      // cache hit, and the follow-up still consults the failure store.
+      await file.writeAsBytes(<int>[1, 2, 3]);
+      final followUp = await repository.prepare(_request(file.path));
+      expect(followUp.wasCached, isFalse);
+      expect(native.describeCount, 2);
+      expect(cache.failureReads, 2);
+    },
+  );
 
-  test('source change between cache write and projection skips upsert', () async {
-    final root = await Directory.systemTemp.createTemp(
-      'media-analysis-source-before-projection-',
-    );
-    addTearDown(() => root.delete(recursive: true));
-    final file = File('${root.path}/image.jpg');
-    await file.writeAsBytes(<int>[1, 2, 3]);
-    final native = _FakeNativeBridge();
-    final changing = _SourceChangingMetadataReader(
-      const LocalSimilarMediaFileMetadataReader(),
-    );
-    final sink = _FakeProjectionSink();
+  test(
+    'source change between cache write and projection skips upsert',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'media-analysis-source-before-projection-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final file = File('${root.path}/image.jpg');
+      await file.writeAsBytes(<int>[1, 2, 3]);
+      final native = _FakeNativeBridge();
+      final changing = _SourceChangingMetadataReader(
+        const LocalSimilarMediaFileMetadataReader(),
+      );
+      final sink = _FakeProjectionSink();
 
-    // Phase 0 (cold): with a fresh cache root the muting reader fires on the
-    // projection source revalidation (read 3 of the fresh path), so the
-    // description write lands but the upsert is skipped. The counting cache
-    // proves the post-write/pre-upsert ordering on the cold path: the write
-    // landed (descriptionWrites == 1) and the upsert was skipped.
-    final coldRoot = await Directory.systemTemp.createTemp(
-      'media-analysis-source-before-projection-cold-',
-    );
-    addTearDown(() => coldRoot.delete(recursive: true));
-    final coldFile = File('${coldRoot.path}/image.jpg');
-    await coldFile.writeAsBytes(<int>[1, 2, 3]);
-    final coldNative = _FakeNativeBridge();
-    final coldChanging = _SourceChangingMetadataReader(
-      const LocalSimilarMediaFileMetadataReader(),
-    )..mutateFromRead = 3;
-    final coldSink = _FakeProjectionSink();
-    final coldCache = _CountingCache(
-      SimilarMediaCacheStore(rootDirectory: coldRoot),
-    );
-    final coldRepository = _repository(
-      coldRoot,
-      coldNative,
-      cache: coldCache,
-      metadataReader: coldChanging,
-      projectionSink: coldSink,
-    );
-    final cold = await coldRepository.prepare(_request(coldFile.path));
-    expect(cold.wasCached, isFalse);
-    expect(coldChanging.reads, 3);
-    expect(coldCache.descriptionWrites, 1);
-    expect(coldSink.upsertAttempts, 0);
-    expect(coldSink.projections, isEmpty);
-    expect(coldNative.describeCount, 1);
+      // Phase 0 (cold): with a fresh cache root the muting reader fires on the
+      // projection source revalidation (read 3 of the fresh path), so the
+      // description write lands but the upsert is skipped. The counting cache
+      // proves the post-write/pre-upsert ordering on the cold path: the write
+      // landed (descriptionWrites == 1) and the upsert was skipped.
+      final coldRoot = await Directory.systemTemp.createTemp(
+        'media-analysis-source-before-projection-cold-',
+      );
+      addTearDown(() => coldRoot.delete(recursive: true));
+      final coldFile = File('${coldRoot.path}/image.jpg');
+      await coldFile.writeAsBytes(<int>[1, 2, 3]);
+      final coldNative = _FakeNativeBridge();
+      final coldChanging = _SourceChangingMetadataReader(
+        const LocalSimilarMediaFileMetadataReader(),
+      )..mutateFromRead = 3;
+      final coldSink = _FakeProjectionSink();
+      final coldCache = _CountingCache(
+        SimilarMediaCacheStore(rootDirectory: coldRoot),
+      );
+      final coldRepository = _repository(
+        coldRoot,
+        coldNative,
+        cache: coldCache,
+        metadataReader: coldChanging,
+        projectionSink: coldSink,
+      );
+      final cold = await coldRepository.prepare(_request(coldFile.path));
+      expect(cold.wasCached, isFalse);
+      expect(coldChanging.reads, 3);
+      expect(coldCache.descriptionWrites, 1);
+      expect(coldSink.upsertAttempts, 0);
+      expect(coldSink.projections, isEmpty);
+      expect(coldNative.describeCount, 1);
 
-    // Phase 1: seed the disk cache with a non-muting reader so the
-    // description write provably happens before any mutation is armed.
-    final seeding = _repository(root, native, projectionSink: sink);
-    final seeded = await seeding.prepare(_request(file.path));
-    expect(seeded.wasCached, isFalse);
-    expect(sink.upsertAttempts, 1);
-    expect(sink.projections, hasLength(1));
-    expect(native.describeCount, 1);
+      // Phase 1: seed the disk cache with a non-muting reader so the
+      // description write provably happens before any mutation is armed.
+      final seeding = _repository(root, native, projectionSink: sink);
+      final seeded = await seeding.prepare(_request(file.path));
+      expect(seeded.wasCached, isFalse);
+      expect(sink.upsertAttempts, 1);
+      expect(sink.projections, hasLength(1));
+      expect(native.describeCount, 1);
 
-    // Phase 2: arm the mutation explicitly, then prepare through the muting
-    // reader. The cache-hit path re-reads the source only for the
-    // projection check, so the armed mutation skips the upsert without a
-    // second Vision call.
-    changing.reads = 0;
-    changing.mutateFromRead = 2;
-    final repository = _repository(
-      root,
-      native,
-      metadataReader: changing,
-      projectionSink: sink,
-    );
-    final preparation = await repository.prepare(_request(file.path));
+      // Phase 2: arm the mutation explicitly, then prepare through the muting
+      // reader. The cache-hit path re-reads the source only for the
+      // projection check, so the armed mutation skips the upsert without a
+      // second Vision call.
+      changing.reads = 0;
+      changing.mutateFromRead = 2;
+      final repository = _repository(
+        root,
+        native,
+        metadataReader: changing,
+        projectionSink: sink,
+      );
+      final preparation = await repository.prepare(_request(file.path));
 
-    expect(preparation.wasCached, isTrue);
-    expect(changing.reads, 2);
-    expect(sink.upsertAttempts, 1);
-    expect(sink.projections, hasLength(1));
-    expect(native.describeCount, 1);
+      expect(preparation.wasCached, isTrue);
+      expect(changing.reads, 2);
+      expect(sink.upsertAttempts, 1);
+      expect(sink.projections, hasLength(1));
+      expect(native.describeCount, 1);
 
-    // Phase 3: the description write from phase 1 actually landed — a
-    // follow-up prepare against a non-muting reader is a cache hit.
-    final restored = _repository(root, native, projectionSink: sink);
-    final reread = await restored.prepare(_request(file.path));
-    expect(reread.wasCached, isTrue);
-    expect(native.describeCount, 1);
-  });
+      // Phase 3: the description write from phase 1 actually landed — a
+      // follow-up prepare against a non-muting reader is a cache hit.
+      final restored = _repository(root, native, projectionSink: sink);
+      final reread = await restored.prepare(_request(file.path));
+      expect(reread.wasCached, isTrue);
+      expect(native.describeCount, 1);
+    },
+  );
 
-  test('preparation fingerprint derives from file metadata and timestamp',
-      () async {
-    // Pins the `_sourceStillMatches` derivation invariant: the fingerprint
-    // is fully determined by (size, lastModified, timestampMs), so the
-    // simplified size+lastModified comparison covers every file-varying
-    // input. Exercised across fresh, cache-hit, frame-query, and re-keyed
-    // preparation paths.
-    final root = await Directory.systemTemp.createTemp(
-      'media-analysis-fingerprint-derivation-',
-    );
-    addTearDown(() => root.delete(recursive: true));
-    final file = File('${root.path}/image.jpg');
-    await file.writeAsBytes(<int>[1, 2, 3]);
-    final native = _FakeNativeBridge();
-    final repository = _repository(root, native);
-    const reader = LocalSimilarMediaFileMetadataReader();
+  test(
+    'preparation fingerprint derives from file metadata and timestamp',
+    () async {
+      // Pins the `_sourceStillMatches` derivation invariant: the fingerprint
+      // is fully determined by (size, lastModified, timestampMs), so the
+      // simplified size+lastModified comparison covers every file-varying
+      // input. Exercised across fresh, cache-hit, frame-query, and re-keyed
+      // preparation paths.
+      final root = await Directory.systemTemp.createTemp(
+        'media-analysis-fingerprint-derivation-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final file = File('${root.path}/image.jpg');
+      await file.writeAsBytes(<int>[1, 2, 3]);
+      final native = _FakeNativeBridge();
+      final repository = _repository(root, native);
+      const reader = LocalSimilarMediaFileMetadataReader();
 
-    final fresh = await repository.prepare(_request(file.path));
-    final metadata = await reader.read(path: file.path);
-    expect(metadata, isNotNull);
-    // Golden pin without the prod helper so format changes fail fast:
-    // '<size>:<microsecondsSinceEpoch>:<timestamp|all>'.
-    final expectedFull =
-        '${metadata!.size}:${metadata.lastModified.microsecondsSinceEpoch}:all';
-    expect(fresh.wasCached, isFalse);
-    expect(fresh.fingerprint, expectedFull);
-    final freshParts = fresh.fingerprint.split(':');
-    expect(freshParts, hasLength(3));
-    expect(freshParts[0], '${metadata.size}');
-    expect(freshParts[1], '${metadata.lastModified.microsecondsSinceEpoch}');
-    expect(freshParts[2], 'all');
+      final fresh = await repository.prepare(_request(file.path));
+      final metadata = await reader.read(path: file.path);
+      expect(metadata, isNotNull);
+      // Golden pin without the prod helper so format changes fail fast:
+      // '<size>:<microsecondsSinceEpoch>:<timestamp|all>'.
+      final expectedFull =
+          '${metadata!.size}:${metadata.lastModified.microsecondsSinceEpoch}:all';
+      expect(fresh.wasCached, isFalse);
+      expect(fresh.fingerprint, expectedFull);
+      final freshParts = fresh.fingerprint.split(':');
+      expect(freshParts, hasLength(3));
+      expect(freshParts[0], '${metadata.size}');
+      expect(freshParts[1], '${metadata.lastModified.microsecondsSinceEpoch}');
+      expect(freshParts[2], 'all');
 
-    final cached = await repository.prepare(_request(file.path));
-    expect(cached.wasCached, isTrue);
-    expect(cached.fingerprint, expectedFull);
+      final cached = await repository.prepare(_request(file.path));
+      expect(cached.wasCached, isTrue);
+      expect(cached.fingerprint, expectedFull);
 
-    final frame = await repository.prepare(
-      _request(file.path, timestampMs: 1200),
-    );
-    final expectedFrame = mediaAnalysisFingerprint(
-      size: metadata.size,
-      lastModified: metadata.lastModified,
-      timestampMs: 1200,
-    );
-    expect(frame.fingerprint, expectedFrame);
-    expect(frame.fingerprint, isNot(expectedFull));
+      final frame = await repository.prepare(
+        _request(file.path, timestampMs: 1200),
+      );
+      final expectedFrame = mediaAnalysisFingerprint(
+        size: metadata.size,
+        lastModified: metadata.lastModified,
+        timestampMs: 1200,
+      );
+      expect(frame.fingerprint, expectedFrame);
+      expect(frame.fingerprint, isNot(expectedFull));
 
-    // Re-keyed path: concurrent subscribers with distinct identity fields
-    // share one in-flight task; the second keeps its own request instance
-    // but inherits the shared fingerprint.
-    final rekeyRoot = await Directory.systemTemp.createTemp(
-      'media-analysis-fingerprint-rekey-',
-    );
-    addTearDown(() => rekeyRoot.delete(recursive: true));
-    final rekeyFile = File('${rekeyRoot.path}/image.jpg');
-    await rekeyFile.writeAsBytes(<int>[1, 2, 3]);
-    final rekeyNative = _FakeNativeBridge()..holdDescription = true;
-    final rekeyRepository = _repository(rekeyRoot, rekeyNative);
-    final requestA = _requestFull(
-      rekeyFile.path,
-      assetId: 'asset-a',
-      mediaId: 'media-a',
-    );
-    final requestB = _requestFull(
-      rekeyFile.path,
-      assetId: 'asset-b',
-      mediaId: 'media-b',
-    );
-    final futureA = rekeyRepository.prepare(requestA);
-    await rekeyNative.started.future.timeout(const Duration(seconds: 15));
-    final futureB = rekeyRepository.prepare(requestB);
-    rekeyNative.completeDescription();
-    final results = await Future.wait(<Future<MediaAnalysisPreparation>>[
-      futureA,
-      futureB,
-    ]);
-    final rekeyMetadata = await reader.read(path: rekeyFile.path);
-    expect(rekeyMetadata, isNotNull);
-    final expectedRekey = mediaAnalysisFingerprint(
-      size: rekeyMetadata!.size,
-      lastModified: rekeyMetadata.lastModified,
-      timestampMs: null,
-    );
-    expect(identical(results[1].request, requestB), isTrue);
-    expect(results[0].fingerprint, expectedRekey);
-    expect(results[1].fingerprint, expectedRekey);
-    expect(rekeyNative.describeCount, 1);
-  });
+      // Re-keyed path: concurrent subscribers with distinct identity fields
+      // share one in-flight task; the second keeps its own request instance
+      // but inherits the shared fingerprint.
+      final rekeyRoot = await Directory.systemTemp.createTemp(
+        'media-analysis-fingerprint-rekey-',
+      );
+      addTearDown(() => rekeyRoot.delete(recursive: true));
+      final rekeyFile = File('${rekeyRoot.path}/image.jpg');
+      await rekeyFile.writeAsBytes(<int>[1, 2, 3]);
+      final rekeyNative = _FakeNativeBridge()..holdDescription = true;
+      final rekeyRepository = _repository(rekeyRoot, rekeyNative);
+      final requestA = _requestFull(
+        rekeyFile.path,
+        assetId: 'asset-a',
+        mediaId: 'media-a',
+      );
+      final requestB = _requestFull(
+        rekeyFile.path,
+        assetId: 'asset-b',
+        mediaId: 'media-b',
+      );
+      final futureA = rekeyRepository.prepare(requestA);
+      await rekeyNative.started.future.timeout(const Duration(seconds: 15));
+      final futureB = rekeyRepository.prepare(requestB);
+      rekeyNative.completeDescription();
+      final results = await Future.wait(<Future<MediaAnalysisPreparation>>[
+        futureA,
+        futureB,
+      ]);
+      final rekeyMetadata = await reader.read(path: rekeyFile.path);
+      expect(rekeyMetadata, isNotNull);
+      final expectedRekey = mediaAnalysisFingerprint(
+        size: rekeyMetadata!.size,
+        lastModified: rekeyMetadata.lastModified,
+        timestampMs: null,
+      );
+      expect(identical(results[1].request, requestB), isTrue);
+      expect(results[0].fingerprint, expectedRekey);
+      expect(results[1].fingerprint, expectedRekey);
+      expect(rekeyNative.describeCount, 1);
+    },
+  );
 
   test(
     'concurrent subscribers keep distinct identities and exact requests',
@@ -1368,56 +1376,59 @@ void main() {
     expect(sink.projections, isEmpty);
   });
 
-  test('resolver identity with equivalent normalized path still persists', () async {
-    final root = await Directory.systemTemp.createTemp(
-      'media-analysis-equivalent-identity-',
-    );
-    addTearDown(() => root.delete(recursive: true));
-    final file = File('${root.path}/image.jpg');
-    await file.writeAsBytes(<int>[1, 2, 3]);
-    final native = _FakeNativeBridge();
-    final sink = _FakeProjectionSink();
-    final repository = _repository(
-      root,
-      native,
-      projectionSink: sink,
-      projectionIdentityResolver: (request, preparation) async =>
-          MediaAnalysisProjectionIdentity(
-            assetId: 'asset-1',
-            mediaId: 'media-1',
-            revision: 'revision-1',
-            path: '${root.path}/./image.jpg',
-            isStillCurrent: () => true,
-          ),
-    );
+  test(
+    'resolver identity with equivalent normalized path still persists',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'media-analysis-equivalent-identity-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final file = File('${root.path}/image.jpg');
+      await file.writeAsBytes(<int>[1, 2, 3]);
+      final native = _FakeNativeBridge();
+      final sink = _FakeProjectionSink();
+      final repository = _repository(
+        root,
+        native,
+        projectionSink: sink,
+        projectionIdentityResolver: (request, preparation) async =>
+            MediaAnalysisProjectionIdentity(
+              assetId: 'asset-1',
+              mediaId: 'media-1',
+              revision: 'revision-1',
+              path: '${root.path}/./image.jpg',
+              isStillCurrent: () => true,
+            ),
+      );
 
-    final preparation = await repository.prepare(_request(file.path));
+      final preparation = await repository.prepare(_request(file.path));
 
-    expect(preparation.wasCached, isFalse);
-    expect(sink.projections, hasLength(1));
-    expect(sink.projections.single.assetId, 'asset-1');
+      expect(preparation.wasCached, isFalse);
+      expect(sink.projections, hasLength(1));
+      expect(sink.projections.single.assetId, 'asset-1');
 
-    final mismatchedSink = _FakeProjectionSink();
-    final mismatchedRepository = _repository(
-      root,
-      native,
-      projectionSink: mismatchedSink,
-      projectionIdentityResolver: (request, preparation) async =>
-          MediaAnalysisProjectionIdentity(
-            assetId: 'asset-1',
-            mediaId: 'media-1',
-            revision: 'revision-1',
-            path: '/elsewhere/other.jpg',
-            isStillCurrent: () => true,
-          ),
-    );
-    final cached = await mismatchedRepository.prepare(_request(file.path));
+      final mismatchedSink = _FakeProjectionSink();
+      final mismatchedRepository = _repository(
+        root,
+        native,
+        projectionSink: mismatchedSink,
+        projectionIdentityResolver: (request, preparation) async =>
+            MediaAnalysisProjectionIdentity(
+              assetId: 'asset-1',
+              mediaId: 'media-1',
+              revision: 'revision-1',
+              path: '/elsewhere/other.jpg',
+              isStillCurrent: () => true,
+            ),
+      );
+      final cached = await mismatchedRepository.prepare(_request(file.path));
 
-    expect(cached.wasCached, isTrue);
-    expect(mismatchedSink.upsertAttempts, 0);
-    expect(mismatchedSink.projections, isEmpty);
-    expect(native.describeCount, 1);
-  });
+      expect(cached.wasCached, isTrue);
+      expect(mismatchedSink.upsertAttempts, 0);
+      expect(mismatchedSink.projections, isEmpty);
+      expect(native.describeCount, 1);
+    },
+  );
 }
 
 MediaAnalysisRepositoryImpl _repository(
@@ -1512,8 +1523,7 @@ class _CountingMetadataReader implements MediaAnalysisFileMetadataReader {
 /// [mutateFromRead] is null every read sees the real file. A silent
 /// early-returning source check cannot make the test pass vacuously — the
 /// same-phase read counts and upsertAttempts pins would fail.
-class _SourceChangingMetadataReader
-    implements MediaAnalysisFileMetadataReader {
+class _SourceChangingMetadataReader implements MediaAnalysisFileMetadataReader {
   _SourceChangingMetadataReader(this.delegate);
 
   final MediaAnalysisFileMetadataReader delegate;

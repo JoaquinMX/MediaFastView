@@ -23,10 +23,10 @@ class ProfileBootstrap {
     IsarProfileDataSource? profiles,
     ActiveProfileStore store = const ActiveProfileStore(),
     Uuid uuid = const Uuid(),
-  })  : _database = database,
-        _profiles = profiles ?? IsarProfileDataSource(database),
-        _store = store,
-        _uuid = uuid;
+  }) : _database = database,
+       _profiles = profiles ?? IsarProfileDataSource(database),
+       _store = store,
+       _uuid = uuid;
 
   final IsarDatabase _database;
   final IsarProfileDataSource _profiles;
@@ -47,15 +47,17 @@ class ProfileBootstrap {
 
     final profilesFuture = _ensureAtLeastOneProfile();
     final storedFuture = _store.read();
-    await Future.wait(<Future<void>>[profilesFuture, storedFuture],
-        eagerError: false);
+    await Future.wait(<Future<void>>[
+      profilesFuture,
+      storedFuture,
+    ], eagerError: false);
     final profiles = await profilesFuture;
     final stored = await storedFuture;
 
     // `getProfiles` is sorted by switcher order, so `first` is a stable choice.
     final resolved =
         profiles.firstWhereOrNull((profile) => profile.id == stored) ??
-            profiles.first;
+        profiles.first;
 
     if (resolved.id != stored) {
       await _store.write(resolved.id);

@@ -521,9 +521,7 @@ class FavoritesViewModel extends StateNotifier<FavoritesState> {
       state = FavoritesLoaded(
         favorites: const <String>[],
         media: const <MediaEntity>[],
-        directoryFavorites: [
-          for (final addition in additions) addition.itemId,
-        ],
+        directoryFavorites: [for (final addition in additions) addition.itemId],
       );
       return;
     }

@@ -7,8 +7,7 @@ import 'package:media_fast_view/features/settings/domain/entities/playback_setti
 
 void main() {
   group('PlaybackSettings equality', () {
-    test('identical field values compare equal with matching hash codes',
-        () {
+    test('identical field values compare equal with matching hash codes', () {
       const first = PlaybackSettings(
         autoplayVideos: true,
         loopVideos: false,
@@ -25,10 +24,7 @@ void main() {
 
     test('each field participates in equality', () {
       const base = PlaybackSettings.initial();
-      expect(
-        base.copyWith(autoplayVideos: true),
-        isNot(base),
-      );
+      expect(base.copyWith(autoplayVideos: true), isNot(base));
       expect(base.copyWith(loopVideos: true), isNot(base));
       expect(base.copyWith(startMuted: true), isNot(base));
     });
@@ -59,14 +55,8 @@ void main() {
     test('each field participates in equality', () {
       const base = AppSettings.initial();
       expect(base.copyWith(themeMode: ThemeMode.dark), isNot(base));
-      expect(
-        base.copyWith(thumbnailDiskCacheEnabled: false),
-        isNot(base),
-      );
-      expect(
-        base.copyWith(imageLookupHistoryEnabled: true),
-        isNot(base),
-      );
+      expect(base.copyWith(thumbnailDiskCacheEnabled: false), isNot(base));
+      expect(base.copyWith(imageLookupHistoryEnabled: true), isNot(base));
       expect(
         base.copyWith(mediaLookupMode: MediaLookupMode.videoFromFrame),
         isNot(base),
@@ -86,31 +76,21 @@ void main() {
       );
       // An equal-but-not-identical nested snapshot keeps the parent equal.
       expect(
-        base.copyWith(
-          playbackSettings: const PlaybackSettings.initial(),
-        ),
+        base.copyWith(playbackSettings: const PlaybackSettings.initial()),
         base,
       );
       // The type guards reject non-entity objects instead of throwing.
       expect(base == Object(), isFalse);
       // ignore: unrelated_type_equality_checks
       expect(base.playbackSettings == Object(), isFalse);
-      expect(
-        base.copyWith(autoNavigateSiblingDirectories: true),
-        isNot(base),
-      );
+      expect(base.copyWith(autoNavigateSiblingDirectories: true), isNot(base));
       expect(
         base.copyWith(navigateToSiblingAfterDirectoryDelete: true),
         isNot(base),
       );
+      expect(base.copyWith(showDirectoryTaggedMediaCounts: true), isNot(base));
       expect(
-        base.copyWith(showDirectoryTaggedMediaCounts: true),
-        isNot(base),
-      );
-      expect(
-        base.copyWith(
-          slideshowControlsHideDelay: const Duration(seconds: 7),
-        ),
+        base.copyWith(slideshowControlsHideDelay: const Duration(seconds: 7)),
         isNot(base),
       );
     });

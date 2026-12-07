@@ -39,13 +39,13 @@ class _Lcg {
   int state;
 
   int next() {
-    state = (state * 0x5851F42D4C957F2D + 0x14057B7EF767814F) &
-        0x7FFFFFFFFFFFFFFF;
-    state = (state * 0x5851F42D4C957F2D + 0x14057B7EF767814F) &
-        0x7FFFFFFFFFFFFFFF;
+    state =
+        (state * 0x5851F42D4C957F2D + 0x14057B7EF767814F) & 0x7FFFFFFFFFFFFFFF;
+    state =
+        (state * 0x5851F42D4C957F2D + 0x14057B7EF767814F) & 0x7FFFFFFFFFFFFFFF;
     final hi = state;
-    state = (state * 0x5851F42D4C957F2D + 0x14057B7EF767814F) &
-        0x7FFFFFFFFFFFFFFF;
+    state =
+        (state * 0x5851F42D4C957F2D + 0x14057B7EF767814F) & 0x7FFFFFFFFFFFFFFF;
     return ((hi << 31) ^ state) - (1 << 62);
   }
 }
@@ -230,9 +230,7 @@ List<int> _plantedHashes(
 ) {
   final first = fixture.store[fixture.library.first.id]!.hash;
   const flips = [0, 1, 0x1F, 0x3FF, 0x1FFFF];
-  return <int>[
-    for (var i = 0; i < count; i++) first ^ flips[i % flips.length],
-  ];
+  return <int>[for (var i = 0; i < count; i++) first ^ flips[i % flips.length]];
 }
 
 int _resultChecksum(List<ImageLookupResult> results) {
@@ -318,89 +316,83 @@ void main() {
       timeout: const Timeout(Duration(minutes: 10)),
     );
 
-    test(
-      'loadGroups and keeper-only regroup',
-      () async {
-        const sizes = [1000, 10000, 50000];
-        for (final size in sizes) {
-          final fixture = _fixture(size, 48876);
-          for (final sensitivity in DuplicateSensitivity.values) {
-            DuplicateRepositoryImpl fresh() => DuplicateRepositoryImpl(
-              mediaRepository: _FakeMediaRepository(fixture.library),
-              hashDataSource: _FakeHashDataSource(
-                Map<String, PerceptualHash>.from(fixture.store),
-              ),
-              dismissedDataSource: _FakeDismissedDataSource(),
-            );
-            var groupChecksum = 0;
-            final coldSamples = await _measureMs(() async {
-              final groups = await fresh().loadGroups(
-                sensitivity: sensitivity,
-                keeperStrategy: KeeperStrategy.highestResolution,
-              );
-              groupChecksum =
-                  (groups.length * 1000003 +
-                      groups.fold<int>(
-                        0,
-                        (sum, group) =>
-                            (sum + group.signature.hashCode) &
-                            0x7FFFFFFFFFFFFFFF,
-                      )) &
-                  0x7FFFFFFFFFFFFFFF;
-            });
-            // Keeper-only regroup: identical snapshot, new strategy, so the
-            // raw clusters must be reused instead of recomputed.
-            final warmRepository = fresh();
-            await warmRepository.loadGroups(
+    test('loadGroups and keeper-only regroup', () async {
+      const sizes = [1000, 10000, 50000];
+      for (final size in sizes) {
+        final fixture = _fixture(size, 48876);
+        for (final sensitivity in DuplicateSensitivity.values) {
+          DuplicateRepositoryImpl fresh() => DuplicateRepositoryImpl(
+            mediaRepository: _FakeMediaRepository(fixture.library),
+            hashDataSource: _FakeHashDataSource(
+              Map<String, PerceptualHash>.from(fixture.store),
+            ),
+            dismissedDataSource: _FakeDismissedDataSource(),
+          );
+          var groupChecksum = 0;
+          final coldSamples = await _measureMs(() async {
+            final groups = await fresh().loadGroups(
               sensitivity: sensitivity,
               keeperStrategy: KeeperStrategy.highestResolution,
             );
-            final regroupSamples = await _measureMs(() async {
-              final groups = await warmRepository.loadGroups(
-                sensitivity: sensitivity,
-                keeperStrategy: KeeperStrategy.largestFile,
-              );
-              final checksum =
-                  (groups.length * 1000003 +
-                      groups.fold<int>(
-                        0,
-                        (sum, group) =>
-                            (sum + group.signature.hashCode) &
-                            0x7FFFFFFFFFFFFFFF,
-                      )) &
-                  0x7FFFFFFFFFFFFFFF;
-              expect(
-                checksum,
-                groupChecksum,
-                reason: 'regroup must preserve membership',
-              );
-            });
-            final coldMedian = _median(coldSamples);
-            final regroupMedian = _median(regroupSamples);
-            // ignore: avoid_print
-            print(
-              'loadGroups size=$size sensitivity=${sensitivity.name} '
-              'coldMedianMs=${coldMedian.toStringAsFixed(2)} '
-              'coldP95Ms=${_p95(coldSamples).toStringAsFixed(2)} '
-              'keeperRegroupMedianMs=${regroupMedian.toStringAsFixed(2)} '
-              'keeperRegroupP95Ms=${_p95(regroupSamples).toStringAsFixed(2)} '
-              'ratio=${(regroupMedian / coldMedian).toStringAsFixed(3)} '
-              'groupsChecksum=$groupChecksum',
+            groupChecksum =
+                (groups.length * 1000003 +
+                    groups.fold<int>(
+                      0,
+                      (sum, group) =>
+                          (sum + group.signature.hashCode) & 0x7FFFFFFFFFFFFFFF,
+                    )) &
+                0x7FFFFFFFFFFFFFFF;
+          });
+          // Keeper-only regroup: identical snapshot, new strategy, so the
+          // raw clusters must be reused instead of recomputed.
+          final warmRepository = fresh();
+          await warmRepository.loadGroups(
+            sensitivity: sensitivity,
+            keeperStrategy: KeeperStrategy.highestResolution,
+          );
+          final regroupSamples = await _measureMs(() async {
+            final groups = await warmRepository.loadGroups(
+              sensitivity: sensitivity,
+              keeperStrategy: KeeperStrategy.largestFile,
             );
-            if (size >= 10000) {
-              expect(
-                regroupMedian,
-                lessThan(coldMedian * 0.5),
-                reason:
-                    'keeper-only regroup must reuse clusters at size=$size '
-                    '${sensitivity.name}',
-              );
-            }
+            final checksum =
+                (groups.length * 1000003 +
+                    groups.fold<int>(
+                      0,
+                      (sum, group) =>
+                          (sum + group.signature.hashCode) & 0x7FFFFFFFFFFFFFFF,
+                    )) &
+                0x7FFFFFFFFFFFFFFF;
+            expect(
+              checksum,
+              groupChecksum,
+              reason: 'regroup must preserve membership',
+            );
+          });
+          final coldMedian = _median(coldSamples);
+          final regroupMedian = _median(regroupSamples);
+          // ignore: avoid_print
+          print(
+            'loadGroups size=$size sensitivity=${sensitivity.name} '
+            'coldMedianMs=${coldMedian.toStringAsFixed(2)} '
+            'coldP95Ms=${_p95(coldSamples).toStringAsFixed(2)} '
+            'keeperRegroupMedianMs=${regroupMedian.toStringAsFixed(2)} '
+            'keeperRegroupP95Ms=${_p95(regroupSamples).toStringAsFixed(2)} '
+            'ratio=${(regroupMedian / coldMedian).toStringAsFixed(3)} '
+            'groupsChecksum=$groupChecksum',
+          );
+          if (size >= 10000) {
+            expect(
+              regroupMedian,
+              lessThan(coldMedian * 0.5),
+              reason:
+                  'keeper-only regroup must reuse clusters at size=$size '
+                  '${sensitivity.name}',
+            );
           }
         }
-      },
-      timeout: const Timeout(Duration(minutes: 10)),
-    );
+      }
+    }, timeout: const Timeout(Duration(minutes: 10)));
 
     test(
       'hashLibrary cold/warm with persistence and loop diagnostics',
@@ -497,60 +489,52 @@ void main() {
       timeout: const Timeout(Duration(minutes: 10)),
     );
 
-    test(
-      'event-loop latency and rss around a large rematch',
-      () async {
-        final fixture = _fixture(10000, 48876);
-        final repository = DuplicateRepositoryImpl(
-          mediaRepository: _FakeMediaRepository(fixture.library),
-          hashDataSource: _FakeHashDataSource(
-            Map<String, PerceptualHash>.from(fixture.store),
-          ),
-          dismissedDataSource: _FakeDismissedDataSource(),
-        );
-        final queries = _queries(
-          64,
-          40487,
-          planted: _plantedHashes(fixture, 64),
-        );
-        var stop = false;
-        var maxGapMs = 0.0;
-        var last = DateTime.now();
-        Future<void> probe() async {
-          while (!stop) {
-            await Future<void>.delayed(const Duration(milliseconds: 1));
-            final now = DateTime.now();
-            final gap = now.difference(last).inMicroseconds / 1000.0;
-            if (gap > maxGapMs) {
-              maxGapMs = gap;
-            }
-            last = now;
+    test('event-loop latency and rss around a large rematch', () async {
+      final fixture = _fixture(10000, 48876);
+      final repository = DuplicateRepositoryImpl(
+        mediaRepository: _FakeMediaRepository(fixture.library),
+        hashDataSource: _FakeHashDataSource(
+          Map<String, PerceptualHash>.from(fixture.store),
+        ),
+        dismissedDataSource: _FakeDismissedDataSource(),
+      );
+      final queries = _queries(64, 40487, planted: _plantedHashes(fixture, 64));
+      var stop = false;
+      var maxGapMs = 0.0;
+      var last = DateTime.now();
+      Future<void> probe() async {
+        while (!stop) {
+          await Future<void>.delayed(const Duration(milliseconds: 1));
+          final now = DateTime.now();
+          final gap = now.difference(last).inMicroseconds / 1000.0;
+          if (gap > maxGapMs) {
+            maxGapMs = gap;
           }
+          last = now;
         }
+      }
 
-        final rssBefore = ProcessInfo.currentRss;
-        final probeFuture = probe();
-        await repository.rematchImageQueries(
-          queries: queries,
-          sensitivity: DuplicateSensitivity.loose,
-        );
-        stop = true;
-        await probeFuture;
-        final rssAfter = ProcessInfo.currentRss;
-        // ignore: avoid_print
-        print(
-          'rematch-loop size=10000 queries=64 sensitivity=loose '
-          'maxEventLoopGapMs=${maxGapMs.toStringAsFixed(2)} '
-          'rssBeforeKb=${rssBefore ~/ 1024} rssAfterKb=${rssAfter ~/ 1024} '
-          'peakRssKb=${ProcessInfo.maxRss ~/ 1024}',
-        );
-        // Bound: 100ms. Measured ~28ms on the macOS test host for a 10k/64
-        // loose rematch; 100ms keeps ~3x headroom for loaded CI runners
-        // while still catching a genuinely stalled event loop (the rematch
-        // is chunked async work, so any multi-hundred-ms gap is a bug).
-        expect(maxGapMs, lessThan(100));
-      },
-      timeout: const Timeout(Duration(minutes: 10)),
-    );
+      final rssBefore = ProcessInfo.currentRss;
+      final probeFuture = probe();
+      await repository.rematchImageQueries(
+        queries: queries,
+        sensitivity: DuplicateSensitivity.loose,
+      );
+      stop = true;
+      await probeFuture;
+      final rssAfter = ProcessInfo.currentRss;
+      // ignore: avoid_print
+      print(
+        'rematch-loop size=10000 queries=64 sensitivity=loose '
+        'maxEventLoopGapMs=${maxGapMs.toStringAsFixed(2)} '
+        'rssBeforeKb=${rssBefore ~/ 1024} rssAfterKb=${rssAfter ~/ 1024} '
+        'peakRssKb=${ProcessInfo.maxRss ~/ 1024}',
+      );
+      // Bound: 100ms. Measured ~28ms on the macOS test host for a 10k/64
+      // loose rematch; 100ms keeps ~3x headroom for loaded CI runners
+      // while still catching a genuinely stalled event loop (the rematch
+      // is chunked async work, so any multi-hundred-ms gap is a bug).
+      expect(maxGapMs, lessThan(100));
+    }, timeout: const Timeout(Duration(minutes: 10)));
   });
 }

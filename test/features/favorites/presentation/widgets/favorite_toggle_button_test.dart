@@ -222,14 +222,8 @@ void main() {
           home: Scaffold(
             body: Column(
               children: <Widget>[
-                _CountingButton(
-                  media: _media('a'),
-                  onBuild: () => aBuilds++,
-                ),
-                _CountingButton(
-                  media: _media('b'),
-                  onBuild: () => bBuilds++,
-                ),
+                _CountingButton(media: _media('a'), onBuild: () => aBuilds++),
+                _CountingButton(media: _media('b'), onBuild: () => bBuilds++),
               ],
             ),
           ),
@@ -274,14 +268,8 @@ void main() {
           home: Scaffold(
             body: Column(
               children: <Widget>[
-                _CountingButton(
-                  media: _media('a'),
-                  onBuild: () => aBuilds++,
-                ),
-                _CountingButton(
-                  media: _media('b'),
-                  onBuild: () => bBuilds++,
-                ),
+                _CountingButton(media: _media('a'), onBuild: () => aBuilds++),
+                _CountingButton(media: _media('b'), onBuild: () => bBuilds++),
               ],
             ),
           ),
@@ -298,9 +286,7 @@ void main() {
     // flash and neither item's membership nor busy state flips.
     final element = tester.element(find.byType(Scaffold));
     final container = ProviderScope.containerOf(element);
-    await container
-        .read(favoritesViewModelProvider.notifier)
-        .loadFavorites();
+    await container.read(favoritesViewModelProvider.notifier).loadFavorites();
     await tester.pumpAndSettle();
 
     expect(aBuilds, aBefore);

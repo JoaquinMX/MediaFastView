@@ -11,7 +11,7 @@ import '../repositories/profile_repository.dart';
 /// the directory's profile dialog.
 class CreateProfileUseCase {
   const CreateProfileUseCase(this._repository, {Uuid uuid = const Uuid()})
-      : _uuid = uuid;
+    : _uuid = uuid;
 
   final ProfileRepository _repository;
   final Uuid _uuid;

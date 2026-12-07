@@ -10,7 +10,8 @@ part 'directory_collection.g.dart';
 /// Delegates to [isarIdFromKey], which is bit-for-bit identical to the
 /// hand-rolled BigInt version this replaced — so existing directory rows keep
 /// their keys and need no migration.
-Id computeDirectoryCollectionId(String directoryId) => isarIdFromKey(directoryId);
+Id computeDirectoryCollectionId(String directoryId) =>
+    isarIdFromKey(directoryId);
 
 /// Isar collection representing a directory record stored on disk.
 @collection

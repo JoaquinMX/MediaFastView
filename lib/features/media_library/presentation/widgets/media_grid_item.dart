@@ -728,7 +728,9 @@ class _MediaGridItemState extends State<MediaGridItem>
     } finally {
       if (acquiredBookmark != null) {
         try {
-          await BookmarkService.instance.stopAccessingBookmark(acquiredBookmark);
+          await BookmarkService.instance.stopAccessingBookmark(
+            acquiredBookmark,
+          );
         } catch (e) {
           // Scope-release failures must not fail the preview itself; the
           // bytes are already decoded.

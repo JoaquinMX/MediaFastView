@@ -274,20 +274,14 @@ void main() {
       expect(report.folders.single.folderPath, good.path);
       expect(report.folders.single.liveStats.keys, <String>['ok.jpg']);
       expect(report.folders.single.liveStats['ok.jpg']!.size, 1);
-      expect(
-        report.folders.single.missingFileNames,
-        <String>{'gone.jpg'},
-      );
+      expect(report.folders.single.missingFileNames, <String>{'gone.jpg'});
       expect(processed, 2);
       // Every launched read ran to completion before the bookmark scope was
       // released, even though one of them failed.
       expect(fileService.scopeReleased, isTrue);
       expect(fileService.events.last, 'released');
       for (final path in fileService.requestedPaths) {
-        expect(
-          fileService.events,
-          contains('done:${p.basename(path)}'),
-        );
+        expect(fileService.events, contains('done:${p.basename(path)}'));
         expect(
           fileService.events.indexOf('done:${p.basename(path)}'),
           lessThan(fileService.events.indexOf('released')),
@@ -296,56 +290,50 @@ void main() {
     },
   );
 
-  test(
-    'never issues stat requests for unsafe folders or file names',
-    () async {
-      final fileService = _InstrumentedFileService();
-      final repository = SidecarRepositoryImpl(fileService: fileService);
-      final good = await Directory(p.join(tempRoot.path, 'good')).create();
-      await File(p.join(good.path, 'ok.jpg')).writeAsBytes(<int>[9]);
-      final backupRoot = SidecarBackupRoot(
-        originalPath: '/old/library',
-        name: 'library',
-        manifestsByRelativeFolder: <String, SidecarManifest>{
-          '../outside': _manifest(),
-          'tricky': _manifestWithFiles(<String, SidecarFileEntry>{
-            '../evil.jpg': const SidecarFileEntry(
-              size: 1,
-              mtimeMs: 2,
-              tags: <String>['T'],
-            ),
-          }),
-          'good': _manifestWithFiles(<String, SidecarFileEntry>{
-            'ok.jpg': const SidecarFileEntry(
-              size: 1,
-              mtimeMs: 2,
-              tags: <String>['T'],
-            ),
-          }),
-        },
-      );
-      var processed = 0;
+  test('never issues stat requests for unsafe folders or file names', () async {
+    final fileService = _InstrumentedFileService();
+    final repository = SidecarRepositoryImpl(fileService: fileService);
+    final good = await Directory(p.join(tempRoot.path, 'good')).create();
+    await File(p.join(good.path, 'ok.jpg')).writeAsBytes(<int>[9]);
+    final backupRoot = SidecarBackupRoot(
+      originalPath: '/old/library',
+      name: 'library',
+      manifestsByRelativeFolder: <String, SidecarManifest>{
+        '../outside': _manifest(),
+        'tricky': _manifestWithFiles(<String, SidecarFileEntry>{
+          '../evil.jpg': const SidecarFileEntry(
+            size: 1,
+            mtimeMs: 2,
+            tags: <String>['T'],
+          ),
+        }),
+        'good': _manifestWithFiles(<String, SidecarFileEntry>{
+          'ok.jpg': const SidecarFileEntry(
+            size: 1,
+            mtimeMs: 2,
+            tags: <String>['T'],
+          ),
+        }),
+      },
+    );
+    var processed = 0;
 
-      final report = await repository.resolveBackupRoot(
-        backupRoot,
-        _rootFor(tempRoot.path),
-        onFolderProcessed: () => processed++,
-      );
+    final report = await repository.resolveBackupRoot(
+      backupRoot,
+      _rootFor(tempRoot.path),
+      onFolderProcessed: () => processed++,
+    );
 
-      expect(report.folders, hasLength(1));
-      expect(report.folders.single.folderPath, good.path);
-      expect(report.folders.single.liveStats.keys, <String>['ok.jpg']);
-      expect(report.failures, hasLength(2));
-      expect(processed, 3);
-      for (final path in fileService.requestedPaths) {
-        expect(p.isWithin(tempRoot.path, path), isTrue);
-      }
-      expect(
-        fileService.requestedPaths,
-        <String>[p.join(good.path, 'ok.jpg')],
-      );
-    },
-  );
+    expect(report.folders, hasLength(1));
+    expect(report.folders.single.folderPath, good.path);
+    expect(report.folders.single.liveStats.keys, <String>['ok.jpg']);
+    expect(report.failures, hasLength(2));
+    expect(processed, 3);
+    for (final path in fileService.requestedPaths) {
+      expect(p.isWithin(tempRoot.path, path), isTrue);
+    }
+    expect(fileService.requestedPaths, <String>[p.join(good.path, 'ok.jpg')]);
+  });
 
   test(
     'rolling scheduler starts a ninth request while a first-wave slot is blocked',
@@ -356,9 +344,7 @@ void main() {
       final files = <String, SidecarFileEntry>{};
       for (var i = 0; i < 9; i++) {
         final name = 'f$i.jpg';
-        await File(
-          p.join(album.path, name),
-        ).writeAsBytes(<int>[i, i, i, i, i]);
+        await File(p.join(album.path, name)).writeAsBytes(<int>[i, i, i, i, i]);
         files[name] = const SidecarFileEntry(
           size: 1,
           mtimeMs: 2,
@@ -413,66 +399,63 @@ void main() {
     },
   );
 
-  test(
-    'small folders overlap under one aggregate eight-stat budget',
-    () async {
-      final fileService = _InstrumentedFileService();
-      final repository = SidecarRepositoryImpl(fileService: fileService);
-      final first = await Directory(p.join(tempRoot.path, 'a')).create();
-      final second = await Directory(p.join(tempRoot.path, 'b')).create();
-      Map<String, SidecarFileEntry> names(String prefix) => <String,
-        SidecarFileEntry>{
-        for (var i = 0; i < 5; i++)
-          '$prefix$i.jpg': const SidecarFileEntry(
-            size: 1,
-            mtimeMs: 2,
-            tags: <String>['T'],
-          ),
-      };
-      for (var i = 0; i < 5; i++) {
-        await File(p.join(first.path, 'a$i.jpg')).writeAsBytes(<int>[i]);
-        await File(p.join(second.path, 'b$i.jpg')).writeAsBytes(<int>[i]);
-      }
-      fileService.gates['a0.jpg'] = Completer<void>();
-      final backupRoot = SidecarBackupRoot(
-        originalPath: '/old/library',
-        name: 'library',
-        manifestsByRelativeFolder: <String, SidecarManifest>{
-          'a': _manifestWithFiles(names('a')),
-          'b': _manifestWithFiles(names('b')),
-        },
-      );
-      var processed = 0;
-      final pending = repository.resolveBackupRoot(
-        backupRoot,
-        _rootFor(tempRoot.path),
-        onFolderProcessed: () => processed++,
-      );
-      unawaited(pending.then((_) {}));
+  test('small folders overlap under one aggregate eight-stat budget', () async {
+    final fileService = _InstrumentedFileService();
+    final repository = SidecarRepositoryImpl(fileService: fileService);
+    final first = await Directory(p.join(tempRoot.path, 'a')).create();
+    final second = await Directory(p.join(tempRoot.path, 'b')).create();
+    Map<String, SidecarFileEntry> names(String prefix) =>
+        <String, SidecarFileEntry>{
+          for (var i = 0; i < 5; i++)
+            '$prefix$i.jpg': const SidecarFileEntry(
+              size: 1,
+              mtimeMs: 2,
+              tags: <String>['T'],
+            ),
+        };
+    for (var i = 0; i < 5; i++) {
+      await File(p.join(first.path, 'a$i.jpg')).writeAsBytes(<int>[i]);
+      await File(p.join(second.path, 'b$i.jpg')).writeAsBytes(<int>[i]);
+    }
+    fileService.gates['a0.jpg'] = Completer<void>();
+    final backupRoot = SidecarBackupRoot(
+      originalPath: '/old/library',
+      name: 'library',
+      manifestsByRelativeFolder: <String, SidecarManifest>{
+        'a': _manifestWithFiles(names('a')),
+        'b': _manifestWithFiles(names('b')),
+      },
+    );
+    var processed = 0;
+    final pending = repository.resolveBackupRoot(
+      backupRoot,
+      _rootFor(tempRoot.path),
+      onFolderProcessed: () => processed++,
+    );
+    unawaited(pending.then((_) {}));
 
-      // Sequential folders would never touch b/ while a0 stays blocked.
-      await _waitFor(
-        () => fileService.requestedPaths.any(
-          (path) => p.basename(path).startsWith('b'),
-        ),
-      );
-      expect(fileService.gates['a0.jpg']!.isCompleted, isFalse);
-      expect(fileService.maxInFlight, lessThanOrEqualTo(8));
-      expect(fileService.scopeReleased, isFalse);
+    // Sequential folders would never touch b/ while a0 stays blocked.
+    await _waitFor(
+      () => fileService.requestedPaths.any(
+        (path) => p.basename(path).startsWith('b'),
+      ),
+    );
+    expect(fileService.gates['a0.jpg']!.isCompleted, isFalse);
+    expect(fileService.maxInFlight, lessThanOrEqualTo(8));
+    expect(fileService.scopeReleased, isFalse);
 
-      fileService.gates['a0.jpg']!.complete();
-      final report = await pending;
+    fileService.gates['a0.jpg']!.complete();
+    final report = await pending;
 
-      expect(report.failures, isEmpty);
-      expect(report.folders, hasLength(2));
-      expect(report.folders[0].folderPath, first.path);
-      expect(report.folders[1].folderPath, second.path);
-      expect(report.folders[0].liveStats.keys.toSet(), names('a').keys.toSet());
-      expect(report.folders[1].liveStats.keys.toSet(), names('b').keys.toSet());
-      expect(processed, 2);
-      expect(fileService.maxInFlight, lessThanOrEqualTo(8));
-    },
-  );
+    expect(report.failures, isEmpty);
+    expect(report.folders, hasLength(2));
+    expect(report.folders[0].folderPath, first.path);
+    expect(report.folders[1].folderPath, second.path);
+    expect(report.folders[0].liveStats.keys.toSet(), names('a').keys.toSet());
+    expect(report.folders[1].liveStats.keys.toSet(), names('b').keys.toSet());
+    expect(processed, 2);
+    expect(fileService.maxInFlight, lessThanOrEqualTo(8));
+  });
 
   test(
     'captures real size/mtime and missing names including an absent folder',
@@ -528,10 +511,7 @@ void main() {
         diskStat.modified.millisecondsSinceEpoch,
       );
       expect(report.folders[0].missingFileNames, <String>{'gone.jpg'});
-      expect(
-        report.folders[1].folderPath,
-        p.join(tempRoot.path, 'absent'),
-      );
+      expect(report.folders[1].folderPath, p.join(tempRoot.path, 'absent'));
       expect(report.folders[1].liveStats, isEmpty);
       expect(report.folders[1].missingFileNames, <String>{'x.jpg'});
       expect(processed, 2);
@@ -592,9 +572,7 @@ void main() {
 
       // Complete in reverse manifest order: f3, f2, then f1.
       fileService.gates['three.jpg']!.complete();
-      await _waitFor(
-        () => fileService.events.contains('done:three.jpg'),
-      );
+      await _waitFor(() => fileService.events.contains('done:three.jpg'));
       fileService.gates['boom.jpg']!.complete();
       await _waitFor(() => fileService.events.contains('done:boom.jpg'));
       fileService.gates['one.jpg']!.complete();
@@ -614,96 +592,93 @@ void main() {
     },
   );
 
-  test(
-    'releases scope only after every launched request finishes',
-    () async {
-      final fileService = _InstrumentedFileService();
-      final repository = SidecarRepositoryImpl(fileService: fileService);
-      final first = await Directory(p.join(tempRoot.path, 'a')).create();
-      final second = await Directory(p.join(tempRoot.path, 'b')).create();
-      await File(p.join(first.path, 'a0.jpg')).writeAsBytes(<int>[0]);
-      await File(p.join(first.path, 'a1.jpg')).writeAsBytes(<int>[1]);
-      await File(p.join(second.path, 'b0.jpg')).writeAsBytes(<int>[2]);
-      await File(p.join(second.path, 'b1.jpg')).writeAsBytes(<int>[3]);
-      for (final name in <String>['a0.jpg', 'a1.jpg', 'b0.jpg', 'b1.jpg']) {
-        fileService.gates[name] = Completer<void>();
-      }
-      final backupRoot = SidecarBackupRoot(
-        originalPath: '/old/library',
-        name: 'library',
-        manifestsByRelativeFolder: <String, SidecarManifest>{
-          'a': _manifestWithFiles(<String, SidecarFileEntry>{
-            'a0.jpg': const SidecarFileEntry(
-              size: 1,
-              mtimeMs: 2,
-              tags: <String>['T'],
-            ),
-            'a1.jpg': const SidecarFileEntry(
-              size: 1,
-              mtimeMs: 2,
-              tags: <String>['T'],
-            ),
-          }),
-          'b': _manifestWithFiles(<String, SidecarFileEntry>{
-            'b0.jpg': const SidecarFileEntry(
-              size: 1,
-              mtimeMs: 2,
-              tags: <String>['T'],
-            ),
-            'b1.jpg': const SidecarFileEntry(
-              size: 1,
-              mtimeMs: 2,
-              tags: <String>['T'],
-            ),
-          }),
-        },
+  test('releases scope only after every launched request finishes', () async {
+    final fileService = _InstrumentedFileService();
+    final repository = SidecarRepositoryImpl(fileService: fileService);
+    final first = await Directory(p.join(tempRoot.path, 'a')).create();
+    final second = await Directory(p.join(tempRoot.path, 'b')).create();
+    await File(p.join(first.path, 'a0.jpg')).writeAsBytes(<int>[0]);
+    await File(p.join(first.path, 'a1.jpg')).writeAsBytes(<int>[1]);
+    await File(p.join(second.path, 'b0.jpg')).writeAsBytes(<int>[2]);
+    await File(p.join(second.path, 'b1.jpg')).writeAsBytes(<int>[3]);
+    for (final name in <String>['a0.jpg', 'a1.jpg', 'b0.jpg', 'b1.jpg']) {
+      fileService.gates[name] = Completer<void>();
+    }
+    final backupRoot = SidecarBackupRoot(
+      originalPath: '/old/library',
+      name: 'library',
+      manifestsByRelativeFolder: <String, SidecarManifest>{
+        'a': _manifestWithFiles(<String, SidecarFileEntry>{
+          'a0.jpg': const SidecarFileEntry(
+            size: 1,
+            mtimeMs: 2,
+            tags: <String>['T'],
+          ),
+          'a1.jpg': const SidecarFileEntry(
+            size: 1,
+            mtimeMs: 2,
+            tags: <String>['T'],
+          ),
+        }),
+        'b': _manifestWithFiles(<String, SidecarFileEntry>{
+          'b0.jpg': const SidecarFileEntry(
+            size: 1,
+            mtimeMs: 2,
+            tags: <String>['T'],
+          ),
+          'b1.jpg': const SidecarFileEntry(
+            size: 1,
+            mtimeMs: 2,
+            tags: <String>['T'],
+          ),
+        }),
+      },
+    );
+    var processed = 0;
+    var finished = false;
+    final pending = repository
+        .resolveBackupRoot(
+          backupRoot,
+          _rootFor(tempRoot.path),
+          onFolderProcessed: () => processed++,
+        )
+        .then((report) {
+          finished = true;
+          return report;
+        });
+    unawaited(pending);
+    await _waitFor(() => fileService.launched == 4);
+    expect(finished, isFalse);
+    expect(fileService.scopeReleased, isFalse);
+
+    for (final name in <String>['a0.jpg', 'a1.jpg', 'b0.jpg', 'b1.jpg']) {
+      fileService.gates[name]!.complete();
+    }
+    final report = await pending;
+
+    expect(finished, isTrue);
+    expect(report.failures, isEmpty);
+    expect(report.folders, hasLength(2));
+    expect(report.folders[0].folderPath, first.path);
+    expect(report.folders[1].folderPath, second.path);
+    expect(report.folders[0].liveStats.keys.toSet(), <String>{
+      'a0.jpg',
+      'a1.jpg',
+    });
+    expect(report.folders[1].liveStats.keys.toSet(), <String>{
+      'b0.jpg',
+      'b1.jpg',
+    });
+    expect(processed, 2);
+    expect(fileService.scopeReleased, isTrue);
+    expect(fileService.events.last, 'released');
+    for (final path in fileService.requestedPaths) {
+      expect(
+        fileService.events.indexOf('done:${p.basename(path)}'),
+        lessThan(fileService.events.indexOf('released')),
       );
-      var processed = 0;
-      var finished = false;
-      final pending = repository
-          .resolveBackupRoot(
-            backupRoot,
-            _rootFor(tempRoot.path),
-            onFolderProcessed: () => processed++,
-          )
-          .then((report) {
-            finished = true;
-            return report;
-          });
-      unawaited(pending);
-      await _waitFor(() => fileService.launched == 4);
-      expect(finished, isFalse);
-      expect(fileService.scopeReleased, isFalse);
-
-      for (final name in <String>['a0.jpg', 'a1.jpg', 'b0.jpg', 'b1.jpg']) {
-        fileService.gates[name]!.complete();
-      }
-      final report = await pending;
-
-      expect(finished, isTrue);
-      expect(report.failures, isEmpty);
-      expect(report.folders, hasLength(2));
-      expect(report.folders[0].folderPath, first.path);
-      expect(report.folders[1].folderPath, second.path);
-      expect(report.folders[0].liveStats.keys.toSet(), <String>{
-        'a0.jpg',
-        'a1.jpg',
-      });
-      expect(report.folders[1].liveStats.keys.toSet(), <String>{
-        'b0.jpg',
-        'b1.jpg',
-      });
-      expect(processed, 2);
-      expect(fileService.scopeReleased, isTrue);
-      expect(fileService.events.last, 'released');
-      for (final path in fileService.requestedPaths) {
-        expect(
-          fileService.events.indexOf('done:${p.basename(path)}'),
-          lessThan(fileService.events.indexOf('released')),
-        );
-      }
-    },
-  );
+    }
+  });
 
   test(
     'issues zero stats when a safe name is followed by an unsafe name',
@@ -753,142 +728,131 @@ void main() {
       expect(report.folders.single.liveStats['fine.jpg']!.size, 1);
       expect(report.failures, <String>[tricky.path]);
       expect(processed, 2);
-      expect(
-        fileService.requestedPaths,
-        <String>[p.join(good.path, 'fine.jpg')],
-      );
+      expect(fileService.requestedPaths, <String>[
+        p.join(good.path, 'fine.jpg'),
+      ]);
     },
   );
 
-  test(
-    'fires a settled folder callback before gated folders finish',
-    () async {
-      final fileService = _InstrumentedFileService();
-      final repository = SidecarRepositoryImpl(fileService: fileService);
-      final slow = await Directory(p.join(tempRoot.path, 'slow')).create();
-      await File(p.join(slow.path, 's0.jpg')).writeAsBytes(<int>[0]);
-      await File(p.join(slow.path, 's1.jpg')).writeAsBytes(<int>[1]);
-      final fast = await Directory(p.join(tempRoot.path, 'fast')).create();
-      await File(p.join(fast.path, 'f0.jpg')).writeAsBytes(<int>[2]);
-      // Slow folder stays gated; the fast folder settles on its own.
-      fileService.gates['s0.jpg'] = Completer<void>();
-      fileService.gates['s1.jpg'] = Completer<void>();
-      final backupRoot = SidecarBackupRoot(
-        originalPath: '/old/library',
-        name: 'library',
-        manifestsByRelativeFolder: <String, SidecarManifest>{
-          'slow': _manifestWithFiles(<String, SidecarFileEntry>{
-            's0.jpg': const SidecarFileEntry(
-              size: 1,
-              mtimeMs: 2,
-              tags: <String>['T'],
-            ),
-            's1.jpg': const SidecarFileEntry(
-              size: 1,
-              mtimeMs: 2,
-              tags: <String>['T'],
-            ),
-          }),
-          'fast': _manifestWithFiles(<String, SidecarFileEntry>{
-            'f0.jpg': const SidecarFileEntry(
-              size: 1,
-              mtimeMs: 2,
-              tags: <String>['T'],
-            ),
-          }),
-        },
-      );
-      var processed = 0;
-      final pending = repository.resolveBackupRoot(
-        backupRoot,
-        _rootFor(tempRoot.path),
-        onFolderProcessed: () => processed++,
-      );
-      unawaited(pending.then((_) {}));
-      // The fast folder's callback arrives while the slow gates are still
-      // closed: progress is incremental, not bunched at the end.
-      await _waitFor(() => processed == 1);
-      expect(fileService.gates['s0.jpg']!.isCompleted, isFalse);
-      expect(fileService.gates['s1.jpg']!.isCompleted, isFalse);
-      fileService.gates['s0.jpg']!.complete();
-      fileService.gates['s1.jpg']!.complete();
-      final report = await pending;
-      expect(report.folders, hasLength(2));
-      expect(processed, 2);
-    },
-  );
+  test('fires a settled folder callback before gated folders finish', () async {
+    final fileService = _InstrumentedFileService();
+    final repository = SidecarRepositoryImpl(fileService: fileService);
+    final slow = await Directory(p.join(tempRoot.path, 'slow')).create();
+    await File(p.join(slow.path, 's0.jpg')).writeAsBytes(<int>[0]);
+    await File(p.join(slow.path, 's1.jpg')).writeAsBytes(<int>[1]);
+    final fast = await Directory(p.join(tempRoot.path, 'fast')).create();
+    await File(p.join(fast.path, 'f0.jpg')).writeAsBytes(<int>[2]);
+    // Slow folder stays gated; the fast folder settles on its own.
+    fileService.gates['s0.jpg'] = Completer<void>();
+    fileService.gates['s1.jpg'] = Completer<void>();
+    final backupRoot = SidecarBackupRoot(
+      originalPath: '/old/library',
+      name: 'library',
+      manifestsByRelativeFolder: <String, SidecarManifest>{
+        'slow': _manifestWithFiles(<String, SidecarFileEntry>{
+          's0.jpg': const SidecarFileEntry(
+            size: 1,
+            mtimeMs: 2,
+            tags: <String>['T'],
+          ),
+          's1.jpg': const SidecarFileEntry(
+            size: 1,
+            mtimeMs: 2,
+            tags: <String>['T'],
+          ),
+        }),
+        'fast': _manifestWithFiles(<String, SidecarFileEntry>{
+          'f0.jpg': const SidecarFileEntry(
+            size: 1,
+            mtimeMs: 2,
+            tags: <String>['T'],
+          ),
+        }),
+      },
+    );
+    var processed = 0;
+    final pending = repository.resolveBackupRoot(
+      backupRoot,
+      _rootFor(tempRoot.path),
+      onFolderProcessed: () => processed++,
+    );
+    unawaited(pending.then((_) {}));
+    // The fast folder's callback arrives while the slow gates are still
+    // closed: progress is incremental, not bunched at the end.
+    await _waitFor(() => processed == 1);
+    expect(fileService.gates['s0.jpg']!.isCompleted, isFalse);
+    expect(fileService.gates['s1.jpg']!.isCompleted, isFalse);
+    fileService.gates['s0.jpg']!.complete();
+    fileService.gates['s1.jpg']!.complete();
+    final report = await pending;
+    expect(report.folders, hasLength(2));
+    expect(processed, 2);
+  });
 
-  test(
-    'stops issuing stats for a folder that already failed',
-    () async {
-      // Ten files in the failing folder exceed the 8-slot budget, so the
-      // last two are still queued when the first stat throws; the skip
-      // branch must pass over them without touching the filesystem.
-      final fileService = _InstrumentedFileService(
-        failFileNames: const <String>{'x0.jpg'},
-      );
-      final repository = SidecarRepositoryImpl(fileService: fileService);
-      final flaky = await Directory(p.join(tempRoot.path, 'flaky')).create();
-      final names = <String>[
-        for (var i = 0; i < 10; i++) 'x$i.jpg',
-      ];
-      for (final name in names) {
-        await File(p.join(flaky.path, name)).writeAsBytes(<int>[0]);
-        if (name != 'x0.jpg') {
-          fileService.gates[name] = Completer<void>();
-        }
+  test('stops issuing stats for a folder that already failed', () async {
+    // Ten files in the failing folder exceed the 8-slot budget, so the
+    // last two are still queued when the first stat throws; the skip
+    // branch must pass over them without touching the filesystem.
+    final fileService = _InstrumentedFileService(
+      failFileNames: const <String>{'x0.jpg'},
+    );
+    final repository = SidecarRepositoryImpl(fileService: fileService);
+    final flaky = await Directory(p.join(tempRoot.path, 'flaky')).create();
+    final names = <String>[for (var i = 0; i < 10; i++) 'x$i.jpg'];
+    for (final name in names) {
+      await File(p.join(flaky.path, name)).writeAsBytes(<int>[0]);
+      if (name != 'x0.jpg') {
+        fileService.gates[name] = Completer<void>();
       }
-      final steady = await Directory(p.join(tempRoot.path, 'steady')).create();
-      await File(p.join(steady.path, 'y0.jpg')).writeAsBytes(<int>[1]);
-      final backupRoot = SidecarBackupRoot(
-        originalPath: '/old/library',
-        name: 'library',
-        manifestsByRelativeFolder: <String, SidecarManifest>{
-          'flaky': _manifestWithFiles(<String, SidecarFileEntry>{
-            for (final name in names)
-              name: const SidecarFileEntry(
-                size: 1,
-                mtimeMs: 2,
-                tags: <String>['T'],
-              ),
-          }),
-          'steady': _manifestWithFiles(<String, SidecarFileEntry>{
-            'y0.jpg': const SidecarFileEntry(
+    }
+    final steady = await Directory(p.join(tempRoot.path, 'steady')).create();
+    await File(p.join(steady.path, 'y0.jpg')).writeAsBytes(<int>[1]);
+    final backupRoot = SidecarBackupRoot(
+      originalPath: '/old/library',
+      name: 'library',
+      manifestsByRelativeFolder: <String, SidecarManifest>{
+        'flaky': _manifestWithFiles(<String, SidecarFileEntry>{
+          for (final name in names)
+            name: const SidecarFileEntry(
               size: 1,
               mtimeMs: 2,
               tags: <String>['T'],
             ),
-          }),
-        },
-      );
-      var processed = 0;
-      final pending = repository.resolveBackupRoot(
-        backupRoot,
-        _rootFor(tempRoot.path),
-        onFolderProcessed: () => processed++,
-      );
-      unawaited(pending.then((_) {}));
-      // Let the failure land and the initial burst settle, then release the
-      // remaining gates so the run can drain.
-      await _waitFor(() => fileService.completed >= 1);
-      for (final name in names) {
-        fileService.gates[name]?.complete();
-      }
-      final report = await pending;
-      expect(report.failures, <String>[flaky.path]);
-      expect(report.folders.single.folderPath, steady.path);
-      // x8/x9 were never issued: slots freed by the gated x1..x7, yet the
-      // failed folder's tail was skipped at dequeue time.
-      final basenames = fileService.requestedPaths
-          .map(p.basename)
-          .toSet();
-      expect(basenames.contains('x8.jpg'), isFalse);
-      expect(basenames.contains('x9.jpg'), isFalse);
-      expect(basenames.contains('y0.jpg'), isTrue);
-      // Exactly one callback per folder despite the skip path.
-      expect(processed, 2);
-    },
-  );
+        }),
+        'steady': _manifestWithFiles(<String, SidecarFileEntry>{
+          'y0.jpg': const SidecarFileEntry(
+            size: 1,
+            mtimeMs: 2,
+            tags: <String>['T'],
+          ),
+        }),
+      },
+    );
+    var processed = 0;
+    final pending = repository.resolveBackupRoot(
+      backupRoot,
+      _rootFor(tempRoot.path),
+      onFolderProcessed: () => processed++,
+    );
+    unawaited(pending.then((_) {}));
+    // Let the failure land and the initial burst settle, then release the
+    // remaining gates so the run can drain.
+    await _waitFor(() => fileService.completed >= 1);
+    for (final name in names) {
+      fileService.gates[name]?.complete();
+    }
+    final report = await pending;
+    expect(report.failures, <String>[flaky.path]);
+    expect(report.folders.single.folderPath, steady.path);
+    // x8/x9 were never issued: slots freed by the gated x1..x7, yet the
+    // failed folder's tail was skipped at dequeue time.
+    final basenames = fileService.requestedPaths.map(p.basename).toSet();
+    expect(basenames.contains('x8.jpg'), isFalse);
+    expect(basenames.contains('x9.jpg'), isFalse);
+    expect(basenames.contains('y0.jpg'), isTrue);
+    // Exactly one callback per folder despite the skip path.
+    expect(processed, 2);
+  });
 
   test(
     'a throwing progress callback still drains before scope release',
@@ -902,9 +866,7 @@ void main() {
       final crowded = await Directory(
         p.join(tempRoot.path, 'crowded'),
       ).create();
-      final names = <String>[
-        for (var i = 0; i < 10; i++) 'c$i.jpg',
-      ];
+      final names = <String>[for (var i = 0; i < 10; i++) 'c$i.jpg'];
       for (final name in names) {
         await File(p.join(crowded.path, name)).writeAsBytes(<int>[0]);
         fileService.gates[name] = Completer<void>();
@@ -946,12 +908,15 @@ void main() {
         },
       );
       unawaited(
-        pending.then((_) {
-          finished = true;
-        }, onError: (Object error) {
-          thrown = error;
-          finished = true;
-        }),
+        pending.then(
+          (_) {
+            finished = true;
+          },
+          onError: (Object error) {
+            thrown = error;
+            finished = true;
+          },
+        ),
       );
       // Drive the first burst, then free two slots so the tail of the
       // crowd plus the quick folder launch. The quick file settles first
@@ -992,9 +957,7 @@ void main() {
       final repository = SidecarRepositoryImpl(fileService: fileService);
       final first = await Directory(p.join(tempRoot.path, 'first')).create();
       await File(p.join(first.path, 'a.jpg')).writeAsBytes(<int>[0]);
-      final second = await Directory(
-        p.join(tempRoot.path, 'second'),
-      ).create();
+      final second = await Directory(p.join(tempRoot.path, 'second')).create();
       await File(p.join(second.path, 'b.jpg')).writeAsBytes(<int>[1]);
       fileService.gates['a.jpg'] = Completer<void>();
       fileService.gates['b.jpg'] = Completer<void>();
@@ -1089,12 +1052,15 @@ void main() {
         },
       );
       unawaited(
-        pending.then((_) {
-          finished = true;
-        }, onError: (Object error) {
-          thrown = error;
-          finished = true;
-        }),
+        pending.then(
+          (_) {
+            finished = true;
+          },
+          onError: (Object error) {
+            thrown = error;
+            finished = true;
+          },
+        ),
       );
       await _waitFor(() => finished);
       expect(thrown, isStateError);
@@ -1103,10 +1069,9 @@ void main() {
       // The good folder's stat settled and drained before release; the
       // unsafe folder never issued any stat.
       expect(fileService.completed, fileService.launched);
-      expect(
-        fileService.requestedPaths,
-        <String>[p.join(good.path, 'fine.jpg')],
-      );
+      expect(fileService.requestedPaths, <String>[
+        p.join(good.path, 'fine.jpg'),
+      ]);
     },
   );
 }

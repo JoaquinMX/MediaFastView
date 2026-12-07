@@ -31,8 +31,7 @@ void main() {
     });
   });
 
-  MediaMutationBus bus() =>
-      container.read(mediaMutationBusProvider.notifier);
+  MediaMutationBus bus() => container.read(mediaMutationBusProvider.notifier);
 
   test('two identical deletes are both announced', () {
     final item = _media('m1', '/dir/a.jpg');

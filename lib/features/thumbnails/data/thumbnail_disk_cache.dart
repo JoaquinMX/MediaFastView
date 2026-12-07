@@ -123,9 +123,11 @@ class ThumbnailDiskCache {
     // the next indexed name is tried.
     File? temporary;
     FileSystemException? collision;
-    for (var attempt = 0;
-        attempt < _tempCreateAttempts && temporary == null;
-        attempt++) {
+    for (
+      var attempt = 0;
+      attempt < _tempCreateAttempts && temporary == null;
+      attempt++
+    ) {
       final candidate = File(
         p.join(target.parent.path, '.$key.$pid.$attempt.tmp'),
       );

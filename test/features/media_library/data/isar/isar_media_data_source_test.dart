@@ -546,7 +546,11 @@ void main() {
     test('countMedia reports the exact total past the page cap', () async {
       await _seedDirectories(<DirectoryModel>[_buildDirectory('dir-1')]);
       // Bypass saveMedia batching: seed rows straight into the store.
-      for (var i = 0; i < PagedMediaRepository.maxGeneralCandidates + 100; i++) {
+      for (
+        var i = 0;
+        i < PagedMediaRepository.maxGeneralCandidates + 100;
+        i++
+      ) {
         await mediaStore.put(
           _buildMedia(id: 'media-$i', directoryId: 'dir-1').toCollection(),
         );
@@ -558,10 +562,7 @@ void main() {
 
       // The count must not parrot the capped window as exact.
       final counted = await dataSource.countMedia(const MediaQuery());
-      expect(
-        counted,
-        PagedMediaRepository.maxGeneralCandidates + 100,
-      );
+      expect(counted, PagedMediaRepository.maxGeneralCandidates + 100);
     });
 
     test('saveMedia failure after batch 0 is loud and recoverable', () async {
@@ -602,48 +603,48 @@ void main() {
       );
     });
 
-    test('native single-directory page hides rows outside profile roots',
-        () async {
-      await _seedDirectories(<DirectoryModel>[_buildDirectory('dir-1')]);
-      final native = _FakeNativeStore(database);
-      final nativeSource = IsarMediaDataSource(
-        database,
-        profileId: _profile,
-        mediaStoreBuilder: (_) => native,
-        directoryStoreBuilder: (_) => directoryStore,
-        tagStoreBuilder: (_) => tagStore,
-      );
-      // Two rows under the profile root plus one row carrying dir-1's id
-      // from a transfer destination that lives outside every root.
-      await native.put(
-        _buildMedia(id: 'media-1', directoryId: 'dir-1').toCollection(),
-      );
-      await native.put(
-        _buildMedia(id: 'media-2', directoryId: 'dir-1').toCollection(),
-      );
-      final stray = _buildMedia(
-        id: 'stray',
-        directoryId: 'dir-1',
-      ).toCollection()
-        ..path = '/elsewhere/stray'
-        ..name = 'stray';
-      await native.put(stray);
+    test(
+      'native single-directory page hides rows outside profile roots',
+      () async {
+        await _seedDirectories(<DirectoryModel>[_buildDirectory('dir-1')]);
+        final native = _FakeNativeStore(database);
+        final nativeSource = IsarMediaDataSource(
+          database,
+          profileId: _profile,
+          mediaStoreBuilder: (_) => native,
+          directoryStoreBuilder: (_) => directoryStore,
+          tagStoreBuilder: (_) => tagStore,
+        );
+        // Two rows under the profile root plus one row carrying dir-1's id
+        // from a transfer destination that lives outside every root.
+        await native.put(
+          _buildMedia(id: 'media-1', directoryId: 'dir-1').toCollection(),
+        );
+        await native.put(
+          _buildMedia(id: 'media-2', directoryId: 'dir-1').toCollection(),
+        );
+        final stray =
+            _buildMedia(id: 'stray', directoryId: 'dir-1').toCollection()
+              ..path = '/elsewhere/stray'
+              ..name = 'stray';
+        await native.put(stray);
 
-      final page = await nativeSource.queryMediaPage(
-        const MediaQuery(directoryIds: <String>['dir-1']),
-      );
-      expect(
-        page.items.map((item) => item.id),
-        unorderedEquals(<String>['media-1', 'media-2']),
-      );
-      expect(page.totalCount, 2);
+        final page = await nativeSource.queryMediaPage(
+          const MediaQuery(directoryIds: <String>['dir-1']),
+        );
+        expect(
+          page.items.map((item) => item.id),
+          unorderedEquals(<String>['media-1', 'media-2']),
+        );
+        expect(page.totalCount, 2);
 
-      final beyond = await nativeSource.queryMediaPage(
-        const MediaQuery(directoryIds: <String>['dir-1'], pageIndex: 1),
-      );
-      expect(beyond.items, isEmpty);
-      expect(beyond.totalCount, 2);
-    });
+        final beyond = await nativeSource.queryMediaPage(
+          const MediaQuery(directoryIds: <String>['dir-1'], pageIndex: 1),
+        );
+        expect(beyond.items, isEmpty);
+        expect(beyond.totalCount, 2);
+      },
+    );
 
     test(
       'native page filters visibility before slicing (interleaved invisible)',
@@ -662,20 +663,14 @@ void main() {
         // transfer destinations outside every root. Slicing before filtering
         // would spend page slots on b/d/f and disagree with the general path.
         Future<void> putVisible(String id, String name) async {
-          final row = _buildMedia(
-            id: id,
-            directoryId: 'dir-1',
-          ).toCollection()
+          final row = _buildMedia(id: id, directoryId: 'dir-1').toCollection()
             ..path = '/path/dir-1/$id'
             ..name = name;
           await native.put(row);
         }
 
         Future<void> putStray(String id, String name) async {
-          final row = _buildMedia(
-            id: id,
-            directoryId: 'dir-1',
-          ).toCollection()
+          final row = _buildMedia(id: id, directoryId: 'dir-1').toCollection()
             ..path = '/elsewhere/$id'
             ..name = name;
           await native.put(row);
@@ -727,25 +722,26 @@ void main() {
       },
     );
 
-    test('removeMediaByIds only bumps generation when a row was removed',
-        () async {
-      await _seedDirectories(<DirectoryModel>[_buildDirectory('dir-1')]);
-      await dataSource.saveMedia(<MediaModel>[
-        _buildMedia(id: 'media-1', directoryId: 'dir-1'),
-      ]);
-      final before = dataSource.generation;
+    test(
+      'removeMediaByIds only bumps generation when a row was removed',
+      () async {
+        await _seedDirectories(<DirectoryModel>[_buildDirectory('dir-1')]);
+        await dataSource.saveMedia(<MediaModel>[
+          _buildMedia(id: 'media-1', directoryId: 'dir-1'),
+        ]);
+        final before = dataSource.generation;
 
-      await dataSource.removeMediaByIds(const <String>['missing-id']);
-      expect(dataSource.generation, before);
-      expect(await dataSource.getMediaById('media-1'), isNotNull);
+        await dataSource.removeMediaByIds(const <String>['missing-id']);
+        expect(dataSource.generation, before);
+        expect(await dataSource.getMediaById('media-1'), isNotNull);
 
-      await dataSource.removeMediaByIds(const <String>['media-1']);
-      expect(dataSource.generation, greaterThan(before));
-      expect(await dataSource.getMediaById('media-1'), isNull);
-    });
+        await dataSource.removeMediaByIds(const <String>['media-1']);
+        expect(dataSource.generation, greaterThan(before));
+        expect(await dataSource.getMediaById('media-1'), isNull);
+      },
+    );
 
-    test('replaceDirectoryCache is atomic for the common small case',
-        () async {
+    test('replaceDirectoryCache is atomic for the common small case', () async {
       await _seedDirectories(<DirectoryModel>[_buildDirectory('dir-1')]);
       final tagged = _buildMedia(
         id: 'kept',
@@ -764,12 +760,9 @@ void main() {
 
       var threw = false;
       try {
-        await failingSource.replaceDirectoryCache(
-          'dir-1',
-          <MediaModel>[
-            _buildMedia(id: 'new', directoryId: 'dir-1'),
-          ],
-        );
+        await failingSource.replaceDirectoryCache('dir-1', <MediaModel>[
+          _buildMedia(id: 'new', directoryId: 'dir-1'),
+        ]);
       } catch (e) {
         threw = true;
         expect(e.toString(), contains('Failed to replace directory cache'));
@@ -783,122 +776,125 @@ void main() {
 
       // Documented recovery: re-running the refresh restores the full set.
       failing.failOnWriteTxn = -1;
-      await failingSource.replaceDirectoryCache(
-        'dir-1',
-        <MediaModel>[_buildMedia(id: 'new', directoryId: 'dir-1')],
-      );
+      await failingSource.replaceDirectoryCache('dir-1', <MediaModel>[
+        _buildMedia(id: 'new', directoryId: 'dir-1'),
+      ]);
       expect(await dataSource.getMediaById('kept'), isNull);
       expect(await dataSource.getMediaById('new'), isNotNull);
     });
 
-    test('replaceDirectoryCache writes new rows before deleting stale ones',
-        () async {
-      await _seedDirectories(<DirectoryModel>[_buildDirectory('dir-1')]);
-      await dataSource.saveMedia(<MediaModel>[
-        _buildMedia(
-          id: 'old-kept',
-          directoryId: 'dir-1',
-          tagIds: const <String>['tag-1'],
-        ),
-      ]);
-      // 501 rows: two put batches (500 + 1) before the trailing stale delete.
-      final replacement = <MediaModel>[
-        for (var i = 0; i < IsarMediaDataSource.writeBatchSize + 1; i++)
-          _buildMedia(id: 'new-$i', directoryId: 'dir-1'),
-      ];
-      final failing = _FailingMediaStore(mediaStore, failOnWriteTxn: 2);
-      final failingSource = IsarMediaDataSource(
-        database,
-        profileId: _profile,
-        mediaStoreBuilder: (_) => failing,
-        directoryStoreBuilder: (_) => directoryStore,
-        tagStoreBuilder: (_) => tagStore,
-      );
-
-      var threw = false;
-      try {
-        await failingSource.replaceDirectoryCache('dir-1', replacement);
-      } catch (e) {
-        threw = true;
-        expect(e.toString(), contains('Failed to replace directory cache'));
-      }
-      expect(threw, isTrue);
-      // Batch 0 landed but the stale delete never ran: the old tagged row is
-      // still present (no silent tag loss), alongside the new prefix.
-      final oldKept = await mediaStore.getByMediaId('old-kept');
-      expect(oldKept, isNotNull);
-      expect(oldKept!.tagIds, <String>['tag-1']);
-      expect(await mediaStore.getByMediaId('new-0'), isNotNull);
-
-      // Documented recovery: re-running the refresh completes the write and
-      // then removes the stale row.
-      failing.failOnWriteTxn = -1;
-      await failingSource.replaceDirectoryCache('dir-1', replacement);
-      expect(await mediaStore.getByMediaId('old-kept'), isNull);
-      expect(
-        await mediaStore.getAll(),
-        hasLength(IsarMediaDataSource.writeBatchSize + 1),
-      );
-    });
-
-    test('resolveMediaByIds keeps first-occurrence order and scoping',
-        () async {
-      await _seedDirectories(<DirectoryModel>[_buildDirectory('dir-1')]);
-      await tagStore.put(
-        TagModel(
-          id: 'foreign-1',
-          profileId: 'profile-2',
-          name: 'foreign-1',
-          color: 0xFF000000,
-          createdAt: DateTime.utc(2024, 1, 1),
-        ).toCollection(),
-      );
-      final visibleA = _buildMedia(
-        id: 'bulk-a',
-        directoryId: 'dir-1',
-        tagIds: const <String>['tag-1', 'foreign-1'],
-      );
-      final visibleB = _buildMedia(id: 'bulk-b', directoryId: 'dir-1');
-      await mediaStore.put(visibleA.toCollection());
-      await mediaStore.put(visibleB.toCollection());
-      // A row carrying a known directory id but living outside every root
-      // stays invisible, exactly like getMedia.
-      final stray = visibleB.toCollection()
-        ..mediaId = 'bulk-stray'
-        ..path = '/elsewhere/bulk-stray'
-        ..name = 'bulk-stray';
-      await mediaStore.put(stray);
-
-      final resolved = await dataSource.resolveMediaByIds(<String>[
-        'bulk-b',
-        'missing-1',
-        'bulk-a',
-        'bulk-b',
-        'bulk-stray',
-        'missing-1',
-      ]);
-      // Exact first-occurrence order, missing and invisible skipped,
-      // duplicates collapsed — a real path through the store, not a mock.
-      expect(
-        <String>[for (final model in resolved) model.id],
-        <String>['bulk-b', 'bulk-a'],
-      );
-      // Foreign tags are scoped away on read; the stored row still has them.
-      expect(resolved[1].tagIds, <String>['tag-1']);
-      final stored = await mediaStore.getByMediaId('bulk-a');
-      expect(stored!.tagIds, containsAll(<String>['tag-1', 'foreign-1']));
-
-      expect(await dataSource.resolveMediaByIds(const <String>[]), isEmpty);
-      expect(
-        () => dataSource.resolveMediaByIds(
-          List<String>.generate(
-            PagedMediaRepository.maxResolvedIds + 1,
-            (index) => 'bulk-$index',
+    test(
+      'replaceDirectoryCache writes new rows before deleting stale ones',
+      () async {
+        await _seedDirectories(<DirectoryModel>[_buildDirectory('dir-1')]);
+        await dataSource.saveMedia(<MediaModel>[
+          _buildMedia(
+            id: 'old-kept',
+            directoryId: 'dir-1',
+            tagIds: const <String>['tag-1'],
           ),
-        ),
-        throwsArgumentError,
-      );
-    });
+        ]);
+        // 501 rows: two put batches (500 + 1) before the trailing stale delete.
+        final replacement = <MediaModel>[
+          for (var i = 0; i < IsarMediaDataSource.writeBatchSize + 1; i++)
+            _buildMedia(id: 'new-$i', directoryId: 'dir-1'),
+        ];
+        final failing = _FailingMediaStore(mediaStore, failOnWriteTxn: 2);
+        final failingSource = IsarMediaDataSource(
+          database,
+          profileId: _profile,
+          mediaStoreBuilder: (_) => failing,
+          directoryStoreBuilder: (_) => directoryStore,
+          tagStoreBuilder: (_) => tagStore,
+        );
+
+        var threw = false;
+        try {
+          await failingSource.replaceDirectoryCache('dir-1', replacement);
+        } catch (e) {
+          threw = true;
+          expect(e.toString(), contains('Failed to replace directory cache'));
+        }
+        expect(threw, isTrue);
+        // Batch 0 landed but the stale delete never ran: the old tagged row is
+        // still present (no silent tag loss), alongside the new prefix.
+        final oldKept = await mediaStore.getByMediaId('old-kept');
+        expect(oldKept, isNotNull);
+        expect(oldKept!.tagIds, <String>['tag-1']);
+        expect(await mediaStore.getByMediaId('new-0'), isNotNull);
+
+        // Documented recovery: re-running the refresh completes the write and
+        // then removes the stale row.
+        failing.failOnWriteTxn = -1;
+        await failingSource.replaceDirectoryCache('dir-1', replacement);
+        expect(await mediaStore.getByMediaId('old-kept'), isNull);
+        expect(
+          await mediaStore.getAll(),
+          hasLength(IsarMediaDataSource.writeBatchSize + 1),
+        );
+      },
+    );
+
+    test(
+      'resolveMediaByIds keeps first-occurrence order and scoping',
+      () async {
+        await _seedDirectories(<DirectoryModel>[_buildDirectory('dir-1')]);
+        await tagStore.put(
+          TagModel(
+            id: 'foreign-1',
+            profileId: 'profile-2',
+            name: 'foreign-1',
+            color: 0xFF000000,
+            createdAt: DateTime.utc(2024, 1, 1),
+          ).toCollection(),
+        );
+        final visibleA = _buildMedia(
+          id: 'bulk-a',
+          directoryId: 'dir-1',
+          tagIds: const <String>['tag-1', 'foreign-1'],
+        );
+        final visibleB = _buildMedia(id: 'bulk-b', directoryId: 'dir-1');
+        await mediaStore.put(visibleA.toCollection());
+        await mediaStore.put(visibleB.toCollection());
+        // A row carrying a known directory id but living outside every root
+        // stays invisible, exactly like getMedia.
+        final stray = visibleB.toCollection()
+          ..mediaId = 'bulk-stray'
+          ..path = '/elsewhere/bulk-stray'
+          ..name = 'bulk-stray';
+        await mediaStore.put(stray);
+
+        final resolved = await dataSource.resolveMediaByIds(<String>[
+          'bulk-b',
+          'missing-1',
+          'bulk-a',
+          'bulk-b',
+          'bulk-stray',
+          'missing-1',
+        ]);
+        // Exact first-occurrence order, missing and invisible skipped,
+        // duplicates collapsed — a real path through the store, not a mock.
+        expect(
+          <String>[for (final model in resolved) model.id],
+          <String>['bulk-b', 'bulk-a'],
+        );
+        // Foreign tags are scoped away on read; the stored row still has them.
+        expect(resolved[1].tagIds, <String>['tag-1']);
+        final stored = await mediaStore.getByMediaId('bulk-a');
+        expect(stored!.tagIds, containsAll(<String>['tag-1', 'foreign-1']));
+
+        expect(await dataSource.resolveMediaByIds(const <String>[]), isEmpty);
+        expect(
+          () => dataSource.resolveMediaByIds(
+            List<String>.generate(
+              PagedMediaRepository.maxResolvedIds + 1,
+              (index) => 'bulk-$index',
+            ),
+          ),
+          throwsArgumentError,
+        );
+      },
+    );
 
     test('resolveMediaByIds resolves signed primary keys', () async {
       await _seedDirectories(<DirectoryModel>[_buildDirectory('dir-1')]);
@@ -921,8 +917,7 @@ void main() {
       );
     });
 
-    test('shared-directory save batches media reads, tags and links',
-        () async {
+    test('shared-directory save batches media reads, tags and links', () async {
       await _seedDirectories(<DirectoryModel>[_buildDirectory('dir-1')]);
       await tagStore.put(
         TagModel(
@@ -984,67 +979,70 @@ void main() {
       expect(stored.directory.value, isNotNull);
     });
 
-    test('shared-tag batch update resolves ownership once and writes once',
-        () async {
-      await _seedDirectories(<DirectoryModel>[_buildDirectory('dir-1')]);
-      await tagStore.put(
-        TagModel(
-          id: 'foreign-batch',
-          profileId: 'profile-2',
-          name: 'foreign-batch',
-          color: 0xFF000000,
-          createdAt: DateTime.utc(2024, 1, 1),
-        ).toCollection(),
-      );
-      for (var i = 0; i < 8; i++) {
-        await mediaStore.put(
-          _buildMedia(
-            id: 'batch-$i',
-            directoryId: 'dir-1',
-            tagIds: i == 0
-                ? const <String>['foreign-batch', 'tag-1']
-                : const <String>['tag-1'],
+    test(
+      'shared-tag batch update resolves ownership once and writes once',
+      () async {
+        await _seedDirectories(<DirectoryModel>[_buildDirectory('dir-1')]);
+        await tagStore.put(
+          TagModel(
+            id: 'foreign-batch',
+            profileId: 'profile-2',
+            name: 'foreign-batch',
+            color: 0xFF000000,
+            createdAt: DateTime.utc(2024, 1, 1),
           ).toCollection(),
         );
-      }
-      final media = _BulkCountingMediaStore(mediaStore);
-      final tags = _BulkCountingTagStore(tagStore);
-      final batched = IsarMediaDataSource(
-        database,
-        profileId: _profile,
-        mediaStoreBuilder: (_) => media,
-        directoryStoreBuilder: (_) => directoryStore,
-        tagStoreBuilder: (_) => tags,
-      );
+        for (var i = 0; i < 8; i++) {
+          await mediaStore.put(
+            _buildMedia(
+              id: 'batch-$i',
+              directoryId: 'dir-1',
+              tagIds: i == 0
+                  ? const <String>['foreign-batch', 'tag-1']
+                  : const <String>['tag-1'],
+            ).toCollection(),
+          );
+        }
+        final media = _BulkCountingMediaStore(mediaStore);
+        final tags = _BulkCountingTagStore(tagStore);
+        final batched = IsarMediaDataSource(
+          database,
+          profileId: _profile,
+          mediaStoreBuilder: (_) => media,
+          directoryStoreBuilder: (_) => directoryStore,
+          tagStoreBuilder: (_) => tags,
+        );
 
-      media.resetCounts();
-      tags.getByTagIdsCount = 0;
-      final result = await batched.updateMediaTagsBatch(<String, List<String>>{
-        for (var i = 0; i < 8; i++) 'batch-$i': const <String>['tag-2'],
-        'batch-missing': const <String>['tag-2'],
-      });
+        media.resetCounts();
+        tags.getByTagIdsCount = 0;
+        final result = await batched.updateMediaTagsBatch(
+          <String, List<String>>{
+            for (var i = 0; i < 8; i++) 'batch-$i': const <String>['tag-2'],
+            'batch-missing': const <String>['tag-2'],
+          },
+        );
 
-      expect(result.successfulIds, hasLength(8));
-      expect(result.failureReasons.keys, <String>['batch-missing']);
-      expect(media.getByMediaIdCount, 0);
-      expect(media.getAllCount, 1);
-      expect(tags.getByTagIdsCount, 1);
-      expect(media.putCount, 0);
-      expect(media.putAllCount, 1);
-      expect(media.writeTxnCount, 1);
+        expect(result.successfulIds, hasLength(8));
+        expect(result.failureReasons.keys, <String>['batch-missing']);
+        expect(media.getByMediaIdCount, 0);
+        expect(media.getAllCount, 1);
+        expect(tags.getByTagIdsCount, 1);
+        expect(media.putCount, 0);
+        expect(media.putAllCount, 1);
+        expect(media.writeTxnCount, 1);
 
-      // Own-tag replacement, foreign-tag preservation and missing-tag
-      // semantics on the actual rows: the missing id failed, the foreign
-      // id survived on row 0, own tags became tag-2 everywhere.
-      final first = await mediaStore.getByMediaId('batch-0');
-      expect(first!.tagIds, containsAll(<String>['tag-2', 'foreign-batch']));
-      expect(first.tagIds, isNot(contains('tag-1')));
-      final second = await mediaStore.getByMediaId('batch-1');
-      expect(second!.tagIds, <String>['tag-2']);
-    });
+        // Own-tag replacement, foreign-tag preservation and missing-tag
+        // semantics on the actual rows: the missing id failed, the foreign
+        // id survived on row 0, own tags became tag-2 everywhere.
+        final first = await mediaStore.getByMediaId('batch-0');
+        expect(first!.tagIds, containsAll(<String>['tag-2', 'foreign-batch']));
+        expect(first.tagIds, isNot(contains('tag-1')));
+        final second = await mediaStore.getByMediaId('batch-1');
+        expect(second!.tagIds, <String>['tag-2']);
+      },
+    );
 
-    test('replace batch reuses links and warns once per path bucket',
-        () async {
+    test('replace batch reuses links and warns once per path bucket', () async {
       await _seedDirectories(<DirectoryModel>[_buildDirectory('dir-1')]);
       await tagStore.put(
         TagModel(
@@ -1080,17 +1078,19 @@ void main() {
       media.resetCounts();
       tags.getByTagIdsCount = 0;
       directories.getByDirectoryIdCount = 0;
-      await batched.replaceMediaBatch(<({String oldMediaId, MediaModel newMedia})>[
-        for (var i = 0; i < 6; i++)
-          (
-            oldMediaId: 'old-$i',
-            newMedia: _buildMedia(
-              id: 'new-$i',
-              directoryId: 'dir-1',
-              tagIds: const <String>['tag-2'],
+      await batched.replaceMediaBatch(
+        <({String oldMediaId, MediaModel newMedia})>[
+          for (var i = 0; i < 6; i++)
+            (
+              oldMediaId: 'old-$i',
+              newMedia: _buildMedia(
+                id: 'new-$i',
+                directoryId: 'dir-1',
+                tagIds: const <String>['tag-2'],
+              ),
             ),
-          ),
-      ]);
+        ],
+      );
 
       expect(media.getByMediaIdCount, 0);
       expect(tags.getByTagIdsCount, 1);
@@ -1107,73 +1107,84 @@ void main() {
       expect(moved!.tagIds, containsAll(<String>['tag-2', 'foreign-replace']));
       expect(moved.directory.value, isNotNull);
       // Same-id transfer keeps the row instead of deleting it.
-      await batched.replaceMediaBatch(<({String oldMediaId, MediaModel newMedia})>[
-        (
-          oldMediaId: 'new-0',
-          newMedia: _buildMedia(
-            id: 'new-0',
-            directoryId: 'dir-1',
-            tagIds: const <String>['tag-1'],
+      await batched.replaceMediaBatch(
+        <({String oldMediaId, MediaModel newMedia})>[
+          (
+            oldMediaId: 'new-0',
+            newMedia: _buildMedia(
+              id: 'new-0',
+              directoryId: 'dir-1',
+              tagIds: const <String>['tag-1'],
+            ),
           ),
-        ),
-      ]);
+        ],
+      );
       final kept = await mediaStore.getByMediaId('new-0');
       expect(kept, isNotNull);
       expect(kept!.tagIds, containsAll(<String>['tag-1', 'foreign-replace']));
     });
 
-    test('removeMediaByIds is generation-neutral when nothing matches',
-        () async {
-      await _seedDirectories(<DirectoryModel>[_buildDirectory('dir-1')]);
-      await dataSource.saveMedia(<MediaModel>[
-        _buildMedia(id: 'keep-1', directoryId: 'dir-1'),
-        _buildMedia(id: 'keep-2', directoryId: 'dir-1'),
-      ]);
-      final before = dataSource.generation;
+    test(
+      'removeMediaByIds is generation-neutral when nothing matches',
+      () async {
+        await _seedDirectories(<DirectoryModel>[_buildDirectory('dir-1')]);
+        await dataSource.saveMedia(<MediaModel>[
+          _buildMedia(id: 'keep-1', directoryId: 'dir-1'),
+          _buildMedia(id: 'keep-2', directoryId: 'dir-1'),
+        ]);
+        final before = dataSource.generation;
 
-      await dataSource.removeMediaByIds(const <String>['absent-1', 'absent-2']);
-      expect(dataSource.generation, before);
-      expect(await dataSource.getMediaById('keep-1'), isNotNull);
+        await dataSource.removeMediaByIds(const <String>[
+          'absent-1',
+          'absent-2',
+        ]);
+        expect(dataSource.generation, before);
+        expect(await dataSource.getMediaById('keep-1'), isNotNull);
 
-      final media = _BulkCountingMediaStore(mediaStore);
-      final countingSource = IsarMediaDataSource(
-        database,
-        profileId: _profile,
-        mediaStoreBuilder: (_) => media,
-        directoryStoreBuilder: (_) => directoryStore,
-        tagStoreBuilder: (_) => tagStore,
-      );
-      media.resetCounts();
-      final countingBefore = countingSource.generation;
-      await countingSource.removeMediaByIds(
-        const <String>['keep-1', 'missing-3', 'keep-1'],
-      );
-      // Duplicates collapse: precisely the existing row vanishes.
-      expect(await mediaStore.getByMediaId('keep-1'), isNull);
-      expect(await mediaStore.getByMediaId('keep-2'), isNotNull);
-      expect(countingSource.generation, greaterThan(countingBefore));
-    });
+        final media = _BulkCountingMediaStore(mediaStore);
+        final countingSource = IsarMediaDataSource(
+          database,
+          profileId: _profile,
+          mediaStoreBuilder: (_) => media,
+          directoryStoreBuilder: (_) => directoryStore,
+          tagStoreBuilder: (_) => tagStore,
+        );
+        media.resetCounts();
+        final countingBefore = countingSource.generation;
+        await countingSource.removeMediaByIds(const <String>[
+          'keep-1',
+          'missing-3',
+          'keep-1',
+        ]);
+        // Duplicates collapse: precisely the existing row vanishes.
+        expect(await mediaStore.getByMediaId('keep-1'), isNull);
+        expect(await mediaStore.getByMediaId('keep-2'), isNotNull);
+        expect(countingSource.generation, greaterThan(countingBefore));
+      },
+    );
 
-    test('fallback migrate moves legacy rows without touching others',
-        () async {
-      await _seedDirectories(<DirectoryModel>[
-        _buildDirectory('legacy-fb'),
-        _buildDirectory('stable-fb'),
-      ]);
-      await mediaStore.put(
-        _buildMedia(id: 'fb-keep', directoryId: 'stable-fb').toCollection(),
-      );
-      await mediaStore.put(
-        _buildMedia(id: 'fb-move', directoryId: 'legacy-fb').toCollection(),
-      );
-      await dataSource.migrateDirectoryId('legacy-fb', 'stable-fb');
-      final moved = await mediaStore.getByMediaId('fb-move');
-      expect(moved!.directoryId, 'stable-fb');
-      expect(moved.directory.value, isNotNull);
-      final kept = await mediaStore.getByMediaId('fb-keep');
-      expect(kept!.directoryId, 'stable-fb');
-      expect(await mediaStore.getByDirectoryId('legacy-fb'), isEmpty);
-    });
+    test(
+      'fallback migrate moves legacy rows without touching others',
+      () async {
+        await _seedDirectories(<DirectoryModel>[
+          _buildDirectory('legacy-fb'),
+          _buildDirectory('stable-fb'),
+        ]);
+        await mediaStore.put(
+          _buildMedia(id: 'fb-keep', directoryId: 'stable-fb').toCollection(),
+        );
+        await mediaStore.put(
+          _buildMedia(id: 'fb-move', directoryId: 'legacy-fb').toCollection(),
+        );
+        await dataSource.migrateDirectoryId('legacy-fb', 'stable-fb');
+        final moved = await mediaStore.getByMediaId('fb-move');
+        expect(moved!.directoryId, 'stable-fb');
+        expect(moved.directory.value, isNotNull);
+        final kept = await mediaStore.getByMediaId('fb-keep');
+        expect(kept!.directoryId, 'stable-fb');
+        expect(await mediaStore.getByDirectoryId('legacy-fb'), isEmpty);
+      },
+    );
   });
 }
 
@@ -1541,9 +1552,7 @@ class _FakeNativeStore extends IsarMediaCollectionStore {
 
   @override
   Future<int> countByDirectoryId(String directoryId) async {
-    return _rows.values
-        .where((row) => row.directoryId == directoryId)
-        .length;
+    return _rows.values.where((row) => row.directoryId == directoryId).length;
   }
 
   @override
@@ -1564,7 +1573,9 @@ class _FakeNativeStore extends IsarMediaCollectionStore {
       return const <MediaCollection>[];
     }
     final end = (offset + limit).clamp(0, models.length);
-    final byId = <String, MediaCollection>{for (final row in rows) row.mediaId: row};
+    final byId = <String, MediaCollection>{
+      for (final row in rows) row.mediaId: row,
+    };
     return <MediaCollection>[
       for (final model in models.sublist(offset, end)) byId[model.id]!,
     ];
@@ -1610,7 +1621,8 @@ class _FakeNativeStore extends IsarMediaCollectionStore {
   @override
   Future<List<MediaCollection?>> getByIds(List<int> ids) async {
     final byId = <int, MediaCollection>{
-      for (final row in _rows.values) mediaCollectionIdFromMediaId(row.mediaId): row,
+      for (final row in _rows.values)
+        mediaCollectionIdFromMediaId(row.mediaId): row,
     };
     return <MediaCollection?>[
       for (final id in ids) byId[id] == null ? null : _clone(byId[id]!),

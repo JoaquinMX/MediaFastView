@@ -8,11 +8,7 @@ int _referenceHamming(int a, int b) {
   final x =
       (BigInt.from(a) ^ BigInt.from(b)) &
       BigInt.parse('FFFFFFFFFFFFFFFF', radix: 16);
-  return x
-      .toRadixString(2)
-      .split('')
-      .where((char) => char == '1')
-      .length;
+  return x.toRadixString(2).split('').where((char) => char == '1').length;
 }
 
 void main() {
@@ -102,12 +98,15 @@ void main() {
       // range, including negatives and sign-bit values.
       var state = 0x9E3779B97F4A7C15;
       int next() {
-        state = (state * 0x5851F42D4C957F2D + 0x14057B7EF767814F) &
+        state =
+            (state * 0x5851F42D4C957F2D + 0x14057B7EF767814F) &
             0x7FFFFFFFFFFFFFFF;
-        state = (state * 0x5851F42D4C957F2D + 0x14057B7EF767814F) &
+        state =
+            (state * 0x5851F42D4C957F2D + 0x14057B7EF767814F) &
             0x7FFFFFFFFFFFFFFF;
         final hi = state;
-        state = (state * 0x5851F42D4C957F2D + 0x14057B7EF767814F) &
+        state =
+            (state * 0x5851F42D4C957F2D + 0x14057B7EF767814F) &
             0x7FFFFFFFFFFFFFFF;
         return ((hi << 31) ^ state) - (1 << 62);
       }

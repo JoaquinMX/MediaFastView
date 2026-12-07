@@ -156,10 +156,7 @@ Future<void> _pumpDialog(
 /// verified empirically. Setting physicalSize directly takes effect.)
 void _setSurfaceSize(WidgetTester tester, Size logical) {
   final dpr = tester.view.devicePixelRatio;
-  tester.view.physicalSize = Size(
-    logical.width * dpr,
-    logical.height * dpr,
-  );
+  tester.view.physicalSize = Size(logical.width * dpr, logical.height * dpr);
   addTearDown(tester.view.resetPhysicalSize);
 }
 
@@ -668,8 +665,9 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('fits a short landscape surface without overflow',
-      (tester) async {
+  testWidgets('fits a short landscape surface without overflow', (
+    tester,
+  ) async {
     // 800x360: 60% of the height alone would overflow once title, actions,
     // and dialog padding are added, so the viewport reserves chrome space.
     _setSurfaceSize(tester, const Size(800, 360));
@@ -706,8 +704,9 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('fits a very short landscape surface without overflow',
-      (tester) async {
+  testWidgets('fits a very short landscape surface without overflow', (
+    tester,
+  ) async {
     // 800x300 exercises the clamp floor: the dialog itself must fit
     // without overflow. (Opening a dropdown menu on a surface this
     // short can overflow the framework menu overlay itself; menu
@@ -718,9 +717,7 @@ void main() {
       _savedRoot('/old/a', 'Folder A'),
       _savedRoot('/old/b', 'Folder B'),
     ];
-    final currents = <DirectoryEntity>[
-      _trackedRoot('c-0', '/cur/0', 'Zero'),
-    ];
+    final currents = <DirectoryEntity>[_trackedRoot('c-0', '/cur/0', 'Zero')];
     final preparation = _multiPreparation(
       unmatched: unmatched,
       currents: currents,
@@ -737,8 +734,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('fits large accessibility text without overflow',
-      (tester) async {
+  testWidgets('fits large accessibility text without overflow', (tester) async {
     // textScaler 2.0 roughly doubles chrome and the explainer paragraph,
     // so the reserve scales with it (800x800 -> a 368px box that still
     // fits the 2x explainer plus rows). Sub-500px surfaces at 2x remain
@@ -754,9 +750,7 @@ void main() {
       _savedRoot('/old/a', 'Folder A'),
       _savedRoot('/old/b', 'Folder B'),
     ];
-    final currents = <DirectoryEntity>[
-      _trackedRoot('c-0', '/cur/0', 'Zero'),
-    ];
+    final currents = <DirectoryEntity>[_trackedRoot('c-0', '/cur/0', 'Zero')];
     final preparation = _multiPreparation(
       unmatched: unmatched,
       currents: currents,
@@ -772,8 +766,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  test('reconcileRootSelections keeps only live, unreserved selections',
-      () {
+  test('reconcileRootSelections keeps only live, unreserved selections', () {
     final currents = <DirectoryEntity>[
       _trackedRoot('c-0', '/cur/0', 'Zero'),
       _trackedRoot('c-1', '/cur/1', 'One'),
@@ -790,20 +783,19 @@ void main() {
         '/old/auto': 'c-1', // target became auto-mapped: reset.
         '/old/dropped': 'c-0', // path no longer unmatched: gone.
       },
-      unmatchedRoots: unmatched(
-        <String>['/old/keep', '/old/gone', '/old/auto'],
-      ),
+      unmatchedRoots: unmatched(<String>[
+        '/old/keep',
+        '/old/gone',
+        '/old/auto',
+      ]),
       currentRoots: currents,
       automaticRootMappings: <String, String?>{'/lib/old': 'c-1'},
     );
 
-    expect(
-      reconciled,
-      <String, String?>{
-        '/old/keep': 'c-0',
-        '/old/gone': null,
-        '/old/auto': null,
-      },
-    );
+    expect(reconciled, <String, String?>{
+      '/old/keep': 'c-0',
+      '/old/gone': null,
+      '/old/auto': null,
+    });
   });
 }

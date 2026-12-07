@@ -8,7 +8,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'create_tag_use_case_test.mocks.dart';
 
 @GenerateMocks([TagRepository])
-
 void main() {
   late MockTagRepository tagRepository;
   late CreateTagUseCase useCase;
@@ -36,7 +35,8 @@ void main() {
 
       verify(tagRepository.getTags()).called(1);
       final captured =
-          verify(tagRepository.createTag(captureAny)).captured.single as TagEntity;
+          verify(tagRepository.createTag(captureAny)).captured.single
+              as TagEntity;
       expect(captured.id, equals(tag.id));
       expect(captured.name, equals('New Tag'));
       expect(captured.color, equals(0xFF00FF00));

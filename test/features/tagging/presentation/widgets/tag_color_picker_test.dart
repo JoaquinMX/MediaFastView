@@ -11,8 +11,10 @@ Finder _swatch(int color) => find.byWidgetPredicate(
       (widget.decoration! as BoxDecoration).color == Color(color),
 );
 
-int _swatchCount(WidgetTester tester) =>
-    find.byWidgetPredicate((widget) => widget is AnimatedContainer).evaluate().length;
+int _swatchCount(WidgetTester tester) => find
+    .byWidgetPredicate((widget) => widget is AnimatedContainer)
+    .evaluate()
+    .length;
 
 /// The [Icons.check] mark always sits inside its swatch's container.
 Color _checkedColor(WidgetTester tester) {

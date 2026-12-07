@@ -37,11 +37,7 @@ class BulkTagAssignmentDialog {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(
-            Icons.tag,
-            size: 48,
-            color: theme.colorScheme.outline,
-          ),
+          Icon(Icons.tag, size: 48, color: theme.colorScheme.outline),
           const SizedBox(height: 16),
           Text('No tags available', style: theme.textTheme.titleMedium),
           const SizedBox(height: 8),

@@ -50,10 +50,7 @@ class TagOverlay extends StatelessWidget {
                 child: Row(children: _buildChips(theme, colorScheme)),
               ),
             ),
-            if (trailing != null) ...[
-              const SizedBox(width: 8),
-              trailing!,
-            ],
+            if (trailing != null) ...[const SizedBox(width: 8), trailing!],
           ],
         ),
       ),
@@ -96,4 +93,3 @@ class TagOverlay extends StatelessWidget {
     return chipWidgets;
   }
 }
-

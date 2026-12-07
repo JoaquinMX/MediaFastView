@@ -102,14 +102,15 @@ void main() {
     database = IsarDatabase(
       schemas: const <CollectionSchema<dynamic>>[],
       directoryResolver: () async => Directory.systemTemp,
-      openIsar: (
-        List<CollectionSchema<dynamic>> schemas, {
-        required String directory,
-        String name = Isar.defaultName,
-      }) async {
-        openCalls++;
-        return _StubIsar();
-      },
+      openIsar:
+          (
+            List<CollectionSchema<dynamic>> schemas, {
+            required String directory,
+            String name = Isar.defaultName,
+          }) async {
+            openCalls++;
+            return _StubIsar();
+          },
     );
     dataSource = IsarProfileDataSource(database, storeBuilder: (_) => store);
     addTearDown(() {
@@ -131,15 +132,18 @@ void main() {
     );
   }
 
-  test('opens a closed database on first use and returns no profiles', () async {
-    expect(database.isOpen, isFalse);
+  test(
+    'opens a closed database on first use and returns no profiles',
+    () async {
+      expect(database.isOpen, isFalse);
 
-    final profiles = await dataSource.getProfiles();
+      final profiles = await dataSource.getProfiles();
 
-    expect(profiles, isEmpty);
-    expect(database.isOpen, isTrue);
-    expect(openCalls, 1);
-  });
+      expect(profiles, isEmpty);
+      expect(database.isOpen, isTrue);
+      expect(openCalls, 1);
+    },
+  );
 
   test('orders profiles by sortOrder, not insertion order', () async {
     await dataSource.saveProfile(makeModel('p-last', sortOrder: 2));
@@ -191,30 +195,34 @@ void main() {
     expect(profiles.single.createdAt, createdAt);
   });
 
-  test('saving an existing id replaces the row without duplicating it',
-      () async {
-    await dataSource.saveProfile(makeModel('p-a', name: 'Old', sortOrder: 5));
-    await dataSource.saveProfile(
-      makeModel(
-        'p-a',
-        name: 'New',
-        sortOrder: 1,
-        createdAt: DateTime(2024, 6, 1),
-      ),
-    );
+  test(
+    'saving an existing id replaces the row without duplicating it',
+    () async {
+      await dataSource.saveProfile(makeModel('p-a', name: 'Old', sortOrder: 5));
+      await dataSource.saveProfile(
+        makeModel(
+          'p-a',
+          name: 'New',
+          sortOrder: 1,
+          createdAt: DateTime(2024, 6, 1),
+        ),
+      );
 
-    final profiles = await dataSource.getProfiles();
+      final profiles = await dataSource.getProfiles();
 
-    expect(profiles, hasLength(1));
-    expect(profiles.single.id, 'p-a');
-    expect(profiles.single.name, 'New');
-    expect(profiles.single.sortOrder, 1);
-    expect(profiles.single.createdAt, DateTime(2024, 6, 1));
-    expect(store.rows, hasLength(1));
-  });
+      expect(profiles, hasLength(1));
+      expect(profiles.single.id, 'p-a');
+      expect(profiles.single.name, 'New');
+      expect(profiles.single.sortOrder, 1);
+      expect(profiles.single.createdAt, DateTime(2024, 6, 1));
+      expect(store.rows, hasLength(1));
+    },
+  );
 
   test('delete removes only the row stored under the computed key', () async {
-    await dataSource.saveProfile(makeModel('p-keep', name: 'Keep', sortOrder: 0));
+    await dataSource.saveProfile(
+      makeModel('p-keep', name: 'Keep', sortOrder: 0),
+    );
     await dataSource.saveProfile(
       makeModel('p-drop', name: 'Drop', sortOrder: 1),
     );

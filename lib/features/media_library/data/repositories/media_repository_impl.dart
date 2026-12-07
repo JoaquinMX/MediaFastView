@@ -11,9 +11,7 @@ import '../models/media_model.dart';
 
 /// Implementation of MediaRepository backed by Isar persistence.
 class MediaRepositoryImpl implements MediaRepository, PagedMediaRepository {
-  MediaRepositoryImpl(
-    this._mediaDataSource,
-  );
+  MediaRepositoryImpl(this._mediaDataSource);
 
   final IsarMediaDataSource _mediaDataSource;
 
@@ -89,12 +87,12 @@ class MediaRepositoryImpl implements MediaRepository, PagedMediaRepository {
     final countsByDirectory = <String, DirectoryMediaCounts>{};
     await for (final batch in _mediaDataSource.streamMediaBatches()) {
       for (final item in batch) {
-        final previous = countsByDirectory[item.directoryId] ??
-            const DirectoryMediaCounts();
+        final previous =
+            countsByDirectory[item.directoryId] ?? const DirectoryMediaCounts();
         countsByDirectory[item.directoryId] = DirectoryMediaCounts(
           totalMediaCount: previous.totalMediaCount + 1,
-          taggedMediaCount: previous.taggedMediaCount +
-              (item.tagIds.isNotEmpty ? 1 : 0),
+          taggedMediaCount:
+              previous.taggedMediaCount + (item.tagIds.isNotEmpty ? 1 : 0),
         );
       }
     }
@@ -167,8 +165,7 @@ class MediaRepositoryImpl implements MediaRepository, PagedMediaRepository {
   @override
   Future<int> rescanLibrary({
     void Function(int done, int total)? onProgress,
-  }) async =>
-      0;
+  }) async => 0;
 
   /// Converts MediaModel to MediaEntity.
   MediaEntity _modelToEntity(MediaModel model) {

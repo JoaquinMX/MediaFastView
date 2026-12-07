@@ -14,9 +14,8 @@ import 'directory_collection.dart';
 /// Signature for building a [DirectoryCollectionStore] bound to an
 /// [IsarDatabase] instance. Exposed for tests to inject in-memory
 /// implementations without relying on the real database runtime.
-typedef DirectoryCollectionStoreBuilder = DirectoryCollectionStore Function(
-  IsarDatabase database,
-);
+typedef DirectoryCollectionStoreBuilder =
+    DirectoryCollectionStore Function(IsarDatabase database);
 
 /// Provides CRUD access to [DirectoryCollection] entries persisted with Isar.
 ///
@@ -30,9 +29,9 @@ class IsarDirectoryDataSource {
     required this.profileId,
     DirectoryCollectionStoreBuilder? directoryStoreBuilder,
     TagCollectionStoreBuilder? tagStoreBuilder,
-  })  : _directoryStoreBuilder =
-            directoryStoreBuilder ?? _defaultDirectoryStoreBuilder,
-        _tagStoreBuilder = tagStoreBuilder ?? _defaultTagStoreBuilder;
+  }) : _directoryStoreBuilder =
+           directoryStoreBuilder ?? _defaultDirectoryStoreBuilder,
+       _tagStoreBuilder = tagStoreBuilder ?? _defaultTagStoreBuilder;
 
   final IsarDatabase _database;
 
@@ -42,7 +41,9 @@ class IsarDirectoryDataSource {
   final DirectoryCollectionStoreBuilder _directoryStoreBuilder;
   final TagCollectionStoreBuilder _tagStoreBuilder;
 
-  late final DirectoryCollectionStore _store = _directoryStoreBuilder(_database);
+  late final DirectoryCollectionStore _store = _directoryStoreBuilder(
+    _database,
+  );
   late final TagCollectionStore _tagStore = _tagStoreBuilder(_database);
 
   /// Retrieves the directories belonging to this profile.
@@ -99,8 +100,9 @@ class IsarDirectoryDataSource {
 
   /// Replaces this profile's directories with [directories].
   Future<void> saveDirectories(List<DirectoryModel> directories) async {
-    final collections =
-        directories.map((directory) => directory.toCollection()).toList();
+    final collections = directories
+        .map((directory) => directory.toCollection())
+        .toList();
     await _executeSafely(() async {
       await _store.writeTxn(() async {
         await _releaseProfileDirectories();
@@ -137,8 +139,7 @@ class IsarDirectoryDataSource {
   Future<void> updateDirectory(DirectoryModel updatedDirectory) async {
     await _executeSafely(() async {
       final collection = updatedDirectory.toCollection();
-      final existing =
-          await _store.getByDirectoryId(updatedDirectory.id);
+      final existing = await _store.getByDirectoryId(updatedDirectory.id);
       if (existing != null) {
         collection.tagIds = await _mergeTagIds(
           persisted: existing.tagIds,
@@ -322,10 +323,10 @@ class IsarDirectoryDataSource {
     return collections
         .map(
           (collection) => collection.toModel().copyWith(
-                tagIds: collection.tagIds
-                    .where((tagId) => !foreign.contains(tagId))
-                    .toList(growable: false),
-              ),
+            tagIds: collection.tagIds
+                .where((tagId) => !foreign.contains(tagId))
+                .toList(growable: false),
+          ),
         )
         .toList(growable: false);
   }
@@ -397,7 +398,7 @@ abstract interface class DirectoryCollectionStore {
 
 class IsarDirectoryCollectionStore implements DirectoryCollectionStore {
   IsarDirectoryCollectionStore(IsarDatabase database)
-      : _resolveIsar = (() => database.instance);
+    : _resolveIsar = (() => database.instance);
 
   /// Binds to an already-open [Isar] directly.
   ///

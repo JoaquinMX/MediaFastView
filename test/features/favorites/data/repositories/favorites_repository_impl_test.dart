@@ -11,7 +11,6 @@ import 'package:media_fast_view/features/favorites/domain/entities/favorite_item
 import 'favorites_repository_impl_test.mocks.dart';
 
 @GenerateMocks([IsarFavoritesDataSource])
-
 void main() {
   group('FavoritesRepositoryImpl', () {
     late FavoritesRepositoryImpl repository;
@@ -29,18 +28,22 @@ void main() {
         addedAt: DateTime(2024, 1, 1),
       );
 
-      when(isarFavoritesDataSource.getFavorites())
-          .thenAnswer((_) async => <FavoriteModel>[favoriteModel]);
+      when(
+        isarFavoritesDataSource.getFavorites(),
+      ).thenAnswer((_) async => <FavoriteModel>[favoriteModel]);
 
       final favorites = await repository.getFavorites();
 
-      expect(favorites, equals(<FavoriteEntity>[
-        FavoriteEntity(
-          itemId: favoriteModel.itemId,
-          itemType: favoriteModel.itemType,
-          addedAt: favoriteModel.addedAt,
-        ),
-      ]));
+      expect(
+        favorites,
+        equals(<FavoriteEntity>[
+          FavoriteEntity(
+            itemId: favoriteModel.itemId,
+            itemType: favoriteModel.itemType,
+            addedAt: favoriteModel.addedAt,
+          ),
+        ]),
+      );
       verify(isarFavoritesDataSource.getFavorites()).called(1);
     });
 
@@ -62,7 +65,9 @@ void main() {
         addedAt: favorite.addedAt,
         metadata: favorite.metadata,
       );
-      verify(isarFavoritesDataSource.addFavorites(<FavoriteModel>[expectedModel])).called(1);
+      verify(
+        isarFavoritesDataSource.addFavorites(<FavoriteModel>[expectedModel]),
+      ).called(1);
     });
   });
 }

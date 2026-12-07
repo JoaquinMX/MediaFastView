@@ -59,9 +59,7 @@ void main() {
   test('marquee rect updates are isolated from selection updates', () {
     final container = createContainer();
     final notifier = notifierOf(container);
-    final firstRects = <String, Rect>{
-      'a': const Rect.fromLTWH(0, 0, 10, 10),
-    };
+    final firstRects = <String, Rect>{'a': const Rect.fromLTWH(0, 0, 10, 10)};
     notifier.startMarquee(
       baseSelection: const <String>{},
       dragStart: Offset.zero,
@@ -106,8 +104,9 @@ void main() {
     );
 
     // Same desired selection: no state change.
-    final beforeSelectionNoop =
-        container.read(directorySelectionViewModelProvider);
+    final beforeSelectionNoop = container.read(
+      directorySelectionViewModelProvider,
+    );
     notifier.updateMarqueeSelection(desiredSelection: const <String>{});
     expect(
       identical(
@@ -118,13 +117,8 @@ void main() {
     );
 
     // Selection content updates without touching the rect.
-    notifier.updateMarqueeSelection(
-      desiredSelection: const {'a', 'b'},
-    );
-    expect(
-      container.read(directoryMarqueeSelectionProvider),
-      {'a', 'b'},
-    );
+    notifier.updateMarqueeSelection(desiredSelection: const {'a', 'b'});
+    expect(container.read(directoryMarqueeSelectionProvider), {'a', 'b'});
     expect(
       identical(container.read(directoryMarqueeRectProvider), movedRect),
       isTrue,

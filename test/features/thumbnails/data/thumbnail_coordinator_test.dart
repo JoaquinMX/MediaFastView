@@ -94,7 +94,10 @@ class _ProgressGenerator extends _ControlledGenerator
 }
 
 class _GatedReadCache extends ThumbnailDiskCache {
-  _GatedReadCache({required super.directoryResolver, this.gateFirstRead = false});
+  _GatedReadCache({
+    required super.directoryResolver,
+    this.gateFirstRead = false,
+  });
 
   final bool gateFirstRead;
   final Completer<File?> gate = Completer<File?>();
@@ -346,11 +349,7 @@ void main() {
       // Real disk I/O backs the shared lookup; wait until it resolves and
       // the single generation starts instead of assuming one event-loop
       // turn is enough.
-      for (
-        var i = 0;
-        i < 100 && generator.generations.isEmpty;
-        i++
-      ) {
+      for (var i = 0; i < 100 && generator.generations.isEmpty; i++) {
         await Future<void>.delayed(const Duration(milliseconds: 10));
       }
 
@@ -397,10 +396,7 @@ void main() {
         expect(result.isCacheHit, isTrue);
         final payload = result.payload;
         expect(payload, isA<FileThumbnailPayload>());
-        expect(
-          (payload as FileThumbnailPayload).path,
-          written.path,
-        );
+        expect((payload as FileThumbnailPayload).path, written.path);
         expect(await File(payload.path).exists(), isTrue);
       }
     },
@@ -429,10 +425,7 @@ void main() {
       final second = diskCoordinator.load(request);
       cancellationToken.cancel();
 
-      await expectLater(
-        first,
-        throwsA(isA<ThumbnailCancelledException>()),
-      );
+      await expectLater(first, throwsA(isA<ThumbnailCancelledException>()));
       final result = await second;
       expect(result.isCacheHit, isTrue);
       expect(generator.generations, isEmpty);
@@ -453,10 +446,7 @@ void main() {
       expect(generator.generations, hasLength(1));
 
       cancellationToken.cancel();
-      await expectLater(
-        first,
-        throwsA(isA<ThumbnailCancelledException>()),
-      );
+      await expectLater(first, throwsA(isA<ThumbnailCancelledException>()));
       expect(generator.cancelledRequestIds, isEmpty);
 
       generator.complete(0);
@@ -493,11 +483,7 @@ void main() {
       // proceeds to generation.
       gatedCache.gate.complete(null);
       final retried = retryCoordinator.load(request);
-      for (
-        var i = 0;
-        i < 100 && generator.generations.isEmpty;
-        i++
-      ) {
+      for (var i = 0; i < 100 && generator.generations.isEmpty; i++) {
         await Future<void>.delayed(const Duration(milliseconds: 10));
       }
       expect(gatedCache.reads, 2);
@@ -589,11 +575,7 @@ void main() {
     // Absorb unhandled errors if an intermediate expect fails below:
     // the pending load still settles, but must not fault the next test.
     unawaited(diskFuture.then((_) {}, onError: (_) {}));
-    for (
-      var i = 0;
-      i < 100 && generator.generations.isEmpty;
-      i++
-    ) {
+    for (var i = 0; i < 100 && generator.generations.isEmpty; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 10));
     }
     expect(countingCache.keyCalls, 1);
@@ -607,11 +589,7 @@ void main() {
       _request('/library/key-once-memory.jpg'),
     );
     unawaited(memoryFuture.then((_) {}, onError: (_) {}));
-    for (
-      var i = 0;
-      i < 100 && generator.generations.length < 2;
-      i++
-    ) {
+    for (var i = 0; i < 100 && generator.generations.length < 2; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 10));
     }
     expect(countingCache.keyCalls, 2);
@@ -642,10 +620,7 @@ void main() {
     // Only the concurrency budget starts; the rest wait in queue order.
     expect(generator.generations, hasLength(2));
     for (var i = 0; i < count; i++) {
-      expect(
-        generator.generations[i].request.path,
-        '/library/fifo-$i.jpg',
-      );
+      expect(generator.generations[i].request.path, '/library/fifo-$i.jpg');
       generator.complete(i);
       await Future<void>.delayed(Duration.zero);
     }
@@ -671,11 +646,7 @@ void main() {
     // the second one joins (and swaps) the first's job pre-start.
     final blocker1 = coordinator.load(_request('/library/block-1.jpg'));
     final blocker2 = coordinator.load(_request('/library/block-2.jpg'));
-    for (
-      var i = 0;
-      i < 100 && generator.generations.length < 2;
-      i++
-    ) {
+    for (var i = 0; i < 100 && generator.generations.length < 2; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 10));
     }
     expect(generator.generations, hasLength(2));
@@ -692,11 +663,7 @@ void main() {
     await blocker1;
     generator.complete(1);
     await blocker2;
-    for (
-      var i = 0;
-      i < 100 && generator.generations.length < 3;
-      i++
-    ) {
+    for (var i = 0; i < 100 && generator.generations.length < 3; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 10));
     }
     expect(generator.generations, hasLength(3));
@@ -706,9 +673,7 @@ void main() {
 
     // The write landed under the shared key: reloading with the bookmark
     // resolves from the cache even though the job was created bookmarkless.
-    final hit = await coordinator.load(
-      diskRequest('/library/swap.jpg', 'x'),
-    );
+    final hit = await coordinator.load(diskRequest('/library/swap.jpg', 'x'));
     expect(hit.isCacheHit, isTrue);
     expect(generator.generations, hasLength(3));
   });
@@ -733,9 +698,7 @@ void main() {
 
     // Dispose must return promptly even with a lookup in flight, and must
     // not leave the key wedged behind.
-    await disposingCoordinator.dispose().timeout(
-      const Duration(seconds: 5),
-    );
+    await disposingCoordinator.dispose().timeout(const Duration(seconds: 5));
     await pendingExpectation;
     expect(gatedCache.reads, 1);
 

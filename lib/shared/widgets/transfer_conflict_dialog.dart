@@ -113,7 +113,9 @@ class _TransferConflictDialogState extends State<TransferConflictDialog> {
       ConflictChoice(
         resolution,
         // Cancelling already covers the whole batch.
-        applyToAll: resolution == ConflictResolution.cancel ? false : _applyToAll,
+        applyToAll: resolution == ConflictResolution.cancel
+            ? false
+            : _applyToAll,
       ),
     );
   }

@@ -72,8 +72,7 @@ class SettingsRepositoryImpl implements SettingsRepository {
     final autoNavigateSiblingDirectories =
         _typed<bool>(prefs, _autoNavigateKey) ?? false;
     final navigateToSiblingAfterDirectoryDelete =
-        _typed<bool>(prefs, _navigateToSiblingAfterDirectoryDeleteKey) ??
-        false;
+        _typed<bool>(prefs, _navigateToSiblingAfterDirectoryDeleteKey) ?? false;
     final showDirectoryTaggedMediaCounts =
         _typed<bool>(prefs, _showDirectoryTaggedMediaCountsKey) ?? false;
     final storedHideDelay = _typed<int>(prefs, _slideshowControlsHideDelayKey);
@@ -120,10 +119,7 @@ class SettingsRepositoryImpl implements SettingsRepository {
   @override
   Future<void> saveThumbnailDiskCacheEnabled(bool enabled) async {
     final prefs = await SharedPreferences.getInstance();
-    final acknowledged = await prefs.setBool(
-      _thumbnailDiskCacheKey,
-      enabled,
-    );
+    final acknowledged = await prefs.setBool(_thumbnailDiskCacheKey, enabled);
     if (!acknowledged) {
       throw StateError('Failed to persist thumbnail disk cache setting.');
     }
@@ -132,10 +128,7 @@ class SettingsRepositoryImpl implements SettingsRepository {
   @override
   Future<void> saveDeleteFromSourceEnabled(bool enabled) async {
     final prefs = await SharedPreferences.getInstance();
-    final acknowledged = await prefs.setBool(
-      _deleteFromSourceKey,
-      enabled,
-    );
+    final acknowledged = await prefs.setBool(_deleteFromSourceKey, enabled);
     if (!acknowledged) {
       throw StateError('Failed to persist delete-from-source setting.');
     }
@@ -144,10 +137,7 @@ class SettingsRepositoryImpl implements SettingsRepository {
   @override
   Future<void> saveImageLookupHistoryEnabled(bool enabled) async {
     final prefs = await SharedPreferences.getInstance();
-    final acknowledged = await prefs.setBool(
-      _imageLookupHistoryKey,
-      enabled,
-    );
+    final acknowledged = await prefs.setBool(_imageLookupHistoryKey, enabled);
     if (!acknowledged) {
       throw StateError('Failed to persist image lookup history setting.');
     }
@@ -156,10 +146,7 @@ class SettingsRepositoryImpl implements SettingsRepository {
   @override
   Future<void> saveMediaLookupMode(MediaLookupMode mode) async {
     final prefs = await SharedPreferences.getInstance();
-    final acknowledged = await prefs.setString(
-      _mediaLookupModeKey,
-      mode.name,
-    );
+    final acknowledged = await prefs.setString(_mediaLookupModeKey, mode.name);
     if (!acknowledged) {
       throw StateError('Failed to persist media lookup mode.');
     }
@@ -182,19 +169,14 @@ class SettingsRepositoryImpl implements SettingsRepository {
   @override
   Future<void> savePlaybackSettings(PlaybackSettings settings) async {
     final prefs = await SharedPreferences.getInstance();
-    final autoplayWrite = prefs.setBool(
-      _autoplayKey,
-      settings.autoplayVideos,
-    );
+    final autoplayWrite = prefs.setBool(_autoplayKey, settings.autoplayVideos);
     final loopWrite = prefs.setBool(_loopKey, settings.loopVideos);
-    final startMutedWrite = prefs.setBool(
-      _startMutedKey,
-      settings.startMuted,
-    );
-    final acknowledgements = await Future.wait<bool>(
-      <Future<bool>>[autoplayWrite, loopWrite, startMutedWrite],
-      eagerError: false,
-    );
+    final startMutedWrite = prefs.setBool(_startMutedKey, settings.startMuted);
+    final acknowledgements = await Future.wait<bool>(<Future<bool>>[
+      autoplayWrite,
+      loopWrite,
+      startMutedWrite,
+    ], eagerError: false);
     if (acknowledgements.any((acknowledged) => !acknowledged)) {
       throw StateError('Failed to persist playback settings.');
     }

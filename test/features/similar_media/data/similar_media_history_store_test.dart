@@ -237,9 +237,7 @@ void main() {
       );
       addTearDown(() => root.delete(recursive: true));
       final digest = sha256.convert(utf8.encode('profile-a')).toString();
-      final file = File(
-        '${root.path}/similar_media/history_$digest.json',
-      );
+      final file = File('${root.path}/similar_media/history_$digest.json');
       await file.parent.create(recursive: true);
       await file.writeAsString(
         jsonEncode(<String, dynamic>{
@@ -261,10 +259,7 @@ void main() {
           jsonDecode(await file.readAsString()) as Map<String, dynamic>;
       expect(rewritten['lastMode'], SimilarMediaMode.visual.name);
       final reopened = SimilarMediaHistoryStore(rootDirectory: root);
-      expect(
-        await reopened.loadLastMode('profile-a'),
-        SimilarMediaMode.visual,
-      );
+      expect(await reopened.loadLastMode('profile-a'), SimilarMediaMode.visual);
     },
   );
 

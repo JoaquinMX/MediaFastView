@@ -245,10 +245,10 @@ void main() {
     addTearDown(container.dispose);
 
     // Mimics the grid view model / app bar subscription.
-    container.listen<FavoritesState>(favoritesViewModelProvider, (
-      previous,
-      next,
-    ) {});
+    container.listen<FavoritesState>(
+      favoritesViewModelProvider,
+      (previous, next) {},
+    );
     await Future<void>.delayed(const Duration(milliseconds: 50));
 
     // Toolbar tap pattern: read at tap time, toggle the selection.
@@ -263,53 +263,56 @@ void main() {
     expect(favorites.values.containsKey('a'), isFalse);
   });
 
-  test('FULL-SCREEN PATH: viewer toggle flips persisted state both ways', () async {
-    final favorites = _Favorites();
-    final mediaRepo = _Media()..cache.add(_media('a'));
-    final favoritesViewModel = FavoritesViewModel(
-      favorites,
-      FavoriteMediaUseCase(mediaRepo, GetMediaUseCase(mediaRepo)),
-    );
-    addTearDown(() {
-      if (favoritesViewModel.mounted) {
-        favoritesViewModel.dispose();
-      }
-    });
-    final viewModel = FullScreenViewModel(
-      MockLoadMediaForViewingUseCase(),
-      favoritesViewModel,
-      favorites,
-      MockAssignTagUseCase(),
-      MockTagLookup(),
-      MockTagCacheRefresher(),
-      _playbackSettings,
-    );
-    addTearDown(viewModel.dispose);
+  test(
+    'FULL-SCREEN PATH: viewer toggle flips persisted state both ways',
+    () async {
+      final favorites = _Favorites();
+      final mediaRepo = _Media()..cache.add(_media('a'));
+      final favoritesViewModel = FavoritesViewModel(
+        favorites,
+        FavoriteMediaUseCase(mediaRepo, GetMediaUseCase(mediaRepo)),
+      );
+      addTearDown(() {
+        if (favoritesViewModel.mounted) {
+          favoritesViewModel.dispose();
+        }
+      });
+      final viewModel = FullScreenViewModel(
+        MockLoadMediaForViewingUseCase(),
+        favoritesViewModel,
+        favorites,
+        MockAssignTagUseCase(),
+        MockTagLookup(),
+        MockTagCacheRefresher(),
+        _playbackSettings,
+      );
+      addTearDown(viewModel.dispose);
 
-    viewModel.state = _loaded(_media('a'), isFavorite: false);
+      viewModel.state = _loaded(_media('a'), isFavorite: false);
 
-    await viewModel.toggleFavorite();
-    expect(
-      favorites.values.containsKey('a'),
-      isTrue,
-      reason: 'full-screen toggle ON must persist the favorite',
-    );
-    expect(
-      (viewModel.state as FullScreenLoaded).isFavorite,
-      isTrue,
-      reason: 'full-screen toggle ON must flip the viewer signal',
-    );
+      await viewModel.toggleFavorite();
+      expect(
+        favorites.values.containsKey('a'),
+        isTrue,
+        reason: 'full-screen toggle ON must persist the favorite',
+      );
+      expect(
+        (viewModel.state as FullScreenLoaded).isFavorite,
+        isTrue,
+        reason: 'full-screen toggle ON must flip the viewer signal',
+      );
 
-    await viewModel.toggleFavorite();
-    expect(
-      favorites.values.containsKey('a'),
-      isFalse,
-      reason: 'full-screen toggle OFF must remove the favorite',
-    );
-    expect(
-      (viewModel.state as FullScreenLoaded).isFavorite,
-      isFalse,
-      reason: 'full-screen toggle OFF must flip the viewer signal',
-    );
-  });
+      await viewModel.toggleFavorite();
+      expect(
+        favorites.values.containsKey('a'),
+        isFalse,
+        reason: 'full-screen toggle OFF must remove the favorite',
+      );
+      expect(
+        (viewModel.state as FullScreenLoaded).isFavorite,
+        isFalse,
+        reason: 'full-screen toggle OFF must flip the viewer signal',
+      );
+    },
+  );
 }

@@ -108,19 +108,21 @@ void main() {
     expect(profileStore.puts, 0);
   });
 
-  test('unchanged name with surrounding whitespace still skips the write',
-      () async {
-    await seedProfile('p1', 'Work');
-    profileStore.writeTxns = 0;
-    profileStore.puts = 0;
+  test(
+    'unchanged name with surrounding whitespace still skips the write',
+    () async {
+      await seedProfile('p1', 'Work');
+      profileStore.writeTxns = 0;
+      profileStore.puts = 0;
 
-    final result = await renameProfile('p1', '  Work  ');
+      final result = await renameProfile('p1', '  Work  ');
 
-    expect(result.id, 'p1');
-    expect(result.name, 'Work');
-    expect(profileStore.writeTxns, 0);
-    expect(profileStore.puts, 0);
-  });
+      expect(result.id, 'p1');
+      expect(result.name, 'Work');
+      expect(profileStore.writeTxns, 0);
+      expect(profileStore.puts, 0);
+    },
+  );
 
   test('case-only rename still persists', () async {
     await seedProfile('p1', 'work');

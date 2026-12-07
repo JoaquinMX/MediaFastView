@@ -151,20 +151,23 @@ void main() {
     expect(resolutions, 2);
   });
 
-  test('clear tolerates a missing directory and storage is recreated', () async {
-    final request = _request();
-    await cache.write(request, List<int>.filled(40, 1));
+  test(
+    'clear tolerates a missing directory and storage is recreated',
+    () async {
+      final request = _request();
+      await cache.write(request, List<int>.filled(40, 1));
 
-    await cache.clear();
-    expect(await cache.sizeInBytes(), 0);
+      await cache.clear();
+      expect(await cache.sizeInBytes(), 0);
 
-    // Deleting twice must not fail: the storage is already gone.
-    await cache.clear();
+      // Deleting twice must not fail: the storage is already gone.
+      await cache.clear();
 
-    final rewritten = await cache.write(request, List<int>.filled(40, 2));
-    expect(await rewritten.exists(), isTrue);
-    expect((await cache.read(request))?.path, rewritten.path);
-  });
+      final rewritten = await cache.write(request, List<int>.filled(40, 2));
+      expect(await rewritten.exists(), isTrue);
+      expect((await cache.read(request))?.path, rewritten.path);
+    },
+  );
 
   test('trim removes abandoned temp files but keeps real entries', () async {
     final request = _request();
@@ -273,81 +276,83 @@ void main() {
     );
     // ... and the deleted old root was not recreated by the post-clear write.
     expect(
-      await Directory(
-        p.join(firstRoot.path, 'thumbnails', 'v1'),
-      ).exists(),
+      await Directory(p.join(firstRoot.path, 'thumbnails', 'v1')).exists(),
       isFalse,
     );
   });
 
-  test('write fails loudly instead of following a pre-planted temp path',
-      () async {
-    final request = _request();
-    final key = cache.keyFor(request);
-    final shard = Directory(
-      p.join(
-        temporaryDirectory.path,
-        'thumbnails',
-        'v1',
-        key.substring(0, 2),
-      ),
-    );
-    await shard.create(recursive: true);
+  test(
+    'write fails loudly instead of following a pre-planted temp path',
+    () async {
+      final request = _request();
+      final key = cache.keyFor(request);
+      final shard = Directory(
+        p.join(
+          temporaryDirectory.path,
+          'thumbnails',
+          'v1',
+          key.substring(0, 2),
+        ),
+      );
+      await shard.create(recursive: true);
 
-    // The first candidate temp name the write will try.
-    final planted = Link(p.join(shard.path, '.$key.$pid.0.tmp'));
-    final outside = File(p.join(temporaryDirectory.path, 'outside.bin'));
-    const sentinel = <int>[9, 9, 9, 9];
-    await outside.writeAsBytes(sentinel);
-    await planted.create(outside.path);
+      // The first candidate temp name the write will try.
+      final planted = Link(p.join(shard.path, '.$key.$pid.0.tmp'));
+      final outside = File(p.join(temporaryDirectory.path, 'outside.bin'));
+      const sentinel = <int>[9, 9, 9, 9];
+      await outside.writeAsBytes(sentinel);
+      await planted.create(outside.path);
 
-    final written = await cache.write(request, List<int>.filled(40, 3));
+      final written = await cache.write(request, List<int>.filled(40, 3));
 
-    // The planted path was never followed: the outside file is untouched,
-    // the link itself survived, and the entry holds the new bytes.
-    expect(await outside.readAsBytes(), sentinel);
-    expect(FileSystemEntity.isLinkSync(planted.path), isTrue);
-    expect(await written.exists(), isTrue);
-    expect(await written.length(), 40);
-    expect((await cache.read(request))?.path, written.path);
-  });
+      // The planted path was never followed: the outside file is untouched,
+      // the link itself survived, and the entry holds the new bytes.
+      expect(await outside.readAsBytes(), sentinel);
+      expect(FileSystemEntity.isLinkSync(planted.path), isTrue);
+      expect(await written.exists(), isTrue);
+      expect(await written.length(), 40);
+      expect((await cache.read(request))?.path, written.path);
+    },
+  );
 
-  test('trim records delete failures instead of silently losing quota',
-      () async {
-    final tinyCache = ThumbnailDiskCache(
-      directoryResolver: () async => temporaryDirectory,
-      maximumBytes: 20,
-    );
-    final failuresBefore = tinyCache.trimFailures;
-    await tinyCache.write(
-      _request(path: '/library/pinned-a.jpg'),
-      List<int>.filled(16, 1),
-    );
-    await tinyCache.write(
-      _request(path: '/library/pinned-b.jpg'),
-      List<int>.filled(16, 2),
-    );
-    expect(await tinyCache.sizeInBytes(), greaterThan(20));
+  test(
+    'trim records delete failures instead of silently losing quota',
+    () async {
+      final tinyCache = ThumbnailDiskCache(
+        directoryResolver: () async => temporaryDirectory,
+        maximumBytes: 20,
+      );
+      final failuresBefore = tinyCache.trimFailures;
+      await tinyCache.write(
+        _request(path: '/library/pinned-a.jpg'),
+        List<int>.filled(16, 1),
+      );
+      await tinyCache.write(
+        _request(path: '/library/pinned-b.jpg'),
+        List<int>.filled(16, 2),
+      );
+      expect(await tinyCache.sizeInBytes(), greaterThan(20));
 
-    // Make every entry undeletable: eviction must record the failure (in
-    // the diagnostic counter) rather than pretend the quota was enforced.
-    final storage = Directory(
-      p.join(temporaryDirectory.path, 'thumbnails', 'v1'),
-    );
-    await Process.run('chmod', <String>['-R', 'a-w', storage.path]);
-    try {
+      // Make every entry undeletable: eviction must record the failure (in
+      // the diagnostic counter) rather than pretend the quota was enforced.
+      final storage = Directory(
+        p.join(temporaryDirectory.path, 'thumbnails', 'v1'),
+      );
+      await Process.run('chmod', <String>['-R', 'a-w', storage.path]);
+      try {
+        await tinyCache.trim();
+      } finally {
+        await Process.run('chmod', <String>['-R', 'u+w', storage.path]);
+      }
+
+      expect(tinyCache.trimFailures, greaterThan(failuresBefore));
+      expect(await tinyCache.sizeInBytes(), greaterThan(20));
+
+      // Once deletion works again the quota is actually enforced.
       await tinyCache.trim();
-    } finally {
-      await Process.run('chmod', <String>['-R', 'u+w', storage.path]);
-    }
-
-    expect(tinyCache.trimFailures, greaterThan(failuresBefore));
-    expect(await tinyCache.sizeInBytes(), greaterThan(20));
-
-    // Once deletion works again the quota is actually enforced.
-    await tinyCache.trim();
-    expect(await tinyCache.sizeInBytes(), lessThanOrEqualTo(20));
-  });
+      expect(await tinyCache.sizeInBytes(), lessThanOrEqualTo(20));
+    },
+  );
 
   test('trim evicts oldest entries across stat chunks', () async {
     // More than one _sizeStatConcurrency chunk of distinct entries, with
@@ -391,34 +396,36 @@ void main() {
     );
   });
 
-  test('concurrent writes survive concurrent trims without losing data',
-      () async {
-    final roomyCache = ThumbnailDiskCache(
-      directoryResolver: () async => temporaryDirectory,
-      maximumBytes: 1024 * 1024,
-    );
-    final requests = <ThumbnailRequest>[
-      for (var i = 0; i < 30; i++) _request(path: '/library/stress-$i.jpg'),
-    ];
+  test(
+    'concurrent writes survive concurrent trims without losing data',
+    () async {
+      final roomyCache = ThumbnailDiskCache(
+        directoryResolver: () async => temporaryDirectory,
+        maximumBytes: 1024 * 1024,
+      );
+      final requests = <ThumbnailRequest>[
+        for (var i = 0; i < 30; i++) _request(path: '/library/stress-$i.jpg'),
+      ];
 
-    final writes = <Future<File>>[
-      for (var i = 0; i < requests.length; i++)
-        roomyCache.write(requests[i], List<int>.filled(64, i % 256)),
-    ];
-    final trims = <Future<void>>[
-      for (var i = 0; i < 5; i++) roomyCache.trim(),
-    ];
-    final written = await Future.wait(writes);
-    await Future.wait(trims);
+      final writes = <Future<File>>[
+        for (var i = 0; i < requests.length; i++)
+          roomyCache.write(requests[i], List<int>.filled(64, i % 256)),
+      ];
+      final trims = <Future<void>>[
+        for (var i = 0; i < 5; i++) roomyCache.trim(),
+      ];
+      final written = await Future.wait(writes);
+      await Future.wait(trims);
 
-    expect(written, hasLength(requests.length));
-    for (var i = 0; i < requests.length; i++) {
-      final entry = await roomyCache.read(requests[i]);
-      expect(entry, isNotNull, reason: 'missing ${requests[i].path}');
-      expect(entry!.path, written[i].path);
-      expect(await entry.length(), 64);
-    }
-  });
+      expect(written, hasLength(requests.length));
+      for (var i = 0; i < requests.length; i++) {
+        final entry = await roomyCache.read(requests[i]);
+        expect(entry, isNotNull, reason: 'missing ${requests[i].path}');
+        expect(entry!.path, written[i].path);
+        expect(await entry.length(), 64);
+      }
+    },
+  );
 
   test('sizeInBytes sums many entries across stat chunks', () async {
     final roomyCache = ThumbnailDiskCache(

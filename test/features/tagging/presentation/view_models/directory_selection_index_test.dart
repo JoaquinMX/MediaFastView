@@ -12,8 +12,7 @@ void main() {
       expect(index.allPaths, isEmpty);
     });
 
-    test('build exposes the known paths and roots resolve to themselves',
-        () {
+    test('build exposes the known paths and roots resolve to themselves', () {
       const known = {'/Photos', '/Photos/2024', '/Photos/2024/Trips'};
       final index = DirectorySelectionIndex.build(known);
 
@@ -33,20 +32,17 @@ void main() {
         '/Photos/Archive',
       });
 
-      expect(
-        index.subtreeOf('/Photos'),
-        {
-          '/Photos',
-          '/Photos/loose-parent',
-          '/Photos/2024',
-          '/Photos/2024/Trips',
-          '/Photos/Archive',
-        },
-      );
-      expect(
-        index.subtreeOf('/Photos/2024'),
-        {'/Photos/2024', '/Photos/2024/Trips'},
-      );
+      expect(index.subtreeOf('/Photos'), {
+        '/Photos',
+        '/Photos/loose-parent',
+        '/Photos/2024',
+        '/Photos/2024/Trips',
+        '/Photos/Archive',
+      });
+      expect(index.subtreeOf('/Photos/2024'), {
+        '/Photos/2024',
+        '/Photos/2024/Trips',
+      });
     });
 
     test('a partially selected parent still enumerates the full subtree', () {
@@ -58,17 +54,14 @@ void main() {
         '/Photos/2024/Trips',
       });
 
-      expect(
-        index.subtreeOf('/Photos/2024'),
-        {'/Photos/2024', '/Photos/2024/Trips'},
-      );
+      expect(index.subtreeOf('/Photos/2024'), {
+        '/Photos/2024',
+        '/Photos/2024/Trips',
+      });
     });
 
     test('unknown paths enumerate to nothing', () {
-      final index = DirectorySelectionIndex.build({
-        '/Photos',
-        '/Photos/2024',
-      });
+      final index = DirectorySelectionIndex.build({'/Photos', '/Photos/2024'});
 
       expect(index.subtreeOf('/Elsewhere'), isEmpty);
       expect(index.subtreeOf('/Photos/2025'), isEmpty);
@@ -131,26 +124,25 @@ void main() {
       final index = DirectorySelectionIndex.build(known);
 
       Set<String> oldScan(String root) => known
-          .where((candidate) => candidate == root || p.isWithin(root, candidate))
+          .where(
+            (candidate) => candidate == root || p.isWithin(root, candidate),
+          )
           .toSet();
 
       expect(index.subtreeOf('/Photos'), oldScan('/Photos'));
-      expect(
-        index.subtreeOf('/Photos'),
-        {
-          '/Photos',
-          '/Photos/2024/Trips',
-          '/Photos/2024/Trips/Alps',
-          '/Photos/Archive',
-        },
-      );
+      expect(index.subtreeOf('/Photos'), {
+        '/Photos',
+        '/Photos/2024/Trips',
+        '/Photos/2024/Trips/Alps',
+        '/Photos/Archive',
+      });
       // The intermediate gap is unknown, so it enumerates to nothing while
       // the known descendant below it still resolves to itself.
       expect(index.subtreeOf('/Photos/2024'), isEmpty);
-      expect(
-        index.subtreeOf('/Photos/2024/Trips'),
-        {'/Photos/2024/Trips', '/Photos/2024/Trips/Alps'},
-      );
+      expect(index.subtreeOf('/Photos/2024/Trips'), {
+        '/Photos/2024/Trips',
+        '/Photos/2024/Trips/Alps',
+      });
     });
   });
 }

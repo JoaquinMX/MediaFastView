@@ -108,7 +108,13 @@ class MediaGridScreen extends ConsumerStatefulWidget {
 /// caller must pop instead. Pure so the preference-gated navigation decision
 /// is unit-testable without driving a real delete.
 @visibleForTesting
-({String path, String name, String? bookmarkData, List<DirectoryNavigationTarget> siblings, int index})?
+({
+  String path,
+  String name,
+  String? bookmarkData,
+  List<DirectoryNavigationTarget> siblings,
+  int index,
+})?
 siblingNavigationAfterDelete({
   required List<DirectoryNavigationTarget> siblings,
   required int currentIndex,

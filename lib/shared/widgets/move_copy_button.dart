@@ -17,10 +17,7 @@ import 'move_copy_media_action.dart';
 /// drops its `onSelected` callback when its own state is unmounted, so the menu
 /// would appear and the choice would go nowhere.
 class MoveCopyButton extends StatelessWidget {
-  const MoveCopyButton({
-    super.key,
-    required this.media,
-  });
+  const MoveCopyButton({super.key, required this.media});
 
   final MediaEntity media;
 

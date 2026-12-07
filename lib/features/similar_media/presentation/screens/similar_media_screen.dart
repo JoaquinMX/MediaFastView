@@ -38,8 +38,9 @@ class SimilarMediaScreen extends ConsumerStatefulWidget {
 class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
   bool _isDragging = false;
   bool _didStartInitialSource = false;
-  final ValueNotifier<Set<String>> _selection =
-      ValueNotifier<Set<String>>(<String>{});
+  final ValueNotifier<Set<String>> _selection = ValueNotifier<Set<String>>(
+    <String>{},
+  );
   (String?, SimilarMediaMode, int?)? _selectionQueryKey;
 
   List<SimilarMediaMatch>? _cachedMatches;
@@ -50,8 +51,7 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
   SimilarMediaMode? _cachedMode;
   String? _cachedSourcePath;
   int? _cachedRunId;
-  List<SimilarMediaMatch> _cachedDisplayed =
-      const <SimilarMediaMatch>[];
+  List<SimilarMediaMatch> _cachedDisplayed = const <SimilarMediaMatch>[];
   Map<String, int>? _cachedIndexById;
 
   SimilarMediaViewModel get _viewModel =>
@@ -411,10 +411,11 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
   Widget build(BuildContext context) {
     final queryKey = ref.watch(
       similarMediaViewModelProvider.select(
-        (state) =>
-            (state.modes[state.selectedMode]?.query?.source.path,
-            state.selectedMode,
-            state.modes[state.selectedMode]?.runId),
+        (state) => (
+          state.modes[state.selectedMode]?.query?.source.path,
+          state.selectedMode,
+          state.modes[state.selectedMode]?.runId,
+        ),
       ),
     );
     if (_selectionQueryKey != queryKey) {
@@ -429,10 +430,7 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
           builder: (context, ref, _) {
             ref.watch(
               similarMediaViewModelProvider.select(
-                (state) => (
-                  state.source,
-                  state.isShowingHistory,
-                ),
+                (state) => (state.source, state.isShowingHistory),
               ),
             );
             final canGoBack = ref
@@ -492,10 +490,7 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
               final progressComplete = ref.watch(
                 similarMediaViewModelProvider.select(
                   (state) =>
-                      state
-                          .modes[state.selectedMode]
-                          ?.progress
-                          .isComplete ??
+                      state.modes[state.selectedMode]?.progress.isComplete ??
                       false,
                 ),
               );
@@ -508,7 +503,8 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
               );
               final resultLimit = ref.watch(
                 similarMediaViewModelProvider.select(
-                  (state) => state.modes[state.selectedMode]?.query?.resultLimit,
+                  (state) =>
+                      state.modes[state.selectedMode]?.query?.resultLimit,
                 ),
               );
               final displayed = _displayedFor(
@@ -549,8 +545,7 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
                               ),
                               source: 'Similar Media',
                               displayedResults: selection.isEmpty,
-                              partialResults:
-                                  !progressComplete || hasIssues,
+                              partialResults: !progressComplete || hasIssues,
                               resultLimit: resultLimit ?? 100,
                             ),
                           ),
@@ -696,9 +691,7 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
                 final isHistorySnapshot = ref.watch(
                   similarMediaViewModelProvider.select(
                     (state) =>
-                        state
-                            .modes[state.selectedMode]
-                            ?.isHistorySnapshot ??
+                        state.modes[state.selectedMode]?.isHistorySnapshot ??
                         false,
                   ),
                 );
@@ -765,9 +758,7 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
                   ),
                 );
                 final source = ref.watch(
-                  similarMediaViewModelProvider.select(
-                    (state) => state.source,
-                  ),
+                  similarMediaViewModelProvider.select((state) => state.source),
                 );
                 final phase = ref.watch(
                   similarMediaViewModelProvider.select(
@@ -809,14 +800,10 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
     return Consumer(
       builder: (context, ref, _) {
         final mode = ref.watch(
-          similarMediaViewModelProvider.select(
-            (state) => state.selectedMode,
-          ),
+          similarMediaViewModelProvider.select((state) => state.selectedMode),
         );
         final filter = ref.watch(
-          similarMediaViewModelProvider.select(
-            (state) => state.displayFilter,
-          ),
+          similarMediaViewModelProvider.select((state) => state.displayFilter),
         );
         final isHistorySnapshot = ref.watch(
           similarMediaViewModelProvider.select(
@@ -842,7 +829,8 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
             const SizedBox(height: 12),
             SimilarMediaFilterBar(
               filter: filter,
-              onChanged: (value) => unawaited(_viewModel.setDisplayFilter(value)),
+              onChanged: (value) =>
+                  unawaited(_viewModel.setDisplayFilter(value)),
             ),
             const SizedBox(height: 6),
             Text(
@@ -867,8 +855,7 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
         );
         final progress = ref.watch(
           similarMediaViewModelProvider.select(
-            (state) =>
-                state.modes[state.selectedMode]?.progress,
+            (state) => state.modes[state.selectedMode]?.progress,
           ),
         );
         final query = ref.watch(
@@ -884,8 +871,7 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
         );
         final isBusy = ref.watch(
           similarMediaViewModelProvider.select(
-            (state) =>
-                state.modes[state.selectedMode]?.isBusy ?? false,
+            (state) => state.modes[state.selectedMode]?.isBusy ?? false,
           ),
         );
         final matchCount = ref.watch(
@@ -910,12 +896,14 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
           SimilarMediaModePhase.running => _modeStatus(
             query?.mode ?? SimilarMediaMode.visual,
           ),
-          SimilarMediaModePhase.stopped => isHistorySnapshot
-              ? 'History snapshot · Partial results'
-              : 'Search stopped · Results kept',
-          SimilarMediaModePhase.complete => isHistorySnapshot
-              ? 'History snapshot · Search complete'
-              : 'Search complete',
+          SimilarMediaModePhase.stopped =>
+            isHistorySnapshot
+                ? 'History snapshot · Partial results'
+                : 'Search stopped · Results kept',
+          SimilarMediaModePhase.complete =>
+            isHistorySnapshot
+                ? 'History snapshot · Search complete'
+                : 'Search complete',
           SimilarMediaModePhase.failed => 'Search needs attention',
           SimilarMediaModePhase.idle => 'Ready to search',
         };
@@ -942,7 +930,8 @@ class _SimilarMediaScreenState extends ConsumerState<SimilarMediaScreen> {
                         onPressed: () => Navigator.maybePop(context),
                         child: const Text('Run in background'),
                       ),
-                    ] else if (effectivePhase == SimilarMediaModePhase.stopped &&
+                    ] else if (effectivePhase ==
+                            SimilarMediaModePhase.stopped &&
                         !isHistorySnapshot)
                       FilledButton.tonalIcon(
                         onPressed: () {

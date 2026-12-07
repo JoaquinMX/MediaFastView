@@ -445,8 +445,7 @@ List<TagDirectoryContent> _collectDirectoriesFromSections(
         if (media == null) {
           continue;
         }
-        if (excludedSet.isNotEmpty &&
-            media.tagIds.any(excludedSet.contains)) {
+        if (excludedSet.isNotEmpty && media.tagIds.any(excludedSet.contains)) {
           continue;
         }
         (kept ??= <String>[]).add(mediaId);
@@ -547,16 +546,11 @@ void _openDirectoryFullScreen(
 
 void _startSlideshow(BuildContext context, List<MediaEntity> media) {
   Navigator.of(context).push(
-    MaterialPageRoute(
-      builder: (context) => SlideshowScreen(mediaList: media),
-    ),
+    MaterialPageRoute(builder: (context) => SlideshowScreen(mediaList: media)),
   );
 }
 
-Future<void> _assignTagsToSelection(
-  BuildContext context,
-  WidgetRef ref,
-) async {
+Future<void> _assignTagsToSelection(BuildContext context, WidgetRef ref) async {
   final viewModel = ref.read(tagsViewModelProvider.notifier);
   final count = viewModel.selectedMedia().length;
 
@@ -635,7 +629,9 @@ SavedFilterEntity? _appliedFilter(WidgetRef ref) {
     return null;
   }
   final filters = ref.read(savedFiltersProvider).valueOrNull ?? const [];
-  return filters.where((filter) => filter.id == state.appliedFilterId).firstOrNull;
+  return filters
+      .where((filter) => filter.id == state.appliedFilterId)
+      .firstOrNull;
 }
 
 /// The bookmark menu: save the current query, or update the one applied.
@@ -650,10 +646,7 @@ Future<void> _showSavedFilterMenu(BuildContext context, WidgetRef ref) async {
     items: [
       const PopupMenuItem(value: 'save', child: Text('Save current filter…')),
       if (applied != null && isModified)
-        PopupMenuItem(
-          value: 'update',
-          child: Text('Update "${applied.name}"'),
-        ),
+        PopupMenuItem(value: 'update', child: Text('Update "${applied.name}"')),
     ],
   );
 
@@ -741,7 +734,9 @@ void _applySavedFilter(
   WidgetRef ref,
   SavedFilterEntity filter,
 ) {
-  final result = ref.read(tagsViewModelProvider.notifier).applySavedFilter(filter);
+  final result = ref
+      .read(tagsViewModelProvider.notifier)
+      .applySavedFilter(filter);
 
   if (result.isIntact) {
     return;
@@ -775,9 +770,9 @@ Future<void> _handleSavedFilterAction(
         existing: filter,
       );
       if (renamed != null && context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Renamed to "${renamed.name}"')),
-        );
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Renamed to "${renamed.name}"')));
       }
     case SavedFilterAction.delete:
       await _deleteSavedFilter(context, ref, filter);
@@ -1052,13 +1047,15 @@ class _TagsAppBar extends ConsumerWidget implements PreferredSizeWidget {
           MenuAnchor(
             menuChildren: [
               MenuItemButton(
-                onPressed: () =>
-                    unawaited(_transferSelection(context, ref, TransferMode.move)),
+                onPressed: () => unawaited(
+                  _transferSelection(context, ref, TransferMode.move),
+                ),
                 child: const Text('Move to…'),
               ),
               MenuItemButton(
-                onPressed: () =>
-                    unawaited(_transferSelection(context, ref, TransferMode.copy)),
+                onPressed: () => unawaited(
+                  _transferSelection(context, ref, TransferMode.copy),
+                ),
                 child: const Text('Copy to…'),
               ),
             ],
@@ -1113,10 +1110,10 @@ class _TagsBody extends ConsumerWidget {
       2 => const _TagsEmptyView(),
       3 => const _TagsErrorView(),
       _ => _TagsLoadedBody(
-          searchQuery: searchQuery,
-          searchController: searchController,
-          mediaItemKeys: mediaItemKeys,
-        ),
+        searchQuery: searchQuery,
+        searchController: searchController,
+        mediaItemKeys: mediaItemKeys,
+      ),
     };
   }
 }
@@ -1433,9 +1430,8 @@ class _TagsLoadedBodyState extends ConsumerState<_TagsLoadedBody> {
       builder: (context, ref, child) {
         final selection = ref.watch(
           tagsViewModelProvider.select(
-            (state) => state is TagsLoaded
-                ? state.selectedMediaIds
-                : const <String>{},
+            (state) =>
+                state is TagsLoaded ? state.selectedMediaIds : const <String>{},
           ),
         );
         final isSelectionMode = ref.watch(
@@ -1470,10 +1466,7 @@ class _TagsLoadedBodyState extends ConsumerState<_TagsLoadedBody> {
     );
   }
 
-  Widget _buildDirectoryFilter(
-    _TagsFilterView view,
-    _TagsFilterDeps deps,
-  ) {
+  Widget _buildDirectoryFilter(_TagsFilterView view, _TagsFilterDeps deps) {
     if (view.directoryTree.isEmpty) {
       return const SizedBox.shrink();
     }
@@ -1662,10 +1655,7 @@ class _TagsLoadedBodyState extends ConsumerState<_TagsLoadedBody> {
     );
   }
 
-  Widget _buildSelectionSummary(
-    _TagsFilterView view,
-    _TagsFilterDeps deps,
-  ) {
+  Widget _buildSelectionSummary(_TagsFilterView view, _TagsFilterDeps deps) {
     final theme = Theme.of(context);
     final aggregatedMedia = view.filteredMedia;
     final filterMode = deps.filterMode;

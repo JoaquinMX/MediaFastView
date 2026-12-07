@@ -688,20 +688,23 @@ void main() {
       for (final id in ids) DirectoryNavigationTarget(path: '/$id', name: id),
     ];
 
-    test('first of three navigates to the next sibling and drops the deleted', () {
-      final target = siblingNavigationAfterDelete(
-        siblings: siblingsOf(['a', 'b', 'c']),
-        currentIndex: 0,
-      );
-      expect(target, isNotNull);
-      expect(target!.path, '/b');
-      expect(target.name, 'b');
-      expect(
-        target.siblings.map((sibling) => sibling.path).toList(),
-        ['/b', '/c'],
-      );
-      expect(target.index, 0);
-    });
+    test(
+      'first of three navigates to the next sibling and drops the deleted',
+      () {
+        final target = siblingNavigationAfterDelete(
+          siblings: siblingsOf(['a', 'b', 'c']),
+          currentIndex: 0,
+        );
+        expect(target, isNotNull);
+        expect(target!.path, '/b');
+        expect(target.name, 'b');
+        expect(target.siblings.map((sibling) => sibling.path).toList(), [
+          '/b',
+          '/c',
+        ]);
+        expect(target.index, 0);
+      },
+    );
 
     test('middle navigates to the next sibling with a remapped index', () {
       final target = siblingNavigationAfterDelete(
@@ -710,10 +713,11 @@ void main() {
       );
       expect(target, isNotNull);
       expect(target!.path, '/c');
-      expect(
-        target.siblings.map((sibling) => sibling.path).toList(),
-        ['/a', '/c', '/d'],
-      );
+      expect(target.siblings.map((sibling) => sibling.path).toList(), [
+        '/a',
+        '/c',
+        '/d',
+      ]);
       expect(target.index, 1);
     });
 
@@ -724,10 +728,10 @@ void main() {
       );
       expect(target, isNotNull);
       expect(target!.path, '/b');
-      expect(
-        target.siblings.map((sibling) => sibling.path).toList(),
-        ['/a', '/b'],
-      );
+      expect(target.siblings.map((sibling) => sibling.path).toList(), [
+        '/a',
+        '/b',
+      ]);
       expect(target.index, 1);
     });
 
@@ -738,10 +742,7 @@ void main() {
       );
       expect(target, isNotNull);
       expect(target!.path, '/b');
-      expect(
-        target.siblings.map((sibling) => sibling.path).toList(),
-        ['/b'],
-      );
+      expect(target.siblings.map((sibling) => sibling.path).toList(), ['/b']);
       expect(target.index, 0);
     });
 
@@ -752,10 +753,7 @@ void main() {
       );
       expect(target, isNotNull);
       expect(target!.path, '/a');
-      expect(
-        target.siblings.map((sibling) => sibling.path).toList(),
-        ['/a'],
-      );
+      expect(target.siblings.map((sibling) => sibling.path).toList(), ['/a']);
       expect(target.index, 0);
     });
 

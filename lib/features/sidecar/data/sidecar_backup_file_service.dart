@@ -32,8 +32,7 @@ class FilePickerSidecarBackupFileService implements SidecarBackupFileService {
 
   final List<int> Function(String contents)? _encodeUtf8;
 
-  List<int> _encode(String contents) =>
-      (_encodeUtf8 ?? utf8.encode)(contents);
+  List<int> _encode(String contents) => (_encodeUtf8 ?? utf8.encode)(contents);
 
   @override
   Future<bool> saveBackup(

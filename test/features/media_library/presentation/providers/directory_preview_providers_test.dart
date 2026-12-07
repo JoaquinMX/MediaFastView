@@ -1137,9 +1137,11 @@ void main() {
       // cancelled build until all four are gone and fresh builds queue
       // forever; this fails loudly via the timeout below instead.
       final contents = <String, List<FileSystemEntity>>{
-        for (var index = 0;
-            index < directoryPreviewCatalogMaxConcurrency;
-            index += 1)
+        for (
+          var index = 0;
+          index < directoryPreviewCatalogMaxConcurrency;
+          index += 1
+        )
           '/tmp/catalog-cancel-$index': <FileSystemEntity>[
             File('/tmp/catalog-cancel-$index/one.jpg'),
           ],
@@ -1153,15 +1155,20 @@ void main() {
       );
       addTearDown(container.dispose);
 
-      for (var index = 0;
-          index < directoryPreviewCatalogMaxConcurrency;
-          index += 1) {
+      for (
+        var index = 0;
+        index < directoryPreviewCatalogMaxConcurrency;
+        index += 1
+      ) {
         final provider = directoryPreviewCatalogProvider(
           _query('/tmp/catalog-cancel-$index'),
         );
-        final subscription = container.listen<
-          AsyncValue<DirectoryPreviewCatalog>
-        >(provider, (_, __) {}, fireImmediately: true);
+        final subscription = container
+            .listen<AsyncValue<DirectoryPreviewCatalog>>(
+              provider,
+              (_, __) {},
+              fireImmediately: true,
+            );
         final stale = container.read(provider.future);
         // Cancel the in-flight build after its permit handover.
         container.invalidate(provider);

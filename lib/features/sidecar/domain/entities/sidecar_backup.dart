@@ -58,9 +58,7 @@ class SidecarBackupRoot {
           manifestJson is! Map) {
         return null;
       }
-      final manifest = SidecarManifest.fromJson(
-        asStringKeyedMap(manifestJson),
-      );
+      final manifest = SidecarManifest.fromJson(asStringKeyedMap(manifestJson));
       if (manifest == null ||
           manifest.files.keys.any((fileName) => !_isSafeFileName(fileName))) {
         return null;
@@ -142,9 +140,7 @@ class SidecarBackup {
       if (rootJson is! Map) {
         return null;
       }
-      final root = SidecarBackupRoot.fromJson(
-        asStringKeyedMap(rootJson),
-      );
+      final root = SidecarBackupRoot.fromJson(asStringKeyedMap(rootJson));
       if (root == null) {
         return null;
       }

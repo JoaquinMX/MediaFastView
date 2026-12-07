@@ -106,20 +106,18 @@ Future<void> _seed(
   await isar.writeTxn(() => history.putAll(_targetRows()));
   final dismissals = isar.collection<DismissedDuplicateGroupCollection>();
   await isar.writeTxn(
-    () => dismissals.putAll(
-      <DismissedDuplicateGroupCollection>[
-        for (final signature in unrelatedDismissals)
-          DismissedDuplicateGroupCollection(
-            signature: signature,
-            dismissedAt: DateTime.utc(2025, 1, 2),
-          ),
-        for (final signature in requestedSignatures.take(150))
-          DismissedDuplicateGroupCollection(
-            signature: signature,
-            dismissedAt: DateTime.utc(2025, 5, 5),
-          ),
-      ],
-    ),
+    () => dismissals.putAll(<DismissedDuplicateGroupCollection>[
+      for (final signature in unrelatedDismissals)
+        DismissedDuplicateGroupCollection(
+          signature: signature,
+          dismissedAt: DateTime.utc(2025, 1, 2),
+        ),
+      for (final signature in requestedSignatures.take(150))
+        DismissedDuplicateGroupCollection(
+          signature: signature,
+          dismissedAt: DateTime.utc(2025, 5, 5),
+        ),
+    ]),
   );
 }
 
@@ -169,165 +167,154 @@ void main() {
   });
 
   for (final total in <int>[10000, 100000]) {
-    test(
-      'scoped profile read+clear scales at $total rows',
-      () async {
-        final directory = await Directory.systemTemp.createTemp(
-          'duplicate-query-bench-$total-',
+    test('scoped profile read+clear scales at $total rows', () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'duplicate-query-bench-$total-',
+      );
+      final database = IsarDatabase(
+        schemas: _schemas,
+        name: 'query_bench_$total',
+        directoryResolver: () async => directory,
+      );
+      await database.open();
+      addTearDown(() async {
+        await database.close();
+        await directory.delete(recursive: true);
+      });
+
+      final requestedSignatures = List<String>.generate(
+        200,
+        (i) => 'requested-bench-$i',
+        growable: false,
+      );
+      final unrelatedDismissals = List<String>.generate(
+        2000,
+        (i) => 'unrelated-dismissal-$i',
+        growable: false,
+      );
+      await _seed(
+        database,
+        unrelatedRows: total - _targetSessions,
+        unrelatedDismissals: unrelatedDismissals,
+        requestedSignatures: requestedSignatures,
+      );
+      final stored = await database.instance
+          .collection<ImageLookupHistoryCollection>()
+          .count();
+      expect(stored, total);
+
+      final history = IsarImageLookupHistoryDataSource(database);
+      final collection = database.instance
+          .collection<ImageLookupHistoryCollection>();
+      final dismissals = IsarDismissedGroupDataSource(database);
+      final lookup = dismissals as DismissedGroupLookupDataSource;
+
+      Future<void> restoreTargets() async {
+        await database.instance.writeTxn(
+          () => collection.putAll(_targetRows()),
         );
-        final database = IsarDatabase(
-          schemas: _schemas,
-          name: 'query_bench_$total',
-          directoryResolver: () async => directory,
-        );
-        await database.open();
-        addTearDown(() async {
-          await database.close();
-          await directory.delete(recursive: true);
-        });
+      }
 
-        final requestedSignatures = List<String>.generate(
-          200,
-          (i) => 'requested-bench-$i',
-          growable: false,
-        );
-        final unrelatedDismissals = List<String>.generate(
-          2000,
-          (i) => 'unrelated-dismissal-$i',
-          growable: false,
-        );
-        await _seed(
-          database,
-          unrelatedRows: total - _targetSessions,
-          unrelatedDismissals: unrelatedDismissals,
-          requestedSignatures: requestedSignatures,
-        );
-        final stored = await database.instance
-            .collection<ImageLookupHistoryCollection>()
-            .count();
-        expect(stored, total);
+      Future<double> timeScopedReadClear() async {
+        final stopwatch = Stopwatch()..start();
+        final rows = await history.getForProfile(_targetProfile);
+        expect(rows, hasLength(_targetSessions));
+        await history.clearProfile(_targetProfile);
+        stopwatch.stop();
+        expect(await history.getForProfile(_targetProfile), isEmpty);
+        return stopwatch.elapsedMicroseconds.toDouble();
+      }
 
-        final history = IsarImageLookupHistoryDataSource(database);
-        final collection = database.instance
-            .collection<ImageLookupHistoryCollection>();
-        final dismissals = IsarDismissedGroupDataSource(database);
-        final lookup = dismissals as DismissedGroupLookupDataSource;
+      Future<double> timeBaselineReadClear() async {
+        final isar = database.instance;
+        final stopwatch = Stopwatch()..start();
+        final rows = await _baselineRead(collection);
+        expect(rows, hasLength(_targetSessions));
+        await _baselineClear(isar, collection);
+        stopwatch.stop();
+        expect(await _baselineRead(collection), isEmpty);
+        return stopwatch.elapsedMicroseconds.toDouble();
+      }
 
-        Future<void> restoreTargets() async {
-          await database.instance.writeTxn(
-            () => collection.putAll(_targetRows()),
-          );
+      var peakRss = ProcessInfo.currentRss;
+      void sampleRss() {
+        final rss = ProcessInfo.currentRss;
+        if (rss > peakRss) {
+          peakRss = rss;
         }
+      }
 
-        Future<double> timeScopedReadClear() async {
-          final stopwatch = Stopwatch()..start();
-          final rows = await history.getForProfile(_targetProfile);
-          expect(rows, hasLength(_targetSessions));
-          await history.clearProfile(_targetProfile);
-          stopwatch.stop();
-          expect(await history.getForProfile(_targetProfile), isEmpty);
-          return stopwatch.elapsedMicroseconds.toDouble();
-        }
+      for (var i = 0; i < _warmups; i++) {
+        await timeScopedReadClear();
+        sampleRss();
+        await restoreTargets();
+        await timeBaselineReadClear();
+        sampleRss();
+        await restoreTargets();
+      }
+      final scopedSamples = <double>[];
+      final baselineSamples = <double>[];
+      for (var i = 0; i < _reps; i++) {
+        scopedSamples.add(await timeScopedReadClear());
+        sampleRss();
+        await restoreTargets();
+        baselineSamples.add(await timeBaselineReadClear());
+        sampleRss();
+        await restoreTargets();
+      }
 
-        Future<double> timeBaselineReadClear() async {
-          final isar = database.instance;
-          final stopwatch = Stopwatch()..start();
-          final rows = await _baselineRead(collection);
-          expect(rows, hasLength(_targetSessions));
-          await _baselineClear(isar, collection);
-          stopwatch.stop();
-          expect(
-            await _baselineRead(collection),
-            isEmpty,
-          );
-          return stopwatch.elapsedMicroseconds.toDouble();
-        }
+      final scopedMedian = _median(scopedSamples);
+      final baselineMedian = _median(baselineSamples);
+      final reduction = (baselineMedian - scopedMedian) / baselineMedian;
+      // ignore: avoid_print
+      print(
+        'BENCHMARK total=$total targetSessions=$_targetSessions '
+        'scopedReadClearMedianUs=${scopedMedian.toStringAsFixed(0)} '
+        'baselineReadClearMedianUs=${baselineMedian.toStringAsFixed(0)} '
+        'reduction=${reduction.toStringAsFixed(3)} '
+        'peakRssMb=${(peakRss / 1048576).toStringAsFixed(1)}',
+      );
 
-        var peakRss = ProcessInfo.currentRss;
-        void sampleRss() {
-          final rss = ProcessInfo.currentRss;
-          if (rss > peakRss) {
-            peakRss = rss;
-          }
-        }
+      // Scoped dismissal probes (same revision): bounded lookups vs the
+      // full-table read. Reported; no gate beyond correctness.
+      for (var i = 0; i < _warmups; i++) {
+        await lookup.getMatchingSignatures(requestedSignatures);
+        await dismissals.getSignatures();
+      }
+      final scopedDismissalSamples = <double>[];
+      final fullDismissalSamples = <double>[];
+      for (var i = 0; i < _reps; i++) {
+        var stopwatch = Stopwatch()..start();
+        final matched = await lookup.getMatchingSignatures(requestedSignatures);
+        stopwatch.stop();
+        expect(matched, hasLength(150));
+        scopedDismissalSamples.add(stopwatch.elapsedMicroseconds.toDouble());
+        stopwatch = Stopwatch()..start();
+        final all = await dismissals.getSignatures();
+        stopwatch.stop();
+        expect(all, hasLength(unrelatedDismissals.length + 150));
+        fullDismissalSamples.add(stopwatch.elapsedMicroseconds.toDouble());
+        sampleRss();
+      }
+      // ignore: avoid_print
+      print(
+        'BENCHMARK total=$total requestedSignatures=${requestedSignatures.length} '
+        'scopedDismissalMedianUs='
+        '${_median(scopedDismissalSamples).toStringAsFixed(0)} '
+        'fullDismissalMedianUs='
+        '${_median(fullDismissalSamples).toStringAsFixed(0)} '
+        'peakRssMb=${(peakRss / 1048576).toStringAsFixed(1)}',
+      );
 
-        for (var i = 0; i < _warmups; i++) {
-          await timeScopedReadClear();
-          sampleRss();
-          await restoreTargets();
-          await timeBaselineReadClear();
-          sampleRss();
-          await restoreTargets();
-        }
-        final scopedSamples = <double>[];
-        final baselineSamples = <double>[];
-        for (var i = 0; i < _reps; i++) {
-          scopedSamples.add(await timeScopedReadClear());
-          sampleRss();
-          await restoreTargets();
-          baselineSamples.add(await timeBaselineReadClear());
-          sampleRss();
-          await restoreTargets();
-        }
-
-        final scopedMedian = _median(scopedSamples);
-        final baselineMedian = _median(baselineSamples);
-        final reduction = (baselineMedian - scopedMedian) / baselineMedian;
-        // ignore: avoid_print
-        print(
-          'BENCHMARK total=$total targetSessions=$_targetSessions '
-          'scopedReadClearMedianUs=${scopedMedian.toStringAsFixed(0)} '
-          'baselineReadClearMedianUs=${baselineMedian.toStringAsFixed(0)} '
-          'reduction=${reduction.toStringAsFixed(3)} '
-          'peakRssMb=${(peakRss / 1048576).toStringAsFixed(1)}',
-        );
-
-        // Scoped dismissal probes (same revision): bounded lookups vs the
-        // full-table read. Reported; no gate beyond correctness.
-        for (var i = 0; i < _warmups; i++) {
-          await lookup.getMatchingSignatures(requestedSignatures);
-          await dismissals.getSignatures();
-        }
-        final scopedDismissalSamples = <double>[];
-        final fullDismissalSamples = <double>[];
-        for (var i = 0; i < _reps; i++) {
-          var stopwatch = Stopwatch()..start();
-          final matched = await lookup.getMatchingSignatures(
-            requestedSignatures,
-          );
-          stopwatch.stop();
-          expect(matched, hasLength(150));
-          scopedDismissalSamples.add(
-            stopwatch.elapsedMicroseconds.toDouble(),
-          );
-          stopwatch = Stopwatch()..start();
-          final all = await dismissals.getSignatures();
-          stopwatch.stop();
-          expect(all, hasLength(unrelatedDismissals.length + 150));
-          fullDismissalSamples.add(stopwatch.elapsedMicroseconds.toDouble());
-          sampleRss();
-        }
-        // ignore: avoid_print
-        print(
-          'BENCHMARK total=$total requestedSignatures=${requestedSignatures.length} '
-          'scopedDismissalMedianUs='
-          '${_median(scopedDismissalSamples).toStringAsFixed(0)} '
-          'fullDismissalMedianUs='
-          '${_median(fullDismissalSamples).toStringAsFixed(0)} '
-          'peakRssMb=${(peakRss / 1048576).toStringAsFixed(1)}',
-        );
-
-        expect(
-          reduction,
-          greaterThanOrEqualTo(0.5),
-          reason:
-              'Scoped profile read+clear must be >=50% faster than the '
-              'full-read baseline at $total rows '
-              '(scoped=${scopedMedian.toStringAsFixed(0)}us, '
-              'baseline=${baselineMedian.toStringAsFixed(0)}us).',
-        );
-      },
-      timeout: const Timeout(Duration(minutes: 10)),
-    );
+      expect(
+        reduction,
+        greaterThanOrEqualTo(0.5),
+        reason:
+            'Scoped profile read+clear must be >=50% faster than the '
+            'full-read baseline at $total rows '
+            '(scoped=${scopedMedian.toStringAsFixed(0)}us, '
+            'baseline=${baselineMedian.toStringAsFixed(0)}us).',
+      );
+    }, timeout: const Timeout(Duration(minutes: 10)));
   }
 }

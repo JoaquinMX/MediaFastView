@@ -233,7 +233,8 @@ class ReconcileTransferredMediaUseCase {
         );
       }
     }
-    final stat = destStat ?? _SyntheticStat(transfer.size, transfer.lastModified);
+    final stat =
+        destStat ?? _SyntheticStat(transfer.size, transfer.lastModified);
 
     final newId = generateMediaIdFromMetadata(
       size: stat.size,
@@ -402,11 +403,7 @@ class ReconcileTransferredMediaUseCase {
     var completedPages = 0;
     try {
       await for (final page in _descendantPages(oldPath)) {
-        for (
-          var start = 0;
-          start < page.length;
-          start += descendantPageSize
-        ) {
+        for (var start = 0; start < page.length; start += descendantPageSize) {
           final end = (start + descendantPageSize).clamp(0, page.length);
           final chunk = page.sublist(start, end);
           final directoryIds = await _mediaDataSource.movedDirectoryIds(
@@ -744,9 +741,7 @@ class ReconcileTransferredMediaUseCase {
         'Could not open security scope for the destination; aborting the '
         'reconcile: $e',
       );
-      throw StateError(
-        'Could not open security scope for the destination: $e',
-      );
+      throw StateError('Could not open security scope for the destination: $e');
     }
   }
 

@@ -8,9 +8,8 @@ import '../../../media_library/data/models/tag_model.dart';
 import 'tag_collection.dart';
 
 /// Signature for building a [TagCollectionStore] bound to an [IsarDatabase].
-typedef TagCollectionStoreBuilder = TagCollectionStore Function(
-  IsarDatabase database,
-);
+typedef TagCollectionStoreBuilder =
+    TagCollectionStore Function(IsarDatabase database);
 
 /// Provides CRUD access to [TagCollection] entries and resolves tag assignments
 /// for directories and media stored in Isar.
@@ -21,10 +20,10 @@ class IsarTagDataSource {
     TagCollectionStoreBuilder? tagStoreBuilder,
     DirectoryCollectionStoreBuilder? directoryStoreBuilder,
     MediaCollectionStoreBuilder? mediaStoreBuilder,
-  })  : _tagStoreBuilder = tagStoreBuilder ?? _defaultTagStoreBuilder,
-        _directoryStoreBuilder =
-            directoryStoreBuilder ?? _defaultDirectoryStoreBuilder,
-        _mediaStoreBuilder = mediaStoreBuilder ?? _defaultMediaStoreBuilder;
+  }) : _tagStoreBuilder = tagStoreBuilder ?? _defaultTagStoreBuilder,
+       _directoryStoreBuilder =
+           directoryStoreBuilder ?? _defaultDirectoryStoreBuilder,
+       _mediaStoreBuilder = mediaStoreBuilder ?? _defaultMediaStoreBuilder;
 
   final IsarDatabase _database;
 
@@ -36,8 +35,9 @@ class IsarTagDataSource {
   final MediaCollectionStoreBuilder _mediaStoreBuilder;
 
   late final TagCollectionStore _tagStore = _tagStoreBuilder(_database);
-  late final DirectoryCollectionStore _directoryStore =
-      _directoryStoreBuilder(_database);
+  late final DirectoryCollectionStore _directoryStore = _directoryStoreBuilder(
+    _database,
+  );
   late final MediaCollectionStore _mediaStore = _mediaStoreBuilder(_database);
 
   /// Retrieves this profile's tags.

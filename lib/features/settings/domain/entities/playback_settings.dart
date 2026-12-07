@@ -10,9 +10,9 @@ class PlaybackSettings {
   });
 
   const PlaybackSettings.initial()
-      : autoplayVideos = false,
-        loopVideos = false,
-        startMuted = false;
+    : autoplayVideos = false,
+      loopVideos = false,
+      startMuted = false;
 
   final bool autoplayVideos;
   final bool loopVideos;
@@ -40,6 +40,5 @@ class PlaybackSettings {
   }
 
   @override
-  int get hashCode =>
-      Object.hash(autoplayVideos, loopVideos, startMuted);
+  int get hashCode => Object.hash(autoplayVideos, loopVideos, startMuted);
 }

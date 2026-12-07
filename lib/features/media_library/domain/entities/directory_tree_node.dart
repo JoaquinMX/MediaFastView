@@ -70,12 +70,12 @@ class DirectoryTreeNode {
 
   @override
   int get hashCode => Object.hash(
-        path,
-        name,
-        directMediaCount,
-        totalMediaCount,
-        Object.hashAll(children),
-      );
+    path,
+    name,
+    directMediaCount,
+    totalMediaCount,
+    Object.hashAll(children),
+  );
 
   @override
   String toString() =>

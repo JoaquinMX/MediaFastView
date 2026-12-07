@@ -180,83 +180,77 @@ void main() {
     skip: canRun ? false : 'Requires the bundled macOS Isar core.',
   );
 
-  test(
-    'catalog path and root matching preserve case',
-    () async {
-      final Directory directory = await Directory.systemTemp.createTemp(
-        'collections-catalog-case-',
-      );
-      final IsarDatabase database = IsarDatabase(
-        schemas: isarCollectionSchemas,
-        name: 'catalog_case_${DateTime.now().microsecondsSinceEpoch}',
-        directoryResolver: () async => directory,
-      );
-      await database.open();
-      addTearDown(() async {
-        await database.close();
-        await directory.delete(recursive: true);
-      });
-      final Isar isar = database.instance;
-      await isar.writeTxn(() async {
-        await isar.collection<DirectoryCollection>().putAll(
-          <DirectoryCollection>[
-            _root('upper-root', '/library/Album', const <String>['profile-a']),
-          ],
-        );
-        await isar.collection<MediaCollection>().put(
-          _media(
-            mediaId: 'upper-file',
-            path: '/library/Album/photo.jpg',
-            directoryId: 'upper-root',
-          ),
-        );
-      });
-
-      final IsarLibraryMediaCatalog catalog = IsarLibraryMediaCatalog(database);
-      addTearDown(catalog.dispose);
-      final LibraryMediaPage upperRoot = await catalog.pageVisibleMedia(
-        profileId: 'profile-a',
-        rootDirectoryIds: const <String>['upper-root'],
-      );
-      expect(upperRoot.assets.map((asset) => asset.path), <String>[
-        '/library/Album/photo.jpg',
+  test('catalog path and root matching preserve case', () async {
+    final Directory directory = await Directory.systemTemp.createTemp(
+      'collections-catalog-case-',
+    );
+    final IsarDatabase database = IsarDatabase(
+      schemas: isarCollectionSchemas,
+      name: 'catalog_case_${DateTime.now().microsecondsSinceEpoch}',
+      directoryResolver: () async => directory,
+    );
+    await database.open();
+    addTearDown(() async {
+      await database.close();
+      await directory.delete(recursive: true);
+    });
+    final Isar isar = database.instance;
+    await isar.writeTxn(() async {
+      await isar.collection<DirectoryCollection>().putAll(<DirectoryCollection>[
+        _root('upper-root', '/library/Album', const <String>['profile-a']),
       ]);
-
-      await isar.writeTxn(() async {
-        final root = await isar.collection<DirectoryCollection>().get(
-          computeDirectoryCollectionId('upper-root'),
-        );
-        root!.path = '/library/album';
-        await isar.collection<DirectoryCollection>().put(root);
-      });
-      final LibraryMediaPage lowerRoot = await catalog.pageVisibleMedia(
-        profileId: 'profile-a',
-        rootDirectoryIds: const <String>['upper-root'],
-      );
-      expect(lowerRoot.assets, isEmpty);
-      await isar.writeTxn(() async {
-        final root = await isar.collection<DirectoryCollection>().get(
-          computeDirectoryCollectionId('upper-root'),
-        );
-        root!.path = '/library/Album';
-        await isar.collection<DirectoryCollection>().put(root);
-      });
-
-      final Map<String, LibraryCatalogAsset> exact = await catalog.resolvePaths(
-        profileId: 'profile-a',
-        paths: const <String>['/library/Album/photo.jpg'],
-      );
-      expect(exact.values.single.path, '/library/Album/photo.jpg');
-      expect(
-        await catalog.resolvePaths(
-          profileId: 'profile-a',
-          paths: const <String>['/library/album/photo.jpg'],
+      await isar.collection<MediaCollection>().put(
+        _media(
+          mediaId: 'upper-file',
+          path: '/library/Album/photo.jpg',
+          directoryId: 'upper-root',
         ),
-        isEmpty,
       );
-    },
-    skip: canRun ? false : 'Requires the bundled macOS Isar core.',
-  );
+    });
+
+    final IsarLibraryMediaCatalog catalog = IsarLibraryMediaCatalog(database);
+    addTearDown(catalog.dispose);
+    final LibraryMediaPage upperRoot = await catalog.pageVisibleMedia(
+      profileId: 'profile-a',
+      rootDirectoryIds: const <String>['upper-root'],
+    );
+    expect(upperRoot.assets.map((asset) => asset.path), <String>[
+      '/library/Album/photo.jpg',
+    ]);
+
+    await isar.writeTxn(() async {
+      final root = await isar.collection<DirectoryCollection>().get(
+        computeDirectoryCollectionId('upper-root'),
+      );
+      root!.path = '/library/album';
+      await isar.collection<DirectoryCollection>().put(root);
+    });
+    final LibraryMediaPage lowerRoot = await catalog.pageVisibleMedia(
+      profileId: 'profile-a',
+      rootDirectoryIds: const <String>['upper-root'],
+    );
+    expect(lowerRoot.assets, isEmpty);
+    await isar.writeTxn(() async {
+      final root = await isar.collection<DirectoryCollection>().get(
+        computeDirectoryCollectionId('upper-root'),
+      );
+      root!.path = '/library/Album';
+      await isar.collection<DirectoryCollection>().put(root);
+    });
+
+    final Map<String, LibraryCatalogAsset> exact = await catalog.resolvePaths(
+      profileId: 'profile-a',
+      paths: const <String>['/library/Album/photo.jpg'],
+    );
+    expect(exact.values.single.path, '/library/Album/photo.jpg');
+    expect(
+      await catalog.resolvePaths(
+        profileId: 'profile-a',
+        paths: const <String>['/library/album/photo.jpg'],
+      ),
+      isEmpty,
+    );
+  }, skip: canRun ? false : 'Requires the bundled macOS Isar core.');
 }
 
 DirectoryCollection _root(String id, String path, List<String> profileIds) =>

@@ -97,7 +97,8 @@ class PermissionIssuePanel extends StatelessWidget {
   /// Reduces spacing between elements when set to true.
   final bool dense;
 
-  bool get _hasActions => onRecover != null || onTryAgain != null || onBack != null;
+  bool get _hasActions =>
+      onRecover != null || onTryAgain != null || onBack != null;
 
   @override
   Widget build(BuildContext context) {
@@ -124,11 +125,7 @@ class PermissionIssuePanel extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
           if (showIcon)
-            Icon(
-              icon,
-              size: UiSizing.iconHuge,
-              color: effectiveAccent,
-            ),
+            Icon(icon, size: UiSizing.iconHuge, color: effectiveAccent),
           if (showIcon) SizedBox(height: verticalGap),
           Text(
             title,
@@ -159,7 +156,9 @@ class PermissionIssuePanel extends StatelessWidget {
             ),
           ],
           if (_hasActions) ...[
-            SizedBox(height: dense ? UiSpacing.smallGap : UiSpacing.verticalGap * 1.5),
+            SizedBox(
+              height: dense ? UiSpacing.smallGap : UiSpacing.verticalGap * 1.5,
+            ),
             Wrap(
               alignment: WrapAlignment.center,
               spacing: UiSpacing.smallGap,

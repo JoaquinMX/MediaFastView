@@ -29,7 +29,7 @@ class SavedFilterChipStrip extends StatelessWidget {
   final VoidCallback onClear;
 
   final void Function(SavedFilterEntity filter, SavedFilterAction action)
-      onAction;
+  onAction;
 
   @override
   Widget build(BuildContext context) {

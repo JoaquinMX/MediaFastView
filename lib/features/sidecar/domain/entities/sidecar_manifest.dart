@@ -116,9 +116,7 @@ class SidecarManifest {
     if (filesRaw is Map) {
       filesRaw.forEach((key, value) {
         if (key is String && value is Map) {
-          files[key] = SidecarFileEntry.fromJson(
-            asStringKeyedMap(value),
-          );
+          files[key] = SidecarFileEntry.fromJson(asStringKeyedMap(value));
         }
       });
     }

@@ -42,7 +42,10 @@ void main() {
       final roundTrip = collection.toModel();
 
       expect(roundTrip, model);
-      expect(() => roundTrip.metadata!['extra'] = 'nope', throwsUnsupportedError);
+      expect(
+        () => roundTrip.metadata!['extra'] = 'nope',
+        throwsUnsupportedError,
+      );
     });
 
     test('two profiles can favorite the same item independently', () {
@@ -50,11 +53,11 @@ void main() {
       // from the file's content, so without it these two rows would collapse onto
       // one id and one profile's favorite would silently replace the other's.
       FavoriteModel favorite(String profileId) => FavoriteModel(
-            itemId: 'media-42',
-            profileId: profileId,
-            itemType: FavoriteItemType.media,
-            addedAt: DateTime.utc(2024, 6, 12),
-          );
+        itemId: 'media-42',
+        profileId: profileId,
+        itemType: FavoriteItemType.media,
+        addedAt: DateTime.utc(2024, 6, 12),
+      );
 
       expect(
         favorite('profile-1').toCollection().id,

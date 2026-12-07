@@ -156,7 +156,8 @@ class _DestinationPickerDialogState
   Widget _buildRootList(AsyncValue<List<DirectoryEntity>> rootsAsync) {
     return rootsAsync.when(
       loading: () => const Center(child: CircularProgressIndicator()),
-      error: (error, _) => Center(child: Text('Could not load folders: $error')),
+      error: (error, _) =>
+          Center(child: Text('Could not load folders: $error')),
       data: (roots) {
         if (roots.isEmpty) {
           return const Center(
@@ -240,7 +241,9 @@ class _DestinationPickerDialogState
       leading: const Icon(Icons.folder_outlined),
       title: Text(name, overflow: TextOverflow.ellipsis),
       enabled: !forbidden,
-      subtitle: forbidden ? const Text("You can't move a folder into itself") : null,
+      subtitle: forbidden
+          ? const Text("You can't move a folder into itself")
+          : null,
       onTap: forbidden ? null : onTap,
     );
   }
@@ -285,8 +288,7 @@ class _DestinationPickerDialogState
   }
 
   String? _confirmBlockedReason(String path) {
-    if (widget.disabledPath != null &&
-        p.equals(path, widget.disabledPath!)) {
+    if (widget.disabledPath != null && p.equals(path, widget.disabledPath!)) {
       return 'The item is already in this folder';
     }
     if (_isForbidden(path)) {
@@ -332,9 +334,7 @@ class _DestinationPickerDialogState
     try {
       final selection = await ref
           .read(bookmarkServiceProvider)
-          .selectDirectoryAndCreateBookmark(
-            initialDirectoryPath: _currentPath,
-          );
+          .selectDirectoryAndCreateBookmark(initialDirectoryPath: _currentPath);
 
       final path = selection['directoryPath'] as String?;
       final bookmarkData = selection['bookmarkData'] as String?;
@@ -344,9 +344,7 @@ class _DestinationPickerDialogState
 
       if (_isForbidden(path)) {
         messenger.showSnackBar(
-          const SnackBar(
-            content: Text("You can't move a folder into itself"),
-          ),
+          const SnackBar(content: Text("You can't move a folder into itself")),
         );
         return;
       }
@@ -360,7 +358,9 @@ class _DestinationPickerDialogState
       );
     } catch (e) {
       // The panel throws on cancel too, so this is not necessarily a failure.
-      LoggingService.instance.debug('Folder selection ended without a pick: $e');
+      LoggingService.instance.debug(
+        'Folder selection ended without a pick: $e',
+      );
     } finally {
       if (mounted) {
         setState(() => _choosingExternally = false);

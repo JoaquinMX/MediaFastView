@@ -138,8 +138,7 @@ void main() {
       expect(encoded.contains('\n'), isTrue);
     });
 
-    test('compact backup is smaller than pretty and decodes to equal data',
-        () {
+    test('compact backup is smaller than pretty and decodes to equal data', () {
       final backup = _representativeBackup();
       final compact = serializer.encodeBackup(backup);
       final pretty = const JsonEncoder.withIndent(
@@ -148,8 +147,11 @@ void main() {
 
       final bCompact = utf8.encode(compact).length;
       final bPretty = utf8.encode(pretty).length;
-      expect(bCompact < bPretty, isTrue,
-          reason: 'compact $bCompact must be < pretty $bPretty');
+      expect(
+        bCompact < bPretty,
+        isTrue,
+        reason: 'compact $bCompact must be < pretty $bPretty',
+      );
 
       // Same JSON data under both whitespace presentations.
       expect(jsonDecode(compact), equals(jsonDecode(pretty)));
@@ -165,23 +167,35 @@ void main() {
         <String>['Family'],
       );
       expect(
-        fromCompact.roots[0].manifestsByRelativeFolder['2026/trip']!
-            .files['DSC_100.jpg']!.favorite,
+        fromCompact
+            .roots[0]
+            .manifestsByRelativeFolder['2026/trip']!
+            .files['DSC_100.jpg']!
+            .favorite,
         isTrue,
       );
       expect(
-        fromCompact.roots[0].manifestsByRelativeFolder['2026/trip']!
-            .files['DSC_101.jpg']!.size,
+        fromCompact
+            .roots[0]
+            .manifestsByRelativeFolder['2026/trip']!
+            .files['DSC_101.jpg']!
+            .size,
         512,
       );
       expect(
-        fromCompact.roots[1].manifestsByRelativeFolder['clips/trip']!
-            .files['outro.mp4']!.favorite,
+        fromCompact
+            .roots[1]
+            .manifestsByRelativeFolder['clips/trip']!
+            .files['outro.mp4']!
+            .favorite,
         isTrue,
       );
       expect(
-        fromCompact.roots[0].manifestsByRelativeFolder['.']!
-            .tags['Family']!.color,
+        fromCompact
+            .roots[0]
+            .manifestsByRelativeFolder['.']!
+            .tags['Family']!
+            .color,
         0xFFFF0000,
       );
 
@@ -196,18 +210,27 @@ void main() {
         <String>['Family'],
       );
       expect(
-        fromPretty.roots[0].manifestsByRelativeFolder['2026/trip']!
-            .files['DSC_100.jpg']!.favorite,
+        fromPretty
+            .roots[0]
+            .manifestsByRelativeFolder['2026/trip']!
+            .files['DSC_100.jpg']!
+            .favorite,
         isTrue,
       );
       expect(
-        fromPretty.roots[1].manifestsByRelativeFolder['clips/trip']!
-            .files['outro.mp4']!.favorite,
+        fromPretty
+            .roots[1]
+            .manifestsByRelativeFolder['clips/trip']!
+            .files['outro.mp4']!
+            .favorite,
         isTrue,
       );
       expect(
-        fromPretty.roots[0].manifestsByRelativeFolder['.']!
-            .tags['Family']!.color,
+        fromPretty
+            .roots[0]
+            .manifestsByRelativeFolder['.']!
+            .tags['Family']!
+            .color,
         0xFFFF0000,
       );
     });
@@ -223,10 +246,12 @@ void main() {
 
     test('non-map JSON yields null', () {
       for (final payload in <String>['[]', '"str"', '123', 'null', 'true']) {
-        expect(serializer.decode(payload), isNull,
-            reason: 'decode($payload)');
-        expect(serializer.decodeBackup(payload), isNull,
-            reason: 'decodeBackup($payload)');
+        expect(serializer.decode(payload), isNull, reason: 'decode($payload)');
+        expect(
+          serializer.decodeBackup(payload),
+          isNull,
+          reason: 'decodeBackup($payload)',
+        );
       }
     });
 
@@ -261,8 +286,7 @@ void main() {
   });
 
   group('Unicode payloads (hand-written, not round-tripped)', () {
-    test('manifest decodes Unicode names, escapes, and preserves key order',
-        () {
+    test('manifest decodes Unicode names, escapes, and preserves key order', () {
       // Independently authored JSON: emoji/CJK/accented names plus a
       // \uXXXX-escaped file name, with deliberately non-alphabetical key
       // order that decoding must preserve.
@@ -280,25 +304,23 @@ void main() {
 
       expect(manifest.folderTags, <String>['Familia 🎄', '日本語', 'café']);
       expect(manifest.folderFavorite, isTrue);
-      expect(
-        manifest.tags.keys.toList(),
-        <String>['zeta', 'Familia 🎄', '日本語'],
-      );
-      expect(
-        manifest.files.keys.toList(),
-        <String>['z.jpg', 'café_🎄.jpg', 'é.jpg'],
-      );
+      expect(manifest.tags.keys.toList(), <String>[
+        'zeta',
+        'Familia 🎄',
+        '日本語',
+      ]);
+      expect(manifest.files.keys.toList(), <String>[
+        'z.jpg',
+        'café_🎄.jpg',
+        'é.jpg',
+      ]);
       expect(manifest.tags['Familia 🎄']!.color, 2);
-      expect(
-        manifest.files['café_🎄.jpg']!.tags,
-        <String>['Familia 🎄'],
-      );
+      expect(manifest.files['café_🎄.jpg']!.tags, <String>['Familia 🎄']);
       expect(manifest.files['café_🎄.jpg']!.favorite, isTrue);
       expect(manifest.files['é.jpg']!.size, 5);
     });
 
-    test('backup decodes Unicode roots/folders/files and preserves order',
-        () {
+    test('backup decodes Unicode roots/folders/files and preserves order', () {
       const raw =
           '{"schema":"media-fast-view/backup","version":1,'
           '"generatedAt":"2026-07-25T12:00:00.000Z",'
@@ -319,23 +341,19 @@ void main() {
         backup.roots.single.manifestsByRelativeFolder.keys.toList(),
         <String>['zeta', 'a/b'],
       );
-      final manifest =
-          backup.roots.single.manifestsByRelativeFolder['zeta']!;
+      final manifest = backup.roots.single.manifestsByRelativeFolder['zeta']!;
       expect(manifest.tags.keys.toList(), <String>['日本語']);
       expect(manifest.files.keys.toList(), <String>['niño_照片.jpg']);
-      expect(
-        manifest.files['niño_照片.jpg']!.tags,
-        <String>['日本語'],
-      );
+      expect(manifest.files['niño_照片.jpg']!.tags, <String>['日本語']);
       expect(manifest.files['niño_照片.jpg']!.favorite, isTrue);
     });
 
     test('compact and historical pretty encodings decode to equal data', () {
       final backup = _representativeBackup();
       final compact = serializer.encodeBackup(backup);
-      final pretty = const JsonEncoder.withIndent('  ').convert(
-        backup.toJson(),
-      );
+      final pretty = const JsonEncoder.withIndent(
+        '  ',
+      ).convert(backup.toJson());
 
       final fromCompact = serializer.decodeBackup(compact)!;
       final fromPretty = serializer.decodeBackup(pretty)!;
@@ -408,17 +426,14 @@ void main() {
           'a.jpg': <String, dynamic>{'size': 1, 'mtimeMs': 2},
         },
       };
-      Map<String, dynamic> rootWith(dynamic manifests) =>
-          <String, dynamic>{
-            'originalPath': '/library',
-            'name': 'library',
-            'manifests': manifests,
-          };
+      Map<String, dynamic> rootWith(dynamic manifests) => <String, dynamic>{
+        'originalPath': '/library',
+        'name': 'library',
+        'manifests': manifests,
+      };
 
       final fromTyped = SidecarBackupRoot.fromJson(
-        rootWith(<String, dynamic>{
-          '.': manifestFields(),
-        }),
+        rootWith(<String, dynamic>{'.': manifestFields()}),
       )!;
       final fromGeneric = SidecarBackupRoot.fromJson(
         rootWith(<dynamic, dynamic>{
@@ -427,10 +442,7 @@ void main() {
       )!;
 
       expect(fromGeneric.toJson(), equals(fromTyped.toJson()));
-      expect(
-        fromGeneric.manifestsByRelativeFolder['.']!.tags['T']!.color,
-        9,
-      );
+      expect(fromGeneric.manifestsByRelativeFolder['.']!.tags['T']!.color, 9);
     });
   });
 
@@ -455,11 +467,18 @@ void main() {
         42,
         <dynamic>['not-a-map'],
         <dynamic>[42],
-        <dynamic>[rootWith(<dynamic>['not-a-map'])],
-        <dynamic>[rootWith(<String, dynamic>{'.': 42})],
+        <dynamic>[
+          rootWith(<dynamic>['not-a-map']),
+        ],
+        <dynamic>[
+          rootWith(<String, dynamic>{'.': 42}),
+        ],
       ]) {
-        expect(serializer.decodeBackup(backupWith(badRoots)), isNull,
-            reason: 'roots=$badRoots');
+        expect(
+          serializer.decodeBackup(backupWith(badRoots)),
+          isNull,
+          reason: 'roots=$badRoots',
+        );
       }
     });
 
@@ -507,24 +526,23 @@ void main() {
         required dynamic color,
         required dynamic size,
         required dynamic favorite,
-      }) =>
-          <String, dynamic>{
-            'schema': kSidecarManifestSchema,
-            'version': kSidecarManifestVersion,
-            'generatedAt': DateTime.utc(2026).toIso8601String(),
-            'folderTags': <dynamic>[],
-            'folderFavorite': folderFavorite,
-            'tags': <String, dynamic>{
-              'T': <String, dynamic>{'color': color},
-            },
-            'files': <String, dynamic>{
-              'a.jpg': <String, dynamic>{
-                'size': size,
-                'mtimeMs': 2,
-                'favorite': favorite,
-              },
-            },
-          };
+      }) => <String, dynamic>{
+        'schema': kSidecarManifestSchema,
+        'version': kSidecarManifestVersion,
+        'generatedAt': DateTime.utc(2026).toIso8601String(),
+        'folderTags': <dynamic>[],
+        'folderFavorite': folderFavorite,
+        'tags': <String, dynamic>{
+          'T': <String, dynamic>{'color': color},
+        },
+        'files': <String, dynamic>{
+          'a.jpg': <String, dynamic>{
+            'size': size,
+            'mtimeMs': 2,
+            'favorite': favorite,
+          },
+        },
+      };
 
       final truthy = SidecarManifest.fromJson(
         manifestWith(
@@ -541,12 +559,7 @@ void main() {
       expect(truthy.files['a.jpg']!.favorite, isFalse);
 
       final ones = SidecarManifest.fromJson(
-        manifestWith(
-          folderFavorite: 1,
-          color: 5,
-          size: 6,
-          favorite: 1,
-        ),
+        manifestWith(folderFavorite: 1, color: 5, size: 6, favorite: 1),
       )!;
       expect(ones.folderFavorite, isFalse);
       expect(ones.files['a.jpg']!.favorite, isFalse);

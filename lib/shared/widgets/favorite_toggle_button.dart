@@ -79,8 +79,7 @@ class FavoriteToggleButton extends StatelessWidget {
             },
       style: IconButton.styleFrom(
         backgroundColor: resolvedBackground,
-        foregroundColor:
-            isFavorite ? resolvedFavoriteColor : resolvedIdleColor,
+        foregroundColor: isFavorite ? resolvedFavoriteColor : resolvedIdleColor,
       ),
     );
 
@@ -94,10 +93,9 @@ class FavoriteToggleButton extends StatelessWidget {
               ignoring: true,
               child: DecoratedBox(
                 decoration: BoxDecoration(
-                  color: Theme.of(context)
-                      .colorScheme
-                      .surface
-                      .withOpacity(0.35),
+                  color: Theme.of(
+                    context,
+                  ).colorScheme.surface.withOpacity(0.35),
                   shape: BoxShape.circle,
                 ),
                 child: Center(
@@ -107,9 +105,7 @@ class FavoriteToggleButton extends StatelessWidget {
                     child: CircularProgressIndicator(
                       strokeWidth: 2,
                       valueColor: AlwaysStoppedAnimation<Color>(
-                        isFavorite
-                            ? resolvedFavoriteColor
-                            : resolvedIdleColor,
+                        isFavorite ? resolvedFavoriteColor : resolvedIdleColor,
                       ),
                     ),
                   ),

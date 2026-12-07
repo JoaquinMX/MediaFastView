@@ -49,9 +49,7 @@ void main() {
     when(
       isarMediaDataSource.getMedia(),
     ).thenAnswer((_) async => <MediaModel>[]);
-    when(
-      isarMediaDataSource.getMediaById(any),
-    ).thenAnswer((_) async => null);
+    when(isarMediaDataSource.getMediaById(any)).thenAnswer((_) async => null);
     when(
       isarMediaDataSource.resolveMediaByIds(any),
     ).thenAnswer((_) async => <MediaModel>[]);
@@ -195,10 +193,7 @@ void main() {
         // Atomic single-call refresh: one replace, never a remove-then-add
         // split that could strand deleted-but-not-rewritten rows.
         final captured = verify(
-          isarMediaDataSource.replaceDirectoryCache(
-            directoryId,
-            captureAny,
-          ),
+          isarMediaDataSource.replaceDirectoryCache(directoryId, captureAny),
         ).captured;
         final persisted = captured.single as List<MediaModel>;
         expect(persisted.map((model) => model.id), equals(const ['media-1']));
@@ -263,10 +258,7 @@ void main() {
         );
         verify(isarMediaDataSource.getMediaForDirectory(directoryId)).called(1);
         final captured = verify(
-          isarMediaDataSource.replaceDirectoryCache(
-            directoryId,
-            captureAny,
-          ),
+          isarMediaDataSource.replaceDirectoryCache(directoryId, captureAny),
         ).captured;
         final persisted = captured.single as List<MediaModel>;
         expect(
@@ -330,10 +322,7 @@ void main() {
         );
         verify(isarMediaDataSource.getMediaForDirectory(directoryId)).called(1);
         final captured = verify(
-          isarMediaDataSource.replaceDirectoryCache(
-            directoryId,
-            captureAny,
-          ),
+          isarMediaDataSource.replaceDirectoryCache(directoryId, captureAny),
         ).captured;
         final persisted = captured.single as List<MediaModel>;
         expect(
@@ -343,10 +332,7 @@ void main() {
         verifyNever(isarMediaDataSource.removeMediaForDirectory(any));
         verifyNever(isarMediaDataSource.addMedia(any));
         verifyNever(
-          isarMediaDataSource.replaceDirectoryCache(
-            'other-directory',
-            any,
-          ),
+          isarMediaDataSource.replaceDirectoryCache('other-directory', any),
         );
       },
     );
@@ -469,9 +455,7 @@ void main() {
         directoryId: directoryId,
       );
 
-      when(
-        isarMediaDataSource.getMediaById(any),
-      ).thenAnswer((_) async => null);
+      when(isarMediaDataSource.getMediaById(any)).thenAnswer((_) async => null);
       when(
         directoryRepository.getDirectories(),
       ).thenAnswer((_) async => [directory]);
@@ -567,9 +551,13 @@ void main() {
       staticDirectories = _StaticDirectoryRepository(<DirectoryEntity>[]);
     });
 
-    testWidgets('returns refreshed metadata with preserved tags', (tester) async {
+    testWidgets('returns refreshed metadata with preserved tags', (
+      tester,
+    ) async {
       await tester.runAsync(() async {
-        File('${tempRoot.path}/keep.jpg').writeAsBytesSync(const <int>[1, 2, 3, 4]);
+        File(
+          '${tempRoot.path}/keep.jpg',
+        ).writeAsBytesSync(const <int>[1, 2, 3, 4]);
       });
       staticDirectories.directories.add(rootEntity(tempRoot.path));
       await seedDirectoryRow(tempRoot.path);
@@ -608,8 +596,9 @@ void main() {
       expect(realMediaDataSource.getMediaByIdCalls, 1);
     });
 
-    testWidgets('falls back to cached rows when the directory is missing',
-        (tester) async {
+    testWidgets('falls back to cached rows when the directory is missing', (
+      tester,
+    ) async {
       await seedDirectoryRow(tempRoot.path);
       final realRepository = buildRepository();
       const staleId = 'orphan-1';
@@ -640,7 +629,9 @@ void main() {
       expect(realMediaDataSource.getMediaByIdCalls, 1);
     });
 
-    testWidgets('falls back to cached rows when the rescan misses', (tester) async {
+    testWidgets('falls back to cached rows when the rescan misses', (
+      tester,
+    ) async {
       await tester.runAsync(() async {
         File('${tempRoot.path}/stay.jpg').writeAsBytesSync(const <int>[9]);
       });
@@ -653,7 +644,9 @@ void main() {
       ))!;
       final stay = first.firstWhere((item) => item.name == 'stay.jpg');
       await tester.runAsync(
-        () => realMediaDataSource.updateMediaTags(stay.id, const <String>['kept']),
+        () => realMediaDataSource.updateMediaTags(stay.id, const <String>[
+          'kept',
+        ]),
       );
       await tester.runAsync(() async {
         File('${tempRoot.path}/stay.jpg').deleteSync();
@@ -672,10 +665,13 @@ void main() {
       expect(realMediaDataSource.getMediaByIdCalls, 1);
     });
 
-    testWidgets('falls back to scanning directories for unknown ids',
-        (tester) async {
+    testWidgets('falls back to scanning directories for unknown ids', (
+      tester,
+    ) async {
       await tester.runAsync(() async {
-        File('${tempRoot.path}/fallback.jpg').writeAsBytesSync(const <int>[5, 6]);
+        File(
+          '${tempRoot.path}/fallback.jpg',
+        ).writeAsBytesSync(const <int>[5, 6]);
       });
       staticDirectories.directories.add(rootEntity(tempRoot.path));
       await seedDirectoryRow(tempRoot.path);
@@ -769,8 +765,7 @@ void main() {
       verifyNever(isarMediaDataSource.addMedia(any));
     });
 
-    test('a failing replace surfaces loudly without silent tag loss',
-        () async {
+    test('a failing replace surfaces loudly without silent tag loss', () async {
       const directoryPath = '/test/loud-failure';
       final directoryId = generateDirectoryId(directoryPath);
       final scannedModel = MediaModel(
@@ -967,10 +962,7 @@ void main() {
         expect(total, 4);
         final after = await realMediaDataSource.getMedia();
         final names = <String>{for (final item in after) item.name};
-        expect(
-          names,
-          containsAll(<String>['f.jpg', 'g.jpg', 'c', 'h.jpg']),
-        );
+        expect(names, containsAll(<String>['f.jpg', 'g.jpg', 'c', 'h.jpg']));
         expect(names, isNot(contains('junk.jpg')));
       },
     );

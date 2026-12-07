@@ -32,9 +32,9 @@ class TagMutationService {
     required AssignTagUseCase assignTagUseCase,
     required TagLookup tagLookup,
     required TagCacheRefresher tagCacheRefresher,
-  })  : _assignTagUseCase = assignTagUseCase,
-        _tagLookup = tagLookup,
-        _tagCacheRefresher = tagCacheRefresher;
+  }) : _assignTagUseCase = assignTagUseCase,
+       _tagLookup = tagLookup,
+       _tagCacheRefresher = tagCacheRefresher;
 
   final AssignTagUseCase _assignTagUseCase;
   final TagLookup _tagLookup;
@@ -66,23 +66,24 @@ class TagMutationService {
     _refreshCaches();
 
     return TagMutationResult(
-      outcome:
-          hasTag ? TagMutationOutcome.removed : TagMutationOutcome.added,
+      outcome: hasTag ? TagMutationOutcome.removed : TagMutationOutcome.added,
       updatedMedia: updatedMedia,
       resolvedTags: resolvedTags,
     );
   }
 
   void _refreshCaches() {
-    unawaited(Future.wait(<Future<void>>[
-      _tagLookup.refresh(),
-      _tagCacheRefresher.refresh(),
-    ], eagerError: false).catchError((error, stackTrace) {
-      LoggingService.instance
-          .error('Tag cache refresh failed: $error');
-      LoggingService.instance
-          .debug('Tag cache refresh stack trace: $stackTrace');
-    }));
+    unawaited(
+      Future.wait(<Future<void>>[
+        _tagLookup.refresh(),
+        _tagCacheRefresher.refresh(),
+      ], eagerError: false).catchError((error, stackTrace) {
+        LoggingService.instance.error('Tag cache refresh failed: $error');
+        LoggingService.instance.debug(
+          'Tag cache refresh stack trace: $stackTrace',
+        );
+      }),
+    );
   }
 }
 

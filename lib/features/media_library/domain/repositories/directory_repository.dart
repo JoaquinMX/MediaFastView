@@ -34,7 +34,10 @@ abstract class DirectoryRepository {
   );
 
   /// Updates the bookmark data for a directory.
-  Future<void> updateDirectoryBookmark(String directoryId, String? bookmarkData);
+  Future<void> updateDirectoryBookmark(
+    String directoryId,
+    String? bookmarkData,
+  );
 
   /// Updates persisted metadata for a directory, allowing callers to refresh
   /// the stored path, display name, and bookmark in a single operation.
@@ -44,7 +47,6 @@ abstract class DirectoryRepository {
     String? name,
     String? bookmarkData,
   });
-
 
   /// Refreshes stored library roots whose filesystem fingerprints changed.
   Future<void> refreshChangedLibraryRoots();

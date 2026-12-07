@@ -55,8 +55,9 @@ class SelectableTagChipStrip extends StatelessWidget {
 
   /// The placeholder All chip's tag; nobody reads its date, so one shared
   /// timestamp avoids a clock call on every strip build.
-  static final DateTime _allChipCreatedAt =
-      DateTime.fromMillisecondsSinceEpoch(0);
+  static final DateTime _allChipCreatedAt = DateTime.fromMillisecondsSinceEpoch(
+    0,
+  );
 
   @override
   Widget build(BuildContext context) {
@@ -67,8 +68,7 @@ class SelectableTagChipStrip extends StatelessWidget {
     final displayTags = _tagsToDisplay();
     final showOverflowChip =
         maxChipsToShow != null && tags.length > maxChipsToShow!;
-    final remainingCount =
-        showOverflowChip ? tags.length - maxChipsToShow! : 0;
+    final remainingCount = showOverflowChip ? tags.length - maxChipsToShow! : 0;
 
     return HoverScrollView(
       scrollDirection: Axis.horizontal,
@@ -79,29 +79,28 @@ class SelectableTagChipStrip extends StatelessWidget {
             _buildAllChip(selectedIds.isEmpty),
             const SizedBox(width: 8),
           ],
-          ...displayTags.map(
-            (tag) {
-              final isSelected = selectedIds.contains(tag.id);
-              return Padding(
-                padding: const EdgeInsets.only(right: 8),
-                child: TagChip(
-                  tag: tag,
-                  selected: isSelected,
-                  compact: true,
-                  onTap: onTagTapped != null
-                      ? () => onTagTapped!(tag, isSelected)
-                      : () => _toggleTagSelection(tag.id, selectedIds),
-                ),
-              );
-            },
-          ),
+          ...displayTags.map((tag) {
+            final isSelected = selectedIds.contains(tag.id);
+            return Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: TagChip(
+                tag: tag,
+                selected: isSelected,
+                compact: true,
+                onTap: onTagTapped != null
+                    ? () => onTagTapped!(tag, isSelected)
+                    : () => _toggleTagSelection(tag.id, selectedIds),
+              ),
+            );
+          }),
           if (showOverflowChip && remainingCount > 0) ...[
             const SizedBox(width: 8),
             ActionChip(
               label: Text('+$remainingCount'),
               onPressed: onOverflowPressed,
-              backgroundColor:
-                  Theme.of(context).colorScheme.surfaceContainerHighest,
+              backgroundColor: Theme.of(
+                context,
+              ).colorScheme.surfaceContainerHighest,
               labelStyle: TextStyle(
                 color: Theme.of(context).colorScheme.onSurfaceVariant,
               ),

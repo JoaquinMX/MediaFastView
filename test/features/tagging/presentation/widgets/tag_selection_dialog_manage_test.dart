@@ -26,11 +26,9 @@ final _family = TagEntity(
 
 void main() {
   Future<
-      ({
-        List<TagEntity> edited,
-        List<TagEntity> deleted,
-        List<TagEntity> merged
-      })> pumpDialog(
+    ({List<TagEntity> edited, List<TagEntity> deleted, List<TagEntity> merged})
+  >
+  pumpDialog(
     WidgetTester tester, {
     required bool showEditButtons,
     bool showDeleteButtons = true,
@@ -84,8 +82,9 @@ void main() {
       expect(find.text('Family'), findsOneWidget);
     });
 
-    testWidgets('offers both an edit and a delete action per tag',
-        (tester) async {
+    testWidgets('offers both an edit and a delete action per tag', (
+      tester,
+    ) async {
       await pumpDialog(tester, showEditButtons: true);
 
       expect(find.byTooltip('Edit "Beach"'), findsOneWidget);
@@ -94,8 +93,9 @@ void main() {
       expect(find.byTooltip('Delete "Family"'), findsOneWidget);
     });
 
-    testWidgets('edit reports the tag whose pencil was pressed',
-        (tester) async {
+    testWidgets('edit reports the tag whose pencil was pressed', (
+      tester,
+    ) async {
       final callbacks = await pumpDialog(tester, showEditButtons: true);
 
       await tester.tap(find.byTooltip('Edit "Family"'));
@@ -115,13 +115,10 @@ void main() {
       expect(callbacks.edited, isEmpty);
     });
 
-    testWidgets('hides the delete action when it is not offered',
-        (tester) async {
-      await pumpDialog(
-        tester,
-        showEditButtons: true,
-        showDeleteButtons: false,
-      );
+    testWidgets('hides the delete action when it is not offered', (
+      tester,
+    ) async {
+      await pumpDialog(tester, showEditButtons: true, showDeleteButtons: false);
 
       expect(find.byTooltip('Edit "Beach"'), findsOneWidget);
       expect(find.byTooltip('Delete "Beach"'), findsNothing);
@@ -154,8 +151,9 @@ void main() {
       expect(find.text('Unused'), findsNWidgets(2));
     });
 
-    testWidgets('renders without a count rather than blocking on one',
-        (tester) async {
+    testWidgets('renders without a count rather than blocking on one', (
+      tester,
+    ) async {
       await pumpDialog(tester, showEditButtons: true);
 
       // The rows are useful without the counts, so they must not wait for them.
@@ -165,8 +163,9 @@ void main() {
   });
 
   group('TagSelectionDialog merge action', () {
-    testWidgets('offers merge per tag and reports which one to merge away',
-        (tester) async {
+    testWidgets('offers merge per tag and reports which one to merge away', (
+      tester,
+    ) async {
       final callbacks = await pumpDialog(
         tester,
         showEditButtons: true,
@@ -181,8 +180,9 @@ void main() {
       expect(callbacks.deleted, isEmpty);
     });
 
-    testWidgets('hides merge when there is nothing to merge into',
-        (tester) async {
+    testWidgets('hides merge when there is nothing to merge into', (
+      tester,
+    ) async {
       await pumpDialog(
         tester,
         showEditButtons: true,

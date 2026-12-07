@@ -92,9 +92,7 @@ Future<MediaEntity?> pickDestinationAndTransferMedia(
         .publishTransfer(mode: mode, source: media, result: transferred);
     messenger.showSnackBar(
       SnackBar(
-        content: Text(
-          '${isMove ? 'Moved' : 'Copied'} to ${destination.name}',
-        ),
+        content: Text('${isMove ? 'Moved' : 'Copied'} to ${destination.name}'),
       ),
     );
     onTransferred?.call();

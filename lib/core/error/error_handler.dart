@@ -14,7 +14,8 @@ class ErrorHandler {
       FileWriteError() => 'Failed to write file: ${error.message}',
       FileDeleteError() => 'Failed to delete file: ${error.message}',
       DirectoryNotFoundError() => 'Directory not found: ${error.message}',
-      DirectoryAccessDeniedError() => 'Directory access denied: ${error.message}',
+      DirectoryAccessDeniedError() =>
+        'Directory access denied: ${error.message}',
       DirectoryScanError() => 'Failed to scan directory: ${error.message}',
       DirectoryError() => 'Directory error: ${error.message}',
       PathValidationError() => 'Invalid path: ${error.message}',

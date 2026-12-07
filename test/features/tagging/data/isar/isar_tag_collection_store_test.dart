@@ -65,14 +65,8 @@ void main() {
 
     final rows = await store.getByProfileId('profile-a');
 
-    expect(
-      rows.map((row) => row.tagId).toSet(),
-      {'tag-a1', 'tag-a2'},
-    );
-    expect(
-      rows.map((row) => row.profileId).toSet(),
-      {'profile-a'},
-    );
+    expect(rows.map((row) => row.tagId).toSet(), {'tag-a1', 'tag-a2'});
+    expect(rows.map((row) => row.profileId).toSet(), {'profile-a'});
   });
 
   test('getByProfileId returns empty when the profile owns nothing', () async {
@@ -97,23 +91,22 @@ void main() {
     expect(await store.getByTagId('missing'), isNull);
   });
 
-  test('getByTagIds returns every requested row and skips missing ones',
-      () async {
-    await store.writeTxn(() async {
-      await store.putAll([
-        tag('tag-1', 'profile-a'),
-        tag('tag-2', 'profile-a'),
-        tag('tag-3', 'profile-a'),
-      ]);
-    });
+  test(
+    'getByTagIds returns every requested row and skips missing ones',
+    () async {
+      await store.writeTxn(() async {
+        await store.putAll([
+          tag('tag-1', 'profile-a'),
+          tag('tag-2', 'profile-a'),
+          tag('tag-3', 'profile-a'),
+        ]);
+      });
 
-    final rows = await store.getByTagIds(['tag-3', 'tag-1', 'missing']);
+      final rows = await store.getByTagIds(['tag-3', 'tag-1', 'missing']);
 
-    expect(
-      rows.map((row) => row.tagId).toSet(),
-      {'tag-3', 'tag-1'},
-    );
-  });
+      expect(rows.map((row) => row.tagId).toSet(), {'tag-3', 'tag-1'});
+    },
+  );
 
   test('getByTagIds with an empty request loads nothing', () async {
     expect(await store.getByTagIds(const []), isEmpty);
@@ -146,15 +139,12 @@ void main() {
 
     expect(await store.getByProfileId('profile-a'), isEmpty);
     expect(
-      (await store.getByProfileId('profile-b'))
-          .map((row) => row.tagId)
-          .toList(),
+      (await store.getByProfileId(
+        'profile-b',
+      )).map((row) => row.tagId).toList(),
       ['tag-b1'],
     );
-    expect(
-      (await store.getAll()).map((row) => row.tagId).toList(),
-      ['tag-b1'],
-    );
+    expect((await store.getAll()).map((row) => row.tagId).toList(), ['tag-b1']);
   });
 
   test('deleteById removes exactly one row', () async {
@@ -169,10 +159,7 @@ void main() {
       await store.deleteById(tagCollectionIdFromTagId('tag-1'));
     });
 
-    expect(
-      (await store.getAll()).map((row) => row.tagId).toList(),
-      ['tag-2'],
-    );
+    expect((await store.getAll()).map((row) => row.tagId).toList(), ['tag-2']);
   });
 
   test('put replaces the row stored under the same tag id', () async {

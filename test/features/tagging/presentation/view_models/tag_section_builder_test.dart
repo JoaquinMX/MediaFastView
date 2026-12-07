@@ -37,10 +37,7 @@ void main() {
         root('a', '/Photos', 'Photos'),
       ]);
 
-      expect(
-        tops.map((directory) => directory.path),
-        ['/Photos', '/Videos'],
-      );
+      expect(tops.map((directory) => directory.path), ['/Photos', '/Videos']);
     });
 
     test('the first directory wins a duplicate path', () {
@@ -53,8 +50,7 @@ void main() {
       expect(tops.single.id, 'first');
     });
 
-    test('a nested directory never knocks out a shorter root listed later',
-        () {
+    test('a nested directory never knocks out a shorter root listed later', () {
       final tops = extractTopLevelDirectories([
         root('child', '/Photos/2024', '2024'),
         root('parent', '/Photos', 'Photos'),
@@ -71,10 +67,7 @@ void main() {
         root('c', '/Photos2/2024', '2024'),
       ]);
 
-      expect(
-        tops.map((directory) => directory.path),
-        ['/Photos', '/Photos2'],
-      );
+      expect(tops.map((directory) => directory.path), ['/Photos', '/Photos2']);
     });
 
     test('trailing separators normalize before comparing', () {
@@ -149,7 +142,10 @@ void main() {
 
       // Root buckets assemble in root display order, each in source order.
       expect(
-        grouping.buildSections([tag('beach', 'Beach')]).single.directories
+        grouping
+            .buildSections([tag('beach', 'Beach')])
+            .single
+            .directories
             .map((content) => content.directory.id),
         ['photos', 'videos'],
       );
@@ -194,10 +190,10 @@ void main() {
 
       expect(untagged, isNotNull);
       expect(untagged!.id, 'untagged');
-      expect(
-        untagged.directories.map((content) => content.directory.id),
-        ['videos', 'photos'],
-      );
+      expect(untagged.directories.map((content) => content.directory.id), [
+        'videos',
+        'photos',
+      ]);
       expect(untagged.directories[0].mediaIds, ['m-u3']);
       expect(untagged.directories[1].mediaIds, ['m-u1']);
       expect(untagged.mediaIds, ['m-u2']);

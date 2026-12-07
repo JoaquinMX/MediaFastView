@@ -135,10 +135,7 @@ void main() {
     expect(settings.playbackSettings.autoplayVideos, isFalse);
     expect(settings.playbackSettings.loopVideos, isFalse);
     expect(settings.playbackSettings.startMuted, isFalse);
-    expect(
-      settings.slideshowControlsHideDelay,
-      const Duration(seconds: 5),
-    );
+    expect(settings.slideshowControlsHideDelay, const Duration(seconds: 5));
   });
 
   test('every valid theme index round-trips', () async {
@@ -155,9 +152,7 @@ void main() {
   });
 
   test('negative theme index falls back to system', () async {
-    SharedPreferences.setMockInitialValues(<String, Object>{
-      'theme_mode': -1,
-    });
+    SharedPreferences.setMockInitialValues(<String, Object>{'theme_mode': -1});
 
     final settings = await const SettingsRepositoryImpl().loadSettings();
 
@@ -238,10 +233,7 @@ void main() {
 
     expect(settings.thumbnailDiskCacheEnabled, isFalse);
     expect(preferences.containsKey('thumbnail_caching_enabled'), isFalse);
-    expect(
-      preferences.getBool('thumbnail_disk_cache_enabled_v2'),
-      isFalse,
-    );
+    expect(preferences.getBool('thumbnail_disk_cache_enabled_v2'), isFalse);
   });
 
   test('repeated loads agree and remove the legacy key once', () async {
@@ -272,51 +264,56 @@ void main() {
     expect(settings.playbackSettings.autoplayVideos, isFalse);
   });
 
-  test('a false acknowledgement on a single-key save throws StateError',
-      () async {
-    SharedPreferences.resetStatic();
-    final previous =
-        SharedPreferencesStorePlatform.instance;
-    SharedPreferencesStorePlatform.instance = _FalseAckStore(
-      failKeys: {'flutter.theme_mode'},
-    );
-    try {
-      await expectLater(
-        const SettingsRepositoryImpl().saveThemeMode(ThemeMode.dark),
-        throwsA(isA<StateError>()),
+  test(
+    'a false acknowledgement on a single-key save throws StateError',
+    () async {
+      SharedPreferences.resetStatic();
+      final previous = SharedPreferencesStorePlatform.instance;
+      SharedPreferencesStorePlatform.instance = _FalseAckStore(
+        failKeys: {'flutter.theme_mode'},
       );
-    } finally {
-      SharedPreferencesStorePlatform.instance = previous;
-      SharedPreferences.resetStatic();
-    }
-  });
+      try {
+        await expectLater(
+          const SettingsRepositoryImpl().saveThemeMode(ThemeMode.dark),
+          throwsA(isA<StateError>()),
+        );
+      } finally {
+        SharedPreferencesStorePlatform.instance = previous;
+        SharedPreferences.resetStatic();
+      }
+    },
+  );
 
-  test('wrong-typed theme_mode falls back to system without failing load',
-      () async {
-    SharedPreferences.setMockInitialValues(<String, Object>{
-      'theme_mode': 'dark',
-    });
-
-    final settings = await const SettingsRepositoryImpl().loadSettings();
-
-    expect(settings.themeMode, ThemeMode.system);
-  });
-
-  test('corrupt theme index load leaves the raw stored value untouched',
-      () async {
-    for (final corrupt in [-1, ThemeMode.values.length]) {
-      SharedPreferences.resetStatic();
+  test(
+    'wrong-typed theme_mode falls back to system without failing load',
+    () async {
       SharedPreferences.setMockInitialValues(<String, Object>{
-        'theme_mode': corrupt,
+        'theme_mode': 'dark',
       });
 
       final settings = await const SettingsRepositoryImpl().loadSettings();
-      final preferences = await SharedPreferences.getInstance();
 
       expect(settings.themeMode, ThemeMode.system);
-      expect(preferences.get('theme_mode'), corrupt);
-    }
-  });
+    },
+  );
+
+  test(
+    'corrupt theme index load leaves the raw stored value untouched',
+    () async {
+      for (final corrupt in [-1, ThemeMode.values.length]) {
+        SharedPreferences.resetStatic();
+        SharedPreferences.setMockInitialValues(<String, Object>{
+          'theme_mode': corrupt,
+        });
+
+        final settings = await const SettingsRepositoryImpl().loadSettings();
+        final preferences = await SharedPreferences.getInstance();
+
+        expect(settings.themeMode, ThemeMode.system);
+        expect(preferences.get('theme_mode'), corrupt);
+      }
+    },
+  );
 
   test('wrong-typed bools fall back independently', () async {
     SharedPreferences.setMockInitialValues(<String, Object>{
@@ -334,8 +331,7 @@ void main() {
 /// Store that reports failure for the given prefixed keys while behaving
 /// like the in-memory store otherwise.
 class _FalseAckStore extends InMemorySharedPreferencesStore {
-  _FalseAckStore({required this.failKeys})
-    : super.withData(<String, Object>{});
+  _FalseAckStore({required this.failKeys}) : super.withData(<String, Object>{});
 
   final Set<String> failKeys;
 

@@ -91,7 +91,8 @@ class SimilarMediaModeState {
       nextIssues = List<SimilarMediaIssue>.unmodifiable(issues);
     }
     List<String> nextStableIds;
-    if (stableMatchIds == null || identical(stableMatchIds, this.stableMatchIds)) {
+    if (stableMatchIds == null ||
+        identical(stableMatchIds, this.stableMatchIds)) {
       nextStableIds = this.stableMatchIds;
     } else {
       nextStableIds = List<String>.unmodifiable(stableMatchIds);
@@ -166,7 +167,9 @@ class SimilarMediaViewState {
     if (modes == null || identical(modes, this.modes)) {
       nextModes = this.modes;
     } else {
-      nextModes = Map<SimilarMediaMode, SimilarMediaModeState>.unmodifiable(modes);
+      nextModes = Map<SimilarMediaMode, SimilarMediaModeState>.unmodifiable(
+        modes,
+      );
     }
     List<SimilarMediaHistorySnapshot> nextHistory;
     if (history == null || identical(history, this.history)) {
@@ -242,6 +245,7 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
   int _operation = 0;
   final List<SimilarMediaViewState> _navigationStack =
       <SimilarMediaViewState>[];
+
   /// Last finalized run id per mode. Keying the exactly-once guard by mode
   /// (instead of one app-scoped id set) keeps it bounded at one entry per
   /// mode: state-replacing paths (_start fresh states, openHistory) install
@@ -640,10 +644,7 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
               query: query,
               isHistorySnapshot: false,
               runId: runId,
-              stableMatchIds: _canonicalList(
-                current.stableMatchIds,
-                stableIds,
-              ),
+              stableMatchIds: _canonicalList(current.stableMatchIds, stableIds),
               sortClosestFirst: current.sortClosestFirst,
             ),
           );
@@ -722,15 +723,13 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
           issues: _canonicalList(
             current.issues,
             _capIssues(
-              List<SimilarMediaIssue>.unmodifiable(
-                <SimilarMediaIssue>[
-                  ...current.issues,
-                  SimilarMediaIssue(
-                    kind: SimilarMediaIssueKind.nativeFailure,
-                    message: 'Similar-media search failed: $error',
-                  ),
-                ],
-              ),
+              List<SimilarMediaIssue>.unmodifiable(<SimilarMediaIssue>[
+                ...current.issues,
+                SimilarMediaIssue(
+                  kind: SimilarMediaIssueKind.nativeFailure,
+                  message: 'Similar-media search failed: $error',
+                ),
+              ]),
             ),
           ),
           query: query,
@@ -850,13 +849,12 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
             isHistoryLoading: false,
           );
         } else {
-          final modes =
-              <SimilarMediaMode, SimilarMediaModeState>{...state.modes};
+          final modes = <SimilarMediaMode, SimilarMediaModeState>{
+            ...state.modes,
+          };
           for (final entry in state.modes.entries) {
             modes[entry.key] = entry.value.copyWith(
-              progress: entry.value.progress.copyWith(
-                storageWarning: warning,
-              ),
+              progress: entry.value.progress.copyWith(storageWarning: warning),
             );
           }
           state = SimilarMediaViewState._sharing(
@@ -940,7 +938,8 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
     }
   }
 
-  void _publishHistorySnapshot(SimilarMediaHistorySnapshot snapshot) {    if (!mounted) {
+  void _publishHistorySnapshot(SimilarMediaHistorySnapshot snapshot) {
+    if (!mounted) {
       return;
     }
     state = state.copyWith(
@@ -1042,10 +1041,7 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
     if (_sameMatchList(previous, next)) {
       return (list: previous, same: true);
     }
-    return (
-      list: List<SimilarMediaMatch>.unmodifiable(next),
-      same: false
-    );
+    return (list: List<SimilarMediaMatch>.unmodifiable(next), same: false);
   }
 
   List<SimilarMediaIssue> _reuseIssues(
@@ -1074,8 +1070,9 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
   /// Marker mediaId identifying a retention note; never an operation issue.
   static const String omittedIssuesSummaryId = 'omitted-issues-summary';
 
-  static final RegExp _omittedCountPattern =
-      RegExp(r'^(\d+) additional candidate issues omitted');
+  static final RegExp _omittedCountPattern = RegExp(
+    r'^(\d+) additional candidate issues omitted',
+  );
 
   static bool _isOmittedSummary(SimilarMediaIssue issue) =>
       issue.mediaId == omittedIssuesSummaryId;
@@ -1456,9 +1453,10 @@ class SimilarMediaViewModel extends StateNotifier<SimilarMediaViewState> {
         issues: _canonicalList(
           modeState.issues,
           _capIssues(
-            List<SimilarMediaIssue>.unmodifiable(
-              <SimilarMediaIssue>[...modeState.issues, issue],
-            ),
+            List<SimilarMediaIssue>.unmodifiable(<SimilarMediaIssue>[
+              ...modeState.issues,
+              issue,
+            ]),
           ),
         ),
         query: modeState.query,

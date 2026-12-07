@@ -208,10 +208,10 @@ class SlideshowOverlay extends ConsumerWidget {
               progress: progress,
               progressBuilder: (context, snapshotProgress, style) =>
                   _LiveImageProgressBar(
-                mediaList: mediaList,
-                snapshotProgress: snapshotProgress,
-                style: style,
-              ),
+                    mediaList: mediaList,
+                    snapshotProgress: snapshotProgress,
+                    style: style,
+                  ),
               minDuration: AppConfig.slideshowMinDuration,
               maxDuration: AppConfig.slideshowMaxDuration,
               currentItemDuration: imageDisplayDuration,
@@ -464,10 +464,10 @@ class SlideshowOverlay extends ConsumerWidget {
         progress: progress,
         progressBuilder: (context, snapshotProgress, style) =>
             _LiveImageProgressBar(
-          mediaList: mediaList,
-          snapshotProgress: snapshotProgress,
-          style: style,
-        ),
+              mediaList: mediaList,
+              snapshotProgress: snapshotProgress,
+              style: style,
+            ),
         minDuration: AppConfig.slideshowMinDuration,
         maxDuration: AppConfig.slideshowMaxDuration,
         currentItemDuration: imageDisplayDuration,
@@ -498,7 +498,10 @@ class SlideshowOverlay extends ConsumerWidget {
     // preserves positioning while isolating its rebuilds from the shell.
     if (liveList == null) {
       return Stack(
-        children: [shell, VideoBottomControls(config: bottomControlsSnapshot)],
+        children: [
+          shell,
+          VideoBottomControls(config: bottomControlsSnapshot),
+        ],
       );
     }
     return Stack(

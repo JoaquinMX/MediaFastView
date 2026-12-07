@@ -31,10 +31,7 @@ void main() {
     test('matches the root itself, not just paths beneath it', () {
       final directories = [_directory('/Photos', bookmark: 'photos-bookmark')];
 
-      expect(
-        resolveBookmarkForPath('/Photos', directories),
-        'photos-bookmark',
-      );
+      expect(resolveBookmarkForPath('/Photos', directories), 'photos-bookmark');
     });
 
     test('prefers the deepest root when roots are nested', () {
@@ -45,10 +42,7 @@ void main() {
         _directory('/Photos/2024', bookmark: 'deep'),
       ];
 
-      expect(
-        resolveBookmarkForPath('/Photos/2024/Trips', directories),
-        'deep',
-      );
+      expect(resolveBookmarkForPath('/Photos/2024/Trips', directories), 'deep');
     });
 
     test('is not sensitive to the order the roots come in', () {
@@ -57,10 +51,7 @@ void main() {
         _directory('/Photos', bookmark: 'shallow'),
       ];
 
-      expect(
-        resolveBookmarkForPath('/Photos/2024/Trips', directories),
-        'deep',
-      );
+      expect(resolveBookmarkForPath('/Photos/2024/Trips', directories), 'deep');
     });
 
     test('skips roots that have no bookmark', () {
@@ -78,9 +69,7 @@ void main() {
     });
 
     test('ignores a sibling that merely shares a path prefix', () {
-      final directories = [
-        _directory('/Photos', bookmark: 'photos-bookmark'),
-      ];
+      final directories = [_directory('/Photos', bookmark: 'photos-bookmark')];
 
       expect(
         resolveBookmarkForPath('/PhotosArchive/a.jpg', directories),
@@ -120,17 +109,11 @@ void main() {
       // The case the old behaviour existed for: the stored path is stale and
       // the bookmark knows where the directory actually went. The target is not
       // inside the scope, so it cannot be a sub-directory of it.
-      expect(
-        resolveScanTarget('/old/Photos', '/new/Photos'),
-        '/new/Photos',
-      );
+      expect(resolveScanTarget('/old/Photos', '/new/Photos'), '/new/Photos');
     });
 
     test('does not mistake a prefix-sharing sibling for a child', () {
-      expect(
-        resolveScanTarget('/PhotosArchive', '/Photos'),
-        '/Photos',
-      );
+      expect(resolveScanTarget('/PhotosArchive', '/Photos'), '/Photos');
     });
 
     test('normalizes before comparing', () {

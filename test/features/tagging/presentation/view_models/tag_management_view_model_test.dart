@@ -8,12 +8,8 @@ import 'package:media_fast_view/features/tagging/presentation/view_models/tag_ma
 
 import '../tag_view_model_fakes.dart';
 
-TagEntity _tag(String id, String name) => TagEntity(
-      id: id,
-      name: name,
-      color: 0xFF2196F3,
-      createdAt: DateTime(2024),
-    );
+TagEntity _tag(String id, String name) =>
+    TagEntity(id: id, name: name, color: 0xFF2196F3, createdAt: DateTime(2024));
 
 void main() {
   late FakeTagRepository repository;
@@ -128,16 +124,18 @@ void main() {
   });
 
   group('TagViewModel.tagNameExists', () {
-    test('ignores the tag being edited, so a colour-only save is allowed',
-        () async {
-      viewModel = build([_tag('tag-beach', 'Beach')]);
-      await settle();
+    test(
+      'ignores the tag being edited, so a colour-only save is allowed',
+      () async {
+        viewModel = build([_tag('tag-beach', 'Beach')]);
+        await settle();
 
-      expect(viewModel.tagNameExists('Beach'), isTrue);
-      expect(
-        viewModel.tagNameExists('Beach', excludingId: 'tag-beach'),
-        isFalse,
-      );
-    });
+        expect(viewModel.tagNameExists('Beach'), isTrue);
+        expect(
+          viewModel.tagNameExists('Beach', excludingId: 'tag-beach'),
+          isFalse,
+        );
+      },
+    );
   });
 }

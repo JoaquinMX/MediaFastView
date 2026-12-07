@@ -23,8 +23,7 @@ String generateMediaIdFromMetadata({
   required DateTime lastModified,
   required String fileName,
 }) {
-  final idString =
-      '${size}_${lastModified.millisecondsSinceEpoch}_$fileName';
+  final idString = '${size}_${lastModified.millisecondsSinceEpoch}_$fileName';
   return sha256.convert(utf8.encode(idString)).toString();
 }
 

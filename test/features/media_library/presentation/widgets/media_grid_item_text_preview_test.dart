@@ -63,9 +63,7 @@ Future<MediaEntity> _writeTextFile(
 }
 
 Future<void> _settleTextPreview(WidgetTester tester) async {
-  await tester.runAsync(
-    () => Future<void>.delayed(const Duration(seconds: 2)),
-  );
+  await tester.runAsync(() => Future<void>.delayed(const Duration(seconds: 2)));
   for (var i = 0; i < 30; i++) {
     await tester.pump(const Duration(milliseconds: 100));
   }
@@ -86,9 +84,7 @@ void main() {
     tester,
   ) async {
     final directory = (await tester.runAsync(
-      () => Directory.systemTemp.createTemp(
-        'media-grid-item-text-prefix-',
-      ),
+      () => Directory.systemTemp.createTemp('media-grid-item-text-prefix-'),
     ))!;
     addTearDown(() async {
       await tester.runAsync(() => directory.delete(recursive: true));
@@ -109,9 +105,7 @@ void main() {
     tester,
   ) async {
     final directory = (await tester.runAsync(
-      () => Directory.systemTemp.createTemp(
-        'media-grid-item-text-multibyte-',
-      ),
+      () => Directory.systemTemp.createTemp('media-grid-item-text-multibyte-'),
     ))!;
     addTearDown(() async {
       await tester.runAsync(() => directory.delete(recursive: true));
@@ -139,9 +133,7 @@ void main() {
     tester,
   ) async {
     final directory = (await tester.runAsync(
-      () => Directory.systemTemp.createTemp(
-        'media-grid-item-text-refresh-',
-      ),
+      () => Directory.systemTemp.createTemp('media-grid-item-text-refresh-'),
     ))!;
     addTearDown(() async {
       await tester.runAsync(() => directory.delete(recursive: true));
@@ -156,7 +148,11 @@ void main() {
     await _settleTextPreview(tester);
     expect(find.textContaining('first version alpha'), findsOneWidget);
 
-    media = await _writeTextFile(tester, directory, 'second version beta content');
+    media = await _writeTextFile(
+      tester,
+      directory,
+      'second version beta content',
+    );
     await tester.runAsync(() => tester.pumpWidget(_subject(media)));
     await _settleTextPreview(tester);
 
@@ -168,9 +164,7 @@ void main() {
     tester,
   ) async {
     final directory = (await tester.runAsync(
-      () => Directory.systemTemp.createTemp(
-        'media-grid-item-text-bookmark-',
-      ),
+      () => Directory.systemTemp.createTemp('media-grid-item-text-bookmark-'),
     ))!;
     addTearDown(() async {
       await tester.runAsync(() => directory.delete(recursive: true));
@@ -205,9 +199,7 @@ void main() {
     tester,
   ) async {
     final directory = (await tester.runAsync(
-      () => Directory.systemTemp.createTemp(
-        'media-grid-item-text-retained-',
-      ),
+      () => Directory.systemTemp.createTemp('media-grid-item-text-retained-'),
     ))!;
     addTearDown(() async {
       await tester.runAsync(() => directory.delete(recursive: true));
@@ -237,9 +229,7 @@ void main() {
 
   testWidgets('shows an error for an unreadable text file', (tester) async {
     final directory = (await tester.runAsync(
-      () => Directory.systemTemp.createTemp(
-        'media-grid-item-text-error-',
-      ),
+      () => Directory.systemTemp.createTemp('media-grid-item-text-error-'),
     ))!;
     addTearDown(() async {
       await tester.runAsync(() => directory.delete(recursive: true));

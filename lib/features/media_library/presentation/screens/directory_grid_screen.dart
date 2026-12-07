@@ -498,9 +498,7 @@ class _DirectoryGridScreenState extends ConsumerState<DirectoryGridScreen> {
       }
       if (removed.isNotEmpty) {
         _marqueeGeometryKey = '';
-        final notifier = ref.read(
-          directorySelectionViewModelProvider.notifier,
-        );
+        final notifier = ref.read(directorySelectionViewModelProvider.notifier);
         notifier.pruneCachedRects(validIds);
       }
     });

@@ -18,8 +18,8 @@ class DeleteTagUseCase {
   const DeleteTagUseCase({
     required TagRepository tagRepository,
     required SavedFilterRepository savedFilterRepository,
-  })  : _tagRepository = tagRepository,
-        _savedFilterRepository = savedFilterRepository;
+  }) : _tagRepository = tagRepository,
+       _savedFilterRepository = savedFilterRepository;
 
   final TagRepository _tagRepository;
   final SavedFilterRepository _savedFilterRepository;

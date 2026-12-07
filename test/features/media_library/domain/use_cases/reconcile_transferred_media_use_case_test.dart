@@ -431,58 +431,56 @@ void main() {
       expect(rows.single.tagIds, ['holiday']);
     });
 
-    test(
-      'a cross-volume move without a destination stat keeps the old id '
-      'instead of committing a mis-keyed one',
-      () async {
-        final media = buildFile(name: 'beach.jpg');
-        await seed(media);
-        favorites.favorites.add(
-          FavoriteEntity(
-            itemId: media.id,
-            itemType: FavoriteItemType.media,
-            addedAt: DateTime.utc(2023),
-          ),
-        );
+    test('a cross-volume move without a destination stat keeps the old id '
+        'instead of committing a mis-keyed one', () async {
+      final media = buildFile(name: 'beach.jpg');
+      await seed(media);
+      favorites.favorites.add(
+        FavoriteEntity(
+          itemId: media.id,
+          itemType: FavoriteItemType.media,
+          addedAt: DateTime.utc(2023),
+        ),
+      );
 
-        Future<FileStat?> unreadable(String path) async {
-          throw const FileSystemException('unreadable');
-        }
+      Future<FileStat?> unreadable(String path) async {
+        throw const FileSystemException('unreadable');
+      }
 
-        final result = await ReconcileTransferredMediaUseCase(
-          mediaDataSource,
-          favorites,
-          directories,
-          _NoopBookmarkService(),
-          statFile: unreadable,
-        )(
-          source: media,
-          transfer: movedTo(
-            '$destinationDir/beach.jpg',
-            sameVolume: false,
-            at: _landedAt,
-          ),
-          destinationDirectoryPath: destinationDir,
-          mode: TransferMode.move,
-        );
+      final result =
+          await ReconcileTransferredMediaUseCase(
+            mediaDataSource,
+            favorites,
+            directories,
+            _NoopBookmarkService(),
+            statFile: unreadable,
+          )(
+            source: media,
+            transfer: movedTo(
+              '$destinationDir/beach.jpg',
+              sameVolume: false,
+              at: _landedAt,
+            ),
+            destinationDirectoryPath: destinationDir,
+            mode: TransferMode.move,
+          );
 
-        // The stale fallback metadata cannot produce the id a scan will
-        // compute, so the row keeps its identity on the rebased path (marked
-        // for re-reconcile) instead of being replaced under a wrong id.
-        expect(result.identityChanged, isFalse);
-        expect(result.media.id, media.id);
-        expect(result.media.path, '$destinationDir/beach.jpg');
+      // The stale fallback metadata cannot produce the id a scan will
+      // compute, so the row keeps its identity on the rebased path (marked
+      // for re-reconcile) instead of being replaced under a wrong id.
+      expect(result.identityChanged, isFalse);
+      expect(result.media.id, media.id);
+      expect(result.media.path, '$destinationDir/beach.jpg');
 
-        final rows = await mediaDataSource.getMedia();
-        expect(rows, hasLength(1));
-        expect(rows.single.id, media.id);
-        expect(rows.single.path, '$destinationDir/beach.jpg');
-        expect(rows.single.tagIds, ['holiday']);
+      final rows = await mediaDataSource.getMedia();
+      expect(rows, hasLength(1));
+      expect(rows.single.id, media.id);
+      expect(rows.single.path, '$destinationDir/beach.jpg');
+      expect(rows.single.tagIds, ['holiday']);
 
-        // The favorite is keyed by the unchanged id, so it needs no repair.
-        expect(favorites.favorites.single.itemId, media.id);
-      },
-    );
+      // The favorite is keyed by the unchanged id, so it needs no repair.
+      expect(favorites.favorites.single.itemId, media.id);
+    });
 
     test('aborts when the security scope could not be opened', () async {
       final media = buildFile(name: 'beach.jpg');
@@ -1060,16 +1058,16 @@ void main() {
       expect(maxObserved, greaterThan(1));
       expect(
         maxObserved,
-        lessThanOrEqualTo(
-          ReconcileTransferredMediaUseCase.statConcurrency,
-        ),
+        lessThanOrEqualTo(ReconcileTransferredMediaUseCase.statConcurrency),
       );
       // Fallback chunked read: one page, one batch, plus the folder row.
       expect(media.writeTxns, 2);
       final rows = await ds.getMedia();
       expect(rows, hasLength(41));
       expect(
-        rows.every((r) => r.path == newFolder || r.path.startsWith('$newFolder/')),
+        rows.every(
+          (r) => r.path == newFolder || r.path.startsWith('$newFolder/'),
+        ),
         isTrue,
       );
     });
@@ -1106,9 +1104,9 @@ void main() {
       for (var i = 0; i < names.length; i++) {
         // The destination already holds the moved bytes; the reconciler stats
         // these real files to compute the new identities.
-        await File(p.join(dstRoot.path, names[i])).writeAsBytes(
-          List<int>.filled(100 + i, i),
-        );
+        await File(
+          p.join(dstRoot.path, names[i]),
+        ).writeAsBytes(List<int>.filled(100 + i, i));
         await ds.upsertMedia([
           MediaModel(
             id: fileId(names[i], size: 1, at: DateTime.utc(2020)),
@@ -1353,12 +1351,11 @@ void main() {
       // The failed remap stranded its favorite instead of losing it: the add
       // runs before the remove, so the original is still favorited.
       expect(
-        favorites.favorites
-            .where(
-              (f) =>
-                  f.itemId == fileId('two.jpg') &&
-                  f.itemType == FavoriteItemType.media,
-            ),
+        favorites.favorites.where(
+          (f) =>
+              f.itemId == fileId('two.jpg') &&
+              f.itemType == FavoriteItemType.media,
+        ),
         hasLength(1),
       );
     });
@@ -1502,11 +1499,9 @@ void main() {
       expect(moved.metadata, {'note': 'old'});
       expect(identical(moved.metadata, originalMetadata), isFalse);
       originalMetadata['note'] = 'mutated';
-      expect(
-        moved.metadata,
-        {'note': 'old'},
-        reason: 'later mutations of the original must not leak across',
-      );
+      expect(moved.metadata, {
+        'note': 'old',
+      }, reason: 'later mutations of the original must not leak across');
     });
 
     test('holds the security scope until all page work completes', () async {
@@ -1646,350 +1641,333 @@ void main() {
       expect(bookmarks.stops, 1);
     });
 
-    test(
-      'splits an oversized injected page into 256-row batches',
-      () async {
-        final media = _TxnCountingMediaStore();
-        final dirs = await profileDirs();
-        final ds = dataSourceWith(
-          media: media,
-          dirs: dirs,
-          tags: InMemoryTagCollectionStore(),
-        );
-        const folder = '$sourceDir/Oversized';
-        const newFolder = '$destinationDir/Oversized';
+    test('splits an oversized injected page into 256-row batches', () async {
+      final media = _TxnCountingMediaStore();
+      final dirs = await profileDirs();
+      final ds = dataSourceWith(
+        media: media,
+        dirs: dirs,
+        tags: InMemoryTagCollectionStore(),
+      );
+      const folder = '$sourceDir/Oversized';
+      const newFolder = '$destinationDir/Oversized';
+      await ds.upsertMedia([
+        MediaModel(
+          id: generateMediaIdFromPath(folder),
+          path: folder,
+          name: 'Oversized',
+          type: MediaType.directory,
+          size: 0,
+          lastModified: modified,
+          tagIds: const [],
+          directoryId: generateDirectoryId(sourceDir),
+        ),
+      ]);
+      const childCount = 300;
+      for (var i = 0; i < childCount; i++) {
+        final name = 'img_$i.jpg';
         await ds.upsertMedia([
           MediaModel(
-            id: generateMediaIdFromPath(folder),
-            path: folder,
-            name: 'Oversized',
-            type: MediaType.directory,
-            size: 0,
+            id: fileId(name),
+            path: '$folder/$name',
+            name: name,
+            type: MediaType.image,
+            size: 100,
             lastModified: modified,
-            tagIds: const [],
-            directoryId: generateDirectoryId(sourceDir),
+            tagIds: const ['sunset'],
+            directoryId: generateDirectoryId(folder),
           ),
         ]);
-        const childCount = 300;
-        for (var i = 0; i < childCount; i++) {
-          final name = 'img_$i.jpg';
-          await ds.upsertMedia([
-            MediaModel(
-              id: fileId(name),
-              path: '$folder/$name',
-              name: name,
-              type: MediaType.image,
-              size: 100,
-              lastModified: modified,
-              tagIds: const ['sunset'],
-              directoryId: generateDirectoryId(folder),
-            ),
-          ]);
-        }
+      }
 
-        // One unbounded yield: the reconciler must still resolve directory
-        // identities and commit in 256-row chunks. Like the bounded pager
-        // above, this yield pre-materializes via getAll (test-only); the
-        // production bounded-walk guarantee is covered by the
-        // no-injected-pager test at
-        // reconcile_transferred_media_use_case_test.dart:1738.
-        Stream<List<MediaModel>> oversizedPager(String path) async* {
-          final under = (await media.getAll())
-              .where((c) => p.isWithin(path, c.path))
-              .map((c) => c.toModel())
-              .toList(growable: false);
-          yield under;
-        }
+      // One unbounded yield: the reconciler must still resolve directory
+      // identities and commit in 256-row chunks. Like the bounded pager
+      // above, this yield pre-materializes via getAll (test-only); the
+      // production bounded-walk guarantee is covered by the
+      // no-injected-pager test at
+      // reconcile_transferred_media_use_case_test.dart:1738.
+      Stream<List<MediaModel>> oversizedPager(String path) async* {
+        final under = (await media.getAll())
+            .where((c) => p.isWithin(path, c.path))
+            .map((c) => c.toModel())
+            .toList(growable: false);
+        yield under;
+      }
 
-        media.writeTxns = 0;
-        await ReconcileTransferredMediaUseCase(
-          ds,
-          _FakeFavoritesRepository(),
-          _FakeDirectoryRepository(),
-          _NoopBookmarkService(),
-          subtreePages: oversizedPager,
-        )(
-          source: folderMedia(folder).copyWith(tagIds: const <String>[]),
-          transfer: moveDir(folder, newFolder),
-          destinationDirectoryPath: destinationDir,
-          mode: TransferMode.move,
-        );
+      media.writeTxns = 0;
+      await ReconcileTransferredMediaUseCase(
+        ds,
+        _FakeFavoritesRepository(),
+        _FakeDirectoryRepository(),
+        _NoopBookmarkService(),
+        subtreePages: oversizedPager,
+      )(
+        source: folderMedia(folder).copyWith(tagIds: const <String>[]),
+        transfer: moveDir(folder, newFolder),
+        destinationDirectoryPath: destinationDir,
+        mode: TransferMode.move,
+      );
 
-        // The folder row plus two 256-bounded descendant batches (256 + 44).
-        expect(media.writeTxns, 3);
-        final rows = await ds.getMedia();
-        expect(rows, hasLength(childCount + 1));
-        expect(
-          rows.every(
-            (r) => r.path == newFolder || r.path.startsWith('$newFolder/'),
-          ),
-          isTrue,
-        );
-        expect(
-          rows
-              .where((r) => r.type == MediaType.image)
-              .every((r) => r.tagIds.contains('sunset')),
-          isTrue,
-        );
-      },
-    );
+      // The folder row plus two 256-bounded descendant batches (256 + 44).
+      expect(media.writeTxns, 3);
+      final rows = await ds.getMedia();
+      expect(rows, hasLength(childCount + 1));
+      expect(
+        rows.every(
+          (r) => r.path == newFolder || r.path.startsWith('$newFolder/'),
+        ),
+        isTrue,
+      );
+      expect(
+        rows
+            .where((r) => r.type == MediaType.image)
+            .every((r) => r.tagIds.contains('sunset')),
+        isTrue,
+      );
+    });
 
-    test(
-      'moves more than 256 descendants with no injected pager through the '
-      'real store in bounded batches',
-      () async {
-        final media = _TxnCountingMediaStore();
-        final dirs = await profileDirs();
-        final ds = dataSourceWith(
-          media: media,
-          dirs: dirs,
-          tags: InMemoryTagCollectionStore(),
-        );
-        final countingFavorites = _CountingFavoritesRepository();
-        const folder = '$sourceDir/Album';
-        const newFolder = '$destinationDir/Album';
+    test('moves more than 256 descendants with no injected pager through the '
+        'real store in bounded batches', () async {
+      final media = _TxnCountingMediaStore();
+      final dirs = await profileDirs();
+      final ds = dataSourceWith(
+        media: media,
+        dirs: dirs,
+        tags: InMemoryTagCollectionStore(),
+      );
+      final countingFavorites = _CountingFavoritesRepository();
+      const folder = '$sourceDir/Album';
+      const newFolder = '$destinationDir/Album';
+      await ds.upsertMedia([
+        MediaModel(
+          id: generateMediaIdFromPath(folder),
+          path: folder,
+          name: 'Album',
+          type: MediaType.directory,
+          size: 0,
+          lastModified: modified,
+          tagIds: const ['trip'],
+          directoryId: generateDirectoryId(sourceDir),
+        ),
+      ]);
+      const childCount = 300;
+      for (var i = 0; i < childCount; i++) {
+        final name = 'img_$i.jpg';
         await ds.upsertMedia([
           MediaModel(
-            id: generateMediaIdFromPath(folder),
-            path: folder,
-            name: 'Album',
-            type: MediaType.directory,
-            size: 0,
+            id: fileId(name),
+            path: '$folder/$name',
+            name: name,
+            type: MediaType.image,
+            size: 100,
             lastModified: modified,
-            tagIds: const ['trip'],
-            directoryId: generateDirectoryId(sourceDir),
+            tagIds: const ['sunset'],
+            directoryId: generateDirectoryId(folder),
           ),
         ]);
-        const childCount = 300;
-        for (var i = 0; i < childCount; i++) {
-          final name = 'img_$i.jpg';
-          await ds.upsertMedia([
-            MediaModel(
-              id: fileId(name),
-              path: '$folder/$name',
-              name: name,
-              type: MediaType.image,
-              size: 100,
-              lastModified: modified,
-              tagIds: const ['sunset'],
-              directoryId: generateDirectoryId(folder),
-            ),
-          ]);
-        }
-        countingFavorites.favorites.add(
-          FavoriteEntity(
-            itemId: fileId('img_7.jpg'),
-            itemType: FavoriteItemType.media,
-            addedAt: DateTime.utc(2023),
-          ),
-        );
+      }
+      countingFavorites.favorites.add(
+        FavoriteEntity(
+          itemId: fileId('img_7.jpg'),
+          itemType: FavoriteItemType.media,
+          addedAt: DateTime.utc(2023),
+        ),
+      );
 
-        // No subtreePages: the production bounded stream is unavailable on the
-        // in-memory store, so the chunked fallback read carries the move —
-        // never an unbounded getAll-then-slice pager.
-        media.writeTxns = 0;
-        await ReconcileTransferredMediaUseCase(
+      // No subtreePages: the production bounded stream is unavailable on the
+      // in-memory store, so the chunked fallback read carries the move —
+      // never an unbounded getAll-then-slice pager.
+      media.writeTxns = 0;
+      await ReconcileTransferredMediaUseCase(
+        ds,
+        countingFavorites,
+        _FakeDirectoryRepository(),
+        _NoopBookmarkService(),
+      )(
+        source: folderMedia(folder),
+        transfer: moveDir(folder, newFolder),
+        destinationDirectoryPath: destinationDir,
+        mode: TransferMode.move,
+      );
+
+      // The folder row plus two bounded descendant batches (256 + 44).
+      expect(media.writeTxns, 3);
+      final rows = await ds.getMedia();
+      expect(rows, hasLength(childCount + 1));
+      for (final row in rows) {
+        expect(
+          row.path == newFolder || row.path.startsWith('$newFolder/'),
+          isTrue,
+          reason: 'every row is rebased: ${row.path}',
+        );
+      }
+      expect(
+        rows
+            .where((r) => r.type == MediaType.image)
+            .every((r) => r.tagIds.contains('sunset')),
+        isTrue,
+      );
+      expect(countingFavorites.getFavoritesCalls, 1);
+    });
+
+    test('a mid-loop failure keeps committed pages intact and the retry '
+        'completes without tag or favorite loss', () async {
+      final media = _FailingTxnMediaStore();
+      final dirs = await profileDirs();
+      final ds = dataSourceWith(
+        media: media,
+        dirs: dirs,
+        tags: InMemoryTagCollectionStore(),
+      );
+      final favorites = _FakeFavoritesRepository();
+      const folder = '$sourceDir/Album';
+      const newFolder = '$destinationDir/Album';
+      await ds.upsertMedia([
+        MediaModel(
+          id: generateMediaIdFromPath(folder),
+          path: folder,
+          name: 'Album',
+          type: MediaType.directory,
+          size: 0,
+          lastModified: modified,
+          tagIds: const ['trip'],
+          directoryId: generateDirectoryId(sourceDir),
+        ),
+      ]);
+      const childCount = 300;
+      for (var i = 0; i < childCount; i++) {
+        final name = 'img_$i.jpg';
+        await ds.upsertMedia([
+          MediaModel(
+            id: fileId(name),
+            path: '$folder/$name',
+            name: name,
+            type: MediaType.image,
+            size: 100,
+            lastModified: modified,
+            tagIds: const ['sunset'],
+            directoryId: generateDirectoryId(folder),
+          ),
+        ]);
+      }
+      favorites.favorites.addAll([
+        FavoriteEntity(
+          itemId: generateMediaIdFromPath(folder),
+          itemType: FavoriteItemType.media,
+          addedAt: DateTime.utc(2023),
+        ),
+        FavoriteEntity(
+          itemId: fileId('img_0.jpg'),
+          itemType: FavoriteItemType.media,
+          addedAt: DateTime.utc(2023),
+        ),
+      ]);
+
+      Stream<List<MediaModel>> pager(String path) async* {
+        final under = (await media.getAll())
+            .where((c) => p.isWithin(path, c.path))
+            .map((c) => c.toModel())
+            .toList(growable: false);
+        for (var i = 0; i < under.length; i += 100) {
+          final end = (i + 100).clamp(0, under.length);
+          yield under.sublist(i, end);
+        }
+      }
+
+      ReconcileTransferredMediaUseCase reconciler() {
+        return ReconcileTransferredMediaUseCase(
           ds,
-          countingFavorites,
+          favorites,
           _FakeDirectoryRepository(),
           _NoopBookmarkService(),
-        )(
+          subtreePages: pager,
+        );
+      }
+
+      // Folder row is txn 1, page batches are txns 2..4: fail page 2 of 3.
+      media.writeTxns = 0;
+      media.failOnWriteTxn = 3;
+      await expectLater(
+        reconciler()(
           source: folderMedia(folder),
           transfer: moveDir(folder, newFolder),
           destinationDirectoryPath: destinationDir,
           mode: TransferMode.move,
-        );
+        ),
+        // The store wraps write failures; the partial move still surfaces.
+        throwsA(isA<PersistenceError>()),
+      );
 
-        // The folder row plus two bounded descendant batches (256 + 44).
-        expect(media.writeTxns, 3);
-        final rows = await ds.getMedia();
-        expect(rows, hasLength(childCount + 1));
-        for (final row in rows) {
-          expect(
-            row.path == newFolder || row.path.startsWith('$newFolder/'),
-            isTrue,
-            reason: 'every row is rebased: ${row.path}',
-          );
-        }
-        expect(
-          rows
-              .where((r) => r.type == MediaType.image)
-              .every((r) => r.tagIds.contains('sunset')),
-          isTrue,
-        );
-        expect(countingFavorites.getFavoritesCalls, 1);
-      },
-    );
+      // The committed first page is fully reconciled: rebased with tags.
+      var rows = await ds.getMedia();
+      final moved = rows.where((r) => r.path.startsWith(newFolder)).toList();
+      expect(moved, hasLength(101), reason: 'folder row + first page');
+      expect(
+        moved
+            .where((r) => r.type == MediaType.image)
+            .every((r) => r.tagIds.contains('sunset')),
+        isTrue,
+      );
 
-    test(
-      'a mid-loop failure keeps committed pages intact and the retry '
-      'completes without tag or favorite loss',
-      () async {
-        final media = _FailingTxnMediaStore();
-        final dirs = await profileDirs();
-        final ds = dataSourceWith(
-          media: media,
-          dirs: dirs,
-          tags: InMemoryTagCollectionStore(),
-        );
-        final favorites = _FakeFavoritesRepository();
-        const folder = '$sourceDir/Album';
-        const newFolder = '$destinationDir/Album';
-        await ds.upsertMedia([
-          MediaModel(
-            id: generateMediaIdFromPath(folder),
-            path: folder,
-            name: 'Album',
-            type: MediaType.directory,
-            size: 0,
-            lastModified: modified,
-            tagIds: const ['trip'],
-            directoryId: generateDirectoryId(sourceDir),
-          ),
-        ]);
-        const childCount = 300;
-        for (var i = 0; i < childCount; i++) {
-          final name = 'img_$i.jpg';
-          await ds.upsertMedia([
-            MediaModel(
-              id: fileId(name),
-              path: '$folder/$name',
-              name: name,
-              type: MediaType.image,
-              size: 100,
-              lastModified: modified,
-              tagIds: const ['sunset'],
-              directoryId: generateDirectoryId(folder),
-            ),
-          ]);
-        }
-        favorites.favorites.addAll([
-          FavoriteEntity(
-            itemId: generateMediaIdFromPath(folder),
-            itemType: FavoriteItemType.media,
-            addedAt: DateTime.utc(2023),
-          ),
-          FavoriteEntity(
-            itemId: fileId('img_0.jpg'),
-            itemType: FavoriteItemType.media,
-            addedAt: DateTime.utc(2023),
-          ),
-        ]);
+      // Resuming re-runs the reconcile: already-moved rows live under the
+      // new root, so only the remainder is processed — idempotent.
+      media.failOnWriteTxn = -1;
+      await reconciler()(
+        source: folderMedia(folder),
+        transfer: moveDir(folder, newFolder),
+        destinationDirectoryPath: destinationDir,
+        mode: TransferMode.move,
+      );
 
-        Stream<List<MediaModel>> pager(String path) async* {
-          final under = (await media.getAll())
-              .where((c) => p.isWithin(path, c.path))
-              .map((c) => c.toModel())
-              .toList(growable: false);
-          for (var i = 0; i < under.length; i += 100) {
-            final end = (i + 100).clamp(0, under.length);
-            yield under.sublist(i, end);
-          }
-        }
+      rows = await ds.getMedia();
+      expect(rows, hasLength(childCount + 1));
+      expect(
+        rows.every(
+          (r) => r.path == newFolder || r.path.startsWith('$newFolder/'),
+        ),
+        isTrue,
+      );
+      // No tag or favorite loss across the partial failure and the resume.
+      expect(
+        rows
+            .where((r) => r.type == MediaType.image)
+            .every((r) => r.tagIds.contains('sunset')),
+        isTrue,
+      );
+      expect(rows.where((r) => r.type == MediaType.directory).single.tagIds, [
+        'trip',
+      ]);
+      expect(
+        favorites.favorites.map((f) => f.itemId),
+        containsAll(<String>[
+          generateMediaIdFromPath(newFolder),
+          fileId('img_0.jpg'),
+        ]),
+      );
+    });
 
-        ReconcileTransferredMediaUseCase reconciler() {
-          return ReconcileTransferredMediaUseCase(
-            ds,
-            favorites,
-            _FakeDirectoryRepository(),
+    test('a throwing favorites snapshot does not fail the transfer', () async {
+      final media = buildFile(name: 'beach.jpg');
+      await seed(media);
+
+      final result =
+          await ReconcileTransferredMediaUseCase(
+            mediaDataSource,
+            _ThrowingFavoritesRepository(),
+            directories,
             _NoopBookmarkService(),
-            subtreePages: pager,
-          );
-        }
-
-        // Folder row is txn 1, page batches are txns 2..4: fail page 2 of 3.
-        media.writeTxns = 0;
-        media.failOnWriteTxn = 3;
-        await expectLater(
-          reconciler()(
-            source: folderMedia(folder),
-            transfer: moveDir(folder, newFolder),
+          )(
+            source: media,
+            transfer: movedTo('$destinationDir/beach.jpg'),
             destinationDirectoryPath: destinationDir,
             mode: TransferMode.move,
-          ),
-          // The store wraps write failures; the partial move still surfaces.
-          throwsA(isA<PersistenceError>()),
-        );
+          );
 
-        // The committed first page is fully reconciled: rebased with tags.
-        var rows = await ds.getMedia();
-        final moved = rows
-            .where((r) => r.path.startsWith(newFolder))
-            .toList();
-        expect(moved, hasLength(101), reason: 'folder row + first page');
-        expect(
-          moved
-              .where((r) => r.type == MediaType.image)
-              .every((r) => r.tagIds.contains('sunset')),
-          isTrue,
-        );
-
-        // Resuming re-runs the reconcile: already-moved rows live under the
-        // new root, so only the remainder is processed — idempotent.
-        media.failOnWriteTxn = -1;
-        await reconciler()(
-          source: folderMedia(folder),
-          transfer: moveDir(folder, newFolder),
-          destinationDirectoryPath: destinationDir,
-          mode: TransferMode.move,
-        );
-
-        rows = await ds.getMedia();
-        expect(rows, hasLength(childCount + 1));
-        expect(
-          rows.every(
-            (r) => r.path == newFolder || r.path.startsWith('$newFolder/'),
-          ),
-          isTrue,
-        );
-        // No tag or favorite loss across the partial failure and the resume.
-        expect(
-          rows
-              .where((r) => r.type == MediaType.image)
-              .every((r) => r.tagIds.contains('sunset')),
-          isTrue,
-        );
-        expect(
-          rows
-              .where((r) => r.type == MediaType.directory)
-              .single
-              .tagIds,
-          ['trip'],
-        );
-        expect(
-          favorites.favorites.map((f) => f.itemId),
-          containsAll(<String>[
-            generateMediaIdFromPath(newFolder),
-            fileId('img_0.jpg'),
-          ]),
-        );
-      },
-    );
-
-    test(
-      'a throwing favorites snapshot does not fail the transfer',
-      () async {
-        final media = buildFile(name: 'beach.jpg');
-        await seed(media);
-
-        final result = await ReconcileTransferredMediaUseCase(
-          mediaDataSource,
-          _ThrowingFavoritesRepository(),
-          directories,
-          _NoopBookmarkService(),
-        )(
-          source: media,
-          transfer: movedTo('$destinationDir/beach.jpg'),
-          destinationDirectoryPath: destinationDir,
-          mode: TransferMode.move,
-        );
-
-        expect(result.identityChanged, isFalse);
-        final rows = await mediaDataSource.getMedia();
-        expect(rows, hasLength(1));
-        expect(rows.single.path, '$destinationDir/beach.jpg');
-        expect(rows.single.tagIds, ['holiday']);
-      },
-    );
+      expect(result.identityChanged, isFalse);
+      final rows = await mediaDataSource.getMedia();
+      expect(rows, hasLength(1));
+      expect(rows.single.path, '$destinationDir/beach.jpg');
+      expect(rows.single.tagIds, ['holiday']);
+    });
   });
 }

@@ -99,23 +99,26 @@ void main() {
       });
     });
 
-    test('updateProgress stores raw values without clamping (render clamps)', () {
-      // Semantics are deliberately unclamped here: progress bars clamp at
-      // render (e.g. MediaPlaybackControls clamps to 0..1). This test pins
-      // that contract so a future clamping change is explicit, not silent.
-      final viewModel = SlideshowViewModel(
-        media,
-        tagMutationService: tagMutationService,
-        playbackSettings: const PlaybackSettings.initial(),
-      );
+    test(
+      'updateProgress stores raw values without clamping (render clamps)',
+      () {
+        // Semantics are deliberately unclamped here: progress bars clamp at
+        // render (e.g. MediaPlaybackControls clamps to 0..1). This test pins
+        // that contract so a future clamping change is explicit, not silent.
+        final viewModel = SlideshowViewModel(
+          media,
+          tagMutationService: tagMutationService,
+          playbackSettings: const PlaybackSettings.initial(),
+        );
 
-      viewModel.startSlideshow();
-      viewModel.updateProgress(1.5);
+        viewModel.startSlideshow();
+        viewModel.updateProgress(1.5);
 
-      final state = viewModel.state as SlideshowPlaying;
-      expect(state.progress, equals(1.5));
-      addTearDown(viewModel.dispose);
-    });
+        final state = viewModel.state as SlideshowPlaying;
+        expect(state.progress, equals(1.5));
+        addTearDown(viewModel.dispose);
+      },
+    );
 
     test('setPlaybackSpeed snaps, clamps, and rejects invalid values', () {
       final viewModel = SlideshowViewModel(
@@ -208,35 +211,37 @@ void main() {
       return viewModel;
     }
 
-    test('image progression advances on the 100ms cadence and auto-advances',
-        () {
-      fakeAsync((async) {
-        final viewModel = createViewModel();
-        final events = <SlideshowState>[];
-        viewModel.addListener(events.add);
-        events.clear();
+    test(
+      'image progression advances on the 100ms cadence and auto-advances',
+      () {
+        fakeAsync((async) {
+          final viewModel = createViewModel();
+          final events = <SlideshowState>[];
+          viewModel.addListener(events.add);
+          events.clear();
 
-        viewModel.startSlideshow();
-        expect(events.length, equals(1));
-        events.clear();
+          viewModel.startSlideshow();
+          expect(events.length, equals(1));
+          events.clear();
 
-        async.elapse(const Duration(milliseconds: 500));
-        final progressed = viewModel.state as SlideshowPlaying;
-        expect(progressed.progress, closeTo(0.1, 1e-9));
-        // One emission per tick, revision preserved (progress-only).
-        expect(events.length, equals(5));
-        expect(
-          (viewModel.state as SlideshowPlaying).structureRevision,
-          equals(progressed.structureRevision),
-        );
+          async.elapse(const Duration(milliseconds: 500));
+          final progressed = viewModel.state as SlideshowPlaying;
+          expect(progressed.progress, closeTo(0.1, 1e-9));
+          // One emission per tick, revision preserved (progress-only).
+          expect(events.length, equals(5));
+          expect(
+            (viewModel.state as SlideshowPlaying).structureRevision,
+            equals(progressed.structureRevision),
+          );
 
-        async.elapse(const Duration(seconds: 5));
-        // 5s display duration elapsed: advanced past the image to the video.
-        expect(viewModel.currentIndex, equals(1));
-        expect(viewModel.state, isA<SlideshowPlaying>());
-        async.flushTimers();
-      });
-    });
+          async.elapse(const Duration(seconds: 5));
+          // 5s display duration elapsed: advanced past the image to the video.
+          expect(viewModel.currentIndex, equals(1));
+          expect(viewModel.state, isA<SlideshowPlaying>());
+          async.flushTimers();
+        });
+      },
+    );
 
     test('pause freezes progress and resume continues it', () {
       fakeAsync((async) {
@@ -321,9 +326,7 @@ void main() {
         events.clear();
 
         for (var i = 1; i <= 10; i++) {
-          viewModel.updateVideoPosition(
-            Duration(milliseconds: 100 * i),
-          );
+          viewModel.updateVideoPosition(Duration(milliseconds: 100 * i));
           viewModel.updateVideoDuration(const Duration(seconds: 10));
           viewModel.updateProgress(0.01 * i);
         }
@@ -350,10 +353,7 @@ void main() {
 
       viewModel.updateProgress(1.0);
       expect(events.length, equals(1));
-      expect(
-        (viewModel.state as SlideshowPlaying).progress,
-        equals(1.0),
-      );
+      expect((viewModel.state as SlideshowPlaying).progress, equals(1.0));
       // Repeat terminal sample suppressed as unchanged.
       viewModel.updateProgress(1.0);
       expect(events.length, equals(1));

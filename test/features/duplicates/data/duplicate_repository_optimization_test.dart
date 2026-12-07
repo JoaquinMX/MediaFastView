@@ -84,9 +84,7 @@ class _ScopedDismissedDataSource
   }
 
   @override
-  Future<Set<String>> getMatchingSignatures(
-    Iterable<String> signatures,
-  ) async {
+  Future<Set<String>> getMatchingSignatures(Iterable<String> signatures) async {
     final requested = signatures.toSet();
     requestedBatches.add(requested);
     return requested.intersection(this.signatures);
@@ -169,7 +167,11 @@ PerceptualHash _hashFor(
   );
 }
 
-ImageLookupQuery _query(String path, int hash, {MediaType type = MediaType.image}) {
+ImageLookupQuery _query(
+  String path,
+  int hash, {
+  MediaType type = MediaType.image,
+}) {
   return ImageLookupQuery(
     source: ImageLookupSource(
       path: path,
@@ -303,9 +305,11 @@ void main() {
         const candidateCount = 5000;
         var state = 0x123456789ABCDEF;
         int nextHash() {
-          state = (state * 0x5851F42D4C957F2D + 0x14057B7EF767814F) &
+          state =
+              (state * 0x5851F42D4C957F2D + 0x14057B7EF767814F) &
               0x7FFFFFFFFFFFFFFF;
-          state = (state * 0x5851F42D4C957F2D + 0x14057B7EF767814F) &
+          state =
+              (state * 0x5851F42D4C957F2D + 0x14057B7EF767814F) &
               0x7FFFFFFFFFFFFFFF;
           return state;
         }
@@ -362,55 +366,57 @@ void main() {
       timeout: const Timeout(Duration(minutes: 5)),
     );
 
-    test('rematch excludes stale hashes and incompatible media types',
-        () async {
-      final currentImage = buildMedia('current-image');
-      final staleImage = buildMedia('stale-image');
-      final currentVideo = buildMedia('current-video', type: MediaType.video);
-      final library = <MediaEntity>[currentImage, staleImage, currentVideo];
-      // The stale image and the video share the image query's hash: the
-      // stale row must be dropped and the video must not leak across types.
-      final store = <String, PerceptualHash>{
-        currentImage.id: _hashFor(currentImage, 7),
-        staleImage.id: _hashFor(
-          staleImage,
-          0,
-        ).copyWith(fingerprint: 'outdated'),
-        currentVideo.id: _hashFor(currentVideo, 0),
-      };
-      final repository = DuplicateRepositoryImpl(
-        mediaRepository: _FakeMediaRepository(library),
-        hashDataSource: _FakeHashDataSource(store),
-        dismissedDataSource: _FakeDismissedDataSource(),
-      );
+    test(
+      'rematch excludes stale hashes and incompatible media types',
+      () async {
+        final currentImage = buildMedia('current-image');
+        final staleImage = buildMedia('stale-image');
+        final currentVideo = buildMedia('current-video', type: MediaType.video);
+        final library = <MediaEntity>[currentImage, staleImage, currentVideo];
+        // The stale image and the video share the image query's hash: the
+        // stale row must be dropped and the video must not leak across types.
+        final store = <String, PerceptualHash>{
+          currentImage.id: _hashFor(currentImage, 7),
+          staleImage.id: _hashFor(
+            staleImage,
+            0,
+          ).copyWith(fingerprint: 'outdated'),
+          currentVideo.id: _hashFor(currentVideo, 0),
+        };
+        final repository = DuplicateRepositoryImpl(
+          mediaRepository: _FakeMediaRepository(library),
+          hashDataSource: _FakeHashDataSource(store),
+          dismissedDataSource: _FakeDismissedDataSource(),
+        );
 
-      final imageBatch = await repository.rematchImageQueries(
-        queries: <ImageLookupQuery>[_query('/q.jpg', 0)],
-        sensitivity: DuplicateSensitivity.strict,
-      );
-      expect(
-        imageBatch.results.single.matches.map((m) => m.candidate.id),
-        isNot(contains(currentVideo.id)),
-        reason: 'video miniature must not match an image query',
-      );
-      expect(
-        imageBatch.results.single.matches.map((m) => m.candidate.id),
-        isNot(contains(staleImage.id)),
-        reason: 'stale fingerprints stay invisible',
-      );
+        final imageBatch = await repository.rematchImageQueries(
+          queries: <ImageLookupQuery>[_query('/q.jpg', 0)],
+          sensitivity: DuplicateSensitivity.strict,
+        );
+        expect(
+          imageBatch.results.single.matches.map((m) => m.candidate.id),
+          isNot(contains(currentVideo.id)),
+          reason: 'video miniature must not match an image query',
+        );
+        expect(
+          imageBatch.results.single.matches.map((m) => m.candidate.id),
+          isNot(contains(staleImage.id)),
+          reason: 'stale fingerprints stay invisible',
+        );
 
-      final videoBatch = await repository.rematchImageQueries(
-        queries: <ImageLookupQuery>[
-          _query('/q.mov', 0, type: MediaType.video),
-        ],
-        sensitivity: DuplicateSensitivity.strict,
-      );
-      expect(
-        videoBatch.results.single.matches.map((m) => m.candidate.id),
-        <String>[currentVideo.id],
-      );
-      expect(videoBatch.searchedLibraryImages, 1);
-    });
+        final videoBatch = await repository.rematchImageQueries(
+          queries: <ImageLookupQuery>[
+            _query('/q.mov', 0, type: MediaType.video),
+          ],
+          sensitivity: DuplicateSensitivity.strict,
+        );
+        expect(
+          videoBatch.results.single.matches.map((m) => m.candidate.id),
+          <String>[currentVideo.id],
+        );
+        expect(videoBatch.searchedLibraryImages, 1);
+      },
+    );
 
     test('cancelled matching suppresses later results', () async {
       final library = <MediaEntity>[
@@ -524,9 +530,7 @@ void main() {
           dismissedDataSource: dismissed,
         );
 
-        List<List<String>> membershipOf(
-          List<DuplicateGroup> groups,
-        ) => [
+        List<List<String>> membershipOf(List<DuplicateGroup> groups) => [
           for (final group in groups)
             <String>[for (final c in group.candidates) c.id]..sort(),
         ];
@@ -571,9 +575,7 @@ void main() {
         for (final group in regrouped) {
           for (final candidate in group.candidates) {
             expect(
-              freshLibrary.any(
-                (media) => identical(media, candidate.media),
-              ),
+              freshLibrary.any((media) => identical(media, candidate.media)),
               isTrue,
               reason: 'reuse remaps onto fresh candidates, not stale objects',
             );
@@ -596,10 +598,7 @@ void main() {
           unorderedEquals(<String>['a1|a2', 'b1|b2']),
           reason: 'the scoped read resolves exactly the clustered signatures',
         );
-        expect(
-          afterDismiss.single.signature,
-          isNot(dismissedSignature),
-        );
+        expect(afterDismiss.single.signature, isNot(dismissedSignature));
 
         // Changing a hash reshapes membership on the next load.
         store[library[1].id] = _hashFor(library[1], 0x0F0F0F0F);

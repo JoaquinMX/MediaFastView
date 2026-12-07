@@ -459,10 +459,7 @@ void main() {
       final elapsedMs = <int>[];
       final evaluationCounts = <int>[];
       for (var run = 0; run < 5; run++) {
-        final outcome = await _runSchedulerWorkload(
-          taskCount,
-          constantFactor,
-        );
+        final outcome = await _runSchedulerWorkload(taskCount, constantFactor);
         elapsedMs.add(outcome.elapsedMs);
         evaluationCounts.add(outcome.evaluations);
         expect(
@@ -564,13 +561,10 @@ void main() {
     final descriptors12 = <Uint8List>[
       for (var i = 0; i < 12; i++) Uint8List.fromList(<int>[i, i + 1]),
     ];
-    final frameTimestamps12 = <int?>[
-      for (var i = 0; i < 12; i++) i * 100,
-    ];
+    final frameTimestamps12 = <int?>[for (var i = 0; i < 12; i++) i * 100];
     final frameSubjects12 = <Map<String, double>>[
-      for (var i = 0; i < 12; i++) i.isEven
-          ? const <String, double>{}
-          : <String, double>{'cat': 0.1 * i},
+      for (var i = 0; i < 12; i++)
+        i.isEven ? const <String, double>{} : <String, double>{'cat': 0.1 * i},
     ];
 
     MediaAnalysisDescription buildA() => MediaAnalysisDescription(
@@ -599,8 +593,10 @@ void main() {
     // the descriptor bytes are copied, not aliased.
     sourceDescriptor[0] = 9;
     expect(sampleA.visualDescriptors.single, <int>[1, 2, 3]);
-    expect(identical(sampleA.visualDescriptors.single, sourceDescriptor),
-        isFalse);
+    expect(
+      identical(sampleA.visualDescriptors.single, sourceDescriptor),
+      isFalse,
+    );
     sourceDescriptor[0] = 1;
 
     // Checked outputs for config B (explicit frame metadata, n=12).
@@ -611,10 +607,7 @@ void main() {
     expect(sampleB.frameTimestampsMs.last, 1100);
     expect(sampleB.frameSubjects, hasLength(12));
     expect(sampleB.frameSubjects[1]['cat'], closeTo(.1, 1e-9));
-    expect(
-      () => sampleB.frameSubjects[1]['cat'] = .5,
-      throwsUnsupportedError,
-    );
+    expect(() => sampleB.frameSubjects[1]['cat'] = .5, throwsUnsupportedError);
 
     // P03 allocation gates: empty/default collections reuse shared consts.
     final emptyA = MediaAnalysisDescription(
@@ -628,14 +621,13 @@ void main() {
       subjects: <String, double>{},
     );
     expect(emptyA.isComplete, isFalse);
-    expect(identical(emptyA.visualDescriptors, emptyB.visualDescriptors),
-        isTrue);
+    expect(
+      identical(emptyA.visualDescriptors, emptyB.visualDescriptors),
+      isTrue,
+    );
     expect(identical(emptyA.subjects, emptyB.subjects), isTrue);
     expect(
-      identical(
-        emptyA.frameTimestampsMs,
-        emptyB.frameTimestampsMs,
-      ),
+      identical(emptyA.frameTimestampsMs, emptyB.frameTimestampsMs),
       isTrue,
     );
     expect(identical(emptyA.frameSubjects, emptyB.frameSubjects), isTrue);

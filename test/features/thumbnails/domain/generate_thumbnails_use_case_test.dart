@@ -72,7 +72,6 @@ class _TrimCountingCache extends ThumbnailDiskCache {
   }
 }
 
-
 class _CountingMediaRepositoryFake extends Fake implements MediaRepository {
   _CountingMediaRepositoryFake(this.media);
 
@@ -342,10 +341,9 @@ void main() {
     'cancelled token between repository loads skips directory loading',
     () async {
       final token = ThumbnailCancellationToken();
-      final mediaRepository = _CancellingMediaRepositoryFake(
-        <MediaEntity>[_media('/Photos/image.jpg', MediaType.image)],
-        token,
-      );
+      final mediaRepository = _CancellingMediaRepositoryFake(<MediaEntity>[
+        _media('/Photos/image.jpg', MediaType.image),
+      ], token);
       final directoryRepository = _CountingDirectoryRepositoryFake(
         const <DirectoryEntity>[],
       );
@@ -442,9 +440,7 @@ void main() {
         _media('/Photos/first.jpg', MediaType.image),
         _media('/Photos/second.jpg', MediaType.image),
       ]),
-      directoryRepository: _DirectoryRepositoryFake(
-        const <DirectoryEntity>[],
-      ),
+      directoryRepository: _DirectoryRepositoryFake(const <DirectoryEntity>[]),
       coordinator: serialCoordinator,
       cache: cache,
     );
@@ -510,10 +506,9 @@ void main() {
     );
     addTearDown(countingCoordinator.dispose);
     final token = ThumbnailCancellationToken();
-    final mediaRepository = _CancellingMediaRepositoryFake(
-      <MediaEntity>[_media('/Photos/image.jpg', MediaType.image)],
-      token,
-    );
+    final mediaRepository = _CancellingMediaRepositoryFake(<MediaEntity>[
+      _media('/Photos/image.jpg', MediaType.image),
+    ], token);
     final useCase = GenerateThumbnailsUseCase(
       mediaRepository: mediaRepository,
       directoryRepository: _CountingDirectoryRepositoryFake(
@@ -563,8 +558,7 @@ void main() {
     expect(progressEvents.last.status, ThumbnailBatchStatus.completed);
   });
 
-  test('batch that attempts work still trims once before reporting',
-      () async {
+  test('batch that attempts work still trims once before reporting', () async {
     final countingCache = _TrimCountingCache(
       directoryResolver: () async => temporaryDirectory,
     );
@@ -593,11 +587,7 @@ void main() {
   });
 
   test('resolves the deepest bookmarked root for nested libraries', () async {
-    DirectoryEntity directory(
-      String id,
-      String path, {
-      String? bookmark,
-    }) {
+    DirectoryEntity directory(String id, String path, {String? bookmark}) {
       return DirectoryEntity(
         id: id,
         path: path,
@@ -646,48 +636,50 @@ void main() {
     expect(bookmarksByPath['/Photos-archive/stray.jpg'], isNull);
   });
 
-  test('equal-length roots keep directory order; empty bookmark is kept',
-      () async {
-    DirectoryEntity directory(String id, String path, {String? bookmark}) {
-      return DirectoryEntity(
-        id: id,
-        path: path,
-        name: id,
-        thumbnailPath: null,
-        tagIds: const <String>[],
-        lastModified: DateTime.utc(2025),
-        bookmarkData: bookmark,
+  test(
+    'equal-length roots keep directory order; empty bookmark is kept',
+    () async {
+      DirectoryEntity directory(String id, String path, {String? bookmark}) {
+        return DirectoryEntity(
+          id: id,
+          path: path,
+          name: id,
+          thumbnailPath: null,
+          tagIds: const <String>[],
+          lastModified: DateTime.utc(2025),
+          bookmarkData: bookmark,
+        );
+      }
+
+      final useCase = GenerateThumbnailsUseCase(
+        mediaRepository: _MediaRepositoryFake(<MediaEntity>[
+          _media('/Photos/dup.jpg', MediaType.image),
+          _media('/Empty/e.jpg', MediaType.image),
+        ]),
+        directoryRepository: _DirectoryRepositoryFake(<DirectoryEntity>[
+          // Same path twice: the tie-break keeps the first directory.
+          directory('first', '/Photos', bookmark: 'first-bookmark'),
+          directory('second', '/Photos', bookmark: 'second-bookmark'),
+          // Empty string is a bookmark, not a missing one — same as the
+          // retired resolveBookmarkForPath helper, which only skipped null.
+          directory('empty', '/Empty', bookmark: ''),
+        ]),
+        coordinator: coordinator,
+        cache: cache,
       );
-    }
 
-    final useCase = GenerateThumbnailsUseCase(
-      mediaRepository: _MediaRepositoryFake(<MediaEntity>[
-        _media('/Photos/dup.jpg', MediaType.image),
-        _media('/Empty/e.jpg', MediaType.image),
-      ]),
-      directoryRepository: _DirectoryRepositoryFake(<DirectoryEntity>[
-        // Same path twice: the tie-break keeps the first directory.
-        directory('first', '/Photos', bookmark: 'first-bookmark'),
-        directory('second', '/Photos', bookmark: 'second-bookmark'),
-        // Empty string is a bookmark, not a missing one — same as the
-        // retired resolveBookmarkForPath helper, which only skipped null.
-        directory('empty', '/Empty', bookmark: ''),
-      ]),
-      coordinator: coordinator,
-      cache: cache,
-    );
+      final result = await useCase(
+        cancellationToken: ThumbnailCancellationToken(),
+      );
 
-    final result = await useCase(
-      cancellationToken: ThumbnailCancellationToken(),
-    );
-
-    expect(result.status, ThumbnailBatchStatus.completed);
-    expect(generator.requests, hasLength(2));
-    final bookmarksByPath = <String, String?>{
-      for (final request in generator.requests)
-        request.path: request.bookmarkData,
-    };
-    expect(bookmarksByPath['/Photos/dup.jpg'], 'first-bookmark');
-    expect(bookmarksByPath['/Empty/e.jpg'], '');
-  });
+      expect(result.status, ThumbnailBatchStatus.completed);
+      expect(generator.requests, hasLength(2));
+      final bookmarksByPath = <String, String?>{
+        for (final request in generator.requests)
+          request.path: request.bookmarkData,
+      };
+      expect(bookmarksByPath['/Photos/dup.jpg'], 'first-bookmark');
+      expect(bookmarksByPath['/Empty/e.jpg'], '');
+    },
+  );
 }

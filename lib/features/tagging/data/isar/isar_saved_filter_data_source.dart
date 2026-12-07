@@ -7,9 +7,8 @@ import 'saved_filter_collection.dart';
 
 /// Signature for building a [SavedFilterCollectionStore] bound to an
 /// [IsarDatabase].
-typedef SavedFilterCollectionStoreBuilder = SavedFilterCollectionStore Function(
-  IsarDatabase database,
-);
+typedef SavedFilterCollectionStoreBuilder =
+    SavedFilterCollectionStore Function(IsarDatabase database);
 
 /// Provides CRUD access to [SavedFilterCollection] entries.
 ///
@@ -198,8 +197,7 @@ class IsarSavedFilterCollectionStore implements SavedFilterCollectionStore {
       _isar.collection<SavedFilterCollection>();
 
   @override
-  Future<List<SavedFilterCollection>> getAll() =>
-      _collection.where().findAll();
+  Future<List<SavedFilterCollection>> getAll() => _collection.where().findAll();
 
   @override
   Future<List<SavedFilterCollection>> getByProfileId(String profileId) {
@@ -235,6 +233,5 @@ class IsarSavedFilterCollectionStore implements SavedFilterCollectionStore {
   Future<SavedFilterCollection?> getById(Id id) => _collection.get(id);
 
   @override
-  Future<T> writeTxn<T>(Future<T> Function() action) =>
-      _isar.writeTxn(action);
+  Future<T> writeTxn<T>(Future<T> Function() action) => _isar.writeTxn(action);
 }

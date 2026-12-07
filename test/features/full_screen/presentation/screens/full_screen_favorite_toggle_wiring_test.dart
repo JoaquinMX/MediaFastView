@@ -60,17 +60,16 @@ class _FakeFavoritesRepository implements FavoritesRepository {
   Future<bool> isFavorite(
     String itemId, {
     FavoriteItemType type = FavoriteItemType.media,
-  }) async =>
-      values[itemId]?.itemType == type;
+  }) async => values[itemId]?.itemType == type;
 
   @override
   Future<void> addFavorite(String mediaId) => addFavorites(<FavoriteEntity>[
-        FavoriteEntity(
-          itemId: mediaId,
-          itemType: FavoriteItemType.media,
-          addedAt: DateTime(2025),
-        ),
-      ]);
+    FavoriteEntity(
+      itemId: mediaId,
+      itemType: FavoriteItemType.media,
+      addedAt: DateTime(2025),
+    ),
+  ]);
 
   @override
   Future<void> addFavorites(List<FavoriteEntity> favorites) async {
@@ -114,8 +113,7 @@ class _FakeMediaRepository implements MediaRepository {
   Future<List<MediaEntity>> getMediaForDirectoryPath(
     String directoryPath, {
     String? bookmarkData,
-  }) =>
-      throw UnimplementedError();
+  }) => throw UnimplementedError();
   @override
   Future<List<MediaEntity>> getMediaForDirectory(String directoryId) =>
       throw UnimplementedError();
@@ -127,8 +125,7 @@ class _FakeMediaRepository implements MediaRepository {
     List<String> tagIds,
     String directoryPath, {
     String? bookmarkData,
-  }) =>
-      throw UnimplementedError();
+  }) => throw UnimplementedError();
   @override
   Future<List<MediaEntity>> filterMediaByTags(List<String> tagIds) =>
       throw UnimplementedError();
@@ -138,8 +135,7 @@ class _FakeMediaRepository implements MediaRepository {
   @override
   Future<BatchUpdateResult> updateMediaTagsBatch(
     Map<String, List<String>> mediaTags,
-  ) =>
-      throw UnimplementedError();
+  ) => throw UnimplementedError();
   @override
   Future<void> removeMediaForDirectory(String directoryId) =>
       throw UnimplementedError();
@@ -173,11 +169,13 @@ class _MockTagsViewModel extends Mock implements TagsViewModel {
   }
 
   @override
-  TagsState get state => super.noSuchMethod(
-        Invocation.getter(#state),
-        returnValue: const TagsLoading(),
-        returnValueForMissingStub: const TagsLoading(),
-      ) as TagsState;
+  TagsState get state =>
+      super.noSuchMethod(
+            Invocation.getter(#state),
+            returnValue: const TagsLoading(),
+            returnValueForMissingStub: const TagsLoading(),
+          )
+          as TagsState;
 }
 
 const _playbackSettings = PlaybackSettings(
@@ -323,7 +321,9 @@ void main() {
       await tester.runAsync(() => pumpRealSettle(tester));
       await tester.pump();
 
-      expect(favoritesRepo.values.containsKey('w-a.png'), isFalse,
+      expect(
+        favoritesRepo.values.containsKey('w-a.png'),
+        isFalse,
         reason: 'second tap must remove the favorite from the store',
       );
       expect(find.byIcon(Icons.favorite_border), findsOneWidget);
@@ -335,48 +335,45 @@ void main() {
     },
   );
 
-  testWidgets(
-    'viewer heart reflects a favorite seeded through the grid path '
-    '(cross-instance identity)',
-    (tester) async {
-      final favoritesRepo = _FakeFavoritesRepository();
-      final mediaRepo = _FakeMediaRepository();
-      final favoritesViewModel = FavoritesViewModel(
-        favoritesRepo,
-        FavoriteMediaUseCase(mediaRepo, GetMediaUseCase(mediaRepo)),
-      );
-      addTearDown(favoritesViewModel.dispose);
-      final viewModel = buildWiredViewer(favoritesRepo, favoritesViewModel);
-      // No mockito stubbing: _MockTagsViewModel.refreshFavorites records
-      // every call in a plain field (zone-proof across runAsync).
-      final tagsDouble = _MockTagsViewModel();
+  testWidgets('viewer heart reflects a favorite seeded through the grid path '
+      '(cross-instance identity)', (tester) async {
+    final favoritesRepo = _FakeFavoritesRepository();
+    final mediaRepo = _FakeMediaRepository();
+    final favoritesViewModel = FavoritesViewModel(
+      favoritesRepo,
+      FavoriteMediaUseCase(mediaRepo, GetMediaUseCase(mediaRepo)),
+    );
+    addTearDown(favoritesViewModel.dispose);
+    final viewModel = buildWiredViewer(favoritesRepo, favoritesViewModel);
+    // No mockito stubbing: _MockTagsViewModel.refreshFavorites records
+    // every call in a plain field (zone-proof across runAsync).
+    final tagsDouble = _MockTagsViewModel();
 
-      final items = [await fileMedia(tester, 'x-a.png')];
-      mediaRepo.cache.addAll(items);
+    final items = [await fileMedia(tester, 'x-a.png')];
+    mediaRepo.cache.addAll(items);
 
-      // Seed through a DIFFERENT MediaEntity instance with the same id, the
-      // way the grid path would: the viewer must honor store membership by
-      // identity, not by instance.
-      final gridCopy = items.single.copyWith();
-      await favoritesViewModel.toggleFavoritesForMedia(<MediaEntity>[gridCopy]);
-      expect(favoritesRepo.values.containsKey('x-a.png'), isTrue);
+    // Seed through a DIFFERENT MediaEntity instance with the same id, the
+    // way the grid path would: the viewer must honor store membership by
+    // identity, not by instance.
+    final gridCopy = items.single.copyWith();
+    await favoritesViewModel.toggleFavoritesForMedia(<MediaEntity>[gridCopy]);
+    expect(favoritesRepo.values.containsKey('x-a.png'), isTrue);
 
-      await pumpViewer(tester, viewModel, tagsDouble, items);
+    await pumpViewer(tester, viewModel, tagsDouble, items);
 
-      // The viewer must start with a filled heart for the seeded favorite.
-      expect(find.byIcon(Icons.favorite), findsOneWidget);
+    // The viewer must start with a filled heart for the seeded favorite.
+    expect(find.byIcon(Icons.favorite), findsOneWidget);
 
-      await tester.tap(find.byIcon(Icons.favorite));
-      await tester.runAsync(() => pumpRealSettle(tester));
-      await tester.pump();
+    await tester.tap(find.byIcon(Icons.favorite));
+    await tester.runAsync(() => pumpRealSettle(tester));
+    await tester.pump();
 
-      expect(favoritesRepo.values.containsKey('x-a.png'), isFalse);
-      expect(find.byIcon(Icons.favorite_border), findsOneWidget);
+    expect(favoritesRepo.values.containsKey('x-a.png'), isFalse);
+    expect(find.byIcon(Icons.favorite_border), findsOneWidget);
 
-      await tester.pumpWidget(const SizedBox());
-      await tester.pump();
-    },
-  );
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
 
   testWidgets(
     'viewer heart tap surfaces a failure instead of failing silently',

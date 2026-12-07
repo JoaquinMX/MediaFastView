@@ -90,9 +90,7 @@ void main() {
     final doomed = SavedFilterEntity(
       id: 'doomed',
       name: 'Doomed',
-      definition: const SavedFilterDefinition(
-        requiredTagIds: {'tag-1'},
-      ),
+      definition: const SavedFilterDefinition(requiredTagIds: {'tag-1'}),
       createdAt: DateTime(2024, 1, 1),
       updatedAt: DateTime(2024, 1, 1),
     );
@@ -204,9 +202,9 @@ void main() {
 
         // The real chip-strip callback the screen wired up: context menu —
         // delete. Only the menu itself (a framework showMenu call) is skipped.
-        tester.widget<SavedFilterChipStrip>(
-          find.byType(SavedFilterChipStrip),
-        ).onAction(doomed, SavedFilterAction.delete);
+        tester
+            .widget<SavedFilterChipStrip>(find.byType(SavedFilterChipStrip))
+            .onAction(doomed, SavedFilterAction.delete);
         await tester.pump();
         expect(find.text('Delete filter'), findsOneWidget);
 
@@ -214,10 +212,7 @@ void main() {
         await tester.pump();
 
         // The failure path: a red SnackBar names the error ...
-        expect(
-          find.textContaining('Failed to delete filter'),
-          findsOneWidget,
-        );
+        expect(find.textContaining('Failed to delete filter'), findsOneWidget);
 
         // ... and nothing else happened: the chip is still there, the failed
         // delete triggered zero refresh reads (the success path invalidates

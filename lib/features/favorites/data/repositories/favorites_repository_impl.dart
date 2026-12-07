@@ -6,9 +6,7 @@ import '../models/favorite_model.dart';
 
 /// Implementation of FavoritesRepository backed by Isar persistence.
 class FavoritesRepositoryImpl implements FavoritesRepository {
-  FavoritesRepositoryImpl(
-    this._favoritesDataSource,
-  );
+  FavoritesRepositoryImpl(this._favoritesDataSource);
 
   final IsarFavoritesDataSource _favoritesDataSource;
 
@@ -86,8 +84,9 @@ class FavoritesRepositoryImpl implements FavoritesRepository {
       itemId: model.itemId,
       itemType: model.itemType,
       addedAt: model.addedAt,
-      metadata:
-          model.metadata == null ? null : Map<String, dynamic>.from(model.metadata!),
+      metadata: model.metadata == null
+          ? null
+          : Map<String, dynamic>.from(model.metadata!),
     );
   }
 }

@@ -18,9 +18,7 @@ typedef DirectoryScanProgressCallback =
 
 /// Data source for local directory operations on the file system.
 class LocalDirectoryDataSource {
-  LocalDirectoryDataSource({
-    required this.bookmarkService,
-  });
+  LocalDirectoryDataSource({required this.bookmarkService});
 
   final BookmarkService bookmarkService;
 
@@ -28,7 +26,6 @@ class LocalDirectoryDataSource {
   static const _scanCompleteType = 'complete';
   static const _scanCancelledType = 'cancelled';
   static const _scanCancelMessage = 'cancel';
-
 
   /// Supported media file extensions for directory scanning
   static const Set<String> _mediaExtensions =
@@ -52,25 +49,38 @@ class LocalDirectoryDataSource {
 
     try {
       // Start accessing bookmark if provided
-      if (directory.bookmarkData != null && directory.bookmarkData!.isNotEmpty) {
+      if (directory.bookmarkData != null &&
+          directory.bookmarkData!.isNotEmpty) {
         try {
-          final isValid = await bookmarkService.isBookmarkValid(directory.bookmarkData!);
+          final isValid = await bookmarkService.isBookmarkValid(
+            directory.bookmarkData!,
+          );
           if (isValid) {
-            actualPath = await bookmarkService.startAccessingBookmark(directory.bookmarkData!);
+            actualPath = await bookmarkService.startAccessingBookmark(
+              directory.bookmarkData!,
+            );
             startedAccess = true;
-            LoggingService.instance.info('Successfully started accessing bookmark for directory: ${directory.path}');
+            LoggingService.instance.info(
+              'Successfully started accessing bookmark for directory: ${directory.path}',
+            );
           } else {
-            LoggingService.instance.warning('Bookmark is invalid for directory: ${directory.path}, falling back to stored path');
+            LoggingService.instance.warning(
+              'Bookmark is invalid for directory: ${directory.path}, falling back to stored path',
+            );
           }
         } catch (e) {
-          LoggingService.instance.error('Failed to start accessing bookmark for directory ${directory.path}, falling back to stored path, error: $e');
+          LoggingService.instance.error(
+            'Failed to start accessing bookmark for directory ${directory.path}, falling back to stored path, error: $e',
+          );
         }
       }
 
       final dir = Directory(actualPath);
       return await dir.exists();
     } catch (e) {
-      LoggingService.instance.error('Error validating directory ${directory.path}: $e');
+      LoggingService.instance.error(
+        'Error validating directory ${directory.path}: $e',
+      );
       return false;
     } finally {
       // Stop accessing bookmark if we started it
@@ -78,7 +88,9 @@ class LocalDirectoryDataSource {
         try {
           await bookmarkService.stopAccessingBookmark(directory.bookmarkData!);
         } catch (e) {
-          LoggingService.instance.warning('Failed to stop accessing bookmark for directory ${directory.path}: $e');
+          LoggingService.instance.warning(
+            'Failed to stop accessing bookmark for directory ${directory.path}: $e',
+          );
           // Don't throw - cleanup failure shouldn't break validation
         }
       }
@@ -121,23 +133,34 @@ class LocalDirectoryDataSource {
 
     try {
       // Start accessing bookmark if provided
-      if (rootDirectory.bookmarkData != null && rootDirectory.bookmarkData!.isNotEmpty) {
+      if (rootDirectory.bookmarkData != null &&
+          rootDirectory.bookmarkData!.isNotEmpty) {
         try {
-          final isValid = await bookmarkService.isBookmarkValid(rootDirectory.bookmarkData!);
+          final isValid = await bookmarkService.isBookmarkValid(
+            rootDirectory.bookmarkData!,
+          );
           if (isValid) {
-            actualPath = await bookmarkService.startAccessingBookmark(rootDirectory.bookmarkData!);
+            actualPath = await bookmarkService.startAccessingBookmark(
+              rootDirectory.bookmarkData!,
+            );
             startedAccess = true;
           } else {
-            LoggingService.instance.warning('Bookmark is invalid, using stored path: ${rootDirectory.path}');
+            LoggingService.instance.warning(
+              'Bookmark is invalid, using stored path: ${rootDirectory.path}',
+            );
           }
         } catch (e) {
-          LoggingService.instance.error('Failed to start accessing bookmark, using stored path: ${rootDirectory.path}, error: $e');
+          LoggingService.instance.error(
+            'Failed to start accessing bookmark, using stored path: ${rootDirectory.path}, error: $e',
+          );
         }
       }
 
       final rootDir = Directory(actualPath);
       if (!await rootDir.exists()) {
-        throw DirectoryNotFoundError('Root directory does not exist: $actualPath');
+        throw DirectoryNotFoundError(
+          'Root directory does not exist: $actualPath',
+        );
       }
 
       final directories = await _scanDirectoryInIsolate(
@@ -156,9 +179,13 @@ class LocalDirectoryDataSource {
       // Stop accessing bookmark if we started it
       if (startedAccess && rootDirectory.bookmarkData != null) {
         try {
-          await bookmarkService.stopAccessingBookmark(rootDirectory.bookmarkData!);
+          await bookmarkService.stopAccessingBookmark(
+            rootDirectory.bookmarkData!,
+          );
         } catch (e) {
-          LoggingService.instance.warning('Failed to stop accessing bookmark for directory ${rootDirectory.path}: $e');
+          LoggingService.instance.warning(
+            'Failed to stop accessing bookmark for directory ${rootDirectory.path}: $e',
+          );
           // Don't throw - cleanup failure shouldn't break scanning
         }
       }
@@ -224,7 +251,9 @@ class LocalDirectoryDataSource {
     } finally {
       if (startedAccess && rootDirectory.bookmarkData != null) {
         try {
-          await bookmarkService.stopAccessingBookmark(rootDirectory.bookmarkData!);
+          await bookmarkService.stopAccessingBookmark(
+            rootDirectory.bookmarkData!,
+          );
         } catch (e) {
           LoggingService.instance.warning(
             'Failed to stop accessing bookmark for directory '
@@ -289,14 +318,15 @@ class LocalDirectoryDataSource {
       directories
         ..clear()
         ..addAll(
-          rawDirectories
-              .whereType<Map<dynamic, dynamic>>()
-              .map(_mapPayloadToDirectory),
+          rawDirectories.whereType<Map<dynamic, dynamic>>().map(
+            _mapPayloadToDirectory,
+          ),
         );
 
       final progress = DirectoryScanProgress(
         scannedDirectories: (payload['scanned'] as int?) ?? 0,
-        directoriesWithMediaCount: (payload['found'] as int?) ?? directories.length,
+        directoriesWithMediaCount:
+            (payload['found'] as int?) ?? directories.length,
         currentPath: payload['currentPath'] as String?,
         directories: List<DirectoryEntity>.from(directories),
         isComplete: true,
@@ -397,8 +427,6 @@ class LocalDirectoryDataSource {
       lastModified: DateTime.fromMillisecondsSinceEpoch(modifiedEpoch),
     );
   }
-
-
 }
 
 class DirectoryTreeFingerprint {

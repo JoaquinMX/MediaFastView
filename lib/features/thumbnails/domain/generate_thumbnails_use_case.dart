@@ -170,8 +170,7 @@ class GenerateThumbnailsUseCase {
     if (attemptedAny) {
       await _trimBestEffort();
     }
-    final cancelled =
-        cancellationToken.isCancelled || sawCancellationException;
+    final cancelled = cancellationToken.isCancelled || sawCancellationException;
     progress = progress.copyWith(
       status: cancelled
           ? ThumbnailBatchStatus.cancelled

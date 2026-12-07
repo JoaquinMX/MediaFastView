@@ -30,7 +30,9 @@ void main() {
 
       test('classifies uppercase .$ext as audio', () {
         expect(
-          fileService.getMediaTypeFromExtension('/music/SONG.${ext.toUpperCase()}'),
+          fileService.getMediaTypeFromExtension(
+            '/music/SONG.${ext.toUpperCase()}',
+          ),
           'audio',
         );
       });
@@ -43,7 +45,10 @@ void main() {
       expect(fileService.getMediaTypeFromExtension('/p/a.mp4'), 'video');
       expect(fileService.getMediaTypeFromExtension('/p/a.ts'), 'video');
       expect(fileService.getMediaTypeFromExtension('/p/a.txt'), 'text');
-      expect(fileService.getMediaTypeFromExtension('/p/a.unknownext'), 'unknown');
+      expect(
+        fileService.getMediaTypeFromExtension('/p/a.unknownext'),
+        'unknown',
+      );
     });
   });
 }

@@ -31,10 +31,10 @@ Map<String, String?> reconcileRootSelections({
     final selected = previous[root.originalPath];
     reconciled[root.originalPath] =
         (selected != null &&
-                validIds.contains(selected) &&
-                !autoIds.contains(selected))
-            ? selected
-            : null;
+            validIds.contains(selected) &&
+            !autoIds.contains(selected))
+        ? selected
+        : null;
   }
   return reconciled;
 }
@@ -157,9 +157,7 @@ class _SidecarRootMappingDialogState extends State<_SidecarRootMappingDialog> {
       _currentRootsSnapshot = List<DirectoryEntity>.unmodifiable(
         widget.preparation.currentRoots,
       );
-      _cachedRootItems = _buildCachedRootItems(
-        widget.preparation.currentRoots,
-      );
+      _cachedRootItems = _buildCachedRootItems(widget.preparation.currentRoots);
     }
     if (rootsChanged || unmatchedChanged || automaticChanged) {
       // One reconciliation for any preparation-identity change: retains
@@ -200,10 +198,9 @@ class _SidecarRootMappingDialogState extends State<_SidecarRootMappingDialog> {
     // The ListView below stays bounded by this box, so it never hits
     // an unbounded-height viewport exception.
     final textScale = MediaQuery.textScalerOf(context).scale(1.0);
-    final listHeight =
-        (MediaQuery.sizeOf(context).height - 216.0 * textScale)
-            .clamp(80.0, 520.0)
-            .toDouble();
+    final listHeight = (MediaQuery.sizeOf(context).height - 216.0 * textScale)
+        .clamp(80.0, 520.0)
+        .toDouble();
     final unmatched = widget.preparation.unmatchedRoots;
     return AlertDialog(
       title: const Text('Map Library Folders'),
@@ -226,36 +223,36 @@ class _SidecarRootMappingDialogState extends State<_SidecarRootMappingDialog> {
             width: 560,
             height: listHeight,
             child: ListView.builder(
-                itemCount: unmatched.length,
-                itemBuilder: (context, index) {
-                  final savedRoot = unmatched[index];
-                  return _SidecarRootMappingRow(
-                    key: ValueKey<String>(
-                      'sidecar-root-mapping-row-${savedRoot.originalPath}',
-                    ),
-                    fieldKey: ValueKey<String>(
-                      'sidecar-root-mapping-${savedRoot.originalPath}',
-                    ),
-                    savedName: savedRoot.name,
-                    savedPath: savedRoot.originalPath,
-                    titleStyle: titleStyle,
-                    pathStyle: pathStyle,
-                    fieldValue:
-                        _selectedRootIds[savedRoot.originalPath] ?? _skipValue,
-                    items: _itemsFor(savedRoot.originalPath),
-                    onChanged: (value) {
-                      setState(() {
-                        _selectedRootIds[savedRoot.originalPath] =
-                            value == _skipValue ? null : value;
-                        _syncReservations();
-                      });
-                    },
-                  );
-                },
-              ),
+              itemCount: unmatched.length,
+              itemBuilder: (context, index) {
+                final savedRoot = unmatched[index];
+                return _SidecarRootMappingRow(
+                  key: ValueKey<String>(
+                    'sidecar-root-mapping-row-${savedRoot.originalPath}',
+                  ),
+                  fieldKey: ValueKey<String>(
+                    'sidecar-root-mapping-${savedRoot.originalPath}',
+                  ),
+                  savedName: savedRoot.name,
+                  savedPath: savedRoot.originalPath,
+                  titleStyle: titleStyle,
+                  pathStyle: pathStyle,
+                  fieldValue:
+                      _selectedRootIds[savedRoot.originalPath] ?? _skipValue,
+                  items: _itemsFor(savedRoot.originalPath),
+                  onChanged: (value) {
+                    setState(() {
+                      _selectedRootIds[savedRoot.originalPath] =
+                          value == _skipValue ? null : value;
+                      _syncReservations();
+                    });
+                  },
+                );
+              },
             ),
-          ],
-        ),
+          ),
+        ],
+      ),
       actions: [
         TextButton(
           onPressed: () => Navigator.of(context).pop(),

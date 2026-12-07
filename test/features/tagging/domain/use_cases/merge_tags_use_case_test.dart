@@ -82,39 +82,41 @@ void main() {
 
   /// Whatever the merge asked the media repository to write, per item.
   Map<String, List<String>> capturedMediaPayload() {
-    return verify(mediaRepository.updateMediaTagsBatch(captureAny))
-        .captured
-        .single as Map<String, List<String>>;
+    return verify(
+          mediaRepository.updateMediaTagsBatch(captureAny),
+        ).captured.single
+        as Map<String, List<String>>;
   }
 
   Map<String, List<String>> capturedDirectoryPayload() {
-    return verify(directoryRepository.updateDirectoryTagsBatch(captureAny))
-        .captured
-        .single as Map<String, List<String>>;
+    return verify(
+          directoryRepository.updateDirectoryTagsBatch(captureAny),
+        ).captured.single
+        as Map<String, List<String>>;
   }
 
   void stubMedia(List<MediaEntity> items) {
-    when(mediaRepository.filterMediaByTags(any))
-        .thenAnswer((_) async => items);
+    when(mediaRepository.filterMediaByTags(any)).thenAnswer((_) async => items);
     when(mediaRepository.updateMediaTagsBatch(any)).thenAnswer(
       (invocation) async => BatchUpdateResult(
-        successfulIds: (invocation.positionalArguments.first
-                as Map<String, List<String>>)
-            .keys
-            .toList(),
+        successfulIds:
+            (invocation.positionalArguments.first as Map<String, List<String>>)
+                .keys
+                .toList(),
       ),
     );
   }
 
   void stubDirectories(List<DirectoryEntity> items) {
-    when(directoryRepository.filterDirectoriesByTags(any))
-        .thenAnswer((_) async => items);
+    when(
+      directoryRepository.filterDirectoriesByTags(any),
+    ).thenAnswer((_) async => items);
     when(directoryRepository.updateDirectoryTagsBatch(any)).thenAnswer(
       (invocation) async => BatchUpdateResult(
-        successfulIds: (invocation.positionalArguments.first
-                as Map<String, List<String>>)
-            .keys
-            .toList(),
+        successfulIds:
+            (invocation.positionalArguments.first as Map<String, List<String>>)
+                .keys
+                .toList(),
       ),
     );
   }
@@ -140,7 +142,9 @@ void main() {
 
   group('MergeTagsUseCase', () {
     test('moves media from the source tag to the target', () async {
-      stubMedia([media('m1', ['tag-beach'])]);
+      stubMedia([
+        media('m1', ['tag-beach']),
+      ]);
 
       final result = await useCase(source: beach, target: seaside);
 
@@ -171,20 +175,22 @@ void main() {
       expect(tagIds, hasLength(3));
     });
 
-    test('an item carrying BOTH tags ends up with the target exactly once',
-        () async {
-      // The dedupe. Without a set this item would come out tagged 'tag-seaside'
-      // twice.
-      stubMedia([
-        media('m1', ['tag-beach', 'tag-seaside']),
-      ]);
+    test(
+      'an item carrying BOTH tags ends up with the target exactly once',
+      () async {
+        // The dedupe. Without a set this item would come out tagged 'tag-seaside'
+        // twice.
+        stubMedia([
+          media('m1', ['tag-beach', 'tag-seaside']),
+        ]);
 
-      await useCase(source: beach, target: seaside);
+        await useCase(source: beach, target: seaside);
 
-      expect(capturedMediaPayload(), {
-        'm1': ['tag-seaside'],
-      });
-    });
+        expect(capturedMediaPayload(), {
+          'm1': ['tag-seaside'],
+        });
+      },
+    );
 
     test('moves tagged directories too, not just media', () async {
       stubDirectories([
@@ -201,7 +207,9 @@ void main() {
     });
 
     test('deletes the source tag once everything has moved', () async {
-      stubMedia([media('m1', ['tag-beach'])]);
+      stubMedia([
+        media('m1', ['tag-beach']),
+      ]);
 
       await useCase(source: beach, target: seaside);
 
@@ -210,7 +218,9 @@ void main() {
     });
 
     test('deletes the source only AFTER the items are rewritten', () async {
-      stubMedia([media('m1', ['tag-beach'])]);
+      stubMedia([
+        media('m1', ['tag-beach']),
+      ]);
 
       await useCase(source: beach, target: seaside);
 
@@ -222,22 +232,26 @@ void main() {
       ]);
     });
 
-    test('keeps the source tag alive when an item could not be updated',
-        () async {
-      when(mediaRepository.filterMediaByTags(any))
-          .thenAnswer((_) async => [media('m1', ['tag-beach'])]);
-      when(mediaRepository.updateMediaTagsBatch(any)).thenAnswer(
-        (_) async => const BatchUpdateResult(
-          failureReasons: {'m1': 'disk on fire'},
-        ),
-      );
+    test(
+      'keeps the source tag alive when an item could not be updated',
+      () async {
+        when(mediaRepository.filterMediaByTags(any)).thenAnswer(
+          (_) async => [
+            media('m1', ['tag-beach']),
+          ],
+        );
+        when(mediaRepository.updateMediaTagsBatch(any)).thenAnswer(
+          (_) async =>
+              const BatchUpdateResult(failureReasons: {'m1': 'disk on fire'}),
+        );
 
-      final result = await useCase(source: beach, target: seaside);
+        final result = await useCase(source: beach, target: seaside);
 
-      expect(result.hasFailures, isTrue);
-      // Left alive on purpose: the merge can simply be run again.
-      verifyNever(tagRepository.deleteTag(any));
-    });
+        expect(result.hasFailures, isTrue);
+        // Left alive on purpose: the merge can simply be run again.
+        verifyNever(tagRepository.deleteTag(any));
+      },
+    );
 
     // Saved filters are the THIRD holder of tag ids, after media and directories.
     // If a merge does not rewrite them, a filter that *required* the source keeps
@@ -259,10 +273,7 @@ void main() {
 
       test('optional and excluded lists are repointed too', () async {
         await savedFilters.saveFilter(
-          savedFilter(
-            optional: {'tag-beach'},
-            excluded: {'tag-beach'},
-          ),
+          savedFilter(optional: {'tag-beach'}, excluded: {'tag-beach'}),
         );
 
         await useCase(source: beach, target: seaside);
@@ -272,18 +283,20 @@ void main() {
         expect(definition.excludedTagIds, {'tag-seaside'});
       });
 
-      test('a filter already naming the target keeps it exactly once', () async {
-        await savedFilters.saveFilter(
-          savedFilter(required: {'tag-beach', 'tag-seaside'}),
-        );
+      test(
+        'a filter already naming the target keeps it exactly once',
+        () async {
+          await savedFilters.saveFilter(
+            savedFilter(required: {'tag-beach', 'tag-seaside'}),
+          );
 
-        await useCase(source: beach, target: seaside);
+          await useCase(source: beach, target: seaside);
 
-        expect(
-          savedFilters.filters.single.definition.requiredTagIds,
-          {'tag-seaside'},
-        );
-      });
+          expect(savedFilters.filters.single.definition.requiredTagIds, {
+            'tag-seaside',
+          });
+        },
+      );
 
       test('the source id survives nowhere', () async {
         await savedFilters.saveFilter(
@@ -307,30 +320,30 @@ void main() {
 
         await useCase(source: beach, target: seaside);
 
-        expect(
-          savedFilters.filters.single.definition.requiredTagIds,
-          {'tag-family'},
-        );
+        expect(savedFilters.filters.single.definition.requiredTagIds, {
+          'tag-family',
+        });
       });
 
       test('filters are left alone when the merge fails', () async {
         await savedFilters.saveFilter(savedFilter(required: {'tag-beach'}));
-        when(mediaRepository.filterMediaByTags(any))
-            .thenAnswer((_) async => [media('m1', ['tag-beach'])]);
+        when(mediaRepository.filterMediaByTags(any)).thenAnswer(
+          (_) async => [
+            media('m1', ['tag-beach']),
+          ],
+        );
         when(mediaRepository.updateMediaTagsBatch(any)).thenAnswer(
-          (_) async => const BatchUpdateResult(
-            failureReasons: {'m1': 'disk on fire'},
-          ),
+          (_) async =>
+              const BatchUpdateResult(failureReasons: {'m1': 'disk on fire'}),
         );
 
         await useCase(source: beach, target: seaside);
 
         // The source tag is still alive, so the filter must still point at it —
         // the merge can simply be run again.
-        expect(
-          savedFilters.filters.single.definition.requiredTagIds,
-          {'tag-beach'},
-        );
+        expect(savedFilters.filters.single.definition.requiredTagIds, {
+          'tag-beach',
+        });
       });
     });
 
@@ -356,19 +369,26 @@ void main() {
     test('starts both discovery reads before either completes', () async {
       final mediaCompleter = Completer<List<MediaEntity>>();
       final directoriesCompleter = Completer<List<DirectoryEntity>>();
-      when(mediaRepository.filterMediaByTags(any))
-          .thenAnswer((_) => mediaCompleter.future);
-      when(directoryRepository.filterDirectoriesByTags(any))
-          .thenAnswer((_) => directoriesCompleter.future);
+      when(
+        mediaRepository.filterMediaByTags(any),
+      ).thenAnswer((_) => mediaCompleter.future);
+      when(
+        directoryRepository.filterDirectoriesByTags(any),
+      ).thenAnswer((_) => directoriesCompleter.future);
 
       final future = useCase(source: beach, target: seaside);
 
       verify(mediaRepository.filterMediaByTags(['tag-beach'])).called(1);
-      verify(directoryRepository.filterDirectoriesByTags(['tag-beach']))
-          .called(1);
+      verify(
+        directoryRepository.filterDirectoriesByTags(['tag-beach']),
+      ).called(1);
 
-      directoriesCompleter.complete([directory('d1', ['tag-beach'])]);
-      mediaCompleter.complete([media('m1', ['tag-beach'])]);
+      directoriesCompleter.complete([
+        directory('d1', ['tag-beach']),
+      ]);
+      mediaCompleter.complete([
+        media('m1', ['tag-beach']),
+      ]);
 
       final result = await future;
 
@@ -385,41 +405,42 @@ void main() {
     });
 
     test('a failing directory discovery retains the source', () async {
-      await savedFilters.saveFilter(
-        savedFilter(required: {'tag-beach'}),
-      );
+      await savedFilters.saveFilter(savedFilter(required: {'tag-beach'}));
       final mediaCompleter = Completer<List<MediaEntity>>();
       final directoriesCompleter = Completer<List<DirectoryEntity>>();
-      when(mediaRepository.filterMediaByTags(any))
-          .thenAnswer((_) => mediaCompleter.future);
-      when(directoryRepository.filterDirectoriesByTags(any))
-          .thenAnswer((_) => directoriesCompleter.future);
+      when(
+        mediaRepository.filterMediaByTags(any),
+      ).thenAnswer((_) => mediaCompleter.future);
+      when(
+        directoryRepository.filterDirectoriesByTags(any),
+      ).thenAnswer((_) => directoriesCompleter.future);
 
       final future = useCase(source: beach, target: seaside);
 
       verify(mediaRepository.filterMediaByTags(['tag-beach'])).called(1);
-      verify(directoryRepository.filterDirectoriesByTags(['tag-beach']))
-          .called(1);
+      verify(
+        directoryRepository.filterDirectoriesByTags(['tag-beach']),
+      ).called(1);
 
-      mediaCompleter.complete([media('m1', ['tag-beach'])]);
+      mediaCompleter.complete([
+        media('m1', ['tag-beach']),
+      ]);
       directoriesCompleter.completeError(Exception('directories down'));
 
       await expectLater(future, throwsA(isA<Exception>()));
       verifyNever(mediaRepository.updateMediaTagsBatch(any));
       verifyNever(directoryRepository.updateDirectoryTagsBatch(any));
       verifyNever(tagRepository.deleteTag(any));
-      expect(
-        savedFilters.filters.single.definition.requiredTagIds,
-        {'tag-beach'},
-      );
+      expect(savedFilters.filters.single.definition.requiredTagIds, {
+        'tag-beach',
+      });
     });
 
     test('a failing media discovery retains the source', () async {
-      await savedFilters.saveFilter(
-        savedFilter(required: {'tag-beach'}),
-      );
-      when(mediaRepository.filterMediaByTags(any))
-          .thenThrow(Exception('media down'));
+      await savedFilters.saveFilter(savedFilter(required: {'tag-beach'}));
+      when(
+        mediaRepository.filterMediaByTags(any),
+      ).thenThrow(Exception('media down'));
 
       await expectLater(
         () => useCase(source: beach, target: seaside),
@@ -428,23 +449,24 @@ void main() {
       verifyNever(mediaRepository.updateMediaTagsBatch(any));
       verifyNever(directoryRepository.updateDirectoryTagsBatch(any));
       verifyNever(tagRepository.deleteTag(any));
-      expect(
-        savedFilters.filters.single.definition.requiredTagIds,
-        {'tag-beach'},
-      );
+      expect(savedFilters.filters.single.definition.requiredTagIds, {
+        'tag-beach',
+      });
     });
 
     test('a failing directory batch retains the source and filters', () async {
-      await savedFilters.saveFilter(
-        savedFilter(required: {'tag-beach'}),
+      await savedFilters.saveFilter(savedFilter(required: {'tag-beach'}));
+      stubMedia([
+        media('m1', ['tag-beach']),
+      ]);
+      when(directoryRepository.filterDirectoriesByTags(any)).thenAnswer(
+        (_) async => [
+          directory('d1', ['tag-beach']),
+        ],
       );
-      stubMedia([media('m1', ['tag-beach'])]);
-      when(directoryRepository.filterDirectoriesByTags(any))
-          .thenAnswer((_) async => [directory('d1', ['tag-beach'])]);
       when(directoryRepository.updateDirectoryTagsBatch(any)).thenAnswer(
-        (_) async => const BatchUpdateResult(
-          failureReasons: {'d1': 'disk on fire'},
-        ),
+        (_) async =>
+            const BatchUpdateResult(failureReasons: {'d1': 'disk on fire'}),
       );
 
       final result = await useCase(source: beach, target: seaside);
@@ -452,14 +474,15 @@ void main() {
       expect(result.hasFailures, isTrue);
       expect(result.failureReasons, contains('d1'));
       verifyNever(tagRepository.deleteTag(any));
-      expect(
-        savedFilters.filters.single.definition.requiredTagIds,
-        {'tag-beach'},
-      );
+      expect(savedFilters.filters.single.definition.requiredTagIds, {
+        'tag-beach',
+      });
     });
 
     test('a saved-filter rewrite failure blocks deletion', () async {
-      stubMedia([media('m1', ['tag-beach'])]);
+      stubMedia([
+        media('m1', ['tag-beach']),
+      ]);
       final throwingFilters = _ThrowingRewriteFilters();
       final throwingUseCase = MergeTagsUseCase(
         tagRepository: tagRepository,
@@ -478,8 +501,12 @@ void main() {
     });
 
     test('rewrite runs before deletion, after both batches', () async {
-      stubMedia([media('m1', ['tag-beach'])]);
-      stubDirectories([directory('d1', ['tag-beach'])]);
+      stubMedia([
+        media('m1', ['tag-beach']),
+      ]);
+      stubDirectories([
+        directory('d1', ['tag-beach']),
+      ]);
       final log = <String>[];
       final loggingFilters = _LoggingRewriteFilters(log);
       when(tagRepository.deleteTag(any)).thenAnswer((invocation) async {

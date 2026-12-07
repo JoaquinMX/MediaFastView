@@ -25,10 +25,7 @@ void main() {
 
     expect(stat, isNotNull);
     expect(stat!.size, 4);
-    expect(
-      stat.mtimeMs,
-      (await file.lastModified()).millisecondsSinceEpoch,
-    );
+    expect(stat.mtimeMs, (await file.lastModified()).millisecondsSinceEpoch);
   });
 
   test('returns null for a missing path', () async {
@@ -43,8 +40,7 @@ void main() {
     expect(stat, isNull);
   });
 
-  test('follows a symlink to a file and reports the target metadata',
-      () async {
+  test('follows a symlink to a file and reports the target metadata', () async {
     final target = File('${tempRoot.path}/target.bin');
     await target.writeAsBytes(<int>[1, 2, 3]);
     final link = Link('${tempRoot.path}/link.bin');
@@ -54,10 +50,7 @@ void main() {
 
     expect(stat, isNotNull);
     expect(stat!.size, 3);
-    expect(
-      stat.mtimeMs,
-      (await target.lastModified()).millisecondsSinceEpoch,
-    );
+    expect(stat.mtimeMs, (await target.lastModified()).millisecondsSinceEpoch);
   });
 
   test('returns null for a symlink to a directory', () async {

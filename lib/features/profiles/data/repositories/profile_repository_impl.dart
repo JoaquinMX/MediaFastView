@@ -23,16 +23,16 @@ class ProfileRepositoryImpl implements ProfileRepository {
   Future<void> removeProfile(String id) => _dataSource.removeProfile(id);
 
   ProfileEntity _toEntity(ProfileModel model) => ProfileEntity(
-        id: model.id,
-        name: model.name,
-        sortOrder: model.sortOrder,
-        createdAt: model.createdAt,
-      );
+    id: model.id,
+    name: model.name,
+    sortOrder: model.sortOrder,
+    createdAt: model.createdAt,
+  );
 
   ProfileModel _toModel(ProfileEntity entity) => ProfileModel(
-        id: entity.id,
-        name: entity.name,
-        sortOrder: entity.sortOrder,
-        createdAt: entity.createdAt,
-      );
+    id: entity.id,
+    name: entity.name,
+    sortOrder: entity.sortOrder,
+    createdAt: entity.createdAt,
+  );
 }

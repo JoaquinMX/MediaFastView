@@ -22,8 +22,9 @@ class _DirectorySearchBarState extends ConsumerState<DirectorySearchBar> {
     _controller = TextEditingController(
       text: _extractSearchQuery(ref.read(directoryViewModelProvider)),
     );
-    _controller.selection =
-        TextSelection.collapsed(offset: _controller.text.length);
+    _controller.selection = TextSelection.collapsed(
+      offset: _controller.text.length,
+    );
     _focusNode = FocusNode();
 
     _directorySubscription = ref.listenManual<String>(
@@ -100,8 +101,9 @@ class _DirectorySearchBarState extends ConsumerState<DirectorySearchBar> {
                       ),
                     )
                   : null,
-              border:
-                  OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(8),
+              ),
               filled: true,
               fillColor: Theme.of(context).colorScheme.surface,
             ),

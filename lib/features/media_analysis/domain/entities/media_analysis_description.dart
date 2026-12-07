@@ -11,21 +11,21 @@ class MediaAnalysisDescription {
     this.durationMs,
     this.timestampMs,
   }) : visualDescriptors = visualDescriptors.isEmpty
-            ? const <Uint8List>[]
-            : List<Uint8List>.unmodifiable(
-                visualDescriptors.map(Uint8List.fromList),
-              ),
-        subjects = subjects.isEmpty
-            ? const <String, double>{}
-            : Map<String, double>.unmodifiable(subjects),
-        frameTimestampsMs = _copyFrameTimestamps(
-          frameTimestampsMs,
-          visualDescriptors.length,
-        ),
-        frameSubjects = _copyFrameSubjects(
-          frameSubjects,
-          visualDescriptors.length,
-        );
+           ? const <Uint8List>[]
+           : List<Uint8List>.unmodifiable(
+               visualDescriptors.map(Uint8List.fromList),
+             ),
+       subjects = subjects.isEmpty
+           ? const <String, double>{}
+           : Map<String, double>.unmodifiable(subjects),
+       frameTimestampsMs = _copyFrameTimestamps(
+         frameTimestampsMs,
+         visualDescriptors.length,
+       ),
+       frameSubjects = _copyFrameSubjects(
+         frameSubjects,
+         visualDescriptors.length,
+       );
 
   final String recipe;
   final List<Uint8List> visualDescriptors;

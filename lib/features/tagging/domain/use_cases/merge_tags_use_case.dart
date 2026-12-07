@@ -46,10 +46,10 @@ class MergeTagsUseCase {
     required MediaRepository mediaRepository,
     required DirectoryRepository directoryRepository,
     required SavedFilterRepository savedFilterRepository,
-  })  : _tagRepository = tagRepository,
-        _mediaRepository = mediaRepository,
-        _directoryRepository = directoryRepository,
-        _savedFilterRepository = savedFilterRepository;
+  }) : _tagRepository = tagRepository,
+       _mediaRepository = mediaRepository,
+       _directoryRepository = directoryRepository,
+       _savedFilterRepository = savedFilterRepository;
 
   final TagRepository _tagRepository;
   final MediaRepository _mediaRepository;
@@ -82,8 +82,11 @@ class MergeTagsUseCase {
     };
     final directoryPayload = <String, List<String>>{
       for (final directory in directories)
-        directory.id:
-            _rewrite(directory.tagIds, source: source.id, target: target.id),
+        directory.id: _rewrite(
+          directory.tagIds,
+          source: source.id,
+          target: target.id,
+        ),
     };
 
     final mediaResult = mediaPayload.isEmpty

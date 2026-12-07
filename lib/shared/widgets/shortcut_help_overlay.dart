@@ -41,10 +41,7 @@ class ShortcutHelpOverlay extends ConsumerWidget {
           child: Focus(
             autofocus: true,
             child: ConstrainedBox(
-              constraints: const BoxConstraints(
-                maxWidth: 900,
-                maxHeight: 640,
-              ),
+              constraints: const BoxConstraints(maxWidth: 900, maxHeight: 640),
               child: Padding(
                 padding: const EdgeInsets.all(24),
                 child: Column(
@@ -151,16 +148,9 @@ class _ShortcutRow extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: keyChips,
-        ),
+        Wrap(spacing: 8, runSpacing: 8, children: keyChips),
         const SizedBox(height: 4),
-        Text(
-          action.description,
-          style: theme.textTheme.bodyLarge,
-        ),
+        Text(action.description, style: theme.textTheme.bodyLarge),
         if (action.contexts.isNotEmpty) ...[
           const SizedBox(height: 2),
           Text(

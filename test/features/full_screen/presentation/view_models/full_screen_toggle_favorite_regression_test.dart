@@ -208,27 +208,30 @@ void main() {
       ).called(1);
     });
 
-    test('committed add flips the signal on, committed remove flips it off', () async {
-      final favoritesViewModel = MockFavoritesViewModel();
-      final viewModel = _viewer(
-        favoritesViewModel: favoritesViewModel,
-        favoritesRepository: MockFavoritesRepository(),
-      );
-      final item = _media('a');
-      viewModel.state = _loaded(item, isFavorite: false);
+    test(
+      'committed add flips the signal on, committed remove flips it off',
+      () async {
+        final favoritesViewModel = MockFavoritesViewModel();
+        final viewModel = _viewer(
+          favoritesViewModel: favoritesViewModel,
+          favoritesRepository: MockFavoritesRepository(),
+        );
+        final item = _media('a');
+        viewModel.state = _loaded(item, isFavorite: false);
 
-      when(
-        favoritesViewModel.toggleFavoritesForMedia(any),
-      ).thenAnswer((_) async => const FavoritesBatchResult(added: 1, removed: 0));
-      await viewModel.toggleFavorite();
-      expect((viewModel.state as FullScreenLoaded).isFavorite, isTrue);
+        when(favoritesViewModel.toggleFavoritesForMedia(any)).thenAnswer(
+          (_) async => const FavoritesBatchResult(added: 1, removed: 0),
+        );
+        await viewModel.toggleFavorite();
+        expect((viewModel.state as FullScreenLoaded).isFavorite, isTrue);
 
-      when(
-        favoritesViewModel.toggleFavoritesForMedia(any),
-      ).thenAnswer((_) async => const FavoritesBatchResult(added: 0, removed: 1));
-      await viewModel.toggleFavorite();
-      expect((viewModel.state as FullScreenLoaded).isFavorite, isFalse);
-    });
+        when(favoritesViewModel.toggleFavoritesForMedia(any)).thenAnswer(
+          (_) async => const FavoritesBatchResult(added: 0, removed: 1),
+        );
+        await viewModel.toggleFavorite();
+        expect((viewModel.state as FullScreenLoaded).isFavorite, isFalse);
+      },
+    );
 
     test('mid-toggle navigation keeps its own freshly loaded signal', () async {
       final favoritesViewModel = MockFavoritesViewModel();
@@ -274,13 +277,9 @@ void main() {
           loadMediaForViewingUseCaseProvider.overrideWithValue(
             MockLoadMediaForViewingUseCase(),
           ),
-          assignTagUseCaseProvider.overrideWithValue(
-            MockAssignTagUseCase(),
-          ),
+          assignTagUseCaseProvider.overrideWithValue(MockAssignTagUseCase()),
           tagLookupProvider.overrideWithValue(MockTagLookup()),
-          tagCacheRefresherProvider.overrideWithValue(
-            MockTagCacheRefresher(),
-          ),
+          tagCacheRefresherProvider.overrideWithValue(MockTagCacheRefresher()),
           videoPlaybackSettingsProvider.overrideWithValue(_playbackSettings),
           tagMutationServiceProvider.overrideWithValue(
             TagMutationService(
@@ -295,10 +294,10 @@ void main() {
 
       // The overlay watches the viewer; that subscription is what keeps the
       // whole chain (including the favorites view model) alive.
-      container.listen<FullScreenState>(fullScreenViewModelProvider, (
-        previous,
-        next,
-      ) {});
+      container.listen<FullScreenState>(
+        fullScreenViewModelProvider,
+        (previous, next) {},
+      );
       final viewModel = container.read(fullScreenViewModelProvider.notifier);
       viewModel.state = _loaded(_media('a'), isFavorite: false);
 

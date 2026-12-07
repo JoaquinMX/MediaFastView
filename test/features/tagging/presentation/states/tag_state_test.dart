@@ -45,7 +45,10 @@ void main() {
 
     test('empty lists compare equal with matching hashCodes', () {
       expect(const TagLoaded([]), equals(const TagLoaded([])));
-      expect(const TagLoaded([]).hashCode, equals(const TagLoaded([]).hashCode));
+      expect(
+        const TagLoaded([]).hashCode,
+        equals(const TagLoaded([]).hashCode),
+      );
     });
   });
 

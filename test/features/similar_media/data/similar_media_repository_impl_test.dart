@@ -530,8 +530,7 @@ void main() {
     final first = _media('c1', '/tmp/similar-library/one.jpg');
     final second = _media('c2', '/tmp/similar-library/two.jpg');
     final gate = Completer<void>();
-    final native = _FakeNativeBridge()
-      ..describeGates[second.path] = gate;
+    final native = _FakeNativeBridge()..describeGates[second.path] = gate;
     final repository = _repository(root, native, <MediaEntity>[
       _media('source', source.path),
       first,
@@ -645,61 +644,65 @@ void main() {
     expect(updates[1].issue, isNotNull);
   });
 
-  test('operation failure keeps enumeration total without claiming completion',
-      () async {
-    final sourceRoot = await Directory.systemTemp.createTemp(
-      'similar-opfail-source-',
-    );
-    addTearDown(() => sourceRoot.delete(recursive: true));
-    final source = _source('/tmp/similar-library/source.jpg');
-    final candidate = _media('c1', '/tmp/similar-library/one.jpg');
-    final failingNative = _FakeNativeBridge()..failSource = true;
-    final failingRepository = _repository(
-      sourceRoot,
-      failingNative,
-      <MediaEntity>[_media('source', source.path), candidate],
-    );
+  test(
+    'operation failure keeps enumeration total without claiming completion',
+    () async {
+      final sourceRoot = await Directory.systemTemp.createTemp(
+        'similar-opfail-source-',
+      );
+      addTearDown(() => sourceRoot.delete(recursive: true));
+      final source = _source('/tmp/similar-library/source.jpg');
+      final candidate = _media('c1', '/tmp/similar-library/one.jpg');
+      final failingNative = _FakeNativeBridge()..failSource = true;
+      final failingRepository = _repository(
+        sourceRoot,
+        failingNative,
+        <MediaEntity>[_media('source', source.path), candidate],
+      );
 
-    final failed = await failingRepository.search(
-      SimilarMediaQuery(
-        source: SimilarMediaSource(media: source),
-        mode: SimilarMediaMode.visual,
-      ),
-    );
+      final failed = await failingRepository.search(
+        SimilarMediaQuery(
+          source: SimilarMediaSource(media: source),
+          mode: SimilarMediaMode.visual,
+        ),
+      );
 
-    expect(failed.issues, hasLength(1));
-    expect(failed.issues.single.isOperationIssue, isTrue);
-    expect(failed.progress.processed, 0);
-    expect(failed.progress.total, 1);
-    expect(failed.progress.isComplete, isFalse);
-    expect(failed.progress.isCancelled, isFalse);
+      expect(failed.issues, hasLength(1));
+      expect(failed.issues.single.isOperationIssue, isTrue);
+      expect(failed.progress.processed, 0);
+      expect(failed.progress.total, 1);
+      expect(failed.progress.isComplete, isFalse);
+      expect(failed.progress.isCancelled, isFalse);
 
-    final enumRoot = await Directory.systemTemp.createTemp(
-      'similar-opfail-enum-',
-    );
-    addTearDown(() => enumRoot.delete(recursive: true));
-    final enumRepository = SimilarMediaRepositoryImpl(
-      profileId: 'profile-a',
-      mediaRepository: _ThrowingMediaRepository(),
-      directoryRepository: _FakeDirectoryRepository(const <DirectoryEntity>[]),
-      nativeBridge: _FakeNativeBridge(),
-      cacheStore: SimilarMediaCacheStore(rootDirectory: enumRoot),
-      historyStore: SimilarMediaHistoryStore(rootDirectory: enumRoot),
-      metadataReader: _FakeMetadataReader(const <MediaEntity>[]),
-    );
+      final enumRoot = await Directory.systemTemp.createTemp(
+        'similar-opfail-enum-',
+      );
+      addTearDown(() => enumRoot.delete(recursive: true));
+      final enumRepository = SimilarMediaRepositoryImpl(
+        profileId: 'profile-a',
+        mediaRepository: _ThrowingMediaRepository(),
+        directoryRepository: _FakeDirectoryRepository(
+          const <DirectoryEntity>[],
+        ),
+        nativeBridge: _FakeNativeBridge(),
+        cacheStore: SimilarMediaCacheStore(rootDirectory: enumRoot),
+        historyStore: SimilarMediaHistoryStore(rootDirectory: enumRoot),
+        metadataReader: _FakeMetadataReader(const <MediaEntity>[]),
+      );
 
-    final enumFailed = await enumRepository.search(
-      SimilarMediaQuery(
-        source: SimilarMediaSource(media: source),
-        mode: SimilarMediaMode.visual,
-      ),
-    );
+      final enumFailed = await enumRepository.search(
+        SimilarMediaQuery(
+          source: SimilarMediaSource(media: source),
+          mode: SimilarMediaMode.visual,
+        ),
+      );
 
-    expect(enumFailed.issues, hasLength(1));
-    expect(enumFailed.progress.processed, 0);
-    expect(enumFailed.progress.total, 0);
-    expect(enumFailed.progress.isComplete, isFalse);
-  });
+      expect(enumFailed.issues, hasLength(1));
+      expect(enumFailed.progress.processed, 0);
+      expect(enumFailed.progress.total, 0);
+      expect(enumFailed.progress.isComplete, isFalse);
+    },
+  );
 
   test(
     'failure-heavy libraries retain first 100 issues plus a counted summary',
@@ -812,12 +815,10 @@ void main() {
       final uuid = _CountingUuid();
       final cancellation = _CountingCancellation();
       final native = _RecordingCompareBridge();
-      final repository = _repositoryWith(
-        root,
-        native,
-        <MediaEntity>[_media('source', source.path), ...candidates],
-        uuid: uuid,
-      );
+      final repository = _repositoryWith(root, native, <MediaEntity>[
+        _media('source', source.path),
+        ...candidates,
+      ], uuid: uuid);
       final updates = <SimilarMediaUpdate>[];
 
       final result = await repository.search(
@@ -871,12 +872,11 @@ void main() {
     final native = _RecordingCompareBridge()..compareGate = gate.future;
     final uuid = _CountingUuid();
     final cancellation = _CountingCancellation();
-    final repository = _repositoryWith(
-      root,
-      native,
-      <MediaEntity>[_media('source', source.path), first, second],
-      uuid: uuid,
-    );
+    final repository = _repositoryWith(root, native, <MediaEntity>[
+      _media('source', source.path),
+      first,
+      second,
+    ], uuid: uuid);
 
     final pending = repository.search(
       SimilarMediaQuery(
@@ -924,18 +924,14 @@ void main() {
     final uuid = _CountingUuid();
     final nativeA = _RecordingCompareBridge();
     final nativeB = _RecordingCompareBridge();
-    final repoA = _repositoryWith(
-      rootA,
-      nativeA,
-      <MediaEntity>[_media('source', source.path), ...candidates],
-      uuid: uuid,
-    );
-    final repoB = _repositoryWith(
-      rootB,
-      nativeB,
-      <MediaEntity>[_media('source', source.path), ...candidates],
-      uuid: uuid,
-    );
+    final repoA = _repositoryWith(rootA, nativeA, <MediaEntity>[
+      _media('source', source.path),
+      ...candidates,
+    ], uuid: uuid);
+    final repoB = _repositoryWith(rootB, nativeB, <MediaEntity>[
+      _media('source', source.path),
+      ...candidates,
+    ], uuid: uuid);
     final query = SimilarMediaQuery(
       source: SimilarMediaSource(media: source),
       mode: SimilarMediaMode.visual,
@@ -954,12 +950,18 @@ void main() {
     expect(allIds, hasLength(4));
     expect(allIds.toSet(), hasLength(4));
     String prefixOf(String id) => id.substring(0, id.lastIndexOf('-'));
-    expect(prefixOf(nativeA.compareRequestIds.first) == prefixOf(nativeB.compareRequestIds.first), isFalse);
+    expect(
+      prefixOf(nativeA.compareRequestIds.first) ==
+          prefixOf(nativeB.compareRequestIds.first),
+      isFalse,
+    );
   });
 
   test('subject mode and pre-comparison failures allocate no UUID', () async {
     // Subject mode never compares visually.
-    final subjectRoot = await Directory.systemTemp.createTemp('similar-nouuid-s-');
+    final subjectRoot = await Directory.systemTemp.createTemp(
+      'similar-nouuid-s-',
+    );
     addTearDown(() => subjectRoot.delete(recursive: true));
     final source = _source('/tmp/similar-library/source.jpg');
     final miss = _media('miss', '/tmp/similar-library/miss.jpg');
@@ -990,15 +992,10 @@ void main() {
     addTearDown(() => failRoot.delete(recursive: true));
     final failNative = _RecordingCompareBridge()..failCandidate = true;
     final failUuid = _CountingUuid();
-    final failRepo = _repositoryWith(
-      failRoot,
-      failNative,
-      <MediaEntity>[
-        _media('source', source.path),
-        _media('candidate', '/tmp/similar-library/candidate.jpg'),
-      ],
-      uuid: failUuid,
-    );
+    final failRepo = _repositoryWith(failRoot, failNative, <MediaEntity>[
+      _media('source', source.path),
+      _media('candidate', '/tmp/similar-library/candidate.jpg'),
+    ], uuid: failUuid);
     final failed = await failRepo.search(
       SimilarMediaQuery(
         source: SimilarMediaSource(media: source),
@@ -1040,12 +1037,9 @@ void main() {
     addTearDown(() => cancelRoot.delete(recursive: true));
     final cancelNative = _RecordingCompareBridge();
     final cancelUuid = _CountingUuid();
-    final cancelRepo = _repositoryWith(
-      cancelRoot,
-      cancelNative,
-      <MediaEntity>[_media('c1', '/tmp/similar-library/one.jpg')],
-      uuid: cancelUuid,
-    );
+    final cancelRepo = _repositoryWith(cancelRoot, cancelNative, <MediaEntity>[
+      _media('c1', '/tmp/similar-library/one.jpg'),
+    ], uuid: cancelUuid);
     final cancellation = DuplicateScanCancellation()..cancel();
     final cancelled = await cancelRepo.search(
       SimilarMediaQuery(
@@ -1069,16 +1063,12 @@ void main() {
       final root = await Directory.systemTemp.createTemp('similar-noupd-$tag-');
       addTearDown(() => root.delete(recursive: true));
       final source = _source('/tmp/similar-library/source.jpg');
-      final repository = _repository(
-        root,
-        nativeFactory(),
-        <MediaEntity>[
-          _media('source', source.path),
-          _media('c1', '/tmp/similar-library/one.jpg'),
-          _media('c2', '/tmp/similar-library/two.jpg'),
-          _media('c3', '/tmp/similar-library/three.jpg'),
-        ],
-      );
+      final repository = _repository(root, nativeFactory(), <MediaEntity>[
+        _media('source', source.path),
+        _media('c1', '/tmp/similar-library/one.jpg'),
+        _media('c2', '/tmp/similar-library/two.jpg'),
+        _media('c3', '/tmp/similar-library/three.jpg'),
+      ]);
       if (onUpdate == null) {
         return repository.search(
           SimilarMediaQuery(
@@ -1172,10 +1162,7 @@ void main() {
       id: 'miss',
       path: '/tmp/similar-library/miss.jpg',
     );
-    final hit = _CountingMedia(
-      id: 'hit',
-      path: '/tmp/similar-library/hit.jpg',
-    );
+    final hit = _CountingMedia(id: 'hit', path: '/tmp/similar-library/hit.jpg');
     final native = _FakeNativeBridge()
       ..subjectByPath[source.path] = const {'cat': 0.9}
       ..subjectByPath[miss.path] = const {'tree': 0.9}
@@ -1266,10 +1253,7 @@ void main() {
     // External removal (user data wipe, restore): the in-memory mode still
     // matches the persisted one, but the suppression skip stats the file
     // first and must flush again instead of skipping.
-    await for (final entity in root.list(
-      recursive: true,
-      followLinks: false,
-    )) {
+    await for (final entity in root.list(recursive: true, followLinks: false)) {
       if (entity is File && entity.path.contains('history_')) {
         await entity.delete();
       }
@@ -1804,14 +1788,21 @@ void _expectEquivalentTerminals(
     expect(b.distance, a.distance);
   }
   expect(
-    withoutUpdates.issues.map((issue) => '${issue.kind}:${issue.mediaId}:${issue.message}').toList(),
-    withUpdates.issues.map((issue) => '${issue.kind}:${issue.mediaId}:${issue.message}').toList(),
+    withoutUpdates.issues
+        .map((issue) => '${issue.kind}:${issue.mediaId}:${issue.message}')
+        .toList(),
+    withUpdates.issues
+        .map((issue) => '${issue.kind}:${issue.mediaId}:${issue.message}')
+        .toList(),
   );
   expect(withoutUpdates.progress.processed, withUpdates.progress.processed);
   expect(withoutUpdates.progress.total, withUpdates.progress.total);
   expect(withoutUpdates.progress.isComplete, withUpdates.progress.isComplete);
   expect(withoutUpdates.progress.isCancelled, withUpdates.progress.isCancelled);
-  expect(withoutUpdates.progress.currentMediaPath, withUpdates.progress.currentMediaPath);
+  expect(
+    withoutUpdates.progress.currentMediaPath,
+    withUpdates.progress.currentMediaPath,
+  );
   expect(withoutUpdates.hasOperationError, withUpdates.hasOperationError);
 }
 
@@ -1848,6 +1839,7 @@ class _CountingCancellation extends DuplicateScanCancellation {
     };
   }
 }
+
 class _RecordingCompareBridge extends _FakeNativeBridge {
   final List<String> compareRequestIds = <String>[];
   final List<String> cancelRequestIds = <String>[];

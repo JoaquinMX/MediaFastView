@@ -56,7 +56,9 @@ class FilterByTagsUseCase {
       return filtered;
     }
 
-    final cachedMedia = await mediaRepository.getMediaForDirectory(directory.id);
+    final cachedMedia = await mediaRepository.getMediaForDirectory(
+      directory.id,
+    );
 
     final tagIdSet = tagIds.toSet();
     return cachedMedia

@@ -771,17 +771,17 @@ void main() {
         expect(find.text(name), findsOneWidget);
         positions[name] = tester.getTopLeft(find.text(name));
       }
-      final rowMajor = positions.keys.toList()..sort((first, second) {
-        final byRow = positions[first]!.dy.compareTo(positions[second]!.dy);
-        if (byRow != 0) {
-          return byRow;
-        }
-        return positions[first]!.dx.compareTo(positions[second]!.dx);
-      });
-      expect(
-        rowMajor,
-        <String>[for (var index = 0; index < count; index++) 'tie-$index.jpg'],
-      );
+      final rowMajor = positions.keys.toList()
+        ..sort((first, second) {
+          final byRow = positions[first]!.dy.compareTo(positions[second]!.dy);
+          if (byRow != 0) {
+            return byRow;
+          }
+          return positions[first]!.dx.compareTo(positions[second]!.dx);
+        });
+      expect(rowMajor, <String>[
+        for (var index = 0; index < count; index++) 'tie-$index.jpg',
+      ]);
     },
   );
 
@@ -1236,14 +1236,8 @@ void main() {
       );
       await tester.tap(checkFor('match-a.jpg'));
       await tester.pump();
-      expect(
-        tester.widget<Checkbox>(checkFor('match-a.jpg')).value,
-        isTrue,
-      );
-      expect(
-        find.byTooltip('Save to collection (1 selected)'),
-        findsOneWidget,
-      );
+      expect(tester.widget<Checkbox>(checkFor('match-a.jpg')).value, isTrue);
+      expect(find.byTooltip('Save to collection (1 selected)'), findsOneWidget);
 
       // Closest-first reorder swaps display order but keeps elements.
       repository.releaseCompletion();
@@ -1257,26 +1251,14 @@ void main() {
       expect(identical(cardFor('match-a.jpg'), beforeA), isTrue);
       expect(identical(cardFor('match-b.jpg'), beforeB), isTrue);
       // Selection stays attached to match-a, not to the index.
-      expect(
-        tester.widget<Checkbox>(checkFor('match-a.jpg')).value,
-        isTrue,
-      );
-      expect(
-        tester.widget<Checkbox>(checkFor('match-b.jpg')).value,
-        isFalse,
-      );
-      expect(
-        find.byTooltip('Save to collection (1 selected)'),
-        findsOneWidget,
-      );
+      expect(tester.widget<Checkbox>(checkFor('match-a.jpg')).value, isTrue);
+      expect(tester.widget<Checkbox>(checkFor('match-b.jpg')).value, isFalse);
+      expect(find.byTooltip('Save to collection (1 selected)'), findsOneWidget);
 
       _expectDisplayedOrder(tester, 'match-b.jpg', 'match-a.jpg');
       expect(identical(cardFor('match-a.jpg'), beforeA), isTrue);
       expect(identical(cardFor('match-b.jpg'), beforeB), isTrue);
-      expect(
-        tester.widget<Checkbox>(checkFor('match-a.jpg')).value,
-        isTrue,
-      );
+      expect(tester.widget<Checkbox>(checkFor('match-a.jpg')).value, isTrue);
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
@@ -1326,28 +1308,16 @@ void main() {
       );
       await tester.tap(checkFor('match-a.jpg'));
       await tester.pump();
-      expect(
-        tester.widget<Checkbox>(checkFor('match-a.jpg')).value,
-        isTrue,
-      );
+      expect(tester.widget<Checkbox>(checkFor('match-a.jpg')).value, isTrue);
 
       // Evict match-b, insert match-c: surviving match-a keeps its element.
       repository.releaseSecondStage();
       await _pumpUntilText(tester, 'match-c.jpg');
       expect(find.text('match-b.jpg'), findsNothing);
       expect(identical(cardFor('match-a.jpg'), beforeA), isTrue);
-      expect(
-        tester.widget<Checkbox>(checkFor('match-a.jpg')).value,
-        isTrue,
-      );
-      expect(
-        tester.widget<Checkbox>(checkFor('match-c.jpg')).value,
-        isFalse,
-      );
-      expect(
-        find.byTooltip('Save to collection (1 selected)'),
-        findsOneWidget,
-      );
+      expect(tester.widget<Checkbox>(checkFor('match-a.jpg')).value, isTrue);
+      expect(tester.widget<Checkbox>(checkFor('match-c.jpg')).value, isFalse);
+      expect(find.byTooltip('Save to collection (1 selected)'), findsOneWidget);
 
       repository.releaseCompletion();
       await _pumpUntilText(tester, 'Search complete');
@@ -1493,10 +1463,7 @@ void main() {
       expect(find.byTooltip('Save displayed results (2)'), findsOneWidget);
       await tester.tap(find.byType(Checkbox).first);
       await tester.pump();
-      expect(
-        find.byTooltip('Save to collection (1 selected)'),
-        findsOneWidget,
-      );
+      expect(find.byTooltip('Save to collection (1 selected)'), findsOneWidget);
 
       await tester.tap(find.text('Search similar to this').first);
       await tester.pump();
@@ -1550,10 +1517,7 @@ void main() {
 
       await tester.tap(find.byType(Checkbox).first);
       await tester.pump();
-      expect(
-        find.byTooltip('Save to collection (1 selected)'),
-        findsOneWidget,
-      );
+      expect(find.byTooltip('Save to collection (1 selected)'), findsOneWidget);
 
       // Same-key rebuild (display filter only): selection survives even
       // though the source path contains the old interpolation separator.
@@ -1561,16 +1525,10 @@ void main() {
       // reports zero *visible* selected items while retaining the set.
       await tester.tap(filterText('Videos'));
       await tester.pump();
-      expect(
-        find.byTooltip('Save to collection (0 selected)'),
-        findsOneWidget,
-      );
+      expect(find.byTooltip('Save to collection (0 selected)'), findsOneWidget);
       await tester.tap(filterText('All media'));
       await tester.pump();
-      expect(
-        find.byTooltip('Save to collection (1 selected)'),
-        findsOneWidget,
-      );
+      expect(find.byTooltip('Save to collection (1 selected)'), findsOneWidget);
 
       // Mode-only change clears the selection through the real view model.
       await tester.tap(find.text('Subject & scene'));
@@ -1582,13 +1540,8 @@ void main() {
       // and mode stay fixed, so the selection clears again.
       await tester.tap(find.byType(Checkbox).first);
       await tester.pump();
-      expect(
-        find.byTooltip('Save to collection (1 selected)'),
-        findsOneWidget,
-      );
-      await viewModel.start(
-        SimilarMediaSource(media: _source('/tmp/a|b.jpg')),
-      );
+      expect(find.byTooltip('Save to collection (1 selected)'), findsOneWidget);
+      await viewModel.start(SimilarMediaSource(media: _source('/tmp/a|b.jpg')));
       await tester.pump();
       await _pumpUntilText(tester, 'match-1.jpg');
       expect(find.byTooltip('Save displayed results (1)'), findsOneWidget);

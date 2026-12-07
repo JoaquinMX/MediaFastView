@@ -61,9 +61,7 @@ class IsarDismissedGroupDataSource
   }
 
   @override
-  Future<Set<String>> getMatchingSignatures(
-    Iterable<String> signatures,
-  ) async {
+  Future<Set<String>> getMatchingSignatures(Iterable<String> signatures) async {
     final requested = signatures.toSet().toList(growable: false);
     if (requested.isEmpty) {
       return <String>{};

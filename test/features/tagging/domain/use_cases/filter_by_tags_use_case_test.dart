@@ -12,7 +12,6 @@ import 'package:mockito/mockito.dart';
 import 'filter_by_tags_use_case_test.mocks.dart';
 
 @GenerateMocks([MediaRepository, DirectoryRepository])
-
 void main() {
   late MockMediaRepository mediaRepository;
   late FilterByTagsUseCase useCase;
@@ -62,7 +61,9 @@ void main() {
   });
 
   test('returns all directories when no tags are provided', () async {
-    when(directoryRepository.getDirectories()).thenAnswer((_) async => [directory]);
+    when(
+      directoryRepository.getDirectories(),
+    ).thenAnswer((_) async => [directory]);
 
     final result = await useCase.filterDirectories(const []);
 
@@ -72,13 +73,16 @@ void main() {
   });
 
   test('filters directories when tags are provided', () async {
-    when(directoryRepository.filterDirectoriesByTags(any))
-        .thenAnswer((_) async => [directory]);
+    when(
+      directoryRepository.filterDirectoriesByTags(any),
+    ).thenAnswer((_) async => [directory]);
 
     final result = await useCase.filterDirectories(const ['tag-1']);
 
     expect(result, [directory]);
-    verify(directoryRepository.filterDirectoriesByTags(const ['tag-1'])).called(1);
+    verify(
+      directoryRepository.filterDirectoriesByTags(const ['tag-1']),
+    ).called(1);
     verifyNever(directoryRepository.getDirectories());
   });
 
@@ -90,8 +94,9 @@ void main() {
   });
 
   test('delegates media filtering when tags are provided', () async {
-    when(mediaRepository.filterMediaByTags(any))
-        .thenAnswer((_) async => [cachedMedia.first]);
+    when(
+      mediaRepository.filterMediaByTags(any),
+    ).thenAnswer((_) async => [cachedMedia.first]);
 
     final result = await useCase.filterMedia(const ['tag-1']);
 
@@ -99,29 +104,36 @@ void main() {
     verify(mediaRepository.filterMediaByTags(const ['tag-1'])).called(1);
   });
 
-  test('falls back to cached media when path filtering returns empty', () async {
-    when(
-      mediaRepository.filterMediaByTagsForDirectory(
-        any,
-        any,
-        bookmarkData: anyNamed('bookmarkData'),
-      ),
-    ).thenAnswer((_) async => const []);
-    when(mediaRepository.getMediaForDirectory(directory.id))
-        .thenAnswer((_) async => cachedMedia);
+  test(
+    'falls back to cached media when path filtering returns empty',
+    () async {
+      when(
+        mediaRepository.filterMediaByTagsForDirectory(
+          any,
+          any,
+          bookmarkData: anyNamed('bookmarkData'),
+        ),
+      ).thenAnswer((_) async => const []);
+      when(
+        mediaRepository.getMediaForDirectory(directory.id),
+      ).thenAnswer((_) async => cachedMedia);
 
-    final result =
-        await useCase.filterMediaInDirectory(directory, const [tagId]);
+      final result = await useCase.filterMediaInDirectory(directory, const [
+        tagId,
+      ]);
 
-    expect(result, hasLength(1));
-    expect(result.first.id, 'media-1');
-    verify(mediaRepository.filterMediaByTagsForDirectory(
-      const [tagId],
-      directory.path,
-      bookmarkData: directory.bookmarkData,
-    )).called(1);
-    verify(mediaRepository.getMediaForDirectory(directory.id)).called(1);
-  });
+      expect(result, hasLength(1));
+      expect(result.first.id, 'media-1');
+      verify(
+        mediaRepository.filterMediaByTagsForDirectory(
+          const [tagId],
+          directory.path,
+          bookmarkData: directory.bookmarkData,
+        ),
+      ).called(1);
+      verify(mediaRepository.getMediaForDirectory(directory.id)).called(1);
+    },
+  );
 
   test('falls back to cached media when path filtering throws', () async {
     when(
@@ -131,11 +143,13 @@ void main() {
         bookmarkData: anyNamed('bookmarkData'),
       ),
     ).thenThrow(Exception('failure'));
-    when(mediaRepository.getMediaForDirectory(directory.id))
-        .thenAnswer((_) async => cachedMedia);
+    when(
+      mediaRepository.getMediaForDirectory(directory.id),
+    ).thenAnswer((_) async => cachedMedia);
 
-    final result =
-        await useCase.filterMediaInDirectory(directory, const [tagId]);
+    final result = await useCase.filterMediaInDirectory(directory, const [
+      tagId,
+    ]);
 
     expect(result, hasLength(1));
     expect(result.first.id, 'media-1');
@@ -151,15 +165,18 @@ void main() {
       ),
     ).thenAnswer((_) async => [cachedMedia.first]);
 
-    final result =
-        await useCase.filterMediaInDirectory(directory, const [tagId]);
+    final result = await useCase.filterMediaInDirectory(directory, const [
+      tagId,
+    ]);
 
     expect(result, equals([cachedMedia.first]));
-    verify(mediaRepository.filterMediaByTagsForDirectory(
-      const [tagId],
-      directory.path,
-      bookmarkData: directory.bookmarkData,
-    )).called(1);
+    verify(
+      mediaRepository.filterMediaByTagsForDirectory(
+        const [tagId],
+        directory.path,
+        bookmarkData: directory.bookmarkData,
+      ),
+    ).called(1);
     verifyNever(mediaRepository.getMediaForDirectory(directory.id));
   });
 
@@ -167,15 +184,18 @@ void main() {
     test('starts both reads before either completes', () async {
       final directoriesCompleter = Completer<List<DirectoryEntity>>();
       final mediaCompleter = Completer<List<MediaEntity>>();
-      when(directoryRepository.filterDirectoriesByTags(any))
-          .thenAnswer((_) => directoriesCompleter.future);
-      when(mediaRepository.filterMediaByTags(any))
-          .thenAnswer((_) => mediaCompleter.future);
+      when(
+        directoryRepository.filterDirectoriesByTags(any),
+      ).thenAnswer((_) => directoriesCompleter.future);
+      when(
+        mediaRepository.filterMediaByTags(any),
+      ).thenAnswer((_) => mediaCompleter.future);
 
       final future = useCase.getFilteredResults(const [tagId]);
 
-      verify(directoryRepository.filterDirectoriesByTags(const [tagId]))
-          .called(1);
+      verify(
+        directoryRepository.filterDirectoriesByTags(const [tagId]),
+      ).called(1);
       verify(mediaRepository.filterMediaByTags(const [tagId])).called(1);
 
       directoriesCompleter.complete([directory]);
@@ -192,8 +212,9 @@ void main() {
     });
 
     test('empty tags still fan out: all directories, no media', () async {
-      when(directoryRepository.getDirectories())
-          .thenAnswer((_) async => [directory]);
+      when(
+        directoryRepository.getDirectories(),
+      ).thenAnswer((_) async => [directory]);
 
       final results = await useCase.getFilteredResults(const []);
 
@@ -207,15 +228,18 @@ void main() {
     test('a failing branch surfaces instead of partial results', () async {
       final directoriesCompleter = Completer<List<DirectoryEntity>>();
       final mediaCompleter = Completer<List<MediaEntity>>();
-      when(directoryRepository.filterDirectoriesByTags(any))
-          .thenAnswer((_) => directoriesCompleter.future);
-      when(mediaRepository.filterMediaByTags(any))
-          .thenAnswer((_) => mediaCompleter.future);
+      when(
+        directoryRepository.filterDirectoriesByTags(any),
+      ).thenAnswer((_) => directoriesCompleter.future);
+      when(
+        mediaRepository.filterMediaByTags(any),
+      ).thenAnswer((_) => mediaCompleter.future);
 
       final future = useCase.getFilteredResults(const [tagId]);
 
-      verify(directoryRepository.filterDirectoriesByTags(const [tagId]))
-          .called(1);
+      verify(
+        directoryRepository.filterDirectoriesByTags(const [tagId]),
+      ).called(1);
       verify(mediaRepository.filterMediaByTags(const [tagId])).called(1);
 
       mediaCompleter.complete([cachedMedia.first]);

@@ -61,18 +61,18 @@ class RetryUtils {
   static bool shouldRetryFileOperation(Object error) {
     final errorString = error.toString().toLowerCase();
     return errorString.contains('permission denied') ||
-           errorString.contains('operation not permitted') ||
-           errorString.contains('errno = 1') ||
-           errorString.contains('temporarily unavailable') ||
-           errorString.contains('resource busy');
+        errorString.contains('operation not permitted') ||
+        errorString.contains('errno = 1') ||
+        errorString.contains('temporarily unavailable') ||
+        errorString.contains('resource busy');
   }
 
   /// Default retry condition for network operations.
   static bool shouldRetryNetworkOperation(Object error) {
     final errorString = error.toString().toLowerCase();
     return errorString.contains('connection') ||
-           errorString.contains('timeout') ||
-           errorString.contains('network') ||
-           errorString.contains('unreachable');
+        errorString.contains('timeout') ||
+        errorString.contains('network') ||
+        errorString.contains('unreachable');
   }
 }

@@ -215,9 +215,8 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
       (settings) => settings.copyWith(thumbnailDiskCacheEnabled: enabled),
       keys: 'thumbnailDiskCacheEnabled',
       readValue: (s) => s.thumbnailDiskCacheEnabled,
-      repair: (confirmed) => _updateThumbnailDiskCacheUseCase(
-        confirmed.thumbnailDiskCacheEnabled,
-      ),
+      repair: (confirmed) =>
+          _updateThumbnailDiskCacheUseCase(confirmed.thumbnailDiskCacheEnabled),
     );
   }
 
@@ -238,9 +237,8 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
       (settings) => settings.copyWith(imageLookupHistoryEnabled: enabled),
       keys: 'imageLookupHistoryEnabled',
       readValue: (s) => s.imageLookupHistoryEnabled,
-      repair: (confirmed) => _updateImageLookupHistoryUseCase(
-        confirmed.imageLookupHistoryEnabled,
-      ),
+      repair: (confirmed) =>
+          _updateImageLookupHistoryUseCase(confirmed.imageLookupHistoryEnabled),
     );
   }
 
@@ -317,9 +315,10 @@ class SettingsViewModel extends AsyncNotifier<AppSettings> {
           settings.copyWith(navigateToSiblingAfterDirectoryDelete: enabled),
       keys: 'navigateToSiblingAfterDirectoryDelete',
       readValue: (s) => s.navigateToSiblingAfterDirectoryDelete,
-      repair: (confirmed) => _updateNavigateToSiblingAfterDirectoryDeleteUseCase(
-        confirmed.navigateToSiblingAfterDirectoryDelete,
-      ),
+      repair: (confirmed) =>
+          _updateNavigateToSiblingAfterDirectoryDeleteUseCase(
+            confirmed.navigateToSiblingAfterDirectoryDelete,
+          ),
     );
   }
 

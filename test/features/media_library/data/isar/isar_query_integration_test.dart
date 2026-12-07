@@ -499,102 +499,88 @@ void main() {
     });
   });
 
-  test(
-    'native branch selects only single-directory unfiltered queries',
-    () {
-      // The native index path is selected by predicate shape alone (the
-      // store type is checked separately at query time): exactly one
-      // directory id with no computed predicates. This runs everywhere,
-      // unlike the skipped native round-trips below, so the branch
-      // selection itself is always verified.
-      const friendly = MediaQuery(
-        directoryIds: <String>['dir-n'],
-        pageSize: 50,
-      );
-      expect(IsarMediaQuery.isNativeFriendly(friendly), isTrue);
+  test('native branch selects only single-directory unfiltered queries', () {
+    // The native index path is selected by predicate shape alone (the
+    // store type is checked separately at query time): exactly one
+    // directory id with no computed predicates. This runs everywhere,
+    // unlike the skipped native round-trips below, so the branch
+    // selection itself is always verified.
+    const friendly = MediaQuery(directoryIds: <String>['dir-n'], pageSize: 50);
+    expect(IsarMediaQuery.isNativeFriendly(friendly), isTrue);
 
-      // Every computed predicate opts out of the native index path ...
-      expect(
-        IsarMediaQuery.isNativeFriendly(
-          friendly.copyWith(directoryPaths: <String>['/lib/n']),
+    // Every computed predicate opts out of the native index path ...
+    expect(
+      IsarMediaQuery.isNativeFriendly(
+        friendly.copyWith(directoryPaths: <String>['/lib/n']),
+      ),
+      isFalse,
+    );
+    expect(
+      IsarMediaQuery.isNativeFriendly(friendly.copyWith(search: () => 'apple')),
+      isFalse,
+    );
+    expect(
+      IsarMediaQuery.isNativeFriendly(
+        friendly.copyWith(tagIds: <String>['t1']),
+      ),
+      isFalse,
+    );
+    expect(
+      IsarMediaQuery.isNativeFriendly(
+        friendly.copyWith(favoriteIds: () => <String>{'m-apple'}),
+      ),
+      isFalse,
+    );
+    expect(
+      IsarMediaQuery.isNativeFriendly(friendly.copyWith(onlyFavorites: true)),
+      isFalse,
+    );
+    expect(
+      IsarMediaQuery.isNativeFriendly(friendly.copyWith(onlyUntagged: true)),
+      isFalse,
+    );
+    expect(
+      IsarMediaQuery.isNativeFriendly(
+        friendly.copyWith(types: <MediaType>{MediaType.video}),
+      ),
+      isFalse,
+    );
+    expect(
+      IsarMediaQuery.isNativeFriendly(
+        friendly.copyWith(targetDirectoryPath: () => '/lib/n'),
+      ),
+      isFalse,
+    );
+    // ... as does any directory scope other than exactly one id.
+    expect(
+      IsarMediaQuery.isNativeFriendly(const MediaQuery(pageSize: 50)),
+      isFalse,
+    );
+    expect(
+      IsarMediaQuery.isNativeFriendly(
+        const MediaQuery(
+          directoryIds: <String>['dir-n', 'dir-other'],
+          pageSize: 50,
         ),
-        isFalse,
-      );
-      expect(
-        IsarMediaQuery.isNativeFriendly(
-          friendly.copyWith(search: () => 'apple'),
-        ),
-        isFalse,
-      );
-      expect(
-        IsarMediaQuery.isNativeFriendly(
-          friendly.copyWith(tagIds: <String>['t1']),
-        ),
-        isFalse,
-      );
-      expect(
-        IsarMediaQuery.isNativeFriendly(
-          friendly.copyWith(favoriteIds: () => <String>{'m-apple'}),
-        ),
-        isFalse,
-      );
-      expect(
-        IsarMediaQuery.isNativeFriendly(
-          friendly.copyWith(onlyFavorites: true),
-        ),
-        isFalse,
-      );
-      expect(
-        IsarMediaQuery.isNativeFriendly(
-          friendly.copyWith(onlyUntagged: true),
-        ),
-        isFalse,
-      );
-      expect(
-        IsarMediaQuery.isNativeFriendly(
-          friendly.copyWith(types: <MediaType>{MediaType.video}),
-        ),
-        isFalse,
-      );
-      expect(
-        IsarMediaQuery.isNativeFriendly(
-          friendly.copyWith(targetDirectoryPath: () => '/lib/n'),
-        ),
-        isFalse,
-      );
-      // ... as does any directory scope other than exactly one id.
-      expect(
-        IsarMediaQuery.isNativeFriendly(const MediaQuery(pageSize: 50)),
-        isFalse,
-      );
-      expect(
-        IsarMediaQuery.isNativeFriendly(
-          const MediaQuery(
-            directoryIds: <String>['dir-n', 'dir-other'],
-            pageSize: 50,
-          ),
-        ),
-        isFalse,
-      );
+      ),
+      isFalse,
+    );
 
-      // Ordering never deselects: the index slice is re-sorted in Dart
-      // through the same canonical comparator, so every sort stays eligible.
-      for (final field in MediaSortField.values) {
-        expect(
-          IsarMediaQuery.isNativeFriendly(
-            friendly.copyWith(sortField: field),
-          ),
-          isTrue,
-        );
-        expect(
-          IsarMediaQuery.isNativeFriendly(
-            friendly.copyWith(sortField: field, ascending: false),
-          ),
-          isTrue,
-        );
-      }
-    },
-  );
+    // Ordering never deselects: the index slice is re-sorted in Dart
+    // through the same canonical comparator, so every sort stays eligible.
+    for (final field in MediaSortField.values) {
+      expect(
+        IsarMediaQuery.isNativeFriendly(friendly.copyWith(sortField: field)),
+        isTrue,
+      );
+      expect(
+        IsarMediaQuery.isNativeFriendly(
+          friendly.copyWith(sortField: field, ascending: false),
+        ),
+        isTrue,
+      );
+    }
+  });
 
   group('native Isar round-trips', () {
     // The repo's usual core location is the Flutter ephemeral symlink; CI
@@ -982,7 +968,12 @@ void main() {
               createdAt: DateTime.utc(2024, 1, 1),
             ).toCollection(),
           ]);
-          MediaModel row(String id, String dir, String path, List<String> tags) {
+          MediaModel row(
+            String id,
+            String dir,
+            String path,
+            List<String> tags,
+          ) {
             return MediaModel(
               id: id,
               path: path,
@@ -1005,11 +996,14 @@ void main() {
           }
           expect(mediaCollectionIdFromMediaId(signedId), lessThan(0));
           await isar.collection<MediaCollection>().putAll(<MediaCollection>[
-            row('n-a', 'dir-n', '/lib/n/n-a', const <String>['t1', 'fx'])
-                .toCollection(),
+            row('n-a', 'dir-n', '/lib/n/n-a', const <String>[
+              't1',
+              'fx',
+            ]).toCollection(),
             row('n-b', 'dir-n', '/lib/n/n-b', const <String>[]).toCollection(),
-            row(signedId, 'dir-n', '/lib/n/$signedId', const <String>['t1'])
-                .toCollection(),
+            row(signedId, 'dir-n', '/lib/n/$signedId', const <String>[
+              't1',
+            ]).toCollection(),
             row(
               'n-stray',
               'dir-n',
@@ -1043,9 +1037,9 @@ void main() {
         // Foreign tag hidden on the scoped read ...
         expect(resolved[1].tagIds, <String>['t1']);
         // ... while the stored row keeps it (real prod path, not a mock).
-        final stored = await isar
-            .collection<MediaCollection>()
-            .get(mediaCollectionIdFromMediaId('n-a'));
+        final stored = await isar.collection<MediaCollection>().get(
+          mediaCollectionIdFromMediaId('n-a'),
+        );
         expect(stored!.tagIds, containsAll(<String>['t1', 'fx']));
 
         // Signed primary keys resolve through the same bulk path: the seeded
@@ -1059,9 +1053,9 @@ void main() {
           }
         }
         expect(mediaCollectionIdFromMediaId(signedTarget), lessThan(0));
-        final signedResolved = await dataSource.resolveMediaByIds(
-          <String>[signedTarget],
-        );
+        final signedResolved = await dataSource.resolveMediaByIds(<String>[
+          signedTarget,
+        ]);
         expect(
           <String>[for (final model in signedResolved) model.id],
           <String>[signedTarget],
@@ -1091,9 +1085,11 @@ void main() {
       expect(dataSource.generation, before);
       expect(await dataSource.getMediaById('n-apple'), isNotNull);
 
-      await dataSource.removeMediaByIds(
-        const <String>['n-apple', 'absent-2', 'n-apple'],
-      );
+      await dataSource.removeMediaByIds(const <String>[
+        'n-apple',
+        'absent-2',
+        'n-apple',
+      ]);
       expect(dataSource.generation, greaterThan(before));
       expect(await dataSource.getMediaById('n-apple'), isNull);
       expect(await dataSource.getMediaById('n-banana'), isNotNull);

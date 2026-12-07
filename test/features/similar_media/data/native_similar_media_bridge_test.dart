@@ -394,113 +394,121 @@ void main() {
     );
   });
 
-  test('stored descriptor owns bytes decoded from the reply envelope',
-      () async {
-    // setMockMethodCallHandler round-trips handler results through the
-    // channel codec, so it cannot discriminate ownership: mutating a
-    // test-owned payload after the call never reaches the parsed value.
-    // This test drives the raw messenger instead and RETAINS the reply
-    // envelope: the codec decodes typed data as views into that buffer, so
-    // corrupting it afterwards reaches every aliased view.
-    final messenger =
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-    const codec = StandardMethodCodec();
-    final wireBytes = Uint8List.fromList([1, 2, 3]);
-    ByteData? replyEnvelope;
-    messenger.setMockMessageHandler(channel.name, (ByteData? message) async {
-      final call = codec.decodeMethodCall(message);
-      expect(call.method, 'describeMedia');
-      final envelope = codec.encodeSuccessEnvelope(<String, dynamic>{
-        'recipe': similarMediaNativeRecipe,
-        'frames': <Map<String, dynamic>>[
-          <String, dynamic>{
-            'timestampMs': 1200,
-            'visualDescriptor': wireBytes,
-            'subjects': <String, double>{'coast': 0.8},
-          },
-        ],
+  test(
+    'stored descriptor owns bytes decoded from the reply envelope',
+    () async {
+      // setMockMethodCallHandler round-trips handler results through the
+      // channel codec, so it cannot discriminate ownership: mutating a
+      // test-owned payload after the call never reaches the parsed value.
+      // This test drives the raw messenger instead and RETAINS the reply
+      // envelope: the codec decodes typed data as views into that buffer, so
+      // corrupting it afterwards reaches every aliased view.
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      const codec = StandardMethodCodec();
+      final wireBytes = Uint8List.fromList([1, 2, 3]);
+      ByteData? replyEnvelope;
+      messenger.setMockMessageHandler(channel.name, (ByteData? message) async {
+        final call = codec.decodeMethodCall(message);
+        expect(call.method, 'describeMedia');
+        final envelope = codec.encodeSuccessEnvelope(<String, dynamic>{
+          'recipe': similarMediaNativeRecipe,
+          'frames': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'timestampMs': 1200,
+              'visualDescriptor': wireBytes,
+              'subjects': <String, double>{'coast': 0.8},
+            },
+          ],
+        });
+        replyEnvelope = envelope;
+        return envelope;
       });
-      replyEnvelope = envelope;
-      return envelope;
-    });
-    final bridge = NativeSimilarMediaBridge(channel: channel);
+      final bridge = NativeSimilarMediaBridge(channel: channel);
 
-    final description = await bridge.describeMedia(
-      requestId: 'describe-ownership',
-      path: '/source.mp4',
-      mediaType: MediaType.video,
-    );
+      final description = await bridge.describeMedia(
+        requestId: 'describe-ownership',
+        path: '/source.mp4',
+        mediaType: MediaType.video,
+      );
 
-    expect(description.visualDescriptors.single.toList(), [1, 2, 3]);
-    expect(description.timestampMs, 1200);
-    // Control: a second decode of the retained envelope yields a live codec
-    // view into the reply buffer. If the SDK ever copies typed data on
-    // decode, this control fails loudly instead of leaving a false
-    // ownership proof standing.
-    final controlView =
-        ((codec.decodeEnvelope(replyEnvelope!) as Map)['frames'] as List)
-            .first['visualDescriptor'] as Uint8List;
-    final rawEnvelope = replyEnvelope!.buffer.asUint8List(
-      replyEnvelope!.offsetInBytes,
-      replyEnvelope!.lengthInBytes,
-    );
-    for (var i = 0; i < rawEnvelope.length; i++) {
-      rawEnvelope[i] = 9;
-    }
-    expect(controlView.toList(), [9, 9, 9]);
-    // The stored descriptor survived the corruption of every codec view, so
-    // it aliases neither the decoded reply nor the reply buffer: the shared
-    // descriptor constructor owns the bytes even though _bytes forwards
-    // Uint8List payloads without copying.
-    expect(description.visualDescriptors.single.toList(), [1, 2, 3]);
-    expect(identical(description.visualDescriptors.single, wireBytes), isFalse);
-    expect(
-      identical(description.visualDescriptors.single, controlView),
-      isFalse,
-    );
-  });
+      expect(description.visualDescriptors.single.toList(), [1, 2, 3]);
+      expect(description.timestampMs, 1200);
+      // Control: a second decode of the retained envelope yields a live codec
+      // view into the reply buffer. If the SDK ever copies typed data on
+      // decode, this control fails loudly instead of leaving a false
+      // ownership proof standing.
+      final controlView =
+          ((codec.decodeEnvelope(replyEnvelope!) as Map)['frames'] as List)
+                  .first['visualDescriptor']
+              as Uint8List;
+      final rawEnvelope = replyEnvelope!.buffer.asUint8List(
+        replyEnvelope!.offsetInBytes,
+        replyEnvelope!.lengthInBytes,
+      );
+      for (var i = 0; i < rawEnvelope.length; i++) {
+        rawEnvelope[i] = 9;
+      }
+      expect(controlView.toList(), [9, 9, 9]);
+      // The stored descriptor survived the corruption of every codec view, so
+      // it aliases neither the decoded reply nor the reply buffer: the shared
+      // descriptor constructor owns the bytes even though _bytes forwards
+      // Uint8List payloads without copying.
+      expect(description.visualDescriptors.single.toList(), [1, 2, 3]);
+      expect(
+        identical(description.visualDescriptors.single, wireBytes),
+        isFalse,
+      );
+      expect(
+        identical(description.visualDescriptors.single, controlView),
+        isFalse,
+      );
+    },
+  );
 
-  test('stored descriptor copies a generic int-list payload off the envelope',
-      () async {
-    // Same raw-messenger harness as the Uint8List ownership test: the reply
-    // envelope is retained and corrupted after the call. _bytes copies
-    // generic int lists element-wise into a freshly allocated Uint8List, so
-    // the stored bytes must be unaffected through every path.
-    final messenger =
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-    const codec = StandardMethodCodec();
-    ByteData? replyEnvelope;
-    messenger.setMockMessageHandler(channel.name, (ByteData? message) async {
-      final envelope = codec.encodeSuccessEnvelope(<String, dynamic>{
-        'recipe': similarMediaNativeRecipe,
-        'frames': <Map<String, dynamic>>[
-          <String, dynamic>{
-            'visualDescriptor': <int>[4, 5, 6],
-            'subjects': <String, double>{'coast': 0.5},
-          },
-        ],
+  test(
+    'stored descriptor copies a generic int-list payload off the envelope',
+    () async {
+      // Same raw-messenger harness as the Uint8List ownership test: the reply
+      // envelope is retained and corrupted after the call. _bytes copies
+      // generic int lists element-wise into a freshly allocated Uint8List, so
+      // the stored bytes must be unaffected through every path.
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      const codec = StandardMethodCodec();
+      ByteData? replyEnvelope;
+      messenger.setMockMessageHandler(channel.name, (ByteData? message) async {
+        final envelope = codec.encodeSuccessEnvelope(<String, dynamic>{
+          'recipe': similarMediaNativeRecipe,
+          'frames': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'visualDescriptor': <int>[4, 5, 6],
+              'subjects': <String, double>{'coast': 0.5},
+            },
+          ],
+        });
+        replyEnvelope = envelope;
+        return envelope;
       });
-      replyEnvelope = envelope;
-      return envelope;
-    });
-    final bridge = NativeSimilarMediaBridge(channel: channel);
+      final bridge = NativeSimilarMediaBridge(channel: channel);
 
-    final description = await bridge.describeMedia(
-      requestId: 'describe-ownership-list',
-      path: '/source.mp4',
-      mediaType: MediaType.video,
-    );
+      final description = await bridge.describeMedia(
+        requestId: 'describe-ownership-list',
+        path: '/source.mp4',
+        mediaType: MediaType.video,
+      );
 
-    expect(description.visualDescriptors.single.toList(), [4, 5, 6]);
-    final rawEnvelope = replyEnvelope!.buffer.asUint8List(
-      replyEnvelope!.offsetInBytes,
-      replyEnvelope!.lengthInBytes,
-    );
-    for (var i = 0; i < rawEnvelope.length; i++) {
-      rawEnvelope[i] = 9;
-    }
-    expect(description.visualDescriptors.single.toList(), [4, 5, 6]);
-  });
+      expect(description.visualDescriptors.single.toList(), [4, 5, 6]);
+      final rawEnvelope = replyEnvelope!.buffer.asUint8List(
+        replyEnvelope!.offsetInBytes,
+        replyEnvelope!.lengthInBytes,
+      );
+      for (var i = 0; i < rawEnvelope.length; i++) {
+        rawEnvelope[i] = 9;
+      }
+      expect(description.visualDescriptors.single.toList(), [4, 5, 6]);
+    },
+  );
 
   test(
     'rejects a large generic descriptor list with a trailing non-int element',
@@ -584,9 +592,7 @@ void main() {
           path: '/source.mp4',
           mediaType: MediaType.video,
         ),
-        throwsA(
-          allOf(isA<FormatException>(), isNot(isA<RangeError>())),
-        ),
+        throwsA(allOf(isA<FormatException>(), isNot(isA<RangeError>()))),
         reason: entry.key,
       );
     }

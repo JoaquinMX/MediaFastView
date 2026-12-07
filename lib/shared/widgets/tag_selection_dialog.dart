@@ -7,12 +7,17 @@ import '../providers/repository_providers.dart';
 import '../../features/tagging/presentation/view_models/tag_management_view_model.dart';
 import '../../features/tagging/presentation/widgets/tag_chip.dart';
 
-typedef TagToggleCallback = Future<void> Function(TagEntity tag, bool isSelected);
-typedef TagDeletionCallback = Future<void> Function(BuildContext context, TagEntity tag);
-typedef TagEditCallback = Future<void> Function(BuildContext context, TagEntity tag);
-typedef TagMergeCallback = Future<void> Function(BuildContext context, TagEntity tag);
+typedef TagToggleCallback =
+    Future<void> Function(TagEntity tag, bool isSelected);
+typedef TagDeletionCallback =
+    Future<void> Function(BuildContext context, TagEntity tag);
+typedef TagEditCallback =
+    Future<void> Function(BuildContext context, TagEntity tag);
+typedef TagMergeCallback =
+    Future<void> Function(BuildContext context, TagEntity tag);
 typedef TagCreationCallback = Future<void> Function(BuildContext context);
-typedef TagSelectionConfirmCallback<T> = Future<T?> Function(List<String> tagIds);
+typedef TagSelectionConfirmCallback<T> =
+    Future<T?> Function(List<String> tagIds);
 typedef TagSelectionLoader = Future<List<String>> Function();
 
 /// A flexible dialog for selecting and managing tags across multiple flows.
@@ -145,8 +150,7 @@ class TagSelectionDialog<T> extends ConsumerStatefulWidget {
       _TagSelectionDialogState<T>();
 }
 
-class _TagSelectionDialogState<T>
-    extends ConsumerState<TagSelectionDialog<T>> {
+class _TagSelectionDialogState<T> extends ConsumerState<TagSelectionDialog<T>> {
   static const String _allOptionId = '__tag_selection_all__';
 
   late List<String> _selectedTagIds;
@@ -194,7 +198,8 @@ class _TagSelectionDialogState<T>
               content: Text('Failed to load current tags: ${snapshot.error}'),
               actions: [
                 TextButton(
-                  onPressed: () => Navigator.of(context).pop(widget.cancelResult),
+                  onPressed: () =>
+                      Navigator.of(context).pop(widget.cancelResult),
                   child: const Text('Close'),
                 ),
               ],
@@ -223,13 +228,14 @@ class _TagSelectionDialogState<T>
           TagLoaded(:final tags) => _buildContent(context, tags),
           TagLoading() => const Center(child: CircularProgressIndicator()),
           TagError(:final message) => Center(
-              child: Text(
-                'Error: $message',
-                style: TextStyle(color: Theme.of(context).colorScheme.error),
-              ),
+            child: Text(
+              'Error: $message',
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
             ),
-          TagEmpty() => widget.emptyStateBuilder?.call(context) ??
-              _buildDefaultEmptyState(context),
+          ),
+          TagEmpty() =>
+            widget.emptyStateBuilder?.call(context) ??
+                _buildDefaultEmptyState(context),
         },
       ),
       actions: [
@@ -282,7 +288,8 @@ class _TagSelectionDialogState<T>
         if (widget.showCreateButton)
           Padding(
             padding: EdgeInsets.only(
-              top: widget.assignmentTargetLabel != null ||
+              top:
+                  widget.assignmentTargetLabel != null ||
                       widget.description != null
                   ? 16
                   : 0,
@@ -378,10 +385,7 @@ class _TagSelectionDialogState<T>
     return ListTile(
       key: ValueKey<String>('tag_row_${tag.id}'),
       contentPadding: const EdgeInsets.symmetric(horizontal: 4),
-      leading: CircleAvatar(
-        radius: 12,
-        backgroundColor: Color(tag.color),
-      ),
+      leading: CircleAvatar(radius: 12, backgroundColor: Color(tag.color)),
       title: Text(tag.name, style: theme.textTheme.bodyLarge),
       subtitle: _buildUsageLabel(context, tag),
       trailing: Row(
@@ -442,11 +446,7 @@ class _TagSelectionDialogState<T>
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(
-            Icons.tag,
-            size: 48,
-            color: theme.colorScheme.outline,
-          ),
+          Icon(Icons.tag, size: 48, color: theme.colorScheme.outline),
           const SizedBox(height: 16),
           Text('No tags available', style: theme.textTheme.titleMedium),
         ],
@@ -468,7 +468,9 @@ class _TagSelectionDialogState<T>
     });
 
     try {
-      final result = await widget.onConfirm!(List<String>.from(_selectedTagIds));
+      final result = await widget.onConfirm!(
+        List<String>.from(_selectedTagIds),
+      );
       if (!mounted) {
         return;
       }
@@ -513,7 +515,8 @@ class _TagSelectionDialogState<T>
         _selectedTagIds.length >= widget.selectionLimit!) {
       final messenger = ScaffoldMessenger.maybeOf(context);
       final message =
-          widget.selectionLimitMessage ?? 'You can only select ${widget.selectionLimit} tags.';
+          widget.selectionLimitMessage ??
+          'You can only select ${widget.selectionLimit} tags.';
       messenger?.showSnackBar(SnackBar(content: Text(message)));
       return;
     }
@@ -552,9 +555,9 @@ class _TagSelectionDialogState<T>
         _errorMessage = 'Failed to update tag: $error';
       });
       widget.onSelectionChanged?.call(List<String>.from(_selectedTagIds));
-      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-        SnackBar(content: Text('Failed to update tag: $error')),
-      );
+      ScaffoldMessenger.maybeOf(
+        context,
+      )?.showSnackBar(SnackBar(content: Text('Failed to update tag: $error')));
     } finally {
       if (!mounted) {
         return;

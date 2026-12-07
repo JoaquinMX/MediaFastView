@@ -28,39 +28,48 @@ class TagCacheRefresher {
     try {
       futures.add(_ref.read(tagLookupProvider).refresh());
     } catch (error, stackTrace) {
-      LoggingService.instance.error('Failed to refresh TagLookup cache: $error');
-      LoggingService.instance
-          .debug('TagLookup refresh stack trace: $stackTrace');
+      LoggingService.instance.error(
+        'Failed to refresh TagLookup cache: $error',
+      );
+      LoggingService.instance.debug(
+        'TagLookup refresh stack trace: $stackTrace',
+      );
     }
 
     try {
       final tagsViewModel = _ref.read(tagsViewModelProvider.notifier);
       futures.add(tagsViewModel.refreshTags());
     } catch (error, stackTrace) {
-      LoggingService.instance
-          .error('Failed to refresh TagsViewModel cache: $error');
-      LoggingService.instance
-          .debug('TagsViewModel refresh stack trace: $stackTrace');
+      LoggingService.instance.error(
+        'Failed to refresh TagsViewModel cache: $error',
+      );
+      LoggingService.instance.debug(
+        'TagsViewModel refresh stack trace: $stackTrace',
+      );
     }
 
     try {
       final tagManagementViewModel = _ref.read(tagViewModelProvider.notifier);
       futures.add(tagManagementViewModel.loadTags());
     } catch (error, stackTrace) {
-      LoggingService.instance
-          .error('Failed to refresh TagViewModel cache: $error');
-      LoggingService.instance
-          .debug('TagViewModel refresh stack trace: $stackTrace');
+      LoggingService.instance.error(
+        'Failed to refresh TagViewModel cache: $error',
+      );
+      LoggingService.instance.debug(
+        'TagViewModel refresh stack trace: $stackTrace',
+      );
     }
 
     try {
       final directoryViewModel = _ref.read(directoryViewModelProvider.notifier);
       futures.add(directoryViewModel.loadDirectories());
     } catch (error, stackTrace) {
-      LoggingService.instance
-          .error('Failed to refresh DirectoryViewModel cache: $error');
-      LoggingService.instance
-          .debug('DirectoryViewModel refresh stack trace: $stackTrace');
+      LoggingService.instance.error(
+        'Failed to refresh DirectoryViewModel cache: $error',
+      );
+      LoggingService.instance.debug(
+        'DirectoryViewModel refresh stack trace: $stackTrace',
+      );
     }
 
     if (futures.isNotEmpty) {
@@ -70,4 +79,6 @@ class TagCacheRefresher {
 }
 
 /// Provider exposing the cache refresher utility.
-final tagCacheRefresherProvider = Provider<TagCacheRefresher>(TagCacheRefresher.new);
+final tagCacheRefresherProvider = Provider<TagCacheRefresher>(
+  TagCacheRefresher.new,
+);

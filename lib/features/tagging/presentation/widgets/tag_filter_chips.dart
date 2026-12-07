@@ -31,31 +31,31 @@ class TagFilterChips extends ConsumerWidget {
 
     return switch (tagState) {
       TagLoaded(:final tags) => SelectableTagChipStrip(
-          tags: tags,
-          selectedTagIds: selectedTagIds,
-          onSelectionChanged: onSelectionChanged,
-          onTagTapped: onTagTapped,
-          maxChipsToShow: maxChipsToShow,
-          showAllChip: showAllButton && onTagTapped == null,
-          onOverflowPressed: _shouldShowOverflow(tags.length)
-              ? () => _showAllTagsDialog(context)
-              : null,
-        ),
+        tags: tags,
+        selectedTagIds: selectedTagIds,
+        onSelectionChanged: onSelectionChanged,
+        onTagTapped: onTagTapped,
+        maxChipsToShow: maxChipsToShow,
+        showAllChip: showAllButton && onTagTapped == null,
+        onOverflowPressed: _shouldShowOverflow(tags.length)
+            ? () => _showAllTagsDialog(context)
+            : null,
+      ),
       TagLoading() => const SizedBox(
-          height: 40,
-          child: Center(child: CircularProgressIndicator()),
-        ),
+        height: 40,
+        child: Center(child: CircularProgressIndicator()),
+      ),
       TagError(:final message) => SizedBox(
-          height: 40,
-          child: Center(
-            child: Text(
-              'Error loading tags: $message',
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                    color: Theme.of(context).colorScheme.error,
-                  ),
+        height: 40,
+        child: Center(
+          child: Text(
+            'Error loading tags: $message',
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+              color: Theme.of(context).colorScheme.error,
             ),
           ),
         ),
+      ),
       TagEmpty() => const SizedBox.shrink(),
     };
   }

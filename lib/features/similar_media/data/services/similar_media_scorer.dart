@@ -161,8 +161,7 @@ class SimilarMediaScorer {
         if (dot == 0) {
           continue;
         }
-        final similarity =
-            dot / (sourceFrame.root * candidateFrame.root);
+        final similarity = dot / (sourceFrame.root * candidateFrame.root);
         final distance = (1 - similarity).clamp(0, 1).toDouble();
         if (!hasBest || distance < bestDistance) {
           hasBest = true;

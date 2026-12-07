@@ -280,7 +280,8 @@ class DirectoryViewModel extends StateNotifier<DirectoryState> {
   /// Canonical status partition index: every known directory id maps to
   /// exactly one partition. The three cached lists above are materialized
   /// views of this index, never independent mirrors.
-  final Map<String, DirectoryEntity> _entitiesById = <String, DirectoryEntity>{};
+  final Map<String, DirectoryEntity> _entitiesById =
+      <String, DirectoryEntity>{};
   final Map<String, _DirectoryPartition> _partitionById =
       <String, _DirectoryPartition>{};
   final Map<String, String> _fingerprintById = <String, String>{};
@@ -777,7 +778,9 @@ class DirectoryViewModel extends StateNotifier<DirectoryState> {
       sortedInaccessible = _projectedInaccessible;
       sortedInvalid = _projectedInvalid;
     } else {
-      final filteredAccessible = _filterDirectories(_cachedAccessibleDirectories);
+      final filteredAccessible = _filterDirectories(
+        _cachedAccessibleDirectories,
+      );
       final filteredInaccessible = _filterDirectories(
         _cachedInaccessibleDirectories,
       );
@@ -886,10 +889,7 @@ class DirectoryViewModel extends StateNotifier<DirectoryState> {
       start < directories.length;
       start += validationConcurrency
     ) {
-      final end = (start + validationConcurrency).clamp(
-        0,
-        directories.length,
-      );
+      final end = (start + validationConcurrency).clamp(0, directories.length);
       final results = await Future.wait(
         directories.sublist(start, end).map((directory) async {
           try {
@@ -944,10 +944,7 @@ class DirectoryViewModel extends StateNotifier<DirectoryState> {
         start < toValidate.length;
         start += validationConcurrency
       ) {
-        final end = (start + validationConcurrency).clamp(
-          0,
-          toValidate.length,
-        );
+        final end = (start + validationConcurrency).clamp(0, toValidate.length);
         final results = await Future.wait(
           toValidate.sublist(start, end).map((directory) async {
             try {
@@ -1001,44 +998,45 @@ class DirectoryViewModel extends StateNotifier<DirectoryState> {
     if (requestId != _loadRequestId || !mounted) {
       return;
     }
-    final withCounts = directories.map((directory) {
-      final fresh = mediaCountsByDirectory[directory.id];
-      final previous = previousCountsById[directory.id];
-      if (fresh == null) {
-        if (previous != null) {
-          return directory.copyWith(mediaCounts: previous);
-        }
-        return directory;
-      }
-      if (previous != null &&
-          previous.totalMediaCount == fresh.totalMediaCount &&
-          previous.taggedMediaCount == fresh.taggedMediaCount) {
-        // Reuse the previous entity instance when counts are unchanged so
-        // unchanged rows retain identity downstream.
-        final prior = _entitiesById[directory.id];
-        if (prior != null &&
-            _fingerprintOf(prior) == _fingerprintOf(directory) &&
-            listEquals(prior.tagIds, directory.tagIds) &&
-            prior.name == directory.name &&
-            prior.thumbnailPath == directory.thumbnailPath &&
-            prior.lastModified == directory.lastModified) {
-          return prior;
-        }
-      }
-      return _applyMediaCounts(directory, fresh);
-    }).toList(growable: false);
+    final withCounts = directories
+        .map((directory) {
+          final fresh = mediaCountsByDirectory[directory.id];
+          final previous = previousCountsById[directory.id];
+          if (fresh == null) {
+            if (previous != null) {
+              return directory.copyWith(mediaCounts: previous);
+            }
+            return directory;
+          }
+          if (previous != null &&
+              previous.totalMediaCount == fresh.totalMediaCount &&
+              previous.taggedMediaCount == fresh.taggedMediaCount) {
+            // Reuse the previous entity instance when counts are unchanged so
+            // unchanged rows retain identity downstream.
+            final prior = _entitiesById[directory.id];
+            if (prior != null &&
+                _fingerprintOf(prior) == _fingerprintOf(directory) &&
+                listEquals(prior.tagIds, directory.tagIds) &&
+                prior.name == directory.name &&
+                prior.thumbnailPath == directory.thumbnailPath &&
+                prior.lastModified == directory.lastModified) {
+              return prior;
+            }
+          }
+          return _applyMediaCounts(directory, fresh);
+        })
+        .toList(growable: false);
 
     final partitioned = await _classifyIncremental(withCounts);
     if (requestId != _loadRequestId || !mounted) {
       return;
     }
     final freshIds = <String>{for (final directory in withCounts) directory.id};
-    final retainedInvalid =
-        _cachedInvalidDirectories.isEmpty
-            ? const <DirectoryEntity>[]
-            : _cachedInvalidDirectories
-                .where((directory) => !freshIds.contains(directory.id))
-                .toList(growable: false);
+    final retainedInvalid = _cachedInvalidDirectories.isEmpty
+        ? const <DirectoryEntity>[]
+        : _cachedInvalidDirectories
+              .where((directory) => !freshIds.contains(directory.id))
+              .toList(growable: false);
     _setPartitions(
       accessible: partitioned.accessible,
       inaccessible: partitioned.inaccessible,
@@ -1522,10 +1520,7 @@ final directoryGridSliceProvider = Provider.autoDispose<DirectoryGridSlice>((
   return ref.watch(
     directoryViewModelProvider.select(
       (state) => switch (state) {
-        DirectoryLoaded(
-          :final directories,
-          :final columns,
-        ) => (
+        DirectoryLoaded(:final directories, :final columns) => (
           accessible: directories,
           inaccessible: const <DirectoryEntity>[],
           invalid: const <DirectoryEntity>[],
@@ -1536,24 +1531,26 @@ final directoryGridSliceProvider = Provider.autoDispose<DirectoryGridSlice>((
           :final accessibleDirectories,
           :final inaccessibleDirectories,
           :final columns,
-        ) => (
-          accessible: accessibleDirectories,
-          inaccessible: inaccessibleDirectories,
-          invalid: const <DirectoryEntity>[],
-          columns: columns,
-          kind: 'revoked',
-        ),
+        ) =>
+          (
+            accessible: accessibleDirectories,
+            inaccessible: inaccessibleDirectories,
+            invalid: const <DirectoryEntity>[],
+            columns: columns,
+            kind: 'revoked',
+          ),
         DirectoryBookmarkInvalid(
           :final accessibleDirectories,
           :final invalidDirectories,
           :final columns,
-        ) => (
-          accessible: accessibleDirectories,
-          inaccessible: const <DirectoryEntity>[],
-          invalid: invalidDirectories,
-          columns: columns,
-          kind: 'invalid',
-        ),
+        ) =>
+          (
+            accessible: accessibleDirectories,
+            inaccessible: const <DirectoryEntity>[],
+            invalid: invalidDirectories,
+            columns: columns,
+            kind: 'invalid',
+          ),
         DirectoryLoading() => (
           accessible: const <DirectoryEntity>[],
           inaccessible: const <DirectoryEntity>[],

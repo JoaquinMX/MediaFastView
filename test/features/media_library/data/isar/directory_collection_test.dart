@@ -30,15 +30,18 @@ void main() {
       expect(computeDirectoryCollectionId(directoryId), expected);
     });
 
-    test('clamps ids to the max signed 64-bit range to avoid format errors', () {
-      final highHashDirectoryId = generateDirectoryId(
-        '/tmp/some/really/long/path/that/produces/a/hash/starting/with/f',
-      );
+    test(
+      'clamps ids to the max signed 64-bit range to avoid format errors',
+      () {
+        final highHashDirectoryId = generateDirectoryId(
+          '/tmp/some/really/long/path/that/produces/a/hash/starting/with/f',
+        );
 
-      expect(
-        computeDirectoryCollectionId(highHashDirectoryId),
-        lessThanOrEqualTo(0x7FFFFFFFFFFFFFFF),
-      );
-    });
+        expect(
+          computeDirectoryCollectionId(highHashDirectoryId),
+          lessThanOrEqualTo(0x7FFFFFFFFFFFFFFF),
+        );
+      },
+    );
   });
 }

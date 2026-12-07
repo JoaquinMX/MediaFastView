@@ -200,14 +200,14 @@ class ProfileManagementDialog extends ConsumerStatefulWidget {
     }
 
     await runGuarded(context, () async {
-      final report =
-          await container.read(deleteProfileUseCaseProvider)(profileId);
+      final report = await container.read(deleteProfileUseCaseProvider)(
+        profileId,
+      );
 
       // The membership write above is committed at this point. Report it first
       // and independently of the active-switch below: a failed switch must
       // never leave a committed delete unreported with a stale list.
-      final wasActive =
-          container.read(activeProfileIdProvider) == profileId;
+      final wasActive = container.read(activeProfileIdProvider) == profileId;
       container.invalidate(profilesProvider);
 
       if (context.mounted) {
@@ -228,8 +228,7 @@ class ProfileManagementDialog extends ConsumerStatefulWidget {
       // and a failure here must not un-report the committed delete above.
       if (wasActive) {
         try {
-          final remaining =
-              await container.read(getProfilesUseCaseProvider)();
+          final remaining = await container.read(getProfilesUseCaseProvider)();
           if (remaining.isEmpty) {
             // Defensive-only: the domain guard refuses to delete the last
             // profile and the dialog disables that delete button, so
@@ -242,9 +241,7 @@ class ProfileManagementDialog extends ConsumerStatefulWidget {
             );
             if (context.mounted) {
               ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(
-                  content: Text('Select a profile to continue.'),
-                ),
+                const SnackBar(content: Text('Select a profile to continue.')),
               );
             }
           } else {
@@ -427,8 +424,7 @@ class ProfileManagementDialog extends ConsumerStatefulWidget {
   }
 
   static _ProfileManagementDialogState? _guardOf(BuildContext context) {
-    return context
-        .findAncestorStateOfType<_ProfileManagementDialogState>();
+    return context.findAncestorStateOfType<_ProfileManagementDialogState>();
   }
 }
 
@@ -558,8 +554,7 @@ class _ProfileRow extends ConsumerWidget {
     // only, so an entity select would swallow renames.
     final name = ref.watch(
       profilesProvider.select(
-        (profiles) =>
-            profiles.whenData((list) => _nameFor(list, profileId)),
+        (profiles) => profiles.whenData((list) => _nameFor(list, profileId)),
       ),
     );
     final isActive = ref.watch(
@@ -619,11 +614,11 @@ class _ProfileRow extends ConsumerWidget {
             onPressed: busy
                 ? null
                 : () => ProfileManagementDialog.renameProfile(
-                      context,
-                      ref,
-                      profileId,
-                      currentName,
-                    ),
+                    context,
+                    ref,
+                    profileId,
+                    currentName,
+                  ),
           ),
           IconButton(
             icon: const Icon(Icons.delete_outline),
@@ -633,11 +628,11 @@ class _ProfileRow extends ConsumerWidget {
             onPressed: busy || (profileCount.valueOrNull ?? 1) <= 1
                 ? null
                 : () => ProfileManagementDialog.deleteProfile(
-                      context,
-                      ref,
-                      profileId,
-                      currentName,
-                    ),
+                    context,
+                    ref,
+                    profileId,
+                    currentName,
+                  ),
           ),
         ],
       ),

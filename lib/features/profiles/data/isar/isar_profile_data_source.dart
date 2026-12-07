@@ -6,9 +6,8 @@ import '../models/profile_model.dart';
 import 'profile_collection.dart';
 
 /// Signature for building a [ProfileCollectionStore] bound to an [IsarDatabase].
-typedef ProfileCollectionStoreBuilder = ProfileCollectionStore Function(
-  IsarDatabase database,
-);
+typedef ProfileCollectionStoreBuilder =
+    ProfileCollectionStore Function(IsarDatabase database);
 
 /// Provides CRUD access to [ProfileCollection] entries.
 ///
@@ -110,7 +109,7 @@ abstract interface class ProfileCollectionStore {
 
 class IsarProfileCollectionStore implements ProfileCollectionStore {
   IsarProfileCollectionStore(IsarDatabase database)
-      : _resolveIsar = (() => database.instance);
+    : _resolveIsar = (() => database.instance);
 
   /// Binds to an already-open [Isar] directly.
   ///

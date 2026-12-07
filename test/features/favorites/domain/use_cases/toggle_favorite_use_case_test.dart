@@ -8,7 +8,6 @@ import 'package:media_fast_view/features/favorites/domain/use_cases/toggle_favor
 import 'toggle_favorite_use_case_test.mocks.dart';
 
 @GenerateMocks([FavoritesRepository])
-
 void main() {
   late MockFavoritesRepository repository;
   late ToggleFavoriteUseCase useCase;

@@ -361,9 +361,7 @@ void main() {
             id: 'tag-1',
             name: tagName,
             isFavorites: false,
-            directories: [
-              TagDirectoryContent(directory: root, mediaIds: ids),
-            ],
+            directories: [TagDirectoryContent(directory: root, mediaIds: ids)],
             mediaIds: const [],
             itemCount: ids.length,
             color: color,
@@ -441,10 +439,7 @@ void main() {
       );
     }
 
-    Future<void> pumpTags(
-      WidgetTester tester,
-      ProviderContainer c,
-    ) async {
+    Future<void> pumpTags(WidgetTester tester, ProviderContainer c) async {
       await tester.pumpWidget(
         UncontrolledProviderScope(
           container: c,
@@ -517,9 +512,7 @@ void main() {
         final treeBefore = tester.widget<DirectoryFilterTree>(
           find.byType(DirectoryFilterTree),
         );
-        final searchBefore = tester.widget<TextField>(
-          find.byType(TextField),
-        );
+        final searchBefore = tester.widget<TextField>(find.byType(TextField));
         final chipsBefore = tester
             .widgetList<FilterChip>(find.byType(FilterChip))
             .toList();
@@ -664,11 +657,7 @@ void main() {
 
       vm.selectMediaRange(['media-5'], append: true);
       await tester.pump();
-      expect(readLoaded(c).selectedMediaIds, {
-        'media-3',
-        'media-4',
-        'media-5',
-      });
+      expect(readLoaded(c).selectedMediaIds, {'media-3', 'media-4', 'media-5'});
       expect(find.text('3 selected'), findsOneWidget);
 
       vm.enableMediaSelectionMode();
@@ -810,10 +799,7 @@ void main() {
             name: 'Beta',
             isFavorites: false,
             directories: [
-              TagDirectoryContent(
-                directory: testRoot(),
-                mediaIds: ids,
-              ),
+              TagDirectoryContent(directory: testRoot(), mediaIds: ids),
             ],
             mediaIds: const [],
             itemCount: ids.length,
@@ -894,17 +880,19 @@ void main() {
       lastModified: DateTime(2024, 1, 1),
     );
 
-    MediaModel reloadModel(String id, {List<String> tagIds = const ['tag-1']}) =>
-        MediaModel(
-          id: id,
-          path: '/media/$id.mp3',
-          name: '$id.mp3',
-          type: MediaType.audio,
-          size: 100,
-          lastModified: DateTime(2024, 1, 1),
-          tagIds: tagIds,
-          directoryId: 'dir-1',
-        );
+    MediaModel reloadModel(
+      String id, {
+      List<String> tagIds = const ['tag-1'],
+    }) => MediaModel(
+      id: id,
+      path: '/media/$id.mp3',
+      name: '$id.mp3',
+      type: MediaType.audio,
+      size: 100,
+      lastModified: DateTime(2024, 1, 1),
+      tagIds: tagIds,
+      directoryId: 'dir-1',
+    );
 
     ProviderContainer reloadContainer(
       TagsViewModel vm, {
@@ -985,10 +973,7 @@ void main() {
       ).thenAnswer((_) async => favoriteIds);
     }
 
-    Future<void> pumpReloaded(
-      WidgetTester tester,
-      ProviderContainer c,
-    ) async {
+    Future<void> pumpReloaded(WidgetTester tester, ProviderContainer c) async {
       await tester.pumpWidget(
         UncontrolledProviderScope(
           container: c,
@@ -1238,7 +1223,9 @@ void main() {
             createdAt: DateTime(2024, 1, 1),
           ),
         ],
-        media: [reloadModel('media-9', tagIds: const ['tag-9'])],
+        media: [
+          reloadModel('media-9', tagIds: const ['tag-9']),
+        ],
       );
       await vm.loadTags();
       await tester.pump();

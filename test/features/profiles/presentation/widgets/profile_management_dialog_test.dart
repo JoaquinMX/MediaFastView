@@ -311,8 +311,9 @@ class _ManagementFixture {
   final favoriteStore = InMemoryFavoriteCollectionStore();
   final filterStore = InMemorySavedFilterCollectionStore();
   final events = <String>[];
-  late final _MemoryActiveProfileStore activeStore =
-      _MemoryActiveProfileStore(events);
+  late final _MemoryActiveProfileStore activeStore = _MemoryActiveProfileStore(
+    events,
+  );
   late final ProfileRepository repository = ProfileRepositoryImpl(
     IsarProfileDataSource(database, storeBuilder: (_) => profileStore),
   );
@@ -443,13 +444,11 @@ bool _buttonEnabled(WidgetTester tester, String label) {
 
 void main() {
   group('ProfileManagementDialog', () {
-    testWidgets('shows loading, then rows with names and the active check',
-        (tester) async {
+    testWidgets('shows loading, then rows with names and the active check', (
+      tester,
+    ) async {
       final fixture = _ManagementFixture();
-      await fixture.seed([
-        _profile('pa', 'Alpha'),
-        _profile('pb', 'Beta'),
-      ]);
+      await fixture.seed([_profile('pa', 'Alpha'), _profile('pb', 'Beta')]);
       final container = fixture.container(activeId: 'pa');
       addTearDown(container.dispose);
 
@@ -472,8 +471,9 @@ void main() {
       expect(find.byIcon(Icons.radio_button_checked), findsOneWidget);
     });
 
-    testWidgets('reports load errors instead of an empty dialog',
-        (tester) async {
+    testWidgets('reports load errors instead of an empty dialog', (
+      tester,
+    ) async {
       final fixture = _ManagementFixture();
       final container = fixture.container(
         activeId: 'pa',
@@ -495,10 +495,7 @@ void main() {
 
     testWidgets('tapping a row switches the active profile', (tester) async {
       final fixture = _ManagementFixture();
-      await fixture.seed([
-        _profile('pa', 'Alpha'),
-        _profile('pb', 'Beta'),
-      ]);
+      await fixture.seed([_profile('pa', 'Alpha'), _profile('pb', 'Beta')]);
       final container = fixture.container(activeId: 'pa');
       addTearDown(container.dispose);
 
@@ -521,142 +518,142 @@ void main() {
     });
 
     testWidgets(
-        'row selects isolate rebuilds: unrelated changes leave this row '
-        'rendered as-is, own changes follow', (tester) async {
-      final fixture = _ManagementFixture();
-      await fixture.seed([
-        _profile('pa', 'Alpha'),
-        _profile('pb', 'Beta'),
-        _profile('pc', 'Gamma'),
-      ]);
-      final container = fixture.container(activeId: 'pa');
-      addTearDown(container.dispose);
+      'row selects isolate rebuilds: unrelated changes leave this row '
+      'rendered as-is, own changes follow',
+      (tester) async {
+        final fixture = _ManagementFixture();
+        await fixture.seed([
+          _profile('pa', 'Alpha'),
+          _profile('pb', 'Beta'),
+          _profile('pc', 'Gamma'),
+        ]);
+        final container = fixture.container(activeId: 'pa');
+        addTearDown(container.dispose);
 
-      await fixture.pumpDialog(tester, container);
-      await tester.pumpAndSettle();
-      expect(find.text('Alpha'), findsOneWidget);
-      expect(find.text('Beta'), findsOneWidget);
-      expect(find.text('Gamma'), findsOneWidget);
+        await fixture.pumpDialog(tester, container);
+        await tester.pumpAndSettle();
+        expect(find.text('Alpha'), findsOneWidget);
+        expect(find.text('Beta'), findsOneWidget);
+        expect(find.text('Gamma'), findsOneWidget);
 
-      // Test-only mirror of this row's own three selects (name string, own
-      // active bit, list length for the delete guard) sharing ONE
-      // notification counter. It observes the same notifications the
-      // production row receives: an unrelated change must not change any
-      // rendered value, and only this row's own name/active flips may.
-      // Selecting entities or unfiltered state here would fire on unrelated
-      // reloads. Transitional loading emissions carry no value and never
-      // render, so only changed rendered values count.
-      var rowNotifications = 0;
-      String? lastName = 'Alpha';
-      final nameSub = container.listen(
-        profilesProvider.select(
-          (profiles) => profiles.whenData((list) {
-            for (final profile in list) {
-              if (profile.id == 'pa') {
-                return profile.name;
+        // Test-only mirror of this row's own three selects (name string, own
+        // active bit, list length for the delete guard) sharing ONE
+        // notification counter. It observes the same notifications the
+        // production row receives: an unrelated change must not change any
+        // rendered value, and only this row's own name/active flips may.
+        // Selecting entities or unfiltered state here would fire on unrelated
+        // reloads. Transitional loading emissions carry no value and never
+        // render, so only changed rendered values count.
+        var rowNotifications = 0;
+        String? lastName = 'Alpha';
+        final nameSub = container.listen(
+          profilesProvider.select(
+            (profiles) => profiles.whenData((list) {
+              for (final profile in list) {
+                if (profile.id == 'pa') {
+                  return profile.name;
+                }
               }
+              return null;
+            }),
+          ),
+          (_, next) {
+            final value = next.valueOrNull;
+            if (value == null || value == lastName) {
+              return;
             }
-            return null;
-          }),
-        ),
-        (_, next) {
-          final value = next.valueOrNull;
-          if (value == null || value == lastName) {
-            return;
-          }
-          lastName = value;
-          rowNotifications += 1;
-        },
-      );
-      addTearDown(nameSub.close);
-      final activeSub = container.listen(
-        activeProfileIdProvider.select((activeId) => activeId == 'pa'),
-        (_, __) {
-          rowNotifications += 1;
-        },
-      );
-      addTearDown(activeSub.close);
-      int? lastCount = 3;
-      final countSub = container.listen(
-        profilesProvider.select(
-          (profiles) => profiles.whenData((list) => list.length),
-        ),
-        (_, next) {
-          final value = next.valueOrNull;
-          if (value == null || value == lastCount) {
-            return;
-          }
-          lastCount = value;
-          rowNotifications += 1;
-        },
-      );
-      addTearDown(countSub.close);
+            lastName = value;
+            rowNotifications += 1;
+          },
+        );
+        addTearDown(nameSub.close);
+        final activeSub = container.listen(
+          activeProfileIdProvider.select((activeId) => activeId == 'pa'),
+          (_, __) {
+            rowNotifications += 1;
+          },
+        );
+        addTearDown(activeSub.close);
+        int? lastCount = 3;
+        final countSub = container.listen(
+          profilesProvider.select(
+            (profiles) => profiles.whenData((list) => list.length),
+          ),
+          (_, next) {
+            final value = next.valueOrNull;
+            if (value == null || value == lastCount) {
+              return;
+            }
+            lastCount = value;
+            rowNotifications += 1;
+          },
+        );
+        addTearDown(countSub.close);
 
-      // Rename of another row through the real path: this row's rendered
-      // values stay put while the renamed row follows. None of this row's
-      // own selects reports a changed rendered value for the unrelated
-      // reload.
-      await container.read(renameProfileUseCaseProvider)('pb', 'Beta2');
-      container.invalidate(profilesProvider);
-      await tester.pumpAndSettle();
-      expect(find.text('Alpha'), findsOneWidget);
-      expect(find.text('Beta2'), findsOneWidget);
-      expect(find.text('Beta'), findsNothing);
-      expect(rowNotifications, 0);
+        // Rename of another row through the real path: this row's rendered
+        // values stay put while the renamed row follows. None of this row's
+        // own selects reports a changed rendered value for the unrelated
+        // reload.
+        await container.read(renameProfileUseCaseProvider)('pb', 'Beta2');
+        container.invalidate(profilesProvider);
+        await tester.pumpAndSettle();
+        expect(find.text('Alpha'), findsOneWidget);
+        expect(find.text('Beta2'), findsOneWidget);
+        expect(find.text('Beta'), findsNothing);
+        expect(rowNotifications, 0);
 
-      // Positive control for the active bit: tapping this row's own tile
-      // moves the check to it through the production notifier.
-      await tester.tap(find.text('Beta2'));
-      await tester.pumpAndSettle();
-      final checkedTile = find.ancestor(
-        of: find.byIcon(Icons.radio_button_checked),
-        matching: find.byType(ListTile),
-      );
-      expect(
-        find.descendant(of: checkedTile, matching: find.text('Beta2')),
-        findsOneWidget,
-      );
-      expect(container.read(activeProfileIdProvider), 'pb');
+        // Positive control for the active bit: tapping this row's own tile
+        // moves the check to it through the production notifier.
+        await tester.tap(find.text('Beta2'));
+        await tester.pumpAndSettle();
+        final checkedTile = find.ancestor(
+          of: find.byIcon(Icons.radio_button_checked),
+          matching: find.byType(ListTile),
+        );
+        expect(
+          find.descendant(of: checkedTile, matching: find.text('Beta2')),
+          findsOneWidget,
+        );
+        expect(container.read(activeProfileIdProvider), 'pb');
 
-      // Positive control for the own-name select: renaming this row updates
-      // its rendered title while the untouched rows stay rendered as-is.
-      await container.read(renameProfileUseCaseProvider)('pa', 'Alpha2');
-      container.invalidate(profilesProvider);
-      await tester.pumpAndSettle();
-      expect(find.text('Alpha2'), findsOneWidget);
-      expect(find.text('Gamma'), findsOneWidget);
-      final stored = await fixture.storedProfiles();
-      expect(
-        stored.firstWhere((profile) => profile.id == 'pa').name,
-        'Alpha2',
-      );
+        // Positive control for the own-name select: renaming this row updates
+        // its rendered title while the untouched rows stay rendered as-is.
+        await container.read(renameProfileUseCaseProvider)('pa', 'Alpha2');
+        container.invalidate(profilesProvider);
+        await tester.pumpAndSettle();
+        expect(find.text('Alpha2'), findsOneWidget);
+        expect(find.text('Gamma'), findsOneWidget);
+        final stored = await fixture.storedProfiles();
+        expect(
+          stored.firstWhere((profile) => profile.id == 'pa').name,
+          'Alpha2',
+        );
 
-      // Active switches between two other rows leave this row's title in
-      // place; the check follows the newly active row. None of this row's
-      // selects reports a changed rendered value for a switch between other
-      // rows, so the counter holds at its two own-change notifications (own
-      // active flip, own rename).
-      await container.read(activeProfileIdProvider.notifier).switchTo('pc');
-      await tester.pumpAndSettle();
-      expect(find.text('Alpha2'), findsOneWidget);
-      expect(rowNotifications, 2);
-      final movedCheck = find.ancestor(
-        of: find.byIcon(Icons.radio_button_checked),
-        matching: find.byType(ListTile),
-      );
-      expect(
-        find.descendant(of: movedCheck, matching: find.text('Gamma')),
-        findsOneWidget,
-      );
-    });
+        // Active switches between two other rows leave this row's title in
+        // place; the check follows the newly active row. None of this row's
+        // selects reports a changed rendered value for a switch between other
+        // rows, so the counter holds at its two own-change notifications (own
+        // active flip, own rename).
+        await container.read(activeProfileIdProvider.notifier).switchTo('pc');
+        await tester.pumpAndSettle();
+        expect(find.text('Alpha2'), findsOneWidget);
+        expect(rowNotifications, 2);
+        final movedCheck = find.ancestor(
+          of: find.byIcon(Icons.radio_button_checked),
+          matching: find.byType(ListTile),
+        );
+        expect(
+          find.descendant(of: movedCheck, matching: find.text('Gamma')),
+          findsOneWidget,
+        );
+      },
+    );
 
-    testWidgets('rename of one row leaves the other rows rendered as-is',
-        (tester) async {
+    testWidgets('rename of one row leaves the other rows rendered as-is', (
+      tester,
+    ) async {
       final fixture = _ManagementFixture();
-      await fixture.seed([
-        _profile('pa', 'Alpha'),
-        _profile('pb', 'Beta'),
-      ]);
+      await fixture.seed([_profile('pa', 'Alpha'), _profile('pb', 'Beta')]);
       final container = fixture.container(activeId: 'pa');
       addTearDown(container.dispose);
 
@@ -670,14 +667,12 @@ void main() {
       expect(find.text('Beta2'), findsOneWidget);
       expect(find.text('Alpha'), findsOneWidget);
       final stored = await fixture.storedProfiles();
-      expect(
-        stored.firstWhere((profile) => profile.id == 'pb').name,
-        'Beta2',
-      );
+      expect(stored.firstWhere((profile) => profile.id == 'pb').name, 'Beta2');
     });
 
-    testWidgets('create persists a new profile through the name prompt',
-        (tester) async {
+    testWidgets('create persists a new profile through the name prompt', (
+      tester,
+    ) async {
       final fixture = _ManagementFixture();
       await fixture.seed([_profile('pa', 'Alpha')]);
       final container = fixture.container(activeId: 'pa');
@@ -700,13 +695,11 @@ void main() {
       expect(stored, hasLength(2));
     });
 
-    testWidgets('rename persists under the same id through the name prompt',
-        (tester) async {
+    testWidgets('rename persists under the same id through the name prompt', (
+      tester,
+    ) async {
       final fixture = _ManagementFixture();
-      await fixture.seed([
-        _profile('pa', 'Alpha'),
-        _profile('pb', 'Beta'),
-      ]);
+      await fixture.seed([_profile('pa', 'Alpha'), _profile('pb', 'Beta')]);
       final container = fixture.container(activeId: 'pa');
       addTearDown(container.dispose);
 
@@ -723,19 +716,14 @@ void main() {
       expect(find.text('Alpha'), findsNothing);
       final stored = await fixture.storedProfiles();
       expect(stored.map((profile) => profile.id), contains('pa'));
-      expect(
-        stored.firstWhere((profile) => profile.id == 'pa').name,
-        'Alpha2',
-      );
+      expect(stored.firstWhere((profile) => profile.id == 'pa').name, 'Alpha2');
     });
 
-    testWidgets('delete removes a non-active profile and reports the outcome',
-        (tester) async {
+    testWidgets('delete removes a non-active profile and reports the outcome', (
+      tester,
+    ) async {
       final fixture = _ManagementFixture();
-      await fixture.seed([
-        _profile('pa', 'Alpha'),
-        _profile('pb', 'Beta'),
-      ]);
+      await fixture.seed([_profile('pa', 'Alpha'), _profile('pb', 'Beta')]);
       final container = fixture.container(activeId: 'pa');
       addTearDown(container.dispose);
 
@@ -770,8 +758,7 @@ void main() {
         tester
             .widget<IconButton>(
               find.byWidgetPredicate(
-                (widget) =>
-                    widget is IconButton && widget.tooltip == 'Delete',
+                (widget) => widget is IconButton && widget.tooltip == 'Delete',
               ),
             )
             .onPressed,
@@ -786,14 +773,10 @@ void main() {
       expect((await fixture.storedProfiles()), hasLength(1));
     });
 
-    testWidgets(
-        'deleting the active profile switches active before the list '
+    testWidgets('deleting the active profile switches active before the list '
         'refresh', (tester) async {
       final fixture = _ManagementFixture();
-      await fixture.seed([
-        _profile('pa', 'Alpha'),
-        _profile('pb', 'Beta'),
-      ]);
+      await fixture.seed([_profile('pa', 'Alpha'), _profile('pb', 'Beta')]);
       final container = fixture.container(activeId: 'pa');
       addTearDown(container.dispose);
 
@@ -821,8 +804,9 @@ void main() {
       );
     });
 
-    testWidgets('a persistence failure surfaces a retry snackbar, not silence',
-        (tester) async {
+    testWidgets('a persistence failure surfaces a retry snackbar, not silence', (
+      tester,
+    ) async {
       final fixture = _ManagementFixture();
       await fixture.seed([_profile('pa', 'Alpha')]);
       final container = fixture.container(
@@ -866,164 +850,163 @@ void main() {
     });
 
     testWidgets(
-        'repeated create taps while one save is pending produce a single '
-        'invocation', (tester) async {
-      final fixture = _ManagementFixture();
-      await fixture.seed([_profile('pa', 'Alpha')]);
-      final entered = Completer<void>();
-      final gate = Completer<void>();
-      final gated = _GatedCreateProfileUseCase(
-        CreateProfileUseCase(fixture.repository),
-        entered,
-        gate,
-      );
-      final container = fixture.container(
-        activeId: 'pa',
-        extra: <Override>[
-          createProfileUseCaseProvider.overrideWithValue(gated),
-        ],
-      );
-      addTearDown(container.dispose);
+      'repeated create taps while one save is pending produce a single '
+      'invocation',
+      (tester) async {
+        final fixture = _ManagementFixture();
+        await fixture.seed([_profile('pa', 'Alpha')]);
+        final entered = Completer<void>();
+        final gate = Completer<void>();
+        final gated = _GatedCreateProfileUseCase(
+          CreateProfileUseCase(fixture.repository),
+          entered,
+          gate,
+        );
+        final container = fixture.container(
+          activeId: 'pa',
+          extra: <Override>[
+            createProfileUseCaseProvider.overrideWithValue(gated),
+          ],
+        );
+        addTearDown(container.dispose);
 
-      await fixture.pumpDialog(tester, container);
-      await tester.pumpAndSettle();
+        await fixture.pumpDialog(tester, container);
+        await tester.pumpAndSettle();
 
-      await tester.tap(find.text('New profile'));
-      await tester.pumpAndSettle();
-      await tester.enterText(find.byType(TextField), 'Gamma');
-      await tester.tap(find.widgetWithText(FilledButton, 'Save'));
-      await tester.pump();
-      await entered.future;
-      await tester.pumpAndSettle();
+        await tester.tap(find.text('New profile'));
+        await tester.pumpAndSettle();
+        await tester.enterText(find.byType(TextField), 'Gamma');
+        await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+        await tester.pump();
+        await entered.future;
+        await tester.pumpAndSettle();
 
-      // While the first save is in flight the conflicting affordances are
-      // disabled, so a second tap cannot start another write.
-      expect(_buttonEnabled(tester, 'New profile'), isFalse);
-      expect(
-        tester.widget<IconButton>(_renameButtonFor('Alpha')).onPressed,
-        isNull,
-      );
-      await tester.tap(find.widgetWithText(TextButton, 'New profile'));
-      await tester.pump();
-      expect(gated.calls, 1);
-      expect(find.byType(TextField), findsNothing);
+        // While the first save is in flight the conflicting affordances are
+        // disabled, so a second tap cannot start another write.
+        expect(_buttonEnabled(tester, 'New profile'), isFalse);
+        expect(
+          tester.widget<IconButton>(_renameButtonFor('Alpha')).onPressed,
+          isNull,
+        );
+        await tester.tap(find.widgetWithText(TextButton, 'New profile'));
+        await tester.pump();
+        expect(gated.calls, 1);
+        expect(find.byType(TextField), findsNothing);
 
-      gate.complete();
-      await tester.pumpAndSettle();
+        gate.complete();
+        await tester.pumpAndSettle();
 
-      expect(gated.calls, 1);
-      expect(find.text('Gamma'), findsOneWidget);
-      final stored = await fixture.storedProfiles();
-      expect(stored.map((profile) => profile.name), contains('Gamma'));
-      expect(stored, hasLength(2));
-      expect(_buttonEnabled(tester, 'New profile'), isTrue);
-    });
-
-    testWidgets(
-        'repeated rename taps while one save is pending produce a single '
-        'invocation', (tester) async {
-      final fixture = _ManagementFixture();
-      await fixture.seed([
-        _profile('pa', 'Alpha'),
-        _profile('pb', 'Beta'),
-      ]);
-      final entered = Completer<void>();
-      final gate = Completer<void>();
-      final gated = _GatedRenameProfileUseCase(
-        RenameProfileUseCase(fixture.repository),
-        entered,
-        gate,
-      );
-      final container = fixture.container(
-        activeId: 'pa',
-        extra: <Override>[
-          renameProfileUseCaseProvider.overrideWithValue(gated),
-        ],
-      );
-      addTearDown(container.dispose);
-
-      await fixture.pumpDialog(tester, container);
-      await tester.pumpAndSettle();
-
-      await tester.tap(_renameButtonFor('Alpha'));
-      await tester.pumpAndSettle();
-      await tester.enterText(find.byType(TextField), 'Alpha2');
-      await tester.tap(find.widgetWithText(FilledButton, 'Save'));
-      await tester.pump();
-      await entered.future;
-      await tester.pumpAndSettle();
-
-      expect(
-        tester.widget<IconButton>(_renameButtonFor('Alpha')).onPressed,
-        isNull,
-      );
-      await tester.tap(_renameButtonFor('Alpha'));
-      await tester.pump();
-      expect(gated.calls, 1);
-
-      gate.complete();
-      await tester.pumpAndSettle();
-
-      expect(gated.calls, 1);
-      expect(find.text('Alpha2'), findsOneWidget);
-      final stored = await fixture.storedProfiles();
-      expect(
-        stored.firstWhere((profile) => profile.id == 'pa').name,
-        'Alpha2',
-      );
-    });
+        expect(gated.calls, 1);
+        expect(find.text('Gamma'), findsOneWidget);
+        final stored = await fixture.storedProfiles();
+        expect(stored.map((profile) => profile.name), contains('Gamma'));
+        expect(stored, hasLength(2));
+        expect(_buttonEnabled(tester, 'New profile'), isTrue);
+      },
+    );
 
     testWidgets(
-        'repeated delete taps while one delete is pending produce a single '
-        'invocation', (tester) async {
-      final fixture = _ManagementFixture();
-      await fixture.seed([
-        _profile('pa', 'Alpha'),
-        _profile('pb', 'Beta'),
-      ]);
-      final entered = Completer<void>();
-      final gate = Completer<void>();
-      final gated = _GatedDeleteProfileUseCase(
-        DeleteProfileUseCase(fixture.repository, fixture.sourcesFor),
-        entered,
-        gate,
-      );
-      final container = fixture.container(
-        activeId: 'pa',
-        extra: <Override>[
-          deleteProfileUseCaseProvider.overrideWithValue(gated),
-        ],
-      );
-      addTearDown(container.dispose);
+      'repeated rename taps while one save is pending produce a single '
+      'invocation',
+      (tester) async {
+        final fixture = _ManagementFixture();
+        await fixture.seed([_profile('pa', 'Alpha'), _profile('pb', 'Beta')]);
+        final entered = Completer<void>();
+        final gate = Completer<void>();
+        final gated = _GatedRenameProfileUseCase(
+          RenameProfileUseCase(fixture.repository),
+          entered,
+          gate,
+        );
+        final container = fixture.container(
+          activeId: 'pa',
+          extra: <Override>[
+            renameProfileUseCaseProvider.overrideWithValue(gated),
+          ],
+        );
+        addTearDown(container.dispose);
 
-      await fixture.pumpDialog(tester, container);
-      await tester.pumpAndSettle();
+        await fixture.pumpDialog(tester, container);
+        await tester.pumpAndSettle();
 
-      await tester.tap(_deleteButtonFor('Beta'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
-      await tester.pump();
-      await entered.future;
-      await tester.pumpAndSettle();
-      expect(
-        tester.widget<IconButton>(_deleteButtonFor('Beta')).onPressed,
-        isNull,
-      );
-      await tester.tap(_deleteButtonFor('Beta'));
-      await tester.pump();
-      expect(gated.calls, 1);
+        await tester.tap(_renameButtonFor('Alpha'));
+        await tester.pumpAndSettle();
+        await tester.enterText(find.byType(TextField), 'Alpha2');
+        await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+        await tester.pump();
+        await entered.future;
+        await tester.pumpAndSettle();
 
-      gate.complete();
-      await tester.pumpAndSettle();
+        expect(
+          tester.widget<IconButton>(_renameButtonFor('Alpha')).onPressed,
+          isNull,
+        );
+        await tester.tap(_renameButtonFor('Alpha'));
+        await tester.pump();
+        expect(gated.calls, 1);
 
-      expect(gated.calls, 1);
-      expect(find.text('Beta'), findsNothing);
-      final stored = await fixture.storedProfiles();
-      expect(stored.map((profile) => profile.id), <String>['pa']);
-    });
+        gate.complete();
+        await tester.pumpAndSettle();
 
-    testWidgets('the in-flight guard recovers after a failure',
-        (tester) async {
+        expect(gated.calls, 1);
+        expect(find.text('Alpha2'), findsOneWidget);
+        final stored = await fixture.storedProfiles();
+        expect(
+          stored.firstWhere((profile) => profile.id == 'pa').name,
+          'Alpha2',
+        );
+      },
+    );
+
+    testWidgets(
+      'repeated delete taps while one delete is pending produce a single '
+      'invocation',
+      (tester) async {
+        final fixture = _ManagementFixture();
+        await fixture.seed([_profile('pa', 'Alpha'), _profile('pb', 'Beta')]);
+        final entered = Completer<void>();
+        final gate = Completer<void>();
+        final gated = _GatedDeleteProfileUseCase(
+          DeleteProfileUseCase(fixture.repository, fixture.sourcesFor),
+          entered,
+          gate,
+        );
+        final container = fixture.container(
+          activeId: 'pa',
+          extra: <Override>[
+            deleteProfileUseCaseProvider.overrideWithValue(gated),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await fixture.pumpDialog(tester, container);
+        await tester.pumpAndSettle();
+
+        await tester.tap(_deleteButtonFor('Beta'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+        await tester.pump();
+        await entered.future;
+        await tester.pumpAndSettle();
+        expect(
+          tester.widget<IconButton>(_deleteButtonFor('Beta')).onPressed,
+          isNull,
+        );
+        await tester.tap(_deleteButtonFor('Beta'));
+        await tester.pump();
+        expect(gated.calls, 1);
+
+        gate.complete();
+        await tester.pumpAndSettle();
+
+        expect(gated.calls, 1);
+        expect(find.text('Beta'), findsNothing);
+        final stored = await fixture.storedProfiles();
+        expect(stored.map((profile) => profile.id), <String>['pa']);
+      },
+    );
+
+    testWidgets('the in-flight guard recovers after a failure', (tester) async {
       final fixture = _ManagementFixture();
       await fixture.seed([_profile('pa', 'Alpha')]);
       final flaky = _FailOnceSaveRepository(fixture.repository);
@@ -1067,8 +1050,7 @@ void main() {
       expect(stored, hasLength(2));
     });
 
-    testWidgets(
-        'dismissal mid-save causes no disposed-ref error and still '
+    testWidgets('dismissal mid-save causes no disposed-ref error and still '
         'invalidates', (tester) async {
       final fixture = _ManagementFixture();
       await fixture.seed([_profile('pa', 'Alpha')]);
@@ -1129,19 +1111,14 @@ void main() {
       expect(stored.map((profile) => profile.name), contains('Gamma'));
       // The captured container still refreshed the list: a fresh read sees it.
       final refreshed = await container.read(profilesProvider.future);
-      expect(
-        refreshed.map((profile) => profile.name),
-        contains('Gamma'),
-      );
+      expect(refreshed.map((profile) => profile.name), contains('Gamma'));
     });
 
-    testWidgets('empty post-delete re-read is handled without a StateError',
-        (tester) async {
+    testWidgets('empty post-delete re-read is handled without a StateError', (
+      tester,
+    ) async {
       final fixture = _ManagementFixture();
-      await fixture.seed([
-        _profile('pa', 'Alpha'),
-        _profile('pb', 'Beta'),
-      ]);
+      await fixture.seed([_profile('pa', 'Alpha'), _profile('pb', 'Beta')]);
       final flagged = _FlaggedGetProfilesUseCase(
         GetProfilesUseCase(fixture.repository),
       );
@@ -1183,61 +1160,60 @@ void main() {
     });
 
     testWidgets(
-        'a failed post-delete switch still reports the committed delete',
-        (tester) async {
-      final fixture = _ManagementFixture();
-      await fixture.seed([
-        _profile('pa', 'Alpha'),
-        _profile('pb', 'Beta'),
-      ]);
-      final container = fixture.container(
-        activeId: 'pa',
-        extra: <Override>[
-          activeProfileStoreProvider.overrideWithValue(
-            _FailingWriteActiveProfileStore(),
+      'a failed post-delete switch still reports the committed delete',
+      (tester) async {
+        final fixture = _ManagementFixture();
+        await fixture.seed([_profile('pa', 'Alpha'), _profile('pb', 'Beta')]);
+        final container = fixture.container(
+          activeId: 'pa',
+          extra: <Override>[
+            activeProfileStoreProvider.overrideWithValue(
+              _FailingWriteActiveProfileStore(),
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+        final logs = _CapturingLogOutput();
+        LoggingService.instance.addOutput(logs);
+        addTearDown(() => LoggingService.instance.removeOutput(logs));
+
+        await fixture.pumpDialog(tester, container);
+        await tester.pumpAndSettle();
+
+        await tester.tap(_deleteButtonFor('Alpha'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+        await tester.pumpAndSettle();
+
+        // The switch failure is contained: the committed delete is still
+        // reported, the list still refreshes, and the failure is logged.
+        expect(tester.takeException(), isNull);
+        expect(find.textContaining('Deleted "Alpha"'), findsOneWidget);
+        expect(find.text('Beta'), findsOneWidget);
+        expect(find.text('Alpha'), findsNothing);
+        expect(container.read(activeProfileIdProvider), 'pa');
+        final stored = await fixture.storedProfiles();
+        expect(stored.map((profile) => profile.id), <String>['pb']);
+        expect(
+          logs.messages.any(
+            (message) => message.contains('switch after delete failed'),
           ),
-        ],
-      );
-      addTearDown(container.dispose);
-      final logs = _CapturingLogOutput();
-      LoggingService.instance.addOutput(logs);
-      addTearDown(() => LoggingService.instance.removeOutput(logs));
+          isTrue,
+        );
 
-      await fixture.pumpDialog(tester, container);
-      await tester.pumpAndSettle();
+        // The queued generic retry follows once the delete report dismisses.
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pumpAndSettle();
+        expect(
+          find.text('Could not save changes. Please try again.'),
+          findsOneWidget,
+        );
+      },
+    );
 
-      await tester.tap(_deleteButtonFor('Alpha'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
-      await tester.pumpAndSettle();
-
-      // The switch failure is contained: the committed delete is still
-      // reported, the list still refreshes, and the failure is logged.
-      expect(tester.takeException(), isNull);
-      expect(find.textContaining('Deleted "Alpha"'), findsOneWidget);
-      expect(find.text('Beta'), findsOneWidget);
-      expect(find.text('Alpha'), findsNothing);
-      expect(container.read(activeProfileIdProvider), 'pa');
-      final stored = await fixture.storedProfiles();
-      expect(stored.map((profile) => profile.id), <String>['pb']);
-      expect(
-        logs.messages.any(
-          (message) => message.contains('switch after delete failed'),
-        ),
-        isTrue,
-      );
-
-      // The queued generic retry follows once the delete report dismisses.
-      await tester.pump(const Duration(seconds: 5));
-      await tester.pumpAndSettle();
-      expect(
-        find.text('Could not save changes. Please try again.'),
-        findsOneWidget,
-      );
-    });
-
-    testWidgets('a validation failure surfaces its message and logs it',
-        (tester) async {
+    testWidgets('a validation failure surfaces its message and logs it', (
+      tester,
+    ) async {
       final fixture = _ManagementFixture();
       await fixture.seed([_profile('pa', 'Alpha')]);
       final container = fixture.container(activeId: 'pa');
@@ -1280,13 +1256,11 @@ void main() {
       expect((await fixture.storedProfiles()), hasLength(1));
     });
 
-    testWidgets('a row-switch store failure shows a retry snackbar and logs',
-        (tester) async {
+    testWidgets('a row-switch store failure shows a retry snackbar and logs', (
+      tester,
+    ) async {
       final fixture = _ManagementFixture();
-      await fixture.seed([
-        _profile('pa', 'Alpha'),
-        _profile('pb', 'Beta'),
-      ]);
+      await fixture.seed([_profile('pa', 'Alpha'), _profile('pb', 'Beta')]);
       final container = fixture.container(
         activeId: 'pa',
         extra: <Override>[
@@ -1321,69 +1295,63 @@ void main() {
     });
 
     testWidgets(
-        'a switcher menu switch failure shows a retry snackbar and logs',
-        (tester) async {
-      final fixture = _ManagementFixture();
-      await fixture.seed([
-        _profile('pa', 'Alpha'),
-        _profile('pb', 'Beta'),
-      ]);
-      final container = fixture.container(
-        activeId: 'pa',
-        extra: <Override>[
-          activeProfileStoreProvider.overrideWithValue(
-            _FailingWriteActiveProfileStore(),
-          ),
-        ],
-      );
-      addTearDown(container.dispose);
-      final logs = _CapturingLogOutput();
-      LoggingService.instance.addOutput(logs);
-      addTearDown(() => LoggingService.instance.removeOutput(logs));
+      'a switcher menu switch failure shows a retry snackbar and logs',
+      (tester) async {
+        final fixture = _ManagementFixture();
+        await fixture.seed([_profile('pa', 'Alpha'), _profile('pb', 'Beta')]);
+        final container = fixture.container(
+          activeId: 'pa',
+          extra: <Override>[
+            activeProfileStoreProvider.overrideWithValue(
+              _FailingWriteActiveProfileStore(),
+            ),
+          ],
+        );
+        addTearDown(container.dispose);
+        final logs = _CapturingLogOutput();
+        LoggingService.instance.addOutput(logs);
+        addTearDown(() => LoggingService.instance.removeOutput(logs));
 
-      await tester.pumpWidget(
-        UncontrolledProviderScope(
-          container: container,
-          child: const MaterialApp(
-            home: Scaffold(
-              body: Center(
-                child: ProfileSwitcher(fallbackTitle: 'Library'),
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: const MaterialApp(
+              home: Scaffold(
+                body: Center(child: ProfileSwitcher(fallbackTitle: 'Library')),
               ),
             ),
           ),
-        ),
-      );
-      await tester.pumpAndSettle();
-      expect(find.text('Alpha'), findsOneWidget);
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Alpha'), findsOneWidget);
 
-      await tester.tap(find.byType(ProfileSwitcher));
-      await tester.pumpAndSettle();
-      // The tap lands on the menu item backing the text; silence the
-      // hit-test warning for the inner Text span.
-      await tester.tap(find.text('Beta'), warnIfMissed: false);
-      await tester.pumpAndSettle();
+        await tester.tap(find.byType(ProfileSwitcher));
+        await tester.pumpAndSettle();
+        // The tap lands on the menu item backing the text; silence the
+        // hit-test warning for the inner Text span.
+        await tester.tap(find.text('Beta'), warnIfMissed: false);
+        await tester.pumpAndSettle();
 
-      expect(tester.takeException(), isNull);
-      expect(
-        find.text('Could not switch profile. Please try again.'),
-        findsOneWidget,
-      );
-      expect(
-        logs.messages.any(
-          (message) => message.contains('Profile switch failed'),
-        ),
-        isTrue,
-      );
-      expect(container.read(activeProfileIdProvider), 'pa');
-    });
+        expect(tester.takeException(), isNull);
+        expect(
+          find.text('Could not switch profile. Please try again.'),
+          findsOneWidget,
+        );
+        expect(
+          logs.messages.any(
+            (message) => message.contains('Profile switch failed'),
+          ),
+          isTrue,
+        );
+        expect(container.read(activeProfileIdProvider), 'pa');
+      },
+    );
 
-    testWidgets('unavailable switcher state opens profile management on tap',
-        (tester) async {
+    testWidgets('unavailable switcher state opens profile management on tap', (
+      tester,
+    ) async {
       final fixture = _ManagementFixture();
-      await fixture.seed([
-        _profile('pa', 'Alpha'),
-        _profile('pb', 'Beta'),
-      ]);
+      await fixture.seed([_profile('pa', 'Alpha'), _profile('pb', 'Beta')]);
       // The active id names no profile: the switcher renders its _unavailable
       // fallback instead of a menu.
       final container = fixture.container(activeId: 'px');
@@ -1394,9 +1362,7 @@ void main() {
           container: container,
           child: const MaterialApp(
             home: Scaffold(
-              body: Center(
-                child: ProfileSwitcher(fallbackTitle: 'Library'),
-              ),
+              body: Center(child: ProfileSwitcher(fallbackTitle: 'Library')),
             ),
           ),
         ),
@@ -1414,14 +1380,10 @@ void main() {
       expect(find.text('Alpha'), findsOneWidget);
     });
 
-    testWidgets(
-        'an unexpected cleanup failure logs at error and shows a retry '
+    testWidgets('an unexpected cleanup failure logs at error and shows a retry '
         'snackbar', (tester) async {
       final fixture = _ManagementFixture();
-      await fixture.seed([
-        _profile('pa', 'Alpha'),
-        _profile('pb', 'Beta'),
-      ]);
+      await fixture.seed([_profile('pa', 'Alpha'), _profile('pb', 'Beta')]);
       final container = fixture.container(
         activeId: 'pa',
         extra: <Override>[
@@ -1485,14 +1447,10 @@ void main() {
       );
     });
 
-    testWidgets(
-        'empty post-delete re-read keeps the delete report and signals '
+    testWidgets('empty post-delete re-read keeps the delete report and signals '
         'continuation', (tester) async {
       final fixture = _ManagementFixture();
-      await fixture.seed([
-        _profile('pa', 'Alpha'),
-        _profile('pb', 'Beta'),
-      ]);
+      await fixture.seed([_profile('pa', 'Alpha'), _profile('pb', 'Beta')]);
       final flagged = _FlaggedGetProfilesUseCase(
         GetProfilesUseCase(fixture.repository),
       );
@@ -1536,68 +1494,69 @@ void main() {
     });
 
     testWidgets(
-        'a persistence message carrying absolute paths is redacted in logs',
-        (tester) async {
-      final fixture = _ManagementFixture();
-      await fixture.seed([_profile('pa', 'Alpha')]);
-      final container = fixture.container(
-        activeId: 'pa',
-        extra: <Override>[
-          createProfileUseCaseProvider.overrideWithValue(
-            CreateProfileUseCase(
-              _MessageFailingSaveRepository(
-                fixture.repository,
-                'failure at /Users/me/My Photos/RedVault and '
-                r'C:\Users\me\BlueVault',
+      'a persistence message carrying absolute paths is redacted in logs',
+      (tester) async {
+        final fixture = _ManagementFixture();
+        await fixture.seed([_profile('pa', 'Alpha')]);
+        final container = fixture.container(
+          activeId: 'pa',
+          extra: <Override>[
+            createProfileUseCaseProvider.overrideWithValue(
+              CreateProfileUseCase(
+                _MessageFailingSaveRepository(
+                  fixture.repository,
+                  'failure at /Users/me/My Photos/RedVault and '
+                  r'C:\Users\me\BlueVault',
+                ),
               ),
             ),
+          ],
+        );
+        addTearDown(container.dispose);
+        final logs = _CapturingLogOutput();
+        LoggingService.instance.addOutput(logs);
+        addTearDown(() => LoggingService.instance.removeOutput(logs));
+
+        await fixture.pumpDialog(tester, container);
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('New profile'));
+        await tester.pumpAndSettle();
+        await tester.enterText(find.byType(TextField), 'Zed');
+        await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(
+          find.text('Could not save changes. Please try again.'),
+          findsOneWidget,
+        );
+        // Basenames keep the line greppable; the absolute forms never land.
+        expect(
+          logs.messages.any(
+            (message) =>
+                message.contains('Profile save failed') &&
+                message.contains('RedVault') &&
+                message.contains('BlueVault'),
           ),
-        ],
-      );
-      addTearDown(container.dispose);
-      final logs = _CapturingLogOutput();
-      LoggingService.instance.addOutput(logs);
-      addTearDown(() => LoggingService.instance.removeOutput(logs));
-
-      await fixture.pumpDialog(tester, container);
-      await tester.pumpAndSettle();
-
-      await tester.tap(find.text('New profile'));
-      await tester.pumpAndSettle();
-      await tester.enterText(find.byType(TextField), 'Zed');
-      await tester.tap(find.widgetWithText(FilledButton, 'Save'));
-      await tester.pumpAndSettle();
-
-      expect(tester.takeException(), isNull);
-      expect(
-        find.text('Could not save changes. Please try again.'),
-        findsOneWidget,
-      );
-      // Basenames keep the line greppable; the absolute forms never land.
-      expect(
-        logs.messages.any(
-          (message) =>
-              message.contains('Profile save failed') &&
-              message.contains('RedVault') &&
-              message.contains('BlueVault'),
-        ),
-        isTrue,
-      );
-      expect(
-        logs.messages.any(
-          (message) => message.contains('/Users/me/My Photos/RedVault'),
-        ),
-        isFalse,
-      );
-      expect(
-        logs.messages.any(
-          (message) => message.contains(r'C:\Users\me\BlueVault'),
-        ),
-        isFalse,
-      );
-      expect(find.textContaining('RedVault'), findsNothing);
-      expect((await fixture.storedProfiles()), hasLength(1));
-    });
+          isTrue,
+        );
+        expect(
+          logs.messages.any(
+            (message) => message.contains('/Users/me/My Photos/RedVault'),
+          ),
+          isFalse,
+        );
+        expect(
+          logs.messages.any(
+            (message) => message.contains(r'C:\Users\me\BlueVault'),
+          ),
+          isFalse,
+        );
+        expect(find.textContaining('RedVault'), findsNothing);
+        expect((await fixture.storedProfiles()), hasLength(1));
+      },
+    );
 
     testWidgets('rapid taps on two rows start a single switch', (tester) async {
       final fixture = _ManagementFixture();
@@ -1631,9 +1590,7 @@ void main() {
 
       expect(gatedStore.writes, 1);
       expect(
-        logs.messages.any(
-          (message) => message.contains('already in progress'),
-        ),
+        logs.messages.any((message) => message.contains('already in progress')),
         isTrue,
       );
 
@@ -1646,81 +1603,75 @@ void main() {
     });
 
     testWidgets(
-        'a path-bearing post-delete re-read failure is redacted from logs',
-        (tester) async {
-      const absPath = '/Users/me/Library/isar/profiles.mdb';
-      final fixture = _ManagementFixture();
-      await fixture.seed([
-        _profile('pa', 'Alpha'),
-        _profile('pb', 'Beta'),
-      ]);
-      final flagged = _FlaggedFailingGetProfilesUseCase(
-        GetProfilesUseCase(fixture.repository),
-      );
-      final container = fixture.container(
-        activeId: 'pa',
-        extra: <Override>[
-          getProfilesUseCaseProvider.overrideWithValue(flagged),
-        ],
-      );
-      addTearDown(container.dispose);
-      final logs = _CapturingLogOutput();
-      LoggingService.instance.addOutput(logs);
-      addTearDown(() => LoggingService.instance.removeOutput(logs));
+      'a path-bearing post-delete re-read failure is redacted from logs',
+      (tester) async {
+        const absPath = '/Users/me/Library/isar/profiles.mdb';
+        final fixture = _ManagementFixture();
+        await fixture.seed([_profile('pa', 'Alpha'), _profile('pb', 'Beta')]);
+        final flagged = _FlaggedFailingGetProfilesUseCase(
+          GetProfilesUseCase(fixture.repository),
+        );
+        final container = fixture.container(
+          activeId: 'pa',
+          extra: <Override>[
+            getProfilesUseCaseProvider.overrideWithValue(flagged),
+          ],
+        );
+        addTearDown(container.dispose);
+        final logs = _CapturingLogOutput();
+        LoggingService.instance.addOutput(logs);
+        addTearDown(() => LoggingService.instance.removeOutput(logs));
 
-      await fixture.pumpDialog(tester, container);
-      await tester.pumpAndSettle();
-      expect(find.text('Alpha'), findsOneWidget);
+        await fixture.pumpDialog(tester, container);
+        await tester.pumpAndSettle();
+        expect(find.text('Alpha'), findsOneWidget);
 
-      // Drive only the post-delete re-read into failure: the delete itself
-      // still runs against the real two-profile store and commits.
-      flagged.failNext = true;
+        // Drive only the post-delete re-read into failure: the delete itself
+        // still runs against the real two-profile store and commits.
+        flagged.failNext = true;
 
-      await tester.tap(_deleteButtonFor('Alpha'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
-      await tester.pumpAndSettle();
+        await tester.tap(_deleteButtonFor('Alpha'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+        await tester.pumpAndSettle();
 
-      // The committed delete is still reported: the switch failure is
-      // contained and the deletion landed in the real store.
-      expect(tester.takeException(), isNull);
-      expect(find.textContaining('Deleted "Alpha"'), findsOneWidget);
-      final stored = await fixture.storedProfiles();
-      expect(stored.map((profile) => profile.id), <String>['pb']);
-      // The switch failure logs the runtime type with only the basename: the
-      // absolute Isar path never reaches device logs.
-      expect(
-        logs.messages.any(
-          (message) =>
-              message.contains('switch after delete failed') &&
-              message.contains('FileSystemException') &&
-              message.contains('profiles.mdb'),
-        ),
-        isTrue,
-      );
-      expect(
-        logs.messages.any((message) => message.contains(absPath)),
-        isFalse,
-      );
+        // The committed delete is still reported: the switch failure is
+        // contained and the deletion landed in the real store.
+        expect(tester.takeException(), isNull);
+        expect(find.textContaining('Deleted "Alpha"'), findsOneWidget);
+        final stored = await fixture.storedProfiles();
+        expect(stored.map((profile) => profile.id), <String>['pb']);
+        // The switch failure logs the runtime type with only the basename: the
+        // absolute Isar path never reaches device logs.
+        expect(
+          logs.messages.any(
+            (message) =>
+                message.contains('switch after delete failed') &&
+                message.contains('FileSystemException') &&
+                message.contains('profiles.mdb'),
+          ),
+          isTrue,
+        );
+        expect(
+          logs.messages.any((message) => message.contains(absPath)),
+          isFalse,
+        );
 
-      // The queued generic retry follows once the delete report dismisses.
-      await tester.pump(const Duration(seconds: 5));
-      await tester.pumpAndSettle();
-      expect(
-        find.text('Could not save changes. Please try again.'),
-        findsOneWidget,
-      );
-    });
+        // The queued generic retry follows once the delete report dismisses.
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pumpAndSettle();
+        expect(
+          find.text('Could not save changes. Please try again.'),
+          findsOneWidget,
+        );
+      },
+    );
 
-    testWidgets(
-        'a switcher menu switch failure with a path-bearing error is '
+    testWidgets('a switcher menu switch failure with a path-bearing error is '
         'redacted from logs', (tester) async {
       const absPath = '/Users/me/Library/prefs/active_profile';
       final fixture = _ManagementFixture();
-      await fixture.seed([
-        _profile('pa', 'Alpha'),
-        _profile('pb', 'Beta'),
-      ]);
+      await fixture.seed([_profile('pa', 'Alpha'), _profile('pb', 'Beta')]);
       final container = fixture.container(
         activeId: 'pa',
         extra: <Override>[
@@ -1739,9 +1690,7 @@ void main() {
           container: container,
           child: const MaterialApp(
             home: Scaffold(
-              body: Center(
-                child: ProfileSwitcher(fallbackTitle: 'Library'),
-              ),
+              body: Center(child: ProfileSwitcher(fallbackTitle: 'Library')),
             ),
           ),
         ),
@@ -1779,45 +1728,46 @@ void main() {
     });
 
     testWidgets(
-        'a disposal StateError logs an op code with its type and shows a '
-        'retry snackbar', (tester) async {
-      final fixture = _ManagementFixture();
-      await fixture.seed([_profile('pa', 'Alpha')]);
-      final container = fixture.container(activeId: 'pa');
-      addTearDown(container.dispose);
-      final logs = _CapturingLogOutput();
-      LoggingService.instance.addOutput(logs);
-      addTearDown(() => LoggingService.instance.removeOutput(logs));
+      'a disposal StateError logs an op code with its type and shows a '
+      'retry snackbar',
+      (tester) async {
+        final fixture = _ManagementFixture();
+        await fixture.seed([_profile('pa', 'Alpha')]);
+        final container = fixture.container(activeId: 'pa');
+        addTearDown(container.dispose);
+        final logs = _CapturingLogOutput();
+        LoggingService.instance.addOutput(logs);
+        addTearDown(() => LoggingService.instance.removeOutput(logs));
 
-      await fixture.pumpDialog(tester, container);
-      await tester.pumpAndSettle();
+        await fixture.pumpDialog(tester, container);
+        await tester.pumpAndSettle();
 
-      final context = tester.element(find.byType(ProfileManagementDialog));
-      await ProfileManagementDialog.runGuarded(context, () async {
-        throw StateError('Bad state: used Ref after dispose');
-      });
-      await tester.pumpAndSettle();
+        final context = tester.element(find.byType(ProfileManagementDialog));
+        await ProfileManagementDialog.runGuarded(context, () async {
+          throw StateError('Bad state: used Ref after dispose');
+        });
+        await tester.pumpAndSettle();
 
-      // The disposal path stays contained: no rethrow, generic retry shown.
-      expect(tester.takeException(), isNull);
-      expect(
-        find.text('Could not save changes. Please try again.'),
-        findsOneWidget,
-      );
-      expect(
-        logs.messages.any(
-          (message) =>
-              message.startsWith('LogLevel.warning') &&
-              message.contains('Profile operation failed') &&
-              message.contains('profile-state-error') &&
-              message.contains('StateError'),
-        ),
-        isTrue,
-      );
-    });
+        // The disposal path stays contained: no rethrow, generic retry shown.
+        expect(tester.takeException(), isNull);
+        expect(
+          find.text('Could not save changes. Please try again.'),
+          findsOneWidget,
+        );
+        expect(
+          logs.messages.any(
+            (message) =>
+                message.startsWith('LogLevel.warning') &&
+                message.contains('Profile operation failed') &&
+                message.contains('profile-state-error') &&
+                message.contains('StateError'),
+          ),
+          isTrue,
+        );
+      },
+    );
 
-    testWidgets(
-        'a non-disposal StateError logs at error with an op code and '
+    testWidgets('a non-disposal StateError logs at error with an op code and '
         'rethrows', (tester) async {
       final fixture = _ManagementFixture();
       await fixture.seed([_profile('pa', 'Alpha')]);

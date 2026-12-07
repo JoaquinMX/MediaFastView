@@ -52,7 +52,8 @@ class DirectorySelectionActive extends DirectorySelectionState {
 }
 
 /// ViewModel for managing directory marquee selection state.
-class DirectorySelectionViewModel extends StateNotifier<DirectorySelectionState> {
+class DirectorySelectionViewModel
+    extends StateNotifier<DirectorySelectionState> {
   DirectorySelectionViewModel() : super(const DirectorySelectionIdle());
 
   /// Starts a marquee drag operation with the given parameters.
@@ -99,9 +100,7 @@ class DirectorySelectionViewModel extends StateNotifier<DirectorySelectionState>
   ///
   /// Emits only when the desired selection differs from the last emitted one
   /// so the directory grid is not rebuilt for no-op moves.
-  void updateMarqueeSelection({
-    required Set<String> desiredSelection,
-  }) {
+  void updateMarqueeSelection({required Set<String> desiredSelection}) {
     if (state is! DirectorySelectionActive) {
       return;
     }
@@ -145,11 +144,11 @@ class DirectorySelectionViewModel extends StateNotifier<DirectorySelectionState>
 }
 
 /// Provider for DirectorySelectionViewModel with auto-dispose.
-final directorySelectionViewModelProvider = StateNotifierProvider.autoDispose<
-    DirectorySelectionViewModel,
-    DirectorySelectionState>(
-  (ref) => DirectorySelectionViewModel(),
-);
+final directorySelectionViewModelProvider =
+    StateNotifierProvider.autoDispose<
+      DirectorySelectionViewModel,
+      DirectorySelectionState
+    >((ref) => DirectorySelectionViewModel());
 
 /// Whether a marquee drag is currently active, via `select`.
 final directoryMarqueeActiveProvider = Provider.autoDispose<bool>((ref) {

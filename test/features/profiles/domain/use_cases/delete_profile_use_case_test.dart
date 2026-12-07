@@ -551,10 +551,10 @@ void main() {
 
   test('keeps every deletion phase behind its dependency barrier', () async {
     final events = <String>[];
-    final recordingProfiles = _FakeProfileRepository(
-      <ProfileEntity>[_profile(_doomed), _profile(_survivor)],
-      events: events,
-    );
+    final recordingProfiles = _FakeProfileRepository(<ProfileEntity>[
+      _profile(_doomed),
+      _profile(_survivor),
+    ], events: events);
 
     ProfileScopedSources recordingSources(String profileId) {
       return ProfileScopedSources(
@@ -608,10 +608,7 @@ void main() {
       await seedDirectory(id, profileIds: <String>[_doomed]);
       await seedMedia('media-$id', id);
     }
-    await seedDirectory(
-      'shared',
-      profileIds: <String>[_doomed, _survivor],
-    );
+    await seedDirectory('shared', profileIds: <String>[_doomed, _survivor]);
     await seedMedia('media-shared', 'shared');
 
     final useCase = DeleteProfileUseCase(
@@ -683,10 +680,7 @@ void main() {
         await seedDirectory(id, profileIds: <String>[_doomed]);
         await seedMedia('media-$id', id);
       }
-      await seedDirectory(
-        'shared',
-        profileIds: <String>[_doomed, _survivor],
-      );
+      await seedDirectory('shared', profileIds: <String>[_doomed, _survivor]);
       await seedTag('tag-mine', _doomed);
       await filterStore.put(
         SavedFilterModel(
