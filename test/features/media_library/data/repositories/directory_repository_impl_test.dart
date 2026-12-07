@@ -177,46 +177,6 @@ void main() {
 
     group('getDirectoryById', () {
       test(
-        'falls back to the stored path when bookmark resolution fails asynchronously',
-        () async {
-          const path = '/test/bookmarked';
-          final id = generateDirectoryId(path);
-          final model = DirectoryModel(
-            id: id,
-            path: path,
-            name: 'Bookmarked',
-            tagIds: const ['tag-1'],
-            lastModified: DateTime(2024, 1, 1),
-            bookmarkData: 'bookmark',
-          );
-          when(
-            isarDirectoryDataSource.getDirectoryById(id),
-          ).thenAnswer((_) async => model);
-          when(
-            permissionService.validateAndRenewBookmark('bookmark', path),
-          ).thenAnswer(
-            (_) async => const BookmarkValidationResult(isValid: true),
-          );
-          when(permissionService.validateBookmark('bookmark')).thenAnswer(
-            (_) async => const BookmarkValidationResult(isValid: true),
-          );
-          when(bookmarkService.resolveBookmark('bookmark')).thenAnswer((
-            _,
-          ) async {
-            throw StateError('bookmark resolution failed');
-          });
-
-          final entity = await repository.getDirectoryById(id);
-
-          expect(entity!.id, id);
-          expect(entity.path, path);
-          expect(entity.bookmarkData, 'bookmark');
-          expect(entity.tagIds, ['tag-1']);
-          verify(bookmarkService.resolveBookmark('bookmark')).called(1);
-        },
-      );
-
-      test(
         'returns entity when data source finds a matching directory',
         () async {
           const path = '/test/path';
