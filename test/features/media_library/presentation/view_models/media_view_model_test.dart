@@ -40,6 +40,7 @@ import '../../../../helpers/in_memory_isar_stores.dart';
 import 'media_view_model_test.mocks.dart';
 
 @GenerateMocks([IsarMediaDataSource, DirectoryRepository])
+// ignore: unused_element
 void _dummy() {}
 
 class InMemoryMediaRepository implements MediaRepository {

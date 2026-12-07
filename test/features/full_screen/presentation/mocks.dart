@@ -24,4 +24,5 @@ export 'mocks.mocks.dart';
 ])
 // Annotation must attach to a declaration; this no-op gives Mockito codegen
 // something to anchor on.
+// ignore: unused_element
 void _generatedMocksAnchor() {}

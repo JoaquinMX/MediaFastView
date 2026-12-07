@@ -504,7 +504,7 @@ class DirectoryRepositoryImpl implements DirectoryRepository {
         }
 
         if (validationResult.isValid) {
-          return _resolveBookmarkForModel(
+          return await _resolveBookmarkForModel(
             model.copyWith(
               bookmarkData:
                   validationResult.renewedBookmarkData ?? model.bookmarkData,
