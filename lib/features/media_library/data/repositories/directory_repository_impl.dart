@@ -504,7 +504,9 @@ class DirectoryRepositoryImpl implements DirectoryRepository {
         }
 
         if (validationResult.isValid) {
-          return await _resolveBookmarkForModel(
+          // The resolver handles its own failures; preserve its original return behavior.
+          // ignore: unawaited_return_in_try_block
+          return _resolveBookmarkForModel(
             model.copyWith(
               bookmarkData:
                   validationResult.renewedBookmarkData ?? model.bookmarkData,
