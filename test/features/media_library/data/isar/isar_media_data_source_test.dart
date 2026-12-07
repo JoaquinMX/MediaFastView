@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:media_fast_view/core/error/app_error.dart';
 import 'package:isar/isar.dart';
 import 'package:media_fast_view/features/media_library/data/isar/directory_collection.dart';
 import 'package:media_fast_view/features/media_library/data/isar/isar_media_data_source.dart';
@@ -15,6 +16,13 @@ import 'package:media_fast_view/features/tagging/data/isar/tag_collection.dart';
 import '../../../../helpers/in_memory_isar_stores.dart';
 
 const String _profile = 'profile-1';
+
+class _FailingTagStore extends InMemoryTagCollectionStore {
+  @override
+  Future<List<TagCollection>> getByTagIds(List<String> tagIds) async {
+    throw StateError('tag lookup failed');
+  }
+}
 
 void main() {
   group('IsarMediaDataSource', () {
@@ -84,6 +92,22 @@ void main() {
         await directoryStore.put(directory.toCollection());
       }
     }
+
+    test('wraps asynchronous tag lookup failure when loading media', () async {
+      await _seedDirectories(<DirectoryModel>[_buildDirectory('dir-1')]);
+      await mediaStore.put(_buildMedia(id: 'media-1', directoryId: 'dir-1', tagIds: <String>['tag-1']).toCollection());
+      final source = IsarMediaDataSource(
+        database,
+        profileId: _profile,
+        mediaStoreBuilder: (_) => mediaStore,
+        directoryStoreBuilder: (_) => directoryStore,
+        tagStoreBuilder: (_) => _FailingTagStore(),
+      );
+      await expectLater(
+        source.getMediaForDirectory('dir-1'),
+        throwsA(isA<PersistenceError>()),
+      );
+    });
 
     test('returns empty list when no media persisted', () async {
       final media = await dataSource.getMedia();
